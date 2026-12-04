@@ -1,0 +1,89 @@
+# Version history
+
+Each entry records the requirements and design of a release. Add new versions
+at the top.
+
+## 0.1.0
+
+### Requirements
+
+- Distribute a single Pi extension as `@brglng/pi-permission-groups`.
+- Replace source-only permission rules with global and trusted project JSON
+  configuration. Support named groups, fallbacks, and terminal `allow`, `deny`,
+  and `ask` decisions.
+- Match tool names, file paths for `read`, `write`, and `edit`, and raw command
+  lines for `bash` and `powershell` without parsing shell syntax.
+- Keep one-time and session approvals, denial with an optional reason, and Pi2
+  diff review. Support requests from child calls when an interactive UI is
+  available.
+
+### Policy design
+
+- Load `<agent-dir>/extensions/pi-permission-groups/config.json` and, for
+  trusted projects, `.pi/extensions/pi-permission-groups/config.json` on
+  session start and reload. Resolve each scope independently from
+  `groups.default`. Project decisions win except against a global `deny`,
+  unless the global file sets `allowProjectOverrideGlobalDeny: true`.
+- Try tool rules first, then `filesystem` for file tools, then the group's
+  `fallback`. Missing decisions default to `ask`; invalid configuration,
+  unknown references, and cycles fail closed.
+- Prefer exact matches. Rank matching globs by fewer full-segment `**`, then
+  fewer other wildcards, then more literal characters. Configuration order
+  breaks ties. Use Node's POSIX globs on raw arguments.
+
+### Integration and ownership
+
+This repository owns the Pi extension, its Node regression tests, and the npm
+manifest. The dotfiles repository owns the Pi2 launcher, custom Lua picker,
+RPC routing, and headless Lua tests. Do not reintroduce a colocated extension or
+an explicit permission `-e` in the Lua configuration.
+
+The extension serializes permission decisions, including the optional denial
+reason and the full diff review. It validates edit/write inputs before checking
+policy. JSON rules resolve independently per scope; see README.md for the file
+locations, group resolution, and global deny override. A terminal allow skips
+interactive review, including Pi2 diff, and works without a UI. Ask needs a live
+UI. Ordinary session grants use a snapshot of the complete input and are reset
+on `session_start`.
+
+The Pi2 diff protocol is used only when `ctx.mode === "rpc"` and
+`PI_NVIM_SCOPE_FILE` is nonempty (Pi2 provides it for its RPC processes,
+including subagents). A plain `Accept` never authorizes a diff write. A
+structured acceptance reports the frontend's completed work and blocks the
+original tool call to prevent a second write. For top-level calls, a
+`message_end` hook marks those accepted tool results as successful.
+
+The ordinary menu stays readable in stock Pi2, other RPC clients, and the TUI.
+Only a Pi2 RPC process with `PI_PERMISSION_GROUPS_PI2_PICKER=1` receives a
+tagged, whitespace-preserving title for the dotfiles picker. The dotfiles
+launcher sets that flag on the Pi child for configured launches only. Its
+diagnostic mode resolves extension paths without loading extension code. With
+no configured exclusions, dotfiles leaves the normal launch path in place:
+settings discovery and Pi2 diff review still work, but the ordinary menu is
+not tagged. With exclusions, the launcher replays enabled SDK-resolved paths;
+an in-process reload does not rerun that discovery. Restart existing Pi2
+sessions after migrating so they drop any cached explicit path to the old
+extension.
+
+### Limits
+
+Session approvals are not persistent, and there is no approval relay for
+headless subprocesses. This is not an OS security boundary:
+it covers calls that reach Pi's `tool_call` hook, not arbitrary work performed
+by extensions, approved tools, or child processes. Rules inspect raw arguments
+rather than canonical paths or command effects. The Pi2 environment markers
+select a frontend protocol; they are not authentication. RPC with no responding
+UI client cannot complete an interactive approval.
+
+### Verification
+
+- Run `npm test` and `npm pack --dry-run` here. The mocked tests do not need
+  Pi installed as an npm dependency.
+- From the dotfiles root, run
+  `nvim --headless -u NONE -i NONE -l config/nvim/tests/pi2-permission-routing.lua`
+  and the same command with `config/nvim/tests/pi2-permission-select.lua`.
+  The launcher diagnostic `--list-extensions-json` should list
+  `extensions/permission.ts` via the local package in global Pi settings.
+- Before a release, manually smoke-test Pi TUI and Pi2 diff accept/reject on
+  throwaway files, review policy overlap with any other permission extensions,
+  and check compatibility with the intended Pi/Pi2 versions.
