@@ -1,0 +1,22 @@
+{
+  "name": "@brglng/pi-permission-groups",
+  "version": "0.1.0",
+  "description": "Tool-call permission rules and approvals for Pi, with Pi2.nvim diff review",
+  "type": "module",
+  "license": "MPL-2.0",
+  "keywords": ["pi-package"],
+  "repository": "github:brglng/pi-permission-groups",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "files": ["extensions/permission.ts", "extensions/policy.ts"],
+  "scripts": {
+    "test": "node --test tests/permission.test.mjs"
+  },
+  "pi": {
+    "extensions": ["./extensions/permission.ts"]
+  }
+}
