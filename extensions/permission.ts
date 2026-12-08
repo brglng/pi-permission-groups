@@ -87,7 +87,10 @@ export default function permission(pi: ExtensionAPI) {
 
     if (policyError) return rejected(policyError, isFileTool);
     try {
-      const action = policy(toolName, input);
+      const action = policy(toolName, input, (message) => {
+        if (ctx.hasUI) ctx.ui.notify(message, "warning");
+        else process.stderr.write(`${message}\n`);
+      });
       if (action === "deny") return rejected(`Permission policy denied ${toolName}.`, isFileTool);
       if (action === "allow") return;
     } catch {
@@ -140,11 +143,7 @@ export default function permission(pi: ExtensionAPI) {
       if (grants.some((grant) => grant.tool === toolName && isDeepStrictEqual(grant.input, input))) return;
       const snapshot = snapshotInput(input);
       const prompt = `Allow ${toolName}?\n\n${JSON.stringify(input, null, 2)}`;
-      // Only the enhanced picker can decode a tagged title. Stock Pi2 uses the ordinary menu.
-      const title = isPi2Rpc && process.env.PI_PERMISSION_GROUPS_PI2_PICKER === "1"
-        ? `pi2-permission: ${JSON.stringify(prompt).replace(/ /g, "\\u0020")}`
-        : prompt;
-      const choice = await ctx.ui.select(title, ["Allow", "Deny", sessionChoice, "Deny with Reason"]);
+      const choice = await ctx.ui.select(prompt, ["Allow", "Deny", sessionChoice, "Deny with Reason"]);
       if (choice === "Allow") return;
       if (choice === sessionChoice) {
         if (snapshot) grants.push({ tool: toolName, input: snapshot });

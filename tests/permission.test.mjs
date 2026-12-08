@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import test, { beforeEach } from "node:test";
 import permission from "../extensions/permission.ts";
+import { loadPolicy } from "../extensions/policy.ts";
 
 const sessionChoice = "Allow in this session";
 const scopeKey = "PI_NVIM_SCOPE_FILE";
@@ -59,7 +60,7 @@ function setup(policy, mode = "rpc", trusted = true) {
   return { call, dialogs, notifications, sessionStart, messageEnd: handlers.get("message_end") };
 }
 
-test("enhanced Pi2 serializes tagged selects, reason input and diff review", { timeout: 2000 }, async () => {
+test("Pi2 ignores the legacy picker flag and serializes standard selects, reason input and diff review", { timeout: 2000 }, async () => {
   process.env[scopeKey] = "/mock/pi2-scope.json";
   process.env[pickerKey] = "1";
   const { call, dialogs } = setup();
@@ -70,8 +71,7 @@ test("enhanced Pi2 serializes tagged selects, reason input and diff review", { t
   await setImmediate();
   assert.equal(dialogs.length, 1);
   assert.deepEqual(dialogs[0].options, ordinaryOptions);
-  const title = dialogs[0].title.replace(/\s+/g, " ");
-  assert.equal(JSON.parse(title.slice("pi2-permission: ".length)), `Allow bash?\n\n${JSON.stringify(input, null, 2)}`);
+  assert.equal(dialogs[0].title, `Allow bash?\n\n${JSON.stringify(input, null, 2)}`);
 
   dialogs[0].resolve("Deny with Reason");
   await setImmediate();
@@ -204,23 +204,83 @@ test("a pending approval cannot populate the next session's grants", { timeout: 
   assert.equal((await next).block, true);
 });
 
-test("policy matches tool and path globs and follows named fallbacks", async () => {
-  const { call } = setup({ groups: {
-    default: {
-      tools: { "read*": "deny", read: { "docs/*.md": "allow", "docs/private.md": "deny" } },
-      filesystem: { "manual/**": "allow" },
-      fallback: "other",
-    },
-    other: { tools: { "list-*": "allow" }, fallback: "deny" },
-  } });
+test("initial nested miss goes straight to filesystem without trying weaker tool rules", async () => {
+  const { call, notifications } = setup({ groups: { default: {
+    tools: { "read*": "deny", read: { "docs/*.md": "allow", "docs/private.md": "deny" } },
+    filesystem: { "manual/**": "allow" },
+  } } });
   const noUI = { hasUI: false, mode: "print" };
   const read = (tool, path) => call(tool, { path }, {}, noUI);
   assert.equal(await read("read", "docs/a.md"), undefined);
   assert.equal(await read("read", "manual/deep/a.md"), undefined);
-  assert.equal(await read("list-files", "a"), undefined);
   assert.match((await read("read", "docs/private.md")).reason, /policy denied/);
-  assert.match((await read("read", "docs/deep/a.md")).reason, /policy denied/);
+  assert.match((await read("read", "docs/deep/a.md")).reason, /interactive UI/);
   assert.match((await read("reader", "docs/a.md")).reason, /policy denied/);
+  assert.deepEqual(notifications, []);
+});
+
+test("failed named branches resume ranked default candidates without replay", async () => {
+  const path = "docs/private.md";
+  const { call, notifications, dialogs } = setup({ groups: {
+    default: {
+      tools: {
+        "r*": "broadTool",
+        "rea?": "specificTool",
+        "re*": { "other/*": "deny" },
+        read: { "docs/**": "broadArg", "docs/*.md": "specificArg", [path]: "chain" },
+      },
+      filesystem: { "docs/**": "allow", "docs/*.md": "specificFs", [path]: "fsExact" },
+    },
+    chain: {
+      tools: { "read*": "deny", read: { "docs/**": "deny", [path]: "empty" } },
+      filesystem: { [path]: "deny" },
+    },
+    empty: {}, specificArg: {}, broadArg: {}, specificTool: {}, broadTool: {},
+    fsExact: { tools: { read: "chain" } }, specificFs: {},
+  } });
+  assert.equal(await call("read", { path }), undefined);
+  assert.deepEqual(notifications, ["chain", "specificArg", "broadArg", "specificTool", "broadTool", "fsExact", "specificFs"]
+    .map((group) => [`Permission policy (global): group "${group}" could not resolve.`, "warning"]));
+  assert.deepEqual(dialogs, []);
+});
+
+test("named group can use its best filesystem match when its tool subject misses", () => {
+  config("global", { groups: {
+    default: { tools: { read: "named" } },
+    named: {
+      tools: { read: { "other/**": "deny" }, "re*": "deny" },
+      filesystem: { "**": "deny", "docs/*.md": "allow" },
+    },
+  } });
+  assert.equal(loadPolicy(dirs.project, true)("read", { path: "docs/a.md" }), "allow");
+});
+
+test("headless warnings use stderr and omit raw arguments", async (t) => {
+  config("project", { groups: {
+    default: { tools: { bash: "unresolved", "ba*": "allow" } }, unresolved: {},
+  } });
+  const stderr = t.mock.method(process.stderr, "write", () => true);
+  const { call, notifications } = setup();
+  assert.equal(await call("bash", { command: "sensitive argument" }, {}, { hasUI: false, mode: "json" }), undefined);
+  assert.deepEqual(stderr.mock.calls.map(({ arguments: [message] }) => message), [
+    'Permission policy (project): group "unresolved" could not resolve.\n',
+  ]);
+  assert.deepEqual(notifications, []);
+});
+
+test("legacy fallbacks are ignored regardless of value, including cycles and missing groups", () => {
+  config("global", { groups: {
+    default: { tools: { bash: "branch", "ba*": "allow", read: "readPaths" }, fallback: "deny" },
+    branch: { fallback: "default" },
+    readPaths: { filesystem: { "docs/**": "allow" }, fallback: "unknown" },
+    unused: { fallback: { malformed: true } },
+    allow: { fallback: 3 },
+  } });
+  const policy = loadPolicy(dirs.project, true);
+  assert.equal(policy("bash", {}), "allow");
+  assert.equal(policy("read", { path: "docs/a.md" }), "allow");
+  assert.equal(policy("read", { path: "other.md" }), "ask");
+  assert.equal(policy("ls", {}), "ask");
 });
 
 test("the most specific matching glob wins in every rule map", async () => {
@@ -263,11 +323,13 @@ test("trusted project rules override global defaults but not deny without opt-in
 });
 
 test("invalid configuration fails closed", async () => {
-  const { call, notifications, sessionStart } = setup({ groups: { default: { fallback: "allow" } } });
+  const { call, notifications, sessionStart } = setup({ groups: { default: { tools: { read: "allow" } } } });
   for (const [value, error] of [
     ["{", /Expected|Unexpected/],
-    [{ groups: { default: { fallback: "missing" } } }, /unknown group/],
-    [{ groups: { default: { fallback: "loop" }, loop: { tools: { read: "default" } } } }, /cycle/],
+    [{ groups: { default: { tools: { read: { "*": "missing" } } } } }, /unknown group/],
+    [{ groups: { default: { filesystem: { "**": "loop" } }, loop: { tools: { read: "default" } } } }, /cycle/],
+    [{ groups: { default: { filesystem: { "**": false } } } }, /expected a group name/],
+    [{ groups: { default: {}, allow: { tools: { read: "deny" } } } }, /terminal/],
     [{ groups: {}, allowProjectOverrideGlobalDeny: true }, /unknown key/],
     [{ groups: { default: { tools: { ls: { "*": "allow" } } } } }, /object rules/],
   ]) {
@@ -289,16 +351,54 @@ test("invalid configuration fails closed", async () => {
   assert.match((await call("read", { path: "a" }, {}, { hasUI: false })).reason, /interactive UI/);
 });
 
+test("builtin denies common credential paths only for file tools", () => {
+  const policy = loadPolicy(dirs.project, true);
+  for (const tool of ["read", "write", "edit"]) {
+    for (const path of [
+      ".env", ".env.example", "config/.env.local", "a/.ssh", "a/.gnupg/pubring.kbx",
+      "a/.aws/credentials", "C:\\Users\\me\\.kube\\config", ".netrc", ".npmrc", "server.pem",
+      "data/server.key", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "a\\..\\.env",
+    ]) assert.equal(policy(tool, { path }), "deny", `${tool}: ${path}`);
+    for (const path of [
+      "app.env", ".envrc", "env.example", ".ssh-backup/config", ".awstats/file", ".gnupg.txt",
+      ".kubeconfig", ".netrc.bak", ".npmrc-template", "server.pem.txt", "server.key.pub",
+      "id_rsa.pub", "my_id_rsa", "docs/.aws/../notes.md", "docs/.env/example.txt",
+    ]) assert.equal(policy(tool, { path }), "ask", `${tool}: ${path}`);
+  }
+  assert.equal(loadPolicy(join(dirs.project, ".ssh"), true)("read", { path: "config" }), "deny");
+  for (const tool of ["bash", "powershell", "other"]) {
+    assert.equal(policy(tool, { path: ".env", command: "cat .env" }), "ask");
+  }
+  assert.equal(policy("read", { path: null }), "ask");
+});
+
+test("builtin runs only when both scopes fail to decide", () => {
+  config("global", { groups: { default: { filesystem: {
+    ".env.global": "allow", ".env.ask": "ask", ".env.denied": "deny",
+  } } } });
+  config("project", { groups: { default: { filesystem: {
+    ".env.project": "allow", ".env.denied": "allow",
+  } } } });
+  const policy = loadPolicy(dirs.project, true);
+  assert.equal(policy("read", { path: ".env.global" }), "allow");
+  assert.equal(policy("read", { path: ".env.ask" }), "ask");
+  assert.equal(policy("read", { path: ".env.project" }), "allow");
+  assert.equal(policy("read", { path: ".env.denied" }), "deny");
+  assert.equal(policy("read", { path: ".env.example" }), "deny");
+  assert.equal(loadPolicy(dirs.project, false)("read", { path: ".env.project" }), "deny");
+  // Normalization is not applied to configured matches.
+  assert.equal(policy("read", { path: "./.env.global" }), "deny");
+});
+
 test("command globs match the raw line, including whitespace and slashes", async () => {
   const { call } = setup({ groups: { default: {
     tools: { bash: { "echo  *": "allow" }, "power*": { "Get-Item */**": "allow" } },
-    fallback: "deny",
   } } });
   const noUI = { hasUI: false, mode: "print" };
   assert.equal(await call("bash", { command: "echo  hi" }, {}, noUI), undefined);
   assert.equal(await call("powershell", { command: "Get-Item docs/a" }, {}, noUI), undefined);
-  assert.match((await call("bash", { command: "echo hi" }, {}, noUI)).reason, /policy denied/);
-  assert.match((await call("bash", { command: "echo  a/b" }, {}, noUI)).reason, /policy denied/);
+  assert.match((await call("bash", { command: "echo hi" }, {}, noUI)).reason, /interactive UI/);
+  assert.match((await call("bash", { command: "echo  a/b" }, {}, noUI)).reason, /interactive UI/);
 });
 
 test("nested calls can request approval through their RPC UI", { timeout: 2000 }, async () => {
