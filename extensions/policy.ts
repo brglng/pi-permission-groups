@@ -1,18 +1,21 @@
-import { lstatSync, readFileSync } from "node:fs";
+import { accessSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, posix } from "node:path";
+import { isAbsolute, join, posix, relative, resolve as resolvePath, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { linkedPaths, pathGlobMatcher } from "./path-globs.ts";
 
 const actions = ["allow", "deny", "ask"] as const;
 export type Action = typeof actions[number];
 
 type Rules<T> = Map<string, T>;
-type ToolRule = string | Rules<string>;
-type Group = { filesystem: Rules<string>; tools: Rules<ToolRule> };
+type ToolRule = string | { raw: Rules<string>; paths?: Rules<string> };
+type Group = { tools: Rules<ToolRule> };
 type Config = { groups: Map<string, Group>; allowProjectOverrideGlobalDeny: boolean };
 type Scope = "global" | "project";
 type Warn = (message: string) => void;
 
 const fileTools = new Set(["read", "write", "edit"]);
+const searchTools = new Set(["grep", "find", "fffind", "ffgrep", "ls"]);
 const commandTools = new Set(["bash", "powershell"]);
 const credentialDirs = new Set([".ssh", ".gnupg", ".aws", ".kube"]);
 const credentialFiles = new Set([".env", ".netrc", ".npmrc", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"]);
@@ -49,12 +52,36 @@ function targets(value: unknown, location: string): Rules<string> {
   return new Map(entries(value, location).map(([pattern, name]) => [pattern, target(name, `${location}.${pattern}`)]));
 }
 
+function pathGlobSubstitution(value: string, location: string, source: string): string {
+  if (!value) invalid(location, `${source} is unset or empty`);
+  const path = value.split(sep).join("/");
+  // Node's POSIX glob matcher cannot reliably quote arbitrary path text.
+  if (/[\\*?\[\]{}(),!+@]/.test(path)) invalid(location, `${source} contains glob metacharacters`);
+  return path;
+}
+
+function expandPathGlob(pattern: string, location: string): string {
+  const expandHome = pattern === "~" || pattern.startsWith("~/");
+  const suffix = (expandHome ? pattern.slice(1) : pattern).replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g,
+    (_, name: string) => pathGlobSubstitution(process.env[name] ?? "", location, `environment variable ${name}`));
+  const home = expandHome ? pathGlobSubstitution(homedir(), location, "home directory") : "";
+  return home.endsWith("/") && suffix.startsWith("/") ? home + suffix.slice(1) : home + suffix;
+}
+
 function toolValue(value: unknown, pattern: string, location: string): ToolRule {
   if (!isRecord(value)) return target(value, location);
-  if (![...fileTools, ...commandTools].some((tool) => posix.matchesGlob(tool, pattern))) {
-    invalid(location, "object rules must match at least one path or command tool");
+  const hasPaths = [...fileTools, ...searchTools].some((tool) => posix.matchesGlob(tool, pattern));
+  const hasCommands = [...commandTools].some((tool) => posix.matchesGlob(tool, pattern));
+  if (!hasPaths && !hasCommands) invalid(location, "object rules must match at least one path or command tool");
+  const raw = targets(value, location);
+  const paths = hasPaths ? new Map<string, string>() : undefined;
+  if (paths) {
+    for (const [glob, name] of raw) {
+      const expanded = expandPathGlob(glob, location);
+      if (!paths.has(expanded)) paths.set(expanded, name);
+    }
   }
-  return targets(value, location);
+  return { raw, paths };
 }
 
 function parseConfig(value: unknown, global: boolean): Config {
@@ -66,20 +93,18 @@ function parseConfig(value: unknown, global: boolean): Config {
   const groups = new Map<string, Group>();
   for (const [name, definition] of entries(root.get("groups"), "groups")) {
     const location = `groups.${name}`;
-    const group = new Map(entries(definition, location, ["filesystem", "tools", "fallback"]));
-    group.delete("fallback"); // Accepted for compatibility; never validate or follow its value.
+    const group = new Map(entries(definition, location, ["tools"]));
     if (isAction(name)) {
       if (group.size > 0) invalid(location, "built-in actions are terminal and cannot have rules");
       continue;
     }
-    const filesystem = group.has("filesystem") ? targets(group.get("filesystem"), `${location}.filesystem`) : new Map();
     const tools = new Map<string, ToolRule>();
     if (group.has("tools")) {
       for (const [pattern, rule] of entries(group.get("tools"), `${location}.tools`)) {
         tools.set(pattern, toolValue(rule, pattern, `${location}.tools.${pattern}`));
       }
     }
-    groups.set(name, { filesystem, tools });
+    groups.set(name, { tools });
   }
 
   const visiting = new Set<string>();
@@ -90,10 +115,9 @@ function parseConfig(value: unknown, global: boolean): Config {
     const group = groups.get(name);
     if (!group) invalid("groups", `unknown group ${JSON.stringify(name)}`);
     visiting.add(name);
-    for (const next of group.filesystem.values()) visit(next);
     for (const rule of group.tools.values()) {
       if (typeof rule === "string") visit(rule);
-      else for (const next of rule.values()) visit(next);
+      else for (const next of rule.raw.values()) visit(next);
     }
     visiting.delete(name);
     visited.add(name);
@@ -145,59 +169,123 @@ function matches<T>(rules: Rules<T>, value: string, applicable: (rule: T) => boo
 }
 
 function resolve(config: Config | undefined, scope: Scope, tool: string, input: Record<string, unknown>,
-  warn?: Warn): Action | undefined {
+  pathMatch: (() => ReturnType<typeof pathGlobMatcher>) | undefined, warn?: Warn): Action | undefined {
   const entry = config?.groups.get("default");
   if (!entry) return;
-  const isFile = fileTools.has(tool);
-  const hasSubject = isFile || commandTools.has(tool);
-  const subject = isFile ? input.path : input.command;
+  const isSearch = searchTools.has(tool);
+  const hasPath = fileTools.has(tool) || isSearch;
+  const hasSubject = hasPath || commandTools.has(tool);
+  const subject = hasPath ? pathSubject(tool, input) : input.command;
   const toolRules = (group: Group) => matches(group.tools, tool, (rule) => hasSubject || typeof rule === "string");
-  function toolTargets(rule: ToolRule): string[] {
-    if (typeof rule === "string") return [rule];
-    return typeof subject === "string" ? matches(rule, subject) : [];
+  type Candidate = { name: string; alias?: boolean };
+  function toolTargets(rule: ToolRule): Candidate[] {
+    if (typeof rule === "string") return [{ name: rule }];
+    if (!hasPath) return typeof subject === "string" ? matches(rule.raw, subject).map((name) => ({ name })) : [];
+    if (!rule.paths?.size || !pathMatch) return [];
+    const match = pathMatch();
+    return [...rule.paths].flatMap(([pattern, name]) => {
+      const { direct, linked } = match(pattern);
+      return direct || linked ? [{ name, alias: !direct, exact: pattern === subject, rank: globRank(pattern) }] : [];
+    }).sort((a, b) => Number(b.exact) - Number(a.exact) || compareRanks(a.rank, b.rank));
   }
-  const filesystemTargets = (group: Group) => isFile && typeof subject === "string" ?
-    matches(group.filesystem, subject) : [];
-
-  const exhausted = new Set<string>();
-  function resolveCandidate(candidate: string): Action | undefined {
-    if (exhausted.has(candidate)) return;
-    let name: string | undefined = candidate;
-    while (name !== undefined) {
-      if (isAction(name)) return name;
-      if (exhausted.has(name)) break;
-      exhausted.add(name); // Only failed chains are followed by another entry candidate.
-      const group: Group | undefined = config?.groups.get(name);
-      if (!group) break;
-      const [rule] = toolRules(group);
-      name = (rule === undefined ? undefined : toolTargets(rule)[0]) ?? filesystemTargets(group)[0];
+  const resolved = new Map<string, Action | undefined>();
+  function resolveCandidate(name: string): Action | undefined {
+    if (isAction(name)) return name;
+    if (resolved.has(name)) return resolved.get(name);
+    const group = config?.groups.get(name);
+    const [rule] = group ? toolRules(group) : [];
+    const candidates = rule === undefined ? [] : toolTargets(rule);
+    const action = choose(candidates, false);
+    resolved.set(name, action);
+    return action;
+  }
+  function choose(candidates: Candidate[], retry: boolean): Action | undefined {
+    const first = candidates[0];
+    const ordinary = candidates.find((candidate) => !candidate.alias);
+    if (candidates.some(({ alias }) => alias)) {
+      if (ordinary && resolveCandidate(ordinary.name) === "deny") return "deny";
+      for (const candidate of candidates) {
+        if (candidate.alias && resolveCandidate(candidate.name) === "deny") return "deny";
+      }
     }
-    warn?.(`Permission policy (${scope}): group ${JSON.stringify(candidate)} could not resolve.`);
-  }
-
-  for (const [index, rule] of toolRules(entry).entries()) {
-    const targets = toolTargets(rule);
-    // An initial nested miss goes straight to filesystem, as before.
-    if (index === 0 && targets.length === 0) break;
-    for (const target of targets) {
-      const action = resolveCandidate(target);
+    for (const { name } of retry ? candidates : first ? [first] : []) {
+      const action = resolveCandidate(name);
       if (action !== undefined) return action;
+      if (retry) warn?.(`Permission policy (${scope}): group ${JSON.stringify(name)} could not resolve.`);
     }
   }
-  for (const target of filesystemTargets(entry)) {
-    const action = resolveCandidate(target);
-    if (action !== undefined) return action;
+
+  let decision: Action | undefined;
+  for (const rule of toolRules(entry)) {
+    const candidates = toolTargets(rule);
+    if (decision === undefined) decision = choose(candidates, true);
+    else if (candidates.some(({ alias }) => alias) && choose(candidates, false) === "deny") return "deny";
+    if (decision === "deny" || !hasPath) {
+      if (decision !== undefined) return decision;
+    }
   }
+  return decision;
+}
+
+function pathSubject(tool: string, input: Record<string, unknown>): unknown {
+  if (searchTools.has(tool) && (input.path === undefined || (tool === "ls" && input.path === ""))) return ".";
+  return input.path;
+}
+
+function isCredentialPath(path: string): boolean {
+  const segments = path.toLowerCase().split(/[\\/]/);
+  const name = segments.at(-1) ?? "";
+  return segments.some((segment) => credentialDirs.has(segment)) || credentialFiles.has(name) ||
+    name.startsWith(".env.") || name.endsWith(".pem") || name.endsWith(".key");
+}
+
+function readPath(cwd: string, input: string): string {
+  // Match the primary path normalization used by Pi's read tool.
+  let path = input.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ").replace(/^@/, "");
+  if (process.platform === "win32" && !path.includes("\\")) {
+    path = path.replace(/^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i,
+      (_, drive: string, rest?: string) => `${drive}:\\${rest?.replaceAll("/", "\\") ?? ""}`);
+  }
+  if (path === "~") path = homedir();
+  else if (path.startsWith("~/") || (process.platform === "win32" && path.startsWith("~\\"))) {
+    path = join(homedir(), path.slice(2));
+  } else if (path.startsWith("file://")) path = fileURLToPath(path);
+  return resolvePath(cwd, path);
+}
+
+function isWithin(root: string, path: string): boolean {
+  const child = relative(root, path);
+  return !isAbsolute(child) && child !== ".." && !child.startsWith(`..${sep}`);
 }
 
 function builtin(cwd: string, tool: string, input: Record<string, unknown>): Action {
-  if (!fileTools.has(tool) || typeof input.path !== "string" || !input.path) return "ask";
-  const portable = (path: string) => path.replace(/\\/g, "/").replace(/^[A-Za-z]:(?=\/)/, "");
-  const path: string = posix.resolve(portable(cwd), portable(input.path));
-  const segments = path.split("/");
-  const name = segments.at(-1) ?? "";
-  if (segments.some((segment) => credentialDirs.has(segment)) || credentialFiles.has(name) ||
-    name.startsWith(".env.") || name.endsWith(".pem") || name.endsWith(".key")) return "deny";
+  if (tool === "codemode") return "allow";
+  const isSearch = searchTools.has(tool);
+  if (tool !== "read" && !isSearch) return "ask";
+  const scope = isSearch && (input.path === undefined || input.path === "") ? "." : input.path;
+  if (typeof scope !== "string" || !scope.trim() || scope.includes("\0")) return "ask";
+  try {
+    const isFff = tool === "fffind" || tool === "ffgrep";
+    // FFF trims scopes and expands ~, but does not use Pi's read aliases.
+    const literal = isFff ? scope.trim() : scope;
+    const path = isFff
+      ? resolvePath(cwd, literal === "~" || literal.startsWith("~/") ? join(homedir(), literal.slice(1)) : literal)
+      : readPath(cwd, literal);
+    if (isCredentialPath(path)) return "deny";
+    // A FFF filter or cursor need not refer to this literal path (or even this root).
+    if (isFff && (input.cursor !== undefined || /[*?\[\]{}!]/.test(literal))) return "ask";
+    if (linkedPaths(cwd, path).some(isCredentialPath)) return "deny";
+    const real = realpathSync.native(path);
+    if (isCredentialPath(real)) return "deny";
+    // If the primary path is unavailable, Pi may try alternate filename spellings.
+    accessSync(path);
+    if (isWithin(realpathSync.native(cwd), real)) {
+      const stat = statSync(real);
+      if ((tool !== "ls" && stat.isFile()) || (isSearch && stat.isDirectory())) return "allow";
+    }
+  } catch {
+    // Never auto-allow a path we cannot resolve or inspect.
+  }
   return "ask";
 }
 
@@ -237,8 +325,11 @@ export function loadPolicy(cwd: string, trusted: boolean): Policy {
   const global = readConfig(join(agentDir, ...configPath), true);
   const project = trusted ? readConfig(join(cwd, ".pi", ...configPath), false) : undefined;
   return (tool, input, warn) => {
-    const base = resolve(global, "global", tool, input, warn);
+    const subject = pathSubject(tool, input);
+    let matcher: ReturnType<typeof pathGlobMatcher> | undefined;
+    const pathMatch = typeof subject === "string" ? () => matcher ??= pathGlobMatcher(cwd, subject) : undefined;
+    const base = resolve(global, "global", tool, input, pathMatch, warn);
     if (base === "deny" && !global?.allowProjectOverrideGlobalDeny) return base;
-    return resolve(project, "project", tool, input, warn) ?? base ?? builtin(cwd, tool, input);
+    return resolve(project, "project", tool, input, pathMatch, warn) ?? base ?? builtin(cwd, tool, input);
   };
 }

@@ -3,6 +3,26 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## Unreleased
+
+- Allow `codemode` by default when no configured policy decides.
+- Follow symbolic links on both sides of filesystem glob matching, including
+  intermediate hops and wildcard branches. Prefer a conflicting `deny` reached
+  through a link within the same policy scope.
+- Expand `${NAME}` and leading `~` in configured path globs. Leave raw tool
+  arguments, tool-name globs, and command globs unchanged.
+- Support path glob maps for the scopes of `grep`, `find`, `fffind`, `ffgrep`,
+  and `ls`. By default, allow verifiable project-local scopes (`ls` only
+  allows directories), deny credential paths, and ask for outside or ambiguous
+  scopes. Keep `fff-multi-grep` limited to tool-wide policies.
+
+- Remove the shared `filesystem` map. Configure path globs independently in
+  `tools.read`, `tools.write`, and `tools.edit`. Legacy `filesystem` and
+  `fallback` keys are rejected as invalid configuration.
+- Built-in `read` denies common credential paths and allows existing regular
+  files inside the current project after realpath checks. Reads that cannot
+  be verified and all `write`, `edit`, and other calls default to `ask`.
+
 ## 0.2.0
 
 - Remove per-group fallback behavior. Legacy `fallback` values are ignored,

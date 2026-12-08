@@ -29,16 +29,14 @@ Only when neither scope decides does the built-in policy apply.
   "groups": {
     "default": {
       "tools": {
-        "read": "reader",
-        "write": "ask",
-        "edit": "ask",
+        "read": { "private/**": "deny", "docs/**": "allow" },
+        "write": { "generated/**": "allow" },
+        "edit": { "vendor/**": "deny" },
         "bash": { "git status": "allow" },
         "powershell": { "Get-Location": "allow" },
         "list-*": "allow"
-      },
-      "filesystem": { "docs/**": "allow" }
-    },
-    "reader": { "filesystem": { "private/**": "deny" } }
+      }
+    }
   }
 }
 ```
@@ -48,20 +46,22 @@ named group in that file; `allow`, `deny`, and `ask` are built-in terminal
 results. Missing references and cycles are configuration errors.
 
 Within a group, `tools` matches the tool name. Object-valued rules for
-`read`, `write`, and `edit` match the raw `path`; if the selected tool has no
-path match or no tool rule, `filesystem` matches that path next. Object-valued
-rules for `bash` and `powershell` match the raw `command` without shell parsing.
-Other tools only use string-valued tool rules. The legacy `fallback` key is
-ignored, including when checking group references and cycles.
+`read`, `write`, and `edit` independently match `path` against their own path
+globs. `grep`, `find`, `fffind`, `ffgrep`, and `ls` also accept path glob maps:
+they match the `path` scope, or `.` when omitted (or empty for `ls`). These
+rules do not check individual files visited or returned by the tool.
+`fff-multi-grep` only accepts a string-valued policy, not a path map.
+Object-valued rules for `bash` and `powershell` match the raw
+`command` without shell parsing. A string-valued rule applies to the whole
+tool, including every tool that also accepts a path map. For example,
+`"read": "allow"`, `"write": "deny"`, and `"ffgrep": "ask"` apply regardless of
+path. The legacy `filesystem` and `fallback` keys are invalid. Move any shared
+path rules into the individual file tools that should enforce them.
 
-If a rule leads to a named group that cannot decide, the policy warns with the
-scope and group name, without tool arguments. It resumes in `groups.default`:
-remaining matching argument rules for that tool pattern, then subsequent tool
-patterns and their matching argument rules, then matching `filesystem` rules.
-If the best tool pattern has no matching argument rule to begin with, go
-straight to `filesystem`. A named group itself tries only its best tool and
-argument match, or its best filesystem match if there is no tool target. If
-its chain cannot decide, resume in the entry group, not in the named group.
+In `groups.default`, a path or command miss lets the next matching tool
+pattern run. If a rule leads to a named group whose best tool and argument
+match cannot decide, the policy warns and resumes the remaining candidates
+in `groups.default`, not in the named group.
 
 An exact key wins. Otherwise, among matching globs, prefer fewer `**` segments,
 then fewer other wildcard operators, then more literal characters. If all three
@@ -69,19 +69,38 @@ counts tie, the first key in the configuration wins. For example,
 `src/private/*.txt` beats `src/**/secret.txt` for `src/private/secret.txt`.
 Globs use Node's POSIX matching: `*` is limited to one slash-delimited segment;
 `**` as a full segment can span directories. This applies to the raw command
-string too. Configured rules do not resolve, expand, or canonicalize paths.
+string too. In configured path glob keys, `${NAME}` is expanded from Pi's
+process environment, and a leading `~` or `~/` uses the home directory. This
+happens when the policy loads. Empty or unset variables and substituted values
+containing glob metacharacters are configuration errors. Tool inputs, tool-name
+globs, and command globs are not rewritten.
+
+Path matching resolves relative paths from Pi's working directory. It checks
+original paths, intermediate symbolic link hops, and final targets on both the
+rule and input sides, including links in wildcard branches. It does not scan for
+unrelated aliases pointing back at a target. Within a scope, a conflicting
+`deny` reached through a link takes precedence. Traversal is done at decision
+time; errors such as link loops or exceeding the traversal limit block the call.
 Use `"**"` for a catch-all tool glob that should also cover names containing
 slashes.
 
 ### Built-in policy
 
-When neither scope decides, `read`, `write`, and `edit` deny paths with a
-`.ssh`, `.gnupg`, `.aws`, or `.kube` segment, or a basename matching `.env`,
-`.env.*` (including `.env.example`), `.netrc`, `.npmrc`, `*.pem`, `*.key`,
-`id_rsa`, `id_dsa`, `id_ecdsa`, or `id_ed25519`. Everything else is `ask`.
-Only this check normalizes slash and backslash separators and resolves `.` and
-`..` lexically relative to Pi's working directory. It does not follow symlinks
-or inspect commands and is not a sandbox.
+When neither scope decides, `read` denies paths containing a `.ssh`, `.gnupg`,
+`.aws`, or `.kube` segment, or a basename matching `.env`, `.env.*`, `.netrc`,
+`.npmrc`, `*.pem`, `*.key`, `id_rsa`, `id_dsa`, `id_ecdsa`, or `id_ed25519`
+(case-insensitive). It checks the normalized path, link hops, and real path.
+Otherwise, `read` allows existing regular files whose real paths are inside
+Pi's working directory. `grep`, `find`, `fffind`, `ffgrep`, and `ls` apply the
+same checks to their scopes, allowing existing project directories (`ls`
+only allows directories by default). An omitted scope means the working
+directory. FFF glob filters and cursor requests whose scope cannot be verified
+require approval. These checks do not filter individual entries.
+
+`codemode` defaults to `allow`. Outside or unresolved paths, `write`, `edit`,
+and other tools (including `fff-multi-grep`) default to `ask`. These checks are
+not a sandbox and do not inspect commands or prevent links from changing after
+approval.
 
 ## Approval
 

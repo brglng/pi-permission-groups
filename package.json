@@ -15,7 +15,7 @@
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*"
   },
-  "files": ["extensions/permission.ts", "extensions/policy.ts"],
+  "files": ["extensions/permission.ts", "extensions/policy.ts", "extensions/path-globs.ts"],
   "scripts": {
     "test": "node --test tests/permission.test.mjs"
   },

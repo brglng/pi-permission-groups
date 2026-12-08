@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, sep } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import test, { beforeEach } from "node:test";
 import permission from "../extensions/permission.ts";
@@ -204,17 +204,16 @@ test("a pending approval cannot populate the next session's grants", { timeout: 
   assert.equal((await next).block, true);
 });
 
-test("initial nested miss goes straight to filesystem without trying weaker tool rules", async () => {
+test("a path miss can use a less specific tool rule", async () => {
   const { call, notifications } = setup({ groups: { default: {
     tools: { "read*": "deny", read: { "docs/*.md": "allow", "docs/private.md": "deny" } },
-    filesystem: { "manual/**": "allow" },
   } } });
   const noUI = { hasUI: false, mode: "print" };
   const read = (tool, path) => call(tool, { path }, {}, noUI);
   assert.equal(await read("read", "docs/a.md"), undefined);
-  assert.equal(await read("read", "manual/deep/a.md"), undefined);
+  assert.match((await read("read", "manual/deep/a.md")).reason, /policy denied/);
   assert.match((await read("read", "docs/private.md")).reason, /policy denied/);
-  assert.match((await read("read", "docs/deep/a.md")).reason, /interactive UI/);
+  assert.match((await read("read", "docs/deep/a.md")).reason, /policy denied/);
   assert.match((await read("reader", "docs/a.md")).reason, /policy denied/);
   assert.deepEqual(notifications, []);
 });
@@ -224,33 +223,28 @@ test("failed named branches resume ranked default candidates without replay", as
   const { call, notifications, dialogs } = setup({ groups: {
     default: {
       tools: {
+        "*": "allow",
         "r*": "broadTool",
         "rea?": "specificTool",
         "re*": { "other/*": "deny" },
         read: { "docs/**": "broadArg", "docs/*.md": "specificArg", [path]: "chain" },
       },
-      filesystem: { "docs/**": "allow", "docs/*.md": "specificFs", [path]: "fsExact" },
     },
     chain: {
       tools: { "read*": "deny", read: { "docs/**": "deny", [path]: "empty" } },
-      filesystem: { [path]: "deny" },
     },
     empty: {}, specificArg: {}, broadArg: {}, specificTool: {}, broadTool: {},
-    fsExact: { tools: { read: "chain" } }, specificFs: {},
   } });
   assert.equal(await call("read", { path }), undefined);
-  assert.deepEqual(notifications, ["chain", "specificArg", "broadArg", "specificTool", "broadTool", "fsExact", "specificFs"]
+  assert.deepEqual(notifications, ["chain", "specificArg", "broadArg", "specificTool", "broadTool"]
     .map((group) => [`Permission policy (global): group "${group}" could not resolve.`, "warning"]));
   assert.deepEqual(dialogs, []);
 });
 
-test("named group can use its best filesystem match when its tool subject misses", () => {
+test("named group miss returns control to the default group", () => {
   config("global", { groups: {
-    default: { tools: { read: "named" } },
-    named: {
-      tools: { read: { "other/**": "deny" }, "re*": "deny" },
-      filesystem: { "**": "deny", "docs/*.md": "allow" },
-    },
+    default: { tools: { read: "named", "re*": "allow" } },
+    named: { tools: { read: { "other/**": "deny" }, "re*": "deny" } },
   } });
   assert.equal(loadPolicy(dirs.project, true)("read", { path: "docs/a.md" }), "allow");
 });
@@ -268,19 +262,50 @@ test("headless warnings use stderr and omit raw arguments", async (t) => {
   assert.deepEqual(notifications, []);
 });
 
-test("legacy fallbacks are ignored regardless of value, including cycles and missing groups", () => {
-  config("global", { groups: {
-    default: { tools: { bash: "branch", "ba*": "allow", read: "readPaths" }, fallback: "deny" },
-    branch: { fallback: "default" },
-    readPaths: { filesystem: { "docs/**": "allow" }, fallback: "unknown" },
-    unused: { fallback: { malformed: true } },
-    allow: { fallback: 3 },
-  } });
+test("file tools have independent path policies", () => {
+  config("global", { groups: { default: { tools: {
+    read: { "docs/**": "allow" },
+    write: { "docs/**": "deny" },
+    edit: { "docs/**": "ask", "generated/**": "allow" },
+  } } } });
   const policy = loadPolicy(dirs.project, true);
-  assert.equal(policy("bash", {}), "allow");
   assert.equal(policy("read", { path: "docs/a.md" }), "allow");
-  assert.equal(policy("read", { path: "other.md" }), "ask");
-  assert.equal(policy("ls", {}), "ask");
+  assert.equal(policy("write", { path: "docs/a.md" }), "deny");
+  assert.equal(policy("edit", { path: "docs/a.md" }), "ask");
+  assert.equal(policy("edit", { path: "generated/a.md" }), "allow");
+  assert.equal(policy("write", { path: "generated/a.md" }), "ask");
+});
+
+test("all path-aware tools accept a single whole-tool action", () => {
+  const tools = ["read", "write", "edit", "grep", "find", "fffind", "ffgrep", "ls"];
+  for (const action of ["allow", "deny", "ask"]) {
+    config("global", { groups: { default: { tools: Object.fromEntries(tools.map((tool) => [tool, action])) } } });
+    const policy = loadPolicy(dirs.project, true);
+    for (const tool of tools) {
+      for (const input of [{}, { path: ".env" }, { path: "docs/file" }]) {
+        assert.equal(policy(tool, input), action, `${tool}: ${action}`);
+      }
+    }
+  }
+});
+
+test("search path rules match scopes, not discovered files", () => {
+  const search = ["grep", "find", "fffind", "ffgrep", "ls"];
+  const rules = { ".": "deny", "docs/**": "allow", "docs/private/*": "deny" };
+  const tools = Object.fromEntries(search.map((tool) => [tool, rules]));
+  tools["fff-multi-grep"] = "deny";
+  config("global", { groups: { default: { tools } } });
+  const policy = loadPolicy(dirs.project, true);
+  for (const tool of search) {
+    assert.equal(policy(tool, { path: "docs/file" }), "allow", tool);
+    assert.equal(policy(tool, { path: "docs/private/file" }), "deny", tool);
+    assert.equal(policy(tool, {}), "deny", tool);
+    assert.equal(policy(tool, { path: "./docs/file" }), "allow", tool);
+  }
+  assert.equal(policy("ls", { path: "" }), "deny");
+  assert.equal(policy("fff-multi-grep", { constraints: "docs/**" }), "deny");
+  config("global", { groups: { default: { tools: { "fff-multi-grep": rules } } } });
+  assert.throws(() => loadPolicy(dirs.project, true), /object rules/);
 });
 
 test("the most specific matching glob wins in every rule map", async () => {
@@ -288,11 +313,10 @@ test("the most specific matching glob wins in every rule map", async () => {
     tools: {
       "tool-*": "allow", "tool-admin-*": "deny",
       "tie-a*": "deny", "tie-*z": "allow",
-      read: { "src/**/secret.txt": "allow", "src/private/*.txt": "deny" },
+      read: { "src/**/secret.txt": "allow", "src/private/*.txt": "deny", "docs/**": "allow", "docs/private/*": "deny" },
       bash: { "echo a?*": "allow", "echo *": "deny" },
       powershell: { "Get-*": "allow", "Get-Item *": "deny" },
     },
-    filesystem: { "docs/**": "allow", "docs/private/*": "deny" },
   } } });
   const noUI = { hasUI: false, mode: "print" };
   for (const [tool, input] of [
@@ -327,11 +351,13 @@ test("invalid configuration fails closed", async () => {
   for (const [value, error] of [
     ["{", /Expected|Unexpected/],
     [{ groups: { default: { tools: { read: { "*": "missing" } } } } }, /unknown group/],
-    [{ groups: { default: { filesystem: { "**": "loop" } }, loop: { tools: { read: "default" } } } }, /cycle/],
-    [{ groups: { default: { filesystem: { "**": false } } } }, /expected a group name/],
+    [{ groups: { default: { tools: { read: { "**": "loop" } } }, loop: { tools: { read: "default" } } } }, /cycle/],
+    [{ groups: { default: { filesystem: {} } } }, /unknown key "filesystem"/],
+    [{ groups: { default: { fallback: "ask" } } }, /unknown key "fallback"/],
+    [{ groups: { default: { tools: { write: { "**": false } } } } }, /expected a group name/],
     [{ groups: { default: {}, allow: { tools: { read: "deny" } } } }, /terminal/],
     [{ groups: {}, allowProjectOverrideGlobalDeny: true }, /unknown key/],
-    [{ groups: { default: { tools: { ls: { "*": "allow" } } } } }, /object rules/],
+    [{ groups: { default: { tools: { unsupported: { "*": "allow" } } } } }, /object rules/],
   ]) {
     config("project", value);
     sessionStart();
@@ -351,14 +377,14 @@ test("invalid configuration fails closed", async () => {
   assert.match((await call("read", { path: "a" }, {}, { hasUI: false })).reason, /interactive UI/);
 });
 
-test("builtin denies common credential paths only for file tools", () => {
+test("builtin denies common credential reads and asks for other tools", () => {
   const policy = loadPolicy(dirs.project, true);
   for (const tool of ["read", "write", "edit"]) {
     for (const path of [
       ".env", ".env.example", "config/.env.local", "a/.ssh", "a/.gnupg/pubring.kbx",
       "a/.aws/credentials", "C:\\Users\\me\\.kube\\config", ".netrc", ".npmrc", "server.pem",
-      "data/server.key", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "a\\..\\.env",
-    ]) assert.equal(policy(tool, { path }), "deny", `${tool}: ${path}`);
+      "data/server.key", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "a\\..\\.env", "@.env", ".ENV",
+    ]) assert.equal(policy(tool, { path }), tool === "read" ? "deny" : "ask", `${tool}: ${path}`);
     for (const path of [
       "app.env", ".envrc", "env.example", ".ssh-backup/config", ".awstats/file", ".gnupg.txt",
       ".kubeconfig", ".netrc.bak", ".npmrc-template", "server.pem.txt", "server.key.pub",
@@ -372,13 +398,61 @@ test("builtin denies common credential paths only for file tools", () => {
   assert.equal(policy("read", { path: null }), "ask");
 });
 
+test("builtin only allows existing project files with contained real paths", () => {
+  mkdirSync(dirs.project, { recursive: true });
+  const sibling = `${dirs.project}-sibling`;
+  mkdirSync(sibling);
+  const local = join(dirs.project, "notes.md");
+  const outside = join(sibling, "notes.md");
+  const credential = join(dirs.project, ".env.local");
+  for (const path of [local, outside, credential]) writeFileSync(path, "fixture");
+  symlinkSync(local, join(dirs.project, "local-link"));
+  symlinkSync(outside, join(dirs.project, "outside-link"));
+  symlinkSync(credential, join(dirs.project, "credential-link"));
+  const policy = loadPolicy(dirs.project, true);
+  const read = (path) => policy("read", { path });
+  for (const path of [local, "notes.md", "./notes.md", "@notes.md", "local-link"]) {
+    assert.equal(read(path), "allow", path);
+  }
+  for (const path of [outside, "../project-sibling/notes.md", "outside-link", "missing.md", "."]) {
+    assert.equal(read(path), "ask", path);
+  }
+  assert.equal(read("credential-link"), "deny");
+  assert.equal(read(credential), "deny");
+});
+
+test("builtin search policy checks project scope, credentials and external paths", () => {
+  mkdirSync(dirs.project);
+  mkdirSync(join(dirs.project, "src"));
+  const outside = `${dirs.project}-outside`;
+  mkdirSync(outside);
+  mkdirSync(join(dirs.project, ".ssh"));
+  symlinkSync(outside, join(dirs.project, "external"), "dir");
+  symlinkSync(join(dirs.project, ".ssh"), join(dirs.project, "private"), "dir");
+  const policy = loadPolicy(dirs.project, true);
+  for (const tool of ["grep", "find", "fffind", "ffgrep", "ls"]) {
+    assert.equal(policy(tool, {}), "allow", tool);
+    for (const path of [".", "src/", join(dirs.project, "src")]) assert.equal(policy(tool, { path }), "allow", tool);
+    for (const path of [outside, "../project-outside", "external", "missing"]) assert.equal(policy(tool, { path }), "ask", tool);
+    for (const path of [".env.local", ".ssh/", "private"]) assert.equal(policy(tool, { path }), "deny", tool);
+  }
+  for (const tool of ["fffind", "ffgrep"]) {
+    assert.equal(policy(tool, { path: "src/**" }), "ask");
+    assert.equal(policy(tool, { cursor: "opaque" }), "ask");
+  }
+  assert.equal(policy("ls", { path: "" }), "allow");
+  writeFileSync(join(dirs.project, "notes.txt"), "fixture");
+  assert.equal(policy("ls", { path: "notes.txt" }), "ask");
+  assert.equal(policy("fff-multi-grep", {}), "ask");
+});
+
 test("builtin runs only when both scopes fail to decide", () => {
-  config("global", { groups: { default: { filesystem: {
+  config("global", { groups: { default: { tools: { read: {
     ".env.global": "allow", ".env.ask": "ask", ".env.denied": "deny",
-  } } } });
-  config("project", { groups: { default: { filesystem: {
+  } } } } });
+  config("project", { groups: { default: { tools: { read: {
     ".env.project": "allow", ".env.denied": "allow",
-  } } } });
+  } } } } });
   const policy = loadPolicy(dirs.project, true);
   assert.equal(policy("read", { path: ".env.global" }), "allow");
   assert.equal(policy("read", { path: ".env.ask" }), "ask");
@@ -386,8 +460,80 @@ test("builtin runs only when both scopes fail to decide", () => {
   assert.equal(policy("read", { path: ".env.denied" }), "deny");
   assert.equal(policy("read", { path: ".env.example" }), "deny");
   assert.equal(loadPolicy(dirs.project, false)("read", { path: ".env.project" }), "deny");
-  // Normalization is not applied to configured matches.
-  assert.equal(policy("read", { path: "./.env.global" }), "deny");
+  assert.equal(policy("read", { path: "./.env.global" }), "allow");
+});
+
+test("codemode is allowed by default but explicit rules win", () => {
+  assert.equal(loadPolicy(dirs.project, true)("codemode", {}), "allow");
+  config("global", { groups: { default: { tools: { codemode: "ask" } } } });
+  assert.equal(loadPolicy(dirs.project, true)("codemode", {}), "ask");
+  config("project", { groups: { default: { tools: { codemode: "deny" } } } });
+  assert.equal(loadPolicy(dirs.project, true)("codemode", {}), "deny");
+});
+
+test("path globs follow intermediate links and wildcard branches on both sides", () => {
+  mkdirSync(join(dirs.project, "aliases", "nested"), { recursive: true });
+  mkdirSync(join(dirs.project, "target"));
+  mkdirSync(join(dirs.project, "other"));
+  symlinkSync("target", join(dirs.project, "hop"), "dir");
+  symlinkSync("../../hop", join(dirs.project, "aliases", "nested", "selected"), "dir");
+  symlinkSync("hop", join(dirs.project, "input"), "dir");
+  config("global", { groups: { default: { tools: {
+    write: { "input/new.txt": "allow", "aliases/**/sel*/new.txt": "protected" },
+    read: { "hop/**": "deny" },
+  } }, protected: { tools: { write: "deny" } } } });
+  const policy = loadPolicy(dirs.project, true);
+  for (const path of ["target/new.txt", "hop/new.txt", "input/new.txt", "aliases/nested/selected/new.txt"]) {
+    assert.equal(policy("write", { path }), "deny", path);
+  }
+  assert.equal(policy("read", { path: "input/new.txt" }), "deny");
+  assert.equal(policy("read", { path: "target/new.txt" }), "deny");
+  rmSync(join(dirs.project, "aliases", "nested", "selected"));
+  symlinkSync("../../other", join(dirs.project, "aliases", "nested", "selected"), "dir");
+  assert.equal(policy("write", { path: "input/new.txt" }), "allow");
+  assert.equal(policy("write", { path: "other/new.txt" }), "deny");
+  symlinkSync("loop", join(dirs.project, "loop"));
+  assert.throws(() => policy("write", { path: "loop/new.txt" }), /link chain/);
+});
+
+test("path globs expand environment variables and home in both scopes", (t) => {
+  const root = dirs.project.split(sep).join("/");
+  const home = homedir().split(sep).join("/").replace(/\/$/, "");
+  const key = "PI_PERMISSION_GROUPS_TEST_ROOT";
+  const previous = process.env[key];
+  process.env[key] = root;
+  t.after(() => {
+    if (previous === undefined) delete process.env[key];
+    else process.env[key] = previous;
+  });
+  const tools = ["read", "write", "edit", "grep", "find", "fffind", "ffgrep", "ls"];
+  config("global", { groups: { default: { tools: {
+    "**": { "${PI_PERMISSION_GROUPS_TEST_ROOT}/blocked/**": "deny", "~/review/**": "ask" },
+    bash: { "echo ${UNSET_COMMAND_VARIABLE}": "allow", "~/bin/task": "allow" },
+  } } } });
+  config("project", { groups: { default: { tools: Object.fromEntries(tools.map((tool) => [tool, {
+    "${PI_PERMISSION_GROUPS_TEST_ROOT}/docs/**": "allow",
+    [`${root}/docs/**`]: "deny",
+    "${PI_PERMISSION_GROUPS_TEST_ROOT}/docs/private": "deny",
+    "~/review/**": "allow",
+  }])) } } });
+  const policy = loadPolicy(dirs.project, true);
+  for (const tool of tools) {
+    assert.equal(policy(tool, { path: `${root}/blocked/file` }), "deny", tool);
+    assert.equal(policy(tool, { path: `${root}/docs/file` }), "allow", tool);
+    assert.equal(policy(tool, { path: `${root}/docs/private` }), "deny", tool);
+    assert.equal(policy(tool, { path: `${home}/review/file` }), "allow", tool);
+    assert.notEqual(policy(tool, { path: "~/review/file" }), "allow", tool);
+  }
+  assert.equal(policy("bash", { command: "echo ${UNSET_COMMAND_VARIABLE}" }), "allow");
+  assert.equal(policy("bash", { command: "~/bin/task" }), "allow");
+  assert.equal(policy("bash", { command: "${PI_PERMISSION_GROUPS_TEST_ROOT}/blocked/file" }), "deny");
+  assert.equal(policy("bash", { command: `${root}/blocked/file` }), "ask");
+
+  delete process.env[key];
+  assert.throws(() => loadPolicy(dirs.project, true), /environment variable PI_PERMISSION_GROUPS_TEST_ROOT is unset or empty/);
+  process.env[key] = "/should-not-expand/*";
+  assert.throws(() => loadPolicy(dirs.project, true), /environment variable PI_PERMISSION_GROUPS_TEST_ROOT contains glob metacharacters/);
 });
 
 test("command globs match the raw line, including whitespace and slashes", async () => {
