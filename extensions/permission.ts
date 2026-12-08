@@ -1,20 +1,24 @@
 import { isDeepStrictEqual } from "node:util";
 import type { ExtensionAPI, ExtensionContext, ToolCallEvent } from "@earendil-works/pi-coding-agent";
-import { isRecord, loadPolicy, type Policy } from "./policy.ts";
+import { isRecord, loadPolicy, pathSubject, supportsPathRules, type Policy } from "./policy.ts";
 
-type SessionGrant = { tool: string; input: Record<string, unknown> };
+type GrantSubject = string | Record<string, unknown>;
+type SessionGrant = { tool: string; subject: GrantSubject };
 
 const sessionChoice = "Allow in this session";
 const permissionOptions = [
   { label: "Allow", description: "Approve this call once." },
   { label: "Deny", description: "Block this call." },
   { label: sessionChoice, description: "Approve this exact call for this session." },
-  { label: "Deny with Reason", description: "Block this call and enter a reason." },
 ];
+const denyWithReason = "Deny with Reason";
 
 async function selectPermission(ctx: ExtensionContext, toolName: string, input: Record<string, unknown>,
-  isPi2Rpc: boolean): Promise<string | undefined> {
+  isPi2Rpc: boolean, sessionDescription: string): Promise<string | { denialReason: string } | undefined> {
   if (isPi2Rpc) {
+    const options = permissionOptions.map((option) => option.label === sessionChoice
+      ? { ...option, description: sessionDescription }
+      : option);
     const id = "permission";
     const raw = await ctx.ui.select("__pi_ask__", [JSON.stringify({
       v: 1,
@@ -23,7 +27,7 @@ async function selectPermission(ctx: ExtensionContext, toolName: string, input: 
         header: "Permission",
         // The float renders the question as one wrapped Neovim buffer line.
         question: `Allow ${toolName}? ${JSON.stringify(input)}`,
-        options: permissionOptions,
+        options,
       }],
     })]);
     if (typeof raw !== "string") return;
@@ -32,9 +36,14 @@ async function selectPermission(ctx: ExtensionContext, toolName: string, input: 
       !Array.isArray(response.answers) || response.answers.length !== 1) return;
     const [answer] = response.answers as unknown[];
     if (!isRecord(answer) || answer.id !== id || answer.answered !== true ||
-      (answer.custom !== undefined && answer.custom !== null) ||
-      !Array.isArray(answer.selected) || answer.selected.length !== 1 ||
-      !Array.isArray(answer.labels) || answer.labels.length !== 1) return;
+      !Array.isArray(answer.selected) || !Array.isArray(answer.labels)) return;
+    if (answer.custom !== undefined && answer.custom !== null) {
+      if (typeof answer.custom !== "string" || answer.selected.length !== 0 || answer.labels.length !== 0) return;
+      const denialReason = answer.custom.trim();
+      if (denialReason) return { denialReason };
+      return;
+    }
+    if (answer.selected.length !== 1 || answer.labels.length !== 1) return;
     const [index] = answer.selected as unknown[];
     if (typeof index !== "number" || !Number.isInteger(index) ||
       index < 1 || index > permissionOptions.length) return;
@@ -42,8 +51,9 @@ async function selectPermission(ctx: ExtensionContext, toolName: string, input: 
     return answer.labels[0] === label ? label : undefined;
   }
 
-  const prompt = `Allow ${toolName}?\n\n${JSON.stringify(input, null, 2)}`;
-  return ctx.ui.select(prompt, permissionOptions.map(({ label }) => label));
+  const scope = supportsPathRules(toolName) ? `\n\n${sessionChoice}: ${sessionDescription}` : "";
+  const prompt = `Allow ${toolName}?\n\n${JSON.stringify(input, null, 2)}${scope}`;
+  return ctx.ui.select(prompt, [...permissionOptions.map(({ label }) => label), denyWithReason]);
 }
 
 type DiffTool = "edit" | "write";
@@ -180,15 +190,24 @@ export default function permission(pi: ExtensionAPI) {
     try {
       // Capture this session's list so a late response cannot grant in a new session.
       const grants = sessionGrants;
-      if (grants.some((grant) => grant.tool === toolName && isDeepStrictEqual(grant.input, input))) return;
-      const snapshot = snapshotInput(input);
-      const choice = await selectPermission(ctx, toolName, input, isPi2Rpc);
+      const pathScoped = supportsPathRules(toolName);
+      const subject = pathScoped ? pathSubject(toolName, input) : input;
+      const validPath = typeof subject === "string" && subject.trim() !== "" && !subject.includes("\0");
+      const key = pathScoped ? (validPath ? subject : undefined) : input;
+      if (key !== undefined && grants.some((grant) => grant.tool === toolName && isDeepStrictEqual(grant.subject, key))) return;
+      const snapshot = typeof key === "string" ? key : key === undefined ? undefined : snapshotInput(key);
+      const sessionDescription = pathScoped
+        ? (validPath ? "Approve this tool for the same path, regardless of other arguments."
+          : "No valid path is available; approve this call once.")
+        : "Approve this exact call for this session.";
+      const choice = await selectPermission(ctx, toolName, input, isPi2Rpc, sessionDescription);
       if (choice === "Allow") return;
       if (choice === sessionChoice) {
-        if (snapshot) grants.push({ tool: toolName, input: snapshot });
+        if (snapshot !== undefined) grants.push({ tool: toolName, subject: snapshot });
         return;
       }
-      if (choice === "Deny with Reason") {
+      if (typeof choice === "object") return rejected(choice.denialReason);
+      if (choice === denyWithReason) {
         const answer = await ctx.ui.input(`Reason for denying ${toolName}`);
         const reason = typeof answer === "string" ? answer.trim() : "";
         if (reason) return rejected(reason);

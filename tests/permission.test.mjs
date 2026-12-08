@@ -60,7 +60,7 @@ function setup(policy, mode = "rpc", trusted = true) {
   return { call, dialogs, notifications, sessionStart, messageEnd: handlers.get("message_end") };
 }
 
-test("Pi2 serializes ask floats, reason input and diff review", { timeout: 2000 }, async () => {
+test("Pi2 serializes ask floats and diff review without a second prompt for denial reasons", { timeout: 2000 }, async () => {
   process.env[scopeKey] = "/mock/pi2-scope.json";
   process.env[pickerKey] = "1";
   const { call, dialogs } = setup();
@@ -72,25 +72,20 @@ test("Pi2 serializes ask floats, reason input and diff review", { timeout: 2000 
   assert.equal(dialogs.length, 1);
   assert.equal(dialogs[0].title, "__pi_ask__");
 
-  dialogs[0].resolve(askAnswer(4));
-  await setImmediate();
-  assert.deepEqual(dialogs.map(({ kind }) => kind), ["select", "input"]);
-  assert.equal(dialogs[1].title, "Reason for denying bash");
-
-  dialogs[1].resolve(" not now ");
+  dialogs[0].resolve(askAnswer(0, { selected: [], labels: [], custom: " not now " }));
   assert.deepEqual(await first, { block: true, reason: "[rejected] not now" });
   await setImmediate();
-  assert.equal(dialogs.length, 3);
-  assert.deepEqual(dialogs[2].options, ["Accept", "Reject"]);
-  assert.deepEqual(JSON.parse(dialogs[2].title), {
+  assert.deepEqual(dialogs.map(({ kind }) => kind), ["select", "select"]);
+  assert.deepEqual(dialogs[1].options, ["Accept", "Reject"]);
+  assert.deepEqual(JSON.parse(dialogs[1].title), {
     prompt: "write: a.txt", toolName: "write", toolInput: { path: "a.txt", content: "hello" },
   });
 
-  dialogs[2].resolve("Accept"); // A plain select response cannot approve a write.
+  dialogs[1].resolve("Accept"); // A plain select response cannot approve a write.
   assert.equal((await diff).terminate, true);
   await setImmediate();
-  assert.equal(dialogs.length, 4);
-  dialogs[3].resolve(askAnswer(1));
+  assert.equal(dialogs.length, 3);
+  dialogs[2].resolve(askAnswer(1));
   assert.equal(await last, undefined);
 });
 
@@ -127,7 +122,7 @@ test("Pi2 uses the ask float for ordinary approvals and keeps file diff review",
   assert.equal(questions.length, 1);
   assert.equal(questions[0].id, "permission");
   assert.equal(questions[0].question, `Allow other? ${JSON.stringify(input)}`);
-  assert.deepEqual(questions[0].options.map(({ label }) => label), ordinaryOptions);
+  assert.deepEqual(questions[0].options.map(({ label }) => label), ordinaryOptions.slice(0, 3));
   dialogs[0].resolve(askAnswer(3));
   assert.equal(await first, undefined);
   assert.equal(await call("other", { ...input }), undefined);
@@ -135,21 +130,18 @@ test("Pi2 uses the ask float for ordinary approvals and keeps file diff review",
 
   const changed = call("other", { query: "changed" });
   await setImmediate();
-  dialogs[1].resolve(askAnswer(4));
+  dialogs[1].resolve(askAnswer(0, { selected: [], labels: [], custom: "Allow in this session" }));
+  assert.deepEqual(await changed, { block: true, reason: `[rejected] ${sessionChoice}` });
+  const again = call("other", { query: "changed" });
   await setImmediate();
-  assert.equal(dialogs[2].kind, "input");
-  dialogs[2].resolve("Try a narrower query");
-  assert.match((await changed).reason, /Try a narrower query/);
+  dialogs[2].resolve(askAnswer(2));
+  assert.equal((await again).block, true);
 
   sessionStart();
   const next = call("other", input);
   await setImmediate();
   dialogs[3].resolve(askAnswer(1, { custom: null }));
   assert.equal(await next, undefined);
-  const again = call("other", input);
-  await setImmediate();
-  dialogs[4].resolve(askAnswer(2));
-  assert.equal((await again).block, true);
 
   for (const [tool, args] of [
     ["write", { path: "a.txt", content: "hello" }],
@@ -171,7 +163,8 @@ test("Pi2 ask cancellation and invalid replies block without prompting again", {
   for (const response of [
     undefined, "Allow", "not JSON", JSON.stringify({ v: 1, cancelled: true }),
     JSON.stringify({ v: 1, error: "unsupported" }),
-    askAnswer(1, { custom: "Allow" }), askAnswer(1, { answered: false }),
+    askAnswer(4), askAnswer(1, { custom: "Allow" }), askAnswer(1, { answered: false }),
+    askAnswer(0, { selected: [], labels: [], custom: "   " }),
     askAnswer(1, { selected: [1, 2] }), askAnswer(1, { selected: [0] }),
     askAnswer(1, { labels: ["Deny"] }), askAnswer(1, { id: "other" }),
   ]) {
@@ -186,7 +179,7 @@ test("Pi2 ask cancellation and invalid replies block without prompting again", {
 });
 
 for (const mode of ["tui", "rpc"]) {
-  test(`${mode} outside Pi2 validates edit/write and only offers ordinary exact approvals`, { timeout: 2000 }, async () => {
+  test(`${mode} outside Pi2 validates edit/write and uses path-scoped approvals`, { timeout: 2000 }, async () => {
     // An inherited Pi2 scope does not affect the TUI.
     process.env[scopeKey] = mode === "tui" ? "/mock/inherited-scope.json" : "";
     process.env[pickerKey] = "1";
@@ -202,12 +195,14 @@ for (const mode of ["tui", "rpc"]) {
       await setImmediate();
       assert.equal(dialogs.length, index + 1);
       assert.deepEqual(dialogs[index].options, ordinaryOptions);
-      assert.equal(dialogs[index].title, `Allow ${tool}?\n\n${JSON.stringify(input, null, 2)}`);
+      assert.equal(dialogs[index].title, `Allow ${tool}?\n\n${JSON.stringify(input, null, 2)}\n\n` +
+        `${sessionChoice}: Approve this tool for the same path, regardless of other arguments.`);
       dialogs[index].resolve(sessionChoice);
       assert.equal(await first, undefined);
-      assert.equal(await call(tool, structuredClone(input)), undefined);
+      assert.equal(await call(tool, changed), undefined);
+      assert.match((await call(tool, invalid)).reason, /Invalid/);
 
-      const next = call(tool, changed);
+      const next = call(tool, { ...changed, path: "b.txt" });
       await setImmediate();
       assert.equal(dialogs.length, index + 2);
       dialogs[index + 1].resolve(JSON.stringify({ result: "Accepted" }));
@@ -215,6 +210,47 @@ for (const mode of ["tui", "rpc"]) {
     }
   });
 }
+
+test("Pi2 session grants for reads and searches match only the tool and path", { timeout: 2000 }, async () => {
+  process.env[scopeKey] = "/mock/pi2-scope.json";
+  const tools = ["read", "grep", "find", "fffind", "ffgrep", "ls"];
+  const { call, dialogs } = setup({ groups: { default: { tools: {
+    ...Object.fromEntries(tools.map((tool) => [tool, "ask"])),
+    write: "deny",
+  } } } });
+  for (const tool of tools) {
+    const index = dialogs.length;
+    const input = tool === "read" ? { path: "file.txt", offset: 1 } : { limit: 1 };
+    const pending = call(tool, input);
+    await setImmediate();
+    assert.equal(dialogs.length, index + 1); // Previous tools cannot grant this call.
+    assert.equal(dialogs[index].title, "__pi_ask__");
+    assert.match(JSON.parse(dialogs[index].options[0]).questions[0].options[2].description, /same path/);
+    dialogs[index].resolve(askAnswer(3));
+    assert.equal(await pending, undefined);
+    const same = tool === "read" ? { path: "file.txt", offset: 5 } : { path: ".", limit: 5 };
+    assert.equal(await call(tool, same), undefined);
+    if (tool === "ls") assert.equal(await call(tool, { path: "" }), undefined);
+    const changed = call(tool, { ...same, path: "elsewhere" });
+    await setImmediate();
+    assert.equal(dialogs.length, index + 2);
+    dialogs[index + 1].resolve(askAnswer(2));
+    assert.equal((await changed).block, true);
+  }
+  assert.match((await call("write", { path: "file.txt", content: "new" })).reason, /policy denied/);
+});
+
+test("a path-aware tool with no valid path cannot create a session grant", { timeout: 2000 }, async () => {
+  const { call, dialogs } = setup();
+  for (let index = 0; index < 2; index++) {
+    const pending = call("read", { offset: 1 });
+    await setImmediate();
+    assert.equal(dialogs.length, index + 1);
+    assert.match(dialogs[index].title, /No valid path/);
+    dialogs[index].resolve(sessionChoice);
+    assert.equal(await pending, undefined);
+  }
+});
 
 test("checks the full session grant inside the queue and clears it on session start", { timeout: 2000 }, async () => {
   const { call, dialogs, sessionStart } = setup();
@@ -509,7 +545,16 @@ test("builtin search policy checks project scope, credentials and external paths
     for (const path of [".env.local", ".ssh/", "private"]) assert.equal(policy(tool, { path }), "deny", tool);
   }
   for (const tool of ["fffind", "ffgrep"]) {
-    assert.equal(policy(tool, { path: "src/**" }), "ask");
+    for (const path of [" ", "./", "**", "**/", "**/*", "*.ts", "./**/*.ts", "src/**", "src/**/*.ts",
+      "{src,lib}/**", join(dirs.project, "src", "**", "*.ts")]) {
+      assert.equal(policy(tool, { path }), "allow", `${tool}: ${path}`);
+    }
+    for (const path of ["../project-outside/**", join(outside, "**"), "external/**", "missing/**", "src/../**"]) {
+      assert.equal(policy(tool, { path }), "ask", `${tool}: ${path}`);
+    }
+    for (const path of [".ssh/**", "private/**"]) {
+      assert.equal(policy(tool, { path }), "deny", `${tool}: ${path}`);
+    }
     assert.equal(policy(tool, { cursor: "opaque" }), "allow");
     assert.equal(policy(tool, { path: "src", cursor: "opaque" }), "allow");
     assert.equal(policy(tool, { path: outside, cursor: "opaque" }), "ask");

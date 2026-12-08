@@ -172,8 +172,7 @@ function resolve(config: Config | undefined, scope: Scope, tool: string, input: 
   pathMatch: (() => ReturnType<typeof pathGlobMatcher>) | undefined, warn?: Warn): Action | undefined {
   const entry = config?.groups.get("default");
   if (!entry) return;
-  const isSearch = searchTools.has(tool);
-  const hasPath = fileTools.has(tool) || isSearch;
+  const hasPath = supportsPathRules(tool);
   const hasSubject = hasPath || commandTools.has(tool);
   const subject = hasPath ? pathSubject(tool, input) : input.command;
   const toolRules = (group: Group) => matches(group.tools, tool, (rule) => hasSubject || typeof rule === "string");
@@ -227,9 +226,14 @@ function resolve(config: Config | undefined, scope: Scope, tool: string, input: 
   return decision;
 }
 
-function pathSubject(tool: string, input: Record<string, unknown>): unknown {
-  if (searchTools.has(tool) && (input.path === undefined || (tool === "ls" && input.path === ""))) return ".";
-  return input.path;
+export function supportsPathRules(tool: string): boolean {
+  return fileTools.has(tool) || searchTools.has(tool);
+}
+
+export function pathSubject(tool: string, input: Record<string, unknown>): string | undefined {
+  const { path } = input;
+  if (searchTools.has(tool) && (path === undefined || (tool === "ls" && path === ""))) return ".";
+  return typeof path === "string" ? path : undefined;
 }
 
 function isCredentialPath(path: string): boolean {
@@ -263,17 +267,27 @@ function builtin(cwd: string, tool: string, input: Record<string, unknown>): Act
   const isSearch = searchTools.has(tool);
   if (tool !== "read" && !isSearch) return "ask";
   const scope = isSearch && (input.path === undefined || input.path === "") ? "." : input.path;
-  if (typeof scope !== "string" || !scope.trim() || scope.includes("\0")) return "ask";
+  if (typeof scope !== "string" || scope.includes("\0")) return "ask";
   try {
     const isFff = tool === "fffind" || tool === "ffgrep";
-    // FFF trims scopes and expands ~, but does not use Pi's read aliases.
-    const literal = isFff ? scope.trim() : scope;
-    const path = isFff
+    // FFF treats blank constraints as an unfiltered workspace search.
+    const literal = isFff ? scope.trim() || "." : scope;
+    if (!literal.trim()) return "ask";
+    let path = isFff
       ? resolvePath(cwd, literal === "~" || literal.startsWith("~/") ? join(homedir(), literal.slice(1)) : literal)
       : readPath(cwd, literal);
     if (isCredentialPath(path)) return "deny";
-    // An FFF path can be a glob filter rather than a literal scope.
-    if (isFff && /[*?\[\]{}!]/.test(literal)) return "ask";
+    const isFffGlob = isFff && /[*?[{]/.test(literal);
+    if (isFff && literal.includes("!")) return "ask";
+    if (isFffGlob) {
+      // Check the literal directory before the first glob segment, not the glob as a file.
+      if (literal.split(sep === "\\" ? /[\\/]/ : "/").includes("..")) return "ask";
+      const segments = path.split(sep);
+      const boundary = segments.findIndex((segment) => /[*?[{]/.test(segment));
+      if (boundary < 0) return "ask";
+      path = segments.slice(0, boundary).join(sep) + sep;
+      if (!isWithin(cwd, path)) return "ask";
+    }
     if (linkedPaths(cwd, path).some(isCredentialPath)) return "deny";
     const real = realpathSync.native(path);
     if (isCredentialPath(real)) return "deny";
@@ -281,7 +295,7 @@ function builtin(cwd: string, tool: string, input: Record<string, unknown>): Act
     accessSync(path);
     if (isWithin(realpathSync.native(cwd), real)) {
       const stat = statSync(real);
-      if ((tool !== "ls" && stat.isFile()) || (isSearch && stat.isDirectory())) return "allow";
+      if ((!isFffGlob && tool !== "ls" && stat.isFile()) || (isSearch && stat.isDirectory())) return "allow";
     }
   } catch {
     // Never auto-allow a path we cannot resolve or inspect.

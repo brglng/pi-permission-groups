@@ -144,9 +144,10 @@ Pi's working directory. `grep`, `find`, `fffind`, `ffgrep`, and `ls` apply the
 same checks to their scopes, allowing existing project directories (`ls`
 only allows directories by default). An omitted scope means the working
 directory. The built-in search policy checks only `path`, not other arguments
-such as `cursor`. FFF glob filters passed as `path` still require approval if
-they do not identify a verifiable scope. These checks do not filter individual
-entries.
+such as `cursor`. For `fffind` and `ffgrep`, blank paths use the working
+directory; glob filters such as `*.ts` and `src/**` are allowed when their
+literal directory prefix is verified to be inside the project. These checks
+do not filter individual entries.
 
 `codemode` defaults to `allow`. Outside or unresolved paths, `write`, `edit`,
 and other tools (including `fff-multi-grep`) default to `ask`. These checks are
@@ -157,8 +158,14 @@ approval.
 
 `allow` runs without prompting, even without a UI. `deny` blocks. By default,
 interactive `ask` calls use Pi's standard selection dialog with Allow, Deny,
-Allow in this session, and Deny with Reason. Session grants apply only to the
-exact tool and complete input and expire at session start or reload.
+Allow in this session, and Deny with Reason. A session grant for `read`,
+`write`, `edit`, `grep`, `find`, `fffind`, `ffgrep`, or `ls` matches the same
+tool and exact `path` value, regardless of changes to other arguments. An
+omitted search path (or an empty `ls` path) is treated as `.`. The grant does
+not extend to aliases, other spellings, or other paths matching a glob. A call
+without a valid path cannot create a reusable path grant. For other tools,
+both the tool name and the complete input must match. Grants do not override a
+policy denial and expire at session start or reload.
 
 Subagent tool calls can request approval through the same hook when the host
 provides an interactive UI. A standalone headless child without UI cannot ask
@@ -178,11 +185,15 @@ extension does not run the original tool afterward. Review notes are passed
 back to the agent.
 
 For other `ask` calls, pi2.nvim opens its native `ask` float with the tool
-arguments and the same four approval choices. This requires a pi2.nvim version
-with the native float, but not its model-callable `ask` tool. Pi's TUI still
-uses the standard Pi selection dialog. Cancelling the float or submitting a
-free-text answer does not authorize the call; select Deny with Reason to
-supply feedback.
+arguments and three choices: Allow, Deny, and Allow in this session. To deny
+with a reason, choose the float's built-in “Type your own answer…” option
+(“自己输入…” in Chinese). The text is returned to the agent as the denial
+reason and never authorizes the call. If free text is disabled in pi2.nvim,
+Deny still works without a reason. Cancelling also blocks the call.
+
+This requires a pi2.nvim version with the native float, but not its
+model-callable `ask` tool. Pi's TUI still uses the standard Pi selection dialog
+with its separate Deny with Reason option.
 
 No separate permission policy is needed: `allow` still runs without review
 and `deny` still blocks. Subagent calls can use the same approval flow if the
