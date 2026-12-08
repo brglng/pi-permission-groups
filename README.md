@@ -1,7 +1,9 @@
 # @brglng/pi-permission-groups
 
 A [Pi](https://pi.dev) extension for tool-call policies and interactive
-approval. Requires Node.js 22.19 or newer and a compatible Pi installation.
+approval. It integrates with [pi2.nvim](#pi2nvim-integration) to review file
+changes as diffs in Neovim. Requires Node.js 22.19 or newer and a compatible Pi
+installation.
 
 ## Install
 
@@ -58,11 +60,6 @@ tool, including every tool that also accepts a path map. For example,
 path. The legacy `filesystem` and `fallback` keys are invalid. Move any shared
 path rules into the individual file tools that should enforce them.
 
-In `groups.default`, a path or command miss lets the next matching tool
-pattern run. If a rule leads to a named group whose best tool and argument
-match cannot decide, the policy warns and resumes the remaining candidates
-in `groups.default`, not in the named group.
-
 An exact key wins. Otherwise, among matching globs, prefer fewer `**` segments,
 then fewer other wildcard operators, then more literal characters. If all three
 counts tie, the first key in the configuration wins. For example,
@@ -75,16 +72,68 @@ happens when the policy loads. Empty or unset variables and substituted values
 containing glob metacharacters are configuration errors. Tool inputs, tool-name
 globs, and command globs are not rewritten.
 
-Path matching resolves relative paths from Pi's working directory. It checks
-original paths, intermediate symbolic link hops, and final targets on both the
-rule and input sides, including links in wildcard branches. It does not scan for
+Relative paths, including `read`, `write`, and `edit` inputs, are resolved
+against the current project directory (Pi's working directory). Path matching
+checks original paths, intermediate symbolic link hops, and final targets on
+both the rule and input sides, including links in wildcard branches. It does not scan for
 unrelated aliases pointing back at a target. Within a scope, a conflicting
 `deny` reached through a link takes precedence. Traversal is done at decision
 time; errors such as link loops or exceeding the traversal limit block the call.
 Use `"**"` for a catch-all tool glob that should also cover names containing
 slashes.
 
-### Built-in policy
+### Group Fallback
+
+Fallback happens within each policy file, starting at `groups.default`:
+
+1. Try matching tool rules in specificity order. For each tool rule with a
+   path or command map, try its matching argument rules in specificity order
+   before moving on to the next tool rule. A map with no matching argument is
+   skipped without a warning.
+2. A candidate can decide directly (`allow`, `deny`, or `ask`) or pass the
+   same call to a named group. A named group follows only its best matching
+   tool rule and, for a map, its best matching argument rule. If that branch
+   does not reach a decision, the policy warns in Pi's UI (or on stderr when
+   there is no UI) and continues with the next untried candidate in
+   `groups.default`. It does not retry weaker rules in the named group or
+   restart `groups.default`.
+3. If no candidate decides, that file has no opinion. Global and trusted
+   project decisions are combined as described above; the built-in policy
+   applies only if neither decides. `ask` is a decision, not a fallback.
+
+This is the ordinary ranking order; the symlink `deny` precedence described
+above still applies. Missing group references and cycles fail configuration
+validation rather than triggering fallback.
+
+For example, put this in the global file and assume no project policy and no
+symlinks:
+
+```json
+{
+  "groups": {
+    "default": {
+      "tools": {
+        "write": { "docs/index.md": "generated", "docs/*.md": "ask" },
+        "writ?": { "docs/**": "deny" }
+      }
+    },
+    "generated": {
+      "tools": {
+        "write": { "docs/generated/**": "allow" },
+        "writ?": "allow"
+      }
+    }
+  }
+}
+```
+
+| Call | How it resolves |
+| --- | --- |
+| `write` to `docs/index.md` | The exact path delegates to `generated`. Its exact `write` rule has no matching path, so its weaker `writ?` is not tried. The policy warns about `generated` and resumes at `docs/*.md` in `groups.default`, which decides `ask`. |
+| `write` to `docs/archive/index.md` | Neither path under the exact `write` rule matches. The next tool rule, `writ?`, matches along with `docs/**` and decides `deny` without a warning. |
+| `write` to `notes.txt` | Neither tool rule has a matching path. The global file has no opinion, so the built-in policy decides `ask`. |
+
+### Built-in Policy
 
 When neither scope decides, `read` denies paths containing a `.ssh`, `.gnupg`,
 `.aws`, or `.kube` segment, or a basename matching `.env`, `.env.*`, `.netrc`,
@@ -94,8 +143,10 @@ Otherwise, `read` allows existing regular files whose real paths are inside
 Pi's working directory. `grep`, `find`, `fffind`, `ffgrep`, and `ls` apply the
 same checks to their scopes, allowing existing project directories (`ls`
 only allows directories by default). An omitted scope means the working
-directory. FFF glob filters and cursor requests whose scope cannot be verified
-require approval. These checks do not filter individual entries.
+directory. The built-in search policy checks only `path`, not other arguments
+such as `cursor`. FFF glob filters passed as `path` still require approval if
+they do not identify a verifiable scope. These checks do not filter individual
+entries.
 
 `codemode` defaults to `allow`. Outside or unresolved paths, `write`, `edit`,
 and other tools (including `fff-multi-grep`) default to `ask`. These checks are
@@ -104,20 +155,34 @@ approval.
 
 ## Approval
 
-`allow` runs without prompting, even without a UI. `deny` blocks. `ask` uses
-Pi2.nvim diff review for `edit` and `write` in Pi2 RPC sessions; Pi2 applies
-accepted changes itself, so the original tool never runs a second time. Other
-interactive calls use Pi's standard selection dialog with Allow, Deny,
-Allow in this session, and Deny with Reason, including in Pi2.
-Session grants apply only to the exact tool and complete input and expire at
-session start or reload.
+`allow` runs without prompting, even without a UI. `deny` blocks. By default,
+interactive `ask` calls use Pi's standard selection dialog with Allow, Deny,
+Allow in this session, and Deny with Reason. Session grants apply only to the
+exact tool and complete input and expire at session start or reload.
 
 Subagent tool calls can request approval through the same hook when the host
-provides an interactive UI, including a Pi2 child with live RPC routing. A
-standalone headless child without UI cannot ask its parent through this
-extension: its `ask` calls are blocked, while `allow` calls still run.
+provides an interactive UI. A standalone headless child without UI cannot ask
+its parent through this extension: its `ask` calls are blocked, while `allow`
+calls still run.
 
 This is a tool-call hook, not a sandbox. It doesn't inspect shell effects or
 govern arbitrary I/O by other tools, extensions, or child processes.
+
+## pi2.nvim Integration
+
+When pi2.nvim launches Pi in interactive RPC mode, an `ask` decision for
+`write` or `edit` opens a diff review in Neovim instead of the standard
+approval dialog. You can accept the proposed change, accept it with
+modifications, or reject it. pi2.nvim applies accepted changes itself; the
+extension does not run the original tool afterward. Review notes are passed
+back to the agent.
+
+No separate permission policy is needed: `allow` still runs without review,
+`deny` still blocks, and other `ask` calls still use Pi's standard selection
+dialog. Subagent calls can use the same approval flow if the child has live
+RPC UI routing.
+
+## Version History and License
+
 See the [version history](https://github.com/brglng/pi-permission-groups/blob/main/HISTORY.md)
 for release requirements and design. Licensed under MPL-2.0.

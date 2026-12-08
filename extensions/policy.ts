@@ -272,8 +272,8 @@ function builtin(cwd: string, tool: string, input: Record<string, unknown>): Act
       ? resolvePath(cwd, literal === "~" || literal.startsWith("~/") ? join(homedir(), literal.slice(1)) : literal)
       : readPath(cwd, literal);
     if (isCredentialPath(path)) return "deny";
-    // A FFF filter or cursor need not refer to this literal path (or even this root).
-    if (isFff && (input.cursor !== undefined || /[*?\[\]{}!]/.test(literal))) return "ask";
+    // An FFF path can be a glob filter rather than a literal scope.
+    if (isFff && /[*?\[\]{}!]/.test(literal)) return "ask";
     if (linkedPaths(cwd, path).some(isCredentialPath)) return "deny";
     const real = realpathSync.native(path);
     if (isCredentialPath(real)) return "deny";

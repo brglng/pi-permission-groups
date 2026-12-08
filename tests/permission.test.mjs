@@ -264,14 +264,18 @@ test("headless warnings use stderr and omit raw arguments", async (t) => {
 
 test("file tools have independent path policies", () => {
   config("global", { groups: { default: { tools: {
-    read: { "docs/**": "allow" },
-    write: { "docs/**": "deny" },
-    edit: { "docs/**": "ask", "generated/**": "allow" },
+    read: { [join(dirs.project, "docs", "**")]: "allow" },
+    write: { [join(dirs.project, "docs", "**")]: "deny" },
+    edit: { "docs/**": "ask", [join(dirs.project, "generated", "**")]: "allow" },
   } } } });
   const policy = loadPolicy(dirs.project, true);
-  assert.equal(policy("read", { path: "docs/a.md" }), "allow");
-  assert.equal(policy("write", { path: "docs/a.md" }), "deny");
-  assert.equal(policy("edit", { path: "docs/a.md" }), "ask");
+  for (const path of ["docs/a.md", join(dirs.project, "docs", "a.md")]) {
+    assert.equal(policy("read", { path }), "allow");
+    assert.equal(policy("write", { path }), "deny");
+    assert.equal(policy("edit", { path }), "ask");
+  }
+  assert.equal(policy("read", { path: "../docs/a.md" }), "ask");
+  assert.equal(policy("write", { path: "../docs/a.md" }), "ask");
   assert.equal(policy("edit", { path: "generated/a.md" }), "allow");
   assert.equal(policy("write", { path: "generated/a.md" }), "ask");
 });
@@ -438,7 +442,10 @@ test("builtin search policy checks project scope, credentials and external paths
   }
   for (const tool of ["fffind", "ffgrep"]) {
     assert.equal(policy(tool, { path: "src/**" }), "ask");
-    assert.equal(policy(tool, { cursor: "opaque" }), "ask");
+    assert.equal(policy(tool, { cursor: "opaque" }), "allow");
+    assert.equal(policy(tool, { path: "src", cursor: "opaque" }), "allow");
+    assert.equal(policy(tool, { path: outside, cursor: "opaque" }), "ask");
+    assert.equal(policy(tool, { path: ".ssh", cursor: "opaque" }), "deny");
   }
   assert.equal(policy("ls", { path: "" }), "allow");
   writeFileSync(join(dirs.project, "notes.txt"), "fixture");
