@@ -3,6 +3,13 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.3.1
+
+- Base built-in search decisions on `path` alone. An omitted path uses the
+  current project directory, even when a cursor is supplied.
+- Document named-group fallback and pi2.nvim integration. Verify that relative
+  `read`, `write`, and `edit` paths resolve from Pi's working directory.
+
 ## 0.3.0
 
 - Allow `codemode` by default when no configured policy decides.
