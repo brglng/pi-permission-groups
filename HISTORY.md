@@ -3,6 +3,21 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.2.0
+
+- Remove per-group fallback behavior. Legacy `fallback` values are ignored,
+  including during graph validation; actual rules still reject missing group
+  references and cycles.
+- Warn when a named group cannot decide and resume ranked rules in the scope's
+  `groups.default` entry. Preserve named-group precedence and the initial
+  nested miss shortcut to filesystem rules.
+- If neither scope decides, deny common credential paths for `read`, `write`,
+  and `edit`; ask for everything else. This lexical check does not follow
+  symlinks or parse commands. Trust and explicit global denies are unchanged.
+- Use the standard Pi selection dialog for ordinary permission prompts,
+  ignoring `PI_PERMISSION_GROUPS_PI2_PICKER`. Keep Pi2 diff review for writes
+  and edits.
+
 ## 0.1.0
 
 ### Requirements
