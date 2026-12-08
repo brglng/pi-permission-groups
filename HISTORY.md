@@ -3,6 +3,13 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.4.0
+
+- Use the native pi2.nvim `ask` float for ordinary permission prompts. A
+  pi2.nvim version with the float is required; there is no legacy fallback.
+- Keep the standard Pi picker outside pi2.nvim and keep pi2.nvim diff review
+  for `write` and `edit`. Cancelled and invalid answers do not grant access.
+
 ## 0.3.1
 
 - Base built-in search decisions on `path` alone. An omitted path uses the
