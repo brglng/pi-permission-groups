@@ -3,7 +3,7 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
-## Unreleased
+## 0.3.0
 
 - Allow `codemode` by default when no configured policy decides.
 - Follow symbolic links on both sides of filesystem glob matching, including
