@@ -3,6 +3,15 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.4.1
+
+- Scope session approvals for file and search tools to the same tool and path.
+  Keep complete-input matching for other tools.
+- Allow built-in FFF searches with blank paths or glob filters whose literal
+  directory prefix can be verified inside the project.
+- Use free-text answers in the pi2.nvim `ask` float as denial reasons without a
+  second prompt. Keep the standard Pi picker's separate Deny with Reason option.
+
 ## 0.4.0
 
 - Use the native pi2.nvim `ask` float for ordinary permission prompts. A
