@@ -177,10 +177,16 @@ modifications, or reject it. pi2.nvim applies accepted changes itself; the
 extension does not run the original tool afterward. Review notes are passed
 back to the agent.
 
-No separate permission policy is needed: `allow` still runs without review,
-`deny` still blocks, and other `ask` calls still use Pi's standard selection
-dialog. Subagent calls can use the same approval flow if the child has live
-RPC UI routing.
+For other `ask` calls, pi2.nvim opens its native `ask` float with the tool
+arguments and the same four approval choices. This requires a pi2.nvim version
+with the native float, but not its model-callable `ask` tool. Pi's TUI still
+uses the standard Pi selection dialog. Cancelling the float or submitting a
+free-text answer does not authorize the call; select Deny with Reason to
+supply feedback.
+
+No separate permission policy is needed: `allow` still runs without review
+and `deny` still blocks. Subagent calls can use the same approval flow if the
+child has live RPC UI routing.
 
 ## Version History and License
 

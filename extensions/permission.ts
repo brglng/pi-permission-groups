@@ -5,6 +5,46 @@ import { isRecord, loadPolicy, type Policy } from "./policy.ts";
 type SessionGrant = { tool: string; input: Record<string, unknown> };
 
 const sessionChoice = "Allow in this session";
+const permissionOptions = [
+  { label: "Allow", description: "Approve this call once." },
+  { label: "Deny", description: "Block this call." },
+  { label: sessionChoice, description: "Approve this exact call for this session." },
+  { label: "Deny with Reason", description: "Block this call and enter a reason." },
+];
+
+async function selectPermission(ctx: ExtensionContext, toolName: string, input: Record<string, unknown>,
+  isPi2Rpc: boolean): Promise<string | undefined> {
+  if (isPi2Rpc) {
+    const id = "permission";
+    const raw = await ctx.ui.select("__pi_ask__", [JSON.stringify({
+      v: 1,
+      questions: [{
+        id,
+        header: "Permission",
+        // The float renders the question as one wrapped Neovim buffer line.
+        question: `Allow ${toolName}? ${JSON.stringify(input)}`,
+        options: permissionOptions,
+      }],
+    })]);
+    if (typeof raw !== "string") return;
+    const response: unknown = JSON.parse(raw);
+    if (!isRecord(response) || response.v !== 1 || "error" in response || response.cancelled !== false ||
+      !Array.isArray(response.answers) || response.answers.length !== 1) return;
+    const [answer] = response.answers as unknown[];
+    if (!isRecord(answer) || answer.id !== id || answer.answered !== true ||
+      (answer.custom !== undefined && answer.custom !== null) ||
+      !Array.isArray(answer.selected) || answer.selected.length !== 1 ||
+      !Array.isArray(answer.labels) || answer.labels.length !== 1) return;
+    const [index] = answer.selected as unknown[];
+    if (typeof index !== "number" || !Number.isInteger(index) ||
+      index < 1 || index > permissionOptions.length) return;
+    const label = permissionOptions[index - 1]?.label;
+    return answer.labels[0] === label ? label : undefined;
+  }
+
+  const prompt = `Allow ${toolName}?\n\n${JSON.stringify(input, null, 2)}`;
+  return ctx.ui.select(prompt, permissionOptions.map(({ label }) => label));
+}
 
 type DiffTool = "edit" | "write";
 
@@ -142,8 +182,7 @@ export default function permission(pi: ExtensionAPI) {
       const grants = sessionGrants;
       if (grants.some((grant) => grant.tool === toolName && isDeepStrictEqual(grant.input, input))) return;
       const snapshot = snapshotInput(input);
-      const prompt = `Allow ${toolName}?\n\n${JSON.stringify(input, null, 2)}`;
-      const choice = await ctx.ui.select(prompt, ["Allow", "Deny", sessionChoice, "Deny with Reason"]);
+      const choice = await selectPermission(ctx, toolName, input, isPi2Rpc);
       if (choice === "Allow") return;
       if (choice === sessionChoice) {
         if (snapshot) grants.push({ tool: toolName, input: snapshot });

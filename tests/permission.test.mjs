@@ -60,7 +60,7 @@ function setup(policy, mode = "rpc", trusted = true) {
   return { call, dialogs, notifications, sessionStart, messageEnd: handlers.get("message_end") };
 }
 
-test("Pi2 ignores the legacy picker flag and serializes standard selects, reason input and diff review", { timeout: 2000 }, async () => {
+test("Pi2 serializes ask floats, reason input and diff review", { timeout: 2000 }, async () => {
   process.env[scopeKey] = "/mock/pi2-scope.json";
   process.env[pickerKey] = "1";
   const { call, dialogs } = setup();
@@ -70,10 +70,9 @@ test("Pi2 ignores the legacy picker flag and serializes standard selects, reason
   const last = call("read", { path: "a.txt" });
   await setImmediate();
   assert.equal(dialogs.length, 1);
-  assert.deepEqual(dialogs[0].options, ordinaryOptions);
-  assert.equal(dialogs[0].title, `Allow bash?\n\n${JSON.stringify(input, null, 2)}`);
+  assert.equal(dialogs[0].title, "__pi_ask__");
 
-  dialogs[0].resolve("Deny with Reason");
+  dialogs[0].resolve(askAnswer(4));
   await setImmediate();
   assert.deepEqual(dialogs.map(({ kind }) => kind), ["select", "input"]);
   assert.equal(dialogs[1].title, "Reason for denying bash");
@@ -91,24 +90,17 @@ test("Pi2 ignores the legacy picker flag and serializes standard selects, reason
   assert.equal((await diff).terminate, true);
   await setImmediate();
   assert.equal(dialogs.length, 4);
-  dialogs[3].resolve("Allow");
+  dialogs[3].resolve(askAnswer(1));
   assert.equal(await last, undefined);
 });
 
-test("stock Pi2 has a readable menu and leaves an approved write to the frontend", { timeout: 2000 }, async () => {
+test("Pi2 leaves an approved write to the frontend", { timeout: 2000 }, async () => {
   process.env[scopeKey] = "/mock/pi2-scope.json";
   const { call, dialogs, messageEnd } = setup();
-  const read = call("read", { path: "two spaces.txt" });
-  await setImmediate();
-  assert.deepEqual(dialogs[0].options, ordinaryOptions);
-  assert.equal(dialogs[0].title, 'Allow read?\n\n{\n  "path": "two spaces.txt"\n}');
-  dialogs[0].resolve("Allow");
-  assert.equal(await read, undefined);
-
   const write = call("write", { path: "a.txt", content: "hello" }, { toolCallId: "write-id" });
   await setImmediate();
-  assert.deepEqual(dialogs[1].options, ["Accept", "Reject"]);
-  dialogs[1].resolve(JSON.stringify({ result: "Accepted" }));
+  assert.deepEqual(dialogs[0].options, ["Accept", "Reject"]);
+  dialogs[0].resolve(JSON.stringify({ result: "Accepted" }));
   assert.deepEqual(await write, {
     block: true, reason: "[accepted] User approved write to a.txt. Changes applied as proposed.",
   });
@@ -117,9 +109,85 @@ test("stock Pi2 has a readable menu and leaves an approved write to the frontend
   assert.equal(messageEnd({ message }), undefined);
 });
 
+function askAnswer(index, overrides = {}) {
+  return JSON.stringify({ v: 1, cancelled: false, answers: [{
+    id: "permission", answered: true, selected: [index], labels: [ordinaryOptions[index - 1]], ...overrides,
+  }] });
+}
+
+test("Pi2 uses the ask float for ordinary approvals and keeps file diff review", { timeout: 2000 }, async () => {
+  process.env[scopeKey] = "/mock/pi2-scope.json";
+  const { call, dialogs, sessionStart } = setup();
+  const input = { query: "two spaces  and\na newline" };
+  const first = call("other", input);
+  await setImmediate();
+  assert.equal(dialogs[0].title, "__pi_ask__");
+  const { v, questions } = JSON.parse(dialogs[0].options[0]);
+  assert.equal(v, 1);
+  assert.equal(questions.length, 1);
+  assert.equal(questions[0].id, "permission");
+  assert.equal(questions[0].question, `Allow other? ${JSON.stringify(input)}`);
+  assert.deepEqual(questions[0].options.map(({ label }) => label), ordinaryOptions);
+  dialogs[0].resolve(askAnswer(3));
+  assert.equal(await first, undefined);
+  assert.equal(await call("other", { ...input }), undefined);
+  assert.equal(dialogs.length, 1);
+
+  const changed = call("other", { query: "changed" });
+  await setImmediate();
+  dialogs[1].resolve(askAnswer(4));
+  await setImmediate();
+  assert.equal(dialogs[2].kind, "input");
+  dialogs[2].resolve("Try a narrower query");
+  assert.match((await changed).reason, /Try a narrower query/);
+
+  sessionStart();
+  const next = call("other", input);
+  await setImmediate();
+  dialogs[3].resolve(askAnswer(1, { custom: null }));
+  assert.equal(await next, undefined);
+  const again = call("other", input);
+  await setImmediate();
+  dialogs[4].resolve(askAnswer(2));
+  assert.equal((await again).block, true);
+
+  for (const [tool, args] of [
+    ["write", { path: "a.txt", content: "hello" }],
+    ["edit", { path: "a.txt", edits: [{ oldText: "hello", newText: "world" }] }],
+  ]) {
+    const index = dialogs.length;
+    const diff = call(tool, args);
+    await setImmediate();
+    assert.deepEqual(dialogs[index].options, ["Accept", "Reject"]);
+    assert.equal(JSON.parse(dialogs[index].title).toolName, tool);
+    dialogs[index].resolve(JSON.stringify({ result: "Rejected" }));
+    assert.equal((await diff).block, true);
+  }
+});
+
+test("Pi2 ask cancellation and invalid replies block without prompting again", { timeout: 2000 }, async () => {
+  process.env[scopeKey] = "/mock/pi2-scope.json";
+  const { call, dialogs } = setup();
+  for (const response of [
+    undefined, "Allow", "not JSON", JSON.stringify({ v: 1, cancelled: true }),
+    JSON.stringify({ v: 1, error: "unsupported" }),
+    askAnswer(1, { custom: "Allow" }), askAnswer(1, { answered: false }),
+    askAnswer(1, { selected: [1, 2] }), askAnswer(1, { selected: [0] }),
+    askAnswer(1, { labels: ["Deny"] }), askAnswer(1, { id: "other" }),
+  ]) {
+    const index = dialogs.length;
+    const pending = call("other", {});
+    await setImmediate();
+    assert.equal(dialogs[index].title, "__pi_ask__");
+    dialogs[index].resolve(response);
+    assert.equal((await pending).block, true);
+    assert.equal(dialogs.length, index + 1);
+  }
+});
+
 for (const mode of ["tui", "rpc"]) {
   test(`${mode} outside Pi2 validates edit/write and only offers ordinary exact approvals`, { timeout: 2000 }, async () => {
-    // Neither the picker flag alone nor an inherited Pi2 scope in the TUI is enough.
+    // An inherited Pi2 scope does not affect the TUI.
     process.env[scopeKey] = mode === "tui" ? "/mock/inherited-scope.json" : "";
     process.env[pickerKey] = "1";
     const { call, dialogs } = setup(undefined, mode);
