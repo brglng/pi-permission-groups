@@ -101,6 +101,11 @@ Fallback happens within each policy file, starting at `groups.default`:
    project decisions are combined as described above; the built-in policy
    applies only if neither decides. `ask` is a decision, not a fallback.
 
+Omit a catch-all `"*": "ask"` if you want unmatched tools to use the built-in
+policy. That rule also prompts for otherwise allowed calls, such as `fffind`
+with no `path` in the current project. Unrecognized tools still default to
+`ask` without the catch-all.
+
 This is the ordinary ranking order; the symlink `deny` precedence described
 above still applies. Missing group references and cycles fail configuration
 validation rather than triggering fallback.

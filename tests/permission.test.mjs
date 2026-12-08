@@ -529,6 +529,17 @@ test("builtin only allows existing project files with contained real paths", () 
   assert.equal(read(credential), "deny");
 });
 
+test("fffind without a path uses the project scope without prompting", { timeout: 2000 }, async () => {
+  mkdirSync(dirs.project);
+  process.env[scopeKey] = "/mock/pi2-scope.json";
+  // Unrelated rules in a configured policy must not suppress built-in search defaults.
+  const { call, dialogs } = setup({ groups: { default: { tools: { write: "ask" } } } });
+  const result = call("fffind", { pattern: "config", limit: 12 });
+  await setImmediate();
+  assert.deepEqual(dialogs, []);
+  assert.equal(await result, undefined);
+});
+
 test("builtin search policy checks project scope, credentials and external paths", () => {
   mkdirSync(dirs.project);
   mkdirSync(join(dirs.project, "src"));
