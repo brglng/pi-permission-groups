@@ -140,6 +140,23 @@ function askAnswer(index, overrides = {}) {
   }] });
 }
 
+test("Pi2 shell approvals show only the command in the preview", { timeout: 2000 }, async () => {
+  process.env[scopeKey] = "/mock/pi2-scope.json";
+  const { call, dialogs } = setup();
+  for (const [toolName, command, preview] of [
+    ["bash", 'echo "hello"\nprintf world', 'echo "hello" printf world'],
+    ["powershell", 'Get-Item .\r\nWrite-Output "hello"', 'Get-Item . Write-Output "hello"'],
+  ]) {
+    const pending = call(toolName, { command, timeout: 31 });
+    await setImmediate();
+    const dialog = dialogs.at(-1);
+    assert.equal(dialog.title, "__pi_ask__");
+    assert.equal(JSON.parse(dialog.options[0]).questions[0].question, `Allow ${toolName}? ${preview}`);
+    dialog.resolve(askAnswer(1));
+    assert.equal(await pending, undefined);
+  }
+});
+
 test("Pi2 uses the ask float for ordinary approvals and keeps file diff review", { timeout: 2000 }, async () => {
   process.env[scopeKey] = "/mock/pi2-scope.json";
   const { call, dialogs, sessionStart } = setup();

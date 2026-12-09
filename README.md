@@ -207,8 +207,10 @@ back to the agent.
 
 For other `ask` calls, pi2.nvim opens its native `ask` float with the tool
 arguments and three choices: Allow, Allow in this session, and Deny. The float
-shows arguments on one line as `{key: value}`, replacing line breaks with
-spaces. To deny with a reason, choose the float's built-in “Type your own answer…” option
+shows just the command for `bash` and `powershell`, without a `command:`
+caption. For other tools it shows arguments as `{key: value}`. Both previews
+replace line breaks with spaces. To deny with a reason, choose the float's
+built-in “Type your own answer…” option
 (“自己输入…” in Chinese). The text is returned to the agent as the denial
 reason and never authorizes the call. If free text is disabled in pi2.nvim,
 Deny still works without a reason. Cancelling also blocks the call.

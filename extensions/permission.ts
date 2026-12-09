@@ -177,7 +177,11 @@ async function selectPermission(ctx: ExtensionContext, event: ToolCallEvent,
         id,
         header: "Permission",
         // The float renders the question as one wrapped Neovim buffer line.
-        question: `Allow ${singleLine(toolName, " ")}? ${formatFields(input, (key) => key, true)}`,
+        question: `Allow ${singleLine(toolName, " ")}? ${
+          (toolName === "bash" || toolName === "powershell") && typeof input.command === "string"
+            ? singleLine(input.command, " ")
+            : formatFields(input, (key) => key, true)
+        }`,
         options,
       }],
     })]);
