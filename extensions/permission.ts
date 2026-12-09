@@ -122,7 +122,6 @@ function selectTuiPermission(ctx: ExtensionContext, event: ToolCallEvent, sessio
       const lines = tuiChoices.map(({ key, label }, index) =>
         theme.fg(index === selected ? "accent" : "text", `${index === selected ? "→" : " "} [${key}] ${label}`)
       );
-      if (command === undefined) lines.unshift("");
       choices.setText(lines.join("\n"));
       tui.requestRender();
     }
@@ -132,11 +131,10 @@ function selectTuiPermission(ctx: ExtensionContext, event: ToolCallEvent, sessio
         const preview = renderBody(width);
         const prompt = heading.render(width);
         const options = choices.render(width);
-        if (preview.length === 0) return [...prompt, ...options];
-        if (command !== undefined) return [...prompt, ...preview, ...options];
+        if (preview.length === 0) return [...prompt, "", ...options];
         return isFileCall
-          ? [...preview, "", ...prompt, ...options]
-          : [...prompt, "", ...preview, ...options];
+          ? [...preview, "", ...prompt, "", ...options]
+          : [...prompt, ...preview, ...options];
       },
       invalidate: () => { heading.invalidate(); body.invalidate(); native?.invalidate(); choices.invalidate(); },
       dispose: () => restoreTranscript?.(),

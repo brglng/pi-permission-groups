@@ -304,8 +304,7 @@ test("TUI boxes ordinary tool arguments with bold keys and aligned literal value
   await setImmediate();
   const prompt = dialogs[0];
   const output = prompt.render(44);
-  assert.match(output, /╭─{42}╮/);
-  assert.match(output, /╰─{42}╯/);
+  assert.match(stripVTControlCharacters(output), /Allow other\?\n╭─{42}╮[\s\S]*╰─{42}╯\n → \[a\] Allow/);
   assert.ok(output.includes('│ \x1b[1mquery\x1b[22m:  quoted "value"\\path'));
   assert.match(output, /\n│ {9}second line/);
   assert.ok(output.includes("\x1b[1mcount\x1b[22m: 2"));
