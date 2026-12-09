@@ -1,3 +1,5 @@
+import { constants } from "node:fs";
+import { access, readFile } from "node:fs/promises";
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
 import { isKeyRepeat, matchesKey, Text, visibleWidth } from "@earendil-works/pi-tui";
 import { createEditToolDefinition, createWriteToolDefinition, formatReadLineRange, ToolExecutionComponent, type ExtensionAPI, type ExtensionContext, type MessageUpdateEvent, type ToolCallEvent, type ToolCallEventResult, type ToolRenderers } from "@earendil-works/pi-coding-agent";
@@ -391,6 +393,30 @@ function deferToolPreviews(pi: ExtensionAPI) {
   };
 }
 
+async function diagnoseRejectedEdit(ctx: ExtensionContext, toolCallId: string, path: string,
+  edits: { oldText: string; newText: string }[]): Promise<string | undefined> {
+  const signal = ctx.signal;
+  // pi2.nvim uses the same bare Reject for a failed preview and a user rejection.
+  // Ask Pi's edit implementation for its original diagnostic, never letting it write.
+  const writePrevented = new Error("Diagnostic edit reached the write step");
+  const edit = createEditToolDefinition(ctx.cwd, { operations: {
+    access: (file) => access(file, constants.R_OK | constants.W_OK),
+    readFile,
+    writeFile: async () => { throw writePrevented; },
+  } });
+  try {
+    await edit.execute(toolCallId, { path, edits }, signal, undefined, {
+      ...ctx,
+      tools: [],
+      executeTool: async () => { throw new Error("Diagnostic edits cannot call tools"); },
+    });
+  } catch (error) {
+    if (error !== writePrevented && !signal?.aborted) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  }
+}
+
 function rejected(reason: string, terminate = false) {
   const result = { block: true, reason: `[rejected] ${reason}` };
   return terminate ? { ...result, terminate: true } : result;
@@ -448,6 +474,11 @@ export default function permission(pi: ExtensionAPI) {
         // pi2.nvim recognizes this select title and writes approved changes itself.
         const title = JSON.stringify({ prompt: `${toolName}: ${path}`, toolName, toolInput: input });
         const choice = await ctx.ui.select(title, ["Accept", "Reject"]);
+        if (choice === "Reject" && toolName === "edit" && Array.isArray(input.edits)) {
+          // reviewPath already validated each replacement.
+          const reason = await diagnoseRejectedEdit(ctx, toolCallId, path, input.edits);
+          if (reason) return { block: true, reason };
+        }
         // A generic select response is not evidence that Pi2 applied a change.
         if (typeof choice !== "string" || choice === "Accept" || choice === "Reject") return noApproval;
         const response: unknown = JSON.parse(choice);

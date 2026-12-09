@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import test, { beforeEach } from "node:test";
 import { stripVTControlCharacters } from "node:util";
-import { createWriteToolDefinition, initTheme } from "@earendil-works/pi-coding-agent";
+import { createEditToolDefinition, createWriteToolDefinition, initTheme } from "@earendil-works/pi-coding-agent";
 import permission from "../extensions/permission.ts";
 import { loadPolicy } from "../extensions/policy.ts";
 
@@ -202,6 +202,34 @@ test("Pi2 uses the ask float for ordinary approvals and keeps file diff review",
     dialogs[index].resolve(JSON.stringify({ result: "Rejected" }));
     assert.equal((await diff).block, true);
   }
+});
+
+test("Pi2 forwards the native stale-edit error without stopping the turn or writing", { timeout: 2000 }, async () => {
+  process.env[scopeKey] = "/mock/pi2-scope.json";
+  const { call, dialogs } = setup();
+  mkdirSync(dirs.project, { recursive: true });
+  const file = join(dirs.project, "sample.txt");
+  writeFileSync(file, "current text\n");
+  const stale = { path: "sample.txt", edits: [{ oldText: "stale text", newText: "replacement" }] };
+  let nativeError;
+  await assert.rejects(createEditToolDefinition(dirs.project).execute("native", stale), (error) => {
+    nativeError = error.message;
+    return true;
+  });
+
+  const failed = call("edit", stale, { toolCallId: "stale" });
+  await setImmediate();
+  dialogs[0].resolve("Reject");
+  assert.deepEqual(await failed, { block: true, reason: nativeError });
+
+  const valid = { ...stale, edits: [{ oldText: "current text", newText: "replacement" }] };
+  const denied = call("edit", valid, { toolCallId: "denied" });
+  await setImmediate();
+  dialogs[1].resolve("Reject");
+  assert.deepEqual(await denied, {
+    block: true, terminate: true, reason: "[rejected] No diff review approval for sample.txt.",
+  });
+  assert.equal(readFileSync(file, "utf8"), "current text\n");
 });
 
 test("Pi2 ask cancellation and invalid replies block without prompting again", { timeout: 2000 }, async () => {
