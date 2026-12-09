@@ -165,8 +165,8 @@ approval.
 `ask` offers `[a]` Allow, `[s]` Allow in this session, `[d]` Deny, and `[r]`
 Deny with Reason, in that order. Arrow keys and Enter also work; Esc cancels.
 
-The `bash` and `powershell` prompts show the command in a rounded box with a
-bold **command:** label. Multiline commands align under the command text.
+The `bash` and `powershell` prompts show the command in a rounded box, without
+adding a caption or indenting continuation lines.
 For `edit` and `write`, the dialog shows the file preview above the question,
 using Pi’s built-in renderer or an installed renderer such as
 [pi-tidy](https://github.com/Andy8647/pi-tidy) when available. If the active

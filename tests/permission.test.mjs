@@ -226,7 +226,8 @@ for (const mode of ["tui", "rpc"]) {
       assert.equal(dialogs.length, index + 1);
       if (mode === "tui") {
         assert.equal(dialogs[index].kind, "custom");
-        assert.match(dialogs[index].render(), /Approve this tool for the same path/);
+        assert.doesNotMatch(dialogs[index].render(), /Approve this tool for the same path/);
+        assert.match(dialogs[index].render(), /\[s\] Allow in this session/);
         dialogs[index].key("s");
       } else {
         assert.deepEqual(dialogs[index].options, ordinaryOptions);
@@ -249,14 +250,16 @@ for (const mode of ["tui", "rpc"]) {
 
 test("TUI shell permissions show command bodies and support shortcuts and navigation", { timeout: 2000 }, async () => {
   const { call, dialogs } = setup(undefined, "tui");
-  const input = { command: "echo  hello\necho world\x1b", timeout: 31 };
+  const input = { command: "echo  hello\necho world\x1b\n  echo originally indented", timeout: 31 };
   const once = call("bash", input);
   await setImmediate();
   const first = dialogs[0];
   assert.deepEqual(first.options.blocked, { kind: "permission", message: "Allow bash?" });
-  assert.match(first.render(), /│ \x1b\[1mcommand: \x1b\[22mecho  hello[^\n]*\n│ {10}echo world\\u001b/);
-  assert.match(first.render(), /╭─+╮[\s\S]*╰─+╯/);
-  assert.doesNotMatch(first.render().replaceAll(/\x1b\[(?:1|22)m/g, ""), /"command"|timeout|\x1b/);
+  assert.match(first.render(), /│ echo  hello[^\n]*\n│ echo world\\u001b[^\n]*\n│ {3}echo originally indented/);
+  assert.match(stripVTControlCharacters(first.render()), /Allow bash\?\n╭─+╮[\s\S]*╰─+╯\n → \[a\] Allow/);
+  const unstyled = first.render().replaceAll("\x1b[1m", "").replaceAll("\x1b[22m", "");
+  assert.doesNotMatch(unstyled, /command:|"command"|timeout/);
+  assert.ok(!unstyled.includes("\x1b"));
   assert.deepEqual([...first.render().matchAll(/\[([asdr])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
     ["a", "Allow"], ["s", sessionChoice], ["d", "Deny"], ["r", "Deny with Reason"],
   ]);
@@ -270,8 +273,9 @@ test("TUI shell permissions show command bodies and support shortcuts and naviga
 
   const withReason = call("powershell", { command: "Get-Item .", timeout: 31 });
   await setImmediate();
-  assert.match(dialogs[2].render(), /╭─+╮\n│ \x1b\[1mcommand: \x1b\[22mGet-Item \.[^\n]*\n╰─+╯/);
-  assert.doesNotMatch(dialogs[2].render(), /"command"|timeout/);
+  assert.match(stripVTControlCharacters(dialogs[2].render()),
+    /Allow powershell\?\n╭─+╮\n│ Get-Item \.[^\n]*\n╰─+╯\n → \[a\] Allow/);
+  assert.doesNotMatch(dialogs[2].render(), /command:|"command"|timeout/);
   dialogs[2].key("r");
   await setImmediate();
   assert.equal(dialogs[3].kind, "input");
@@ -292,18 +296,21 @@ test("TUI shell permissions show command bodies and support shortcuts and naviga
   assert.equal((await cancelled).block, true);
 });
 
-test("TUI boxes ordinary tool arguments with bold keys and literal values", { timeout: 2000 }, async () => {
+test("TUI boxes ordinary tool arguments with bold keys and aligned literal values", { timeout: 2000 }, async () => {
   const { call, dialogs } = setup(undefined, "tui");
-  const pending = call("other", { query: 'quoted "value"\\path\nsecond line', nested: { count: 2 }, all: false });
+  const pending = call("other", {
+    query: 'quoted "value"\\path\nsecond line', nested: { count: 2 }, all: false, "語語語": 3,
+  });
   await setImmediate();
   const prompt = dialogs[0];
   const output = prompt.render(44);
   assert.match(output, /╭─{42}╮/);
   assert.match(output, /╰─{42}╯/);
-  assert.match(output, /│ \x1b\[1mquery\x1b\[22m: quoted "value"\\path/);
-  assert.match(output, /\n│   second line/);
-  assert.match(output, /\x1b\[1mcount\x1b\[22m: 2/);
-  assert.match(output, /\x1b\[1mall\x1b\[22m: false/);
+  assert.ok(output.includes('│ \x1b[1mquery\x1b[22m:  quoted "value"\\path'));
+  assert.match(output, /\n│ {9}second line/);
+  assert.ok(output.includes("\x1b[1mcount\x1b[22m: 2"));
+  assert.ok(output.includes("\x1b[1mall\x1b[22m:    false"));
+  assert.ok(output.includes("\x1b[1m語語語\x1b[22m: 3"));
   prompt.key("d");
   assert.equal((await pending).block, true);
 });

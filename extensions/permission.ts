@@ -1,5 +1,5 @@
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
-import { isKeyRepeat, matchesKey, Text } from "@earendil-works/pi-tui";
+import { isKeyRepeat, matchesKey, Text, visibleWidth } from "@earendil-works/pi-tui";
 import { createEditToolDefinition, createWriteToolDefinition, formatReadLineRange, ToolExecutionComponent, type ExtensionAPI, type ExtensionContext, type MessageUpdateEvent, type ToolCallEvent, type ToolCallEventResult, type ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { isRecord, loadPolicy, pathSubject, supportsPathRules, type Policy } from "./policy.ts";
 
@@ -7,6 +7,7 @@ type GrantSubject = string | Record<string, unknown>;
 type SessionGrant = { tool: string; subject: GrantSubject };
 
 const sessionChoice = "Allow in this session";
+const missingPathDescription = "No valid path is available; approve this call once.";
 const permissionOptions = [
   { label: "Allow", description: "Approve this call once." },
   { label: "Deny", description: "Block this call." },
@@ -40,11 +41,24 @@ function formatFields(input: Record<string, unknown>, formatKey: (key: string) =
     if (isRecord(value)) return `{${fields(value, true)}}`;
     return String(value);
   };
-  const fields = (record: Record<string, unknown>, compact: boolean) => Object.entries(record)
-    .map(([key, value]) => {
-      const text = valueText(value);
-      return `${formatKey(inline ? singleLine(key, " ") : singleLine(key))}: ${compact ? text : text.replaceAll("\n", "\n  ")}`;
-    }).join(compact ? ", " : "\n");
+  const fields = (record: Record<string, unknown>, compact: boolean) => {
+    const entries = Object.entries(record);
+    if (compact) {
+      return entries.map(([key, value]) =>
+        `${formatKey(inline ? singleLine(key, " ") : singleLine(key))}: ${valueText(value)}`
+      ).join(", ");
+    }
+    const rows = entries.map(([key, value]) => {
+      // Text expands tabs to three spaces when rendering.
+      const label = singleLine(key).replaceAll("\t", "   ");
+      return { label, width: visibleWidth(label), value };
+    });
+    const widest = rows.reduce((max, row) => Math.max(max, row.width), 0);
+    const continuation = `\n${" ".repeat(widest + 2)}`;
+    return rows.map(({ label, width, value }) =>
+      `${formatKey(label)}:${" ".repeat(widest - width + 1)}${valueText(value).replaceAll("\n", continuation)}`
+    ).join("\n");
+  };
   const text = fields(input, inline);
   return inline ? `{${text}}` : text || "No arguments";
 }
@@ -58,7 +72,7 @@ function selectTuiPermission(ctx: ExtensionContext, event: ToolCallEvent, sessio
   const isFileCall = toolName === "edit" || toolName === "write";
   const command = (toolName === "bash" || toolName === "powershell") && typeof input.command === "string"
     ? displayText(input.command) : undefined;
-  const scope = supportsPathRules(toolName) ? `\n${sessionChoice}: ${sessionDescription}` : "";
+  const scope = sessionDescription === missingPathDescription ? `\n${missingPathDescription}` : "";
   return ctx.ui.custom<string | undefined>((tui, theme, kb, done) => {
     let selected = 0;
     const bold = (text: string) => theme.bold(text);
@@ -70,11 +84,9 @@ function selectTuiPermission(ctx: ExtensionContext, event: ToolCallEvent, sessio
       question += ` ${singleLine(readPath)}${formatReadLineRange(input.offset, input.limit)}`;
     }
     const heading = new Text(`${question}${scope}`, 1, 0);
-    const commandLabel = "command: ";
     let previewText: string;
-    if (command !== undefined) {
-      previewText = `${bold(commandLabel)}${command.replaceAll("\n", `\n${" ".repeat(commandLabel.length)}`)}`;
-    } else if (isFileCall || readPath !== undefined) previewText = "";
+    if (command !== undefined) previewText = command;
+    else if (isFileCall || readPath !== undefined) previewText = "";
     else previewText = formatFields(input, bold, false);
     const body = new Text(previewText, 1, 0);
     function createFilePreview(renderer?: ToolRenderers) {
@@ -110,7 +122,8 @@ function selectTuiPermission(ctx: ExtensionContext, event: ToolCallEvent, sessio
       const lines = tuiChoices.map(({ key, label }, index) =>
         theme.fg(index === selected ? "accent" : "text", `${index === selected ? "→" : " "} [${key}] ${label}`)
       );
-      choices.setText(["", ...lines].join("\n"));
+      if (command === undefined) lines.unshift("");
+      choices.setText(lines.join("\n"));
       tui.requestRender();
     }
     refresh();
@@ -118,10 +131,12 @@ function selectTuiPermission(ctx: ExtensionContext, event: ToolCallEvent, sessio
       render(width: number) {
         const preview = renderBody(width);
         const prompt = heading.render(width);
-        if (preview.length === 0) return [...prompt, ...choices.render(width)];
+        const options = choices.render(width);
+        if (preview.length === 0) return [...prompt, ...options];
+        if (command !== undefined) return [...prompt, ...preview, ...options];
         return isFileCall
-          ? [...preview, "", ...prompt, ...choices.render(width)]
-          : [...prompt, "", ...preview, ...choices.render(width)];
+          ? [...preview, "", ...prompt, ...options]
+          : [...prompt, "", ...preview, ...options];
       },
       invalidate: () => { heading.invalidate(); body.invalidate(); native?.invalidate(); choices.invalidate(); },
       dispose: () => restoreTranscript?.(),
@@ -474,7 +489,7 @@ export default function permission(pi: ExtensionAPI) {
         key = validPath ? path : undefined;
         sessionDescription = validPath
           ? "Approve this tool for the same path, regardless of other arguments."
-          : "No valid path is available; approve this call once.";
+          : missingPathDescription;
       }
       if (key !== undefined && grants.some((grant) => grant.tool === toolName && isDeepStrictEqual(grant.subject, key))) return;
       const snapshot = isRecord(key) ? snapshotInput(key) : key;
