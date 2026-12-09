@@ -15,6 +15,7 @@ const pickerKey = "PI_PERMISSION_GROUPS_PI2_PICKER";
 const agentDirKey = "PI_CODING_AGENT_DIR";
 let dirs;
 const ordinaryOptions = ["Allow", "Deny", sessionChoice, "Deny with Reason"];
+const pi2Options = ["Allow", sessionChoice, "Deny"];
 
 initTheme("dark", false);
 
@@ -135,14 +136,14 @@ test("Pi2 leaves an approved write to the frontend", { timeout: 2000 }, async ()
 
 function askAnswer(index, overrides = {}) {
   return JSON.stringify({ v: 1, cancelled: false, answers: [{
-    id: "permission", answered: true, selected: [index], labels: [ordinaryOptions[index - 1]], ...overrides,
+    id: "permission", answered: true, selected: [index], labels: [pi2Options[index - 1]], ...overrides,
   }] });
 }
 
 test("Pi2 uses the ask float for ordinary approvals and keeps file diff review", { timeout: 2000 }, async () => {
   process.env[scopeKey] = "/mock/pi2-scope.json";
   const { call, dialogs, sessionStart } = setup();
-  const input = { query: "two spaces  and\na newline" };
+  const input = { query: 'two spaces  and\na "quote"\\path\r\nnext' };
   const first = call("other", input);
   await setImmediate();
   assert.equal(dialogs[0].title, "__pi_ask__");
@@ -150,9 +151,9 @@ test("Pi2 uses the ask float for ordinary approvals and keeps file diff review",
   assert.equal(v, 1);
   assert.equal(questions.length, 1);
   assert.equal(questions[0].id, "permission");
-  assert.equal(questions[0].question, `Allow other? ${JSON.stringify(input)}`);
-  assert.deepEqual(questions[0].options.map(({ label }) => label), ordinaryOptions.slice(0, 3));
-  dialogs[0].resolve(askAnswer(3));
+  assert.equal(questions[0].question, 'Allow other? {query: two spaces  and a "quote"\\path next}');
+  assert.deepEqual(questions[0].options.map(({ label }) => label), pi2Options);
+  dialogs[0].resolve(askAnswer(2));
   assert.equal(await first, undefined);
   assert.equal(await call("other", { ...input }), undefined);
   assert.equal(dialogs.length, 1);
@@ -163,7 +164,7 @@ test("Pi2 uses the ask float for ordinary approvals and keeps file diff review",
   assert.deepEqual(await changed, { block: true, reason: `[rejected] ${sessionChoice}` });
   const again = call("other", { query: "changed" });
   await setImmediate();
-  dialogs[2].resolve(askAnswer(2));
+  dialogs[2].resolve(askAnswer(3));
   assert.equal((await again).block, true);
 
   sessionStart();
@@ -195,7 +196,7 @@ test("Pi2 ask cancellation and invalid replies block without prompting again", {
     askAnswer(4), askAnswer(1, { custom: "Allow" }), askAnswer(1, { answered: false }),
     askAnswer(0, { selected: [], labels: [], custom: "   " }),
     askAnswer(1, { selected: [1, 2] }), askAnswer(1, { selected: [0] }),
-    askAnswer(1, { labels: ["Deny"] }), askAnswer(1, { id: "other" }),
+    askAnswer(1, { labels: ["Deny"] }), askAnswer(2, { labels: ["Deny"] }), askAnswer(1, { id: "other" }),
   ]) {
     const index = dialogs.length;
     const pending = call("other", {});
@@ -477,8 +478,8 @@ test("Pi2 session grants for reads and searches match only the tool and path", {
     await setImmediate();
     assert.equal(dialogs.length, index + 1); // Previous tools cannot grant this call.
     assert.equal(dialogs[index].title, "__pi_ask__");
-    assert.match(JSON.parse(dialogs[index].options[0]).questions[0].options[2].description, /same path/);
-    dialogs[index].resolve(askAnswer(3));
+    assert.match(JSON.parse(dialogs[index].options[0]).questions[0].options[1].description, /same path/);
+    dialogs[index].resolve(askAnswer(2));
     assert.equal(await pending, undefined);
     const same = tool === "read" ? { path: "file.txt", offset: 5 } : { path: ".", limit: 5 };
     assert.equal(await call(tool, same), undefined);
@@ -486,7 +487,7 @@ test("Pi2 session grants for reads and searches match only the tool and path", {
     const changed = call(tool, { ...same, path: "elsewhere" });
     await setImmediate();
     assert.equal(dialogs.length, index + 2);
-    dialogs[index + 1].resolve(askAnswer(2));
+    dialogs[index + 1].resolve(askAnswer(3));
     assert.equal((await changed).block, true);
   }
   assert.match((await call("write", { path: "file.txt", content: "new" })).reason, /policy denied/);

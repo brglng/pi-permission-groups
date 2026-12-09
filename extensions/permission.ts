@@ -12,6 +12,7 @@ const permissionOptions = [
   { label: "Deny", description: "Block this call." },
   { label: sessionChoice, description: "Approve this exact call for this session." },
 ];
+const pi2PermissionOptions = [permissionOptions[0], permissionOptions[2], permissionOptions[1]];
 const denyWithReason = "Deny with Reason";
 const tuiChoices = [
   { key: "a", label: "Allow" },
@@ -153,7 +154,7 @@ async function selectPermission(ctx: ExtensionContext, event: ToolCallEvent,
   const { toolName, input } = event;
   if (ctx.mode === "tui") return selectTuiPermission(ctx, event, sessionDescription, source);
   if (isPi2Rpc) {
-    const options = permissionOptions.map((option) => option.label === sessionChoice
+    const options = pi2PermissionOptions.map((option) => option.label === sessionChoice
       ? { ...option, description: sessionDescription }
       : option);
     const id = "permission";
@@ -163,7 +164,7 @@ async function selectPermission(ctx: ExtensionContext, event: ToolCallEvent,
         id,
         header: "Permission",
         // The float renders the question as one wrapped Neovim buffer line.
-        question: `Allow ${toolName}? ${JSON.stringify(input)}`,
+        question: `Allow ${singleLine(toolName, " ")}? ${formatFields(input, (key) => key, true)}`,
         options,
       }],
     })]);
@@ -183,8 +184,8 @@ async function selectPermission(ctx: ExtensionContext, event: ToolCallEvent,
     if (answer.selected.length !== 1 || answer.labels.length !== 1) return;
     const [index] = answer.selected as unknown[];
     if (typeof index !== "number" || !Number.isInteger(index) ||
-      index < 1 || index > permissionOptions.length) return;
-    const label = permissionOptions[index - 1]?.label;
+      index < 1 || index > options.length) return;
+    const label = options[index - 1]?.label;
     return answer.labels[0] === label ? label : undefined;
   }
 
