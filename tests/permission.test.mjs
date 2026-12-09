@@ -4,6 +4,8 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import test, { beforeEach } from "node:test";
+import { stripVTControlCharacters } from "node:util";
+import { createWriteToolDefinition, initTheme } from "@earendil-works/pi-coding-agent";
 import permission from "../extensions/permission.ts";
 import { loadPolicy } from "../extensions/policy.ts";
 
@@ -13,6 +15,8 @@ const pickerKey = "PI_PERMISSION_GROUPS_PI2_PICKER";
 const agentDirKey = "PI_CODING_AGENT_DIR";
 let dirs;
 const ordinaryOptions = ["Allow", "Deny", sessionChoice, "Deny with Reason"];
+
+initTheme("dark", false);
 
 beforeEach((t) => {
   for (const key of [scopeKey, pickerKey, agentDirKey]) {
@@ -43,21 +47,46 @@ function config(scope, value) {
 function setup(policy, mode = "rpc", trusted = true) {
   if (policy) config("global", policy);
   const handlers = new Map();
-  const pi = { on: (event, handler) => handlers.set(event, handler) };
+  let resolveRenderer;
+  const pi = {
+    on: (event, handler) => handlers.set(event, handler),
+    registerToolRenderer: (resolver) => { resolveRenderer = resolver; },
+  };
   permission(pi);
   const dialogs = [];
   const dialog = (kind) => (title, options) => new Promise((resolve, reject) => {
     dialogs.push({ kind, title, options, resolve, reject });
   });
   const notifications = [];
+  let expanded = false;
+  const theme = { fg: (_color, text) => text, bold: (text) => `\x1b[1m${text}\x1b[22m` };
+  const bindings = { "app.tools.expand": "\x0f", "tui.select.up": "\x1b[A", "tui.select.down": "\x1b[B",
+    "tui.select.confirm": "\r", "tui.select.cancel": "\x1b" };
+  const kb = { matches: (data, binding) => data === bindings[binding] };
   const ctx = {
     cwd: dirs.project, isProjectTrusted: () => trusted, hasUI: true, mode,
-    ui: { select: dialog("select"), input: dialog("input"), notify: (...args) => notifications.push(args) },
+    ui: {
+      select: dialog("select"), input: dialog("input"), notify: (...args) => notifications.push(args),
+      getToolsExpanded: () => expanded, setToolsExpanded: (value) => { expanded = value; },
+      custom: (factory, options) => new Promise((resolve) => {
+        let component;
+        const done = (value) => {
+          component?.dispose?.();
+          resolve(value);
+        };
+        component = factory({ requestRender() {} }, theme, kb, done);
+        dialogs.push({ kind: "custom", options, render: (width = 100) => component.render(width).map((line) => line.trimEnd()).join("\n"),
+          key: (data) => component.handleInput(data), resolve: done });
+      }),
+    },
   };
   const call = (toolName, input, event = {}, context = ctx) => handlers.get("tool_call")({ toolName, input, ...event }, context);
   const sessionStart = () => handlers.get("session_start")({}, ctx);
   sessionStart();
-  return { call, dialogs, notifications, sessionStart, messageEnd: handlers.get("message_end") };
+  return { call, dialogs, notifications, sessionStart, messageEnd: handlers.get("message_end"),
+    getToolsExpanded: ctx.ui.getToolsExpanded,
+    emit: (event, data) => handlers.get(event)?.(data, ctx),
+    resolveRenderer: (toolName, renderer) => resolveRenderer(toolName, () => renderer) };
 }
 
 test("Pi2 serializes ask floats and diff review without a second prompt for denial reasons", { timeout: 2000 }, async () => {
@@ -194,10 +223,16 @@ for (const mode of ["tui", "rpc"]) {
       const first = call(tool, input);
       await setImmediate();
       assert.equal(dialogs.length, index + 1);
-      assert.deepEqual(dialogs[index].options, ordinaryOptions);
-      assert.equal(dialogs[index].title, `Allow ${tool}?\n\n${JSON.stringify(input, null, 2)}\n\n` +
-        `${sessionChoice}: Approve this tool for the same path, regardless of other arguments.`);
-      dialogs[index].resolve(sessionChoice);
+      if (mode === "tui") {
+        assert.equal(dialogs[index].kind, "custom");
+        assert.match(dialogs[index].render(), /Approve this tool for the same path/);
+        dialogs[index].key("s");
+      } else {
+        assert.deepEqual(dialogs[index].options, ordinaryOptions);
+        assert.equal(dialogs[index].title, `Allow ${tool}?\n\n${JSON.stringify(input, null, 2)}\n\n` +
+          `${sessionChoice}: Approve this tool for the same path, regardless of other arguments.`);
+        dialogs[index].resolve(sessionChoice);
+      }
       assert.equal(await first, undefined);
       assert.equal(await call(tool, changed), undefined);
       assert.match((await call(tool, invalid)).reason, /Invalid/);
@@ -210,6 +245,223 @@ for (const mode of ["tui", "rpc"]) {
     }
   });
 }
+
+test("TUI shell permissions show command bodies and support shortcuts and navigation", { timeout: 2000 }, async () => {
+  const { call, dialogs } = setup(undefined, "tui");
+  const input = { command: "echo  hello\necho world\x1b", timeout: 31 };
+  const once = call("bash", input);
+  await setImmediate();
+  const first = dialogs[0];
+  assert.deepEqual(first.options.blocked, { kind: "permission", message: "Allow bash?" });
+  assert.match(first.render(), /│ \x1b\[1mcommand: \x1b\[22mecho  hello[^\n]*\n│ {10}echo world\\u001b/);
+  assert.match(first.render(), /╭─+╮[\s\S]*╰─+╯/);
+  assert.doesNotMatch(first.render().replaceAll(/\x1b\[(?:1|22)m/g, ""), /"command"|timeout|\x1b/);
+  assert.deepEqual([...first.render().matchAll(/\[([asdr])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
+    ["a", "Allow"], ["s", sessionChoice], ["d", "Deny"], ["r", "Deny with Reason"],
+  ]);
+  first.key("a");
+  assert.equal(await once, undefined);
+
+  const denied = call("bash", input);
+  await setImmediate();
+  dialogs[1].key("d");
+  assert.equal((await denied).block, true);
+
+  const withReason = call("powershell", { command: "Get-Item .", timeout: 31 });
+  await setImmediate();
+  assert.match(dialogs[2].render(), /╭─+╮\n│ \x1b\[1mcommand: \x1b\[22mGet-Item \.[^\n]*\n╰─+╯/);
+  assert.doesNotMatch(dialogs[2].render(), /"command"|timeout/);
+  dialogs[2].key("r");
+  await setImmediate();
+  assert.equal(dialogs[3].kind, "input");
+  dialogs[3].resolve("  not now  ");
+  assert.deepEqual(await withReason, { block: true, reason: "[rejected] not now" });
+
+  const session = call("bash", input);
+  await setImmediate();
+  dialogs[4].key("\x1b[B");
+  assert.match(dialogs[4].render(), /→ \[s\] Allow in this session/);
+  dialogs[4].key("\r");
+  assert.equal(await session, undefined);
+  assert.equal(await call("bash", { ...input }), undefined);
+
+  const cancelled = call("bash", { ...input, timeout: 32 });
+  await setImmediate();
+  dialogs[5].key("\x1b");
+  assert.equal((await cancelled).block, true);
+});
+
+test("TUI boxes ordinary tool arguments with bold keys and literal values", { timeout: 2000 }, async () => {
+  const { call, dialogs } = setup(undefined, "tui");
+  const pending = call("other", { query: 'quoted "value"\\path\nsecond line', nested: { count: 2 }, all: false });
+  await setImmediate();
+  const prompt = dialogs[0];
+  const output = prompt.render(44);
+  assert.match(output, /╭─{42}╮/);
+  assert.match(output, /╰─{42}╯/);
+  assert.match(output, /│ \x1b\[1mquery\x1b\[22m: quoted "value"\\path/);
+  assert.match(output, /\n│   second line/);
+  assert.match(output, /\x1b\[1mcount\x1b\[22m: 2/);
+  assert.match(output, /\x1b\[1mall\x1b\[22m: false/);
+  prompt.key("d");
+  assert.equal((await pending).block, true);
+});
+
+test("TUI defers native read and generic tool renderers until approval", { timeout: 2000 }, async () => {
+  const { call, dialogs, emit, resolveRenderer } = setup(undefined, "tui");
+  const component = { render: () => ["native call"], invalidate() {} };
+  const renderer = {
+    renderShell: "self",
+    renderCall: (_args, _theme, context) => {
+      assert.equal(context.lastComponent, undefined);
+      return component;
+    },
+    renderResult: () => component,
+  };
+  for (const [toolName, input] of [["read", { path: "sample.txt" }], ["another_tool", { query: "example" }]]) {
+    const toolCallId = `${toolName}-id`;
+    emit("message_update", { message: { role: "assistant", content: [
+      { type: "toolCall", name: toolName, id: toolCallId },
+    ] } });
+    const native = toolName === "read" ? renderer : {};
+    const wrapped = resolveRenderer(toolName, native);
+    assert.equal(wrapped.renderShell, native.renderShell);
+    assert.equal(wrapped.renderResult, native.renderResult);
+
+    let invalidations = 0;
+    const context = { toolCallId, invalidate: () => { invalidations++; } };
+    const hidden = wrapped.renderCall(input, {}, context);
+    assert.deepEqual(hidden.render(80), []);
+    const permission = call(toolName, input, { toolCallId });
+    await setImmediate();
+    assert.equal(wrapped.renderCall(input, {}, context), hidden);
+    assert.match(dialogs.at(-1).render(), /sample\.txt|example/);
+    if (toolName === "read") assert.doesNotMatch(dialogs.at(-1).render(), /╭|\bpath:/);
+    dialogs.at(-1).key("a");
+    assert.equal(await permission, undefined);
+    assert.equal(invalidations, 1);
+    if (toolName === "read") {
+      assert.equal(wrapped.renderCall(input, {}, { ...context, lastComponent: hidden }), component);
+    } else {
+      assert.equal(wrapped.renderCall, undefined); // Pi's own generic call renderer takes over.
+    }
+  }
+});
+
+test("TUI keeps denied previews hidden but leaves file previews and history alone", { timeout: 2000 }, async () => {
+  const { call, dialogs, emit, resolveRenderer } = setup(undefined, "tui");
+  const component = { render: () => ["native call"], invalidate() {} };
+  const renderer = { renderCall: () => component };
+  const toolCallId = "denied-read";
+  const context = { toolCallId, invalidate: () => assert.fail("Denied preview was revealed") };
+  emit("tool_execution_start", { toolName: "read", toolCallId });
+  const wrapped = resolveRenderer("read", renderer);
+  assert.deepEqual(wrapped.renderCall({}, {}, context).render(80), []);
+  const permission = call("read", { path: "sample.txt" }, { toolCallId });
+  await setImmediate();
+  dialogs[0].key("d");
+  assert.equal((await permission).block, true);
+  emit("tool_execution_end", { toolCallId });
+  assert.deepEqual(wrapped.renderCall({}, {}, context).render(80), []);
+
+  assert.equal(wrapped.renderCall({}, {}, { toolCallId: "historical" }), component);
+  for (const toolName of ["edit", "write"]) {
+    assert.equal(resolveRenderer(toolName, renderer).renderCall({}, {}, context), component);
+  }
+  assert.equal(setup().resolveRenderer("read", renderer), renderer);
+});
+
+test("TUI reveals a read preview without a dialog when policy allows it", async () => {
+  const { call, dialogs, emit, resolveRenderer } = setup({ groups: { default: { tools: { read: "allow" } } } }, "tui");
+  const toolCallId = "allowed-read";
+  const input = { path: "sample.txt" };
+  const component = { render: () => ["native read"], invalidate() {} };
+  const renderer = { renderCall: () => component };
+  emit("tool_execution_start", { toolName: "read", toolCallId });
+  const wrapped = resolveRenderer("read", renderer);
+  let invalidations = 0;
+  const context = { toolCallId, invalidate: () => { invalidations++; } };
+  assert.deepEqual(wrapped.renderCall(input, {}, context).render(80), []);
+  assert.equal(await call("read", input, { toolCallId }), undefined);
+  assert.equal(wrapped.renderCall(input, {}, context), component);
+  assert.equal(invalidations, 1);
+  assert.equal(dialogs.length, 0);
+});
+
+test("TUI shows one rendered file preview and falls back to Pi's renderer", { timeout: 2000 }, async () => {
+  const { call, dialogs, emit, resolveRenderer, getToolsExpanded, sessionStart } = setup(undefined, "tui");
+  for (const [tool, input] of [
+    ["write", { path: "sample.txt", content: "proposed text" }],
+    ["edit", { path: "sample.txt", edits: [{ oldText: "old", newText: "proposed text" }] }],
+  ]) {
+    const event = { toolCallId: tool };
+    emit("tool_execution_start", { toolName: tool, ...event });
+    const renderer = resolveRenderer(tool, { renderShell: "self", renderCall: (args, _theme, context) => ({
+      render: () => [`native ${args.path}${context.expanded ? " expanded" : ""}`], invalidate() {},
+    }) });
+    let invalidations = 0;
+    const context = { ...event, outputPad: 1, invalidate: () => { invalidations++; } };
+    assert.deepEqual(renderer.renderCall(input, {}, context).render(80), ["native sample.txt"]);
+    const changedInput = { ...input, path: "review-this.txt" };
+    const file = call(tool, changedInput, event);
+    await setImmediate();
+    const prompt = dialogs.at(-1);
+    assert.match(stripVTControlCharacters(prompt.render()), new RegExp(`native review-this.txt[\\s\\S]*Allow ${tool}\\?`));
+    assert.doesNotMatch(prompt.render(), /sample\.txt|proposed text/);
+    assert.deepEqual(renderer.renderCall(input, {}, context).render(80), []);
+    const previous = getToolsExpanded();
+    prompt.key("\x0f");
+    assert.equal(getToolsExpanded(), !previous);
+    assert.equal(stripVTControlCharacters(prompt.render()).includes("native review-this.txt expanded"), !previous);
+    prompt.key("d");
+    assert.equal((await file).block, true);
+    assert.equal(invalidations, 2);
+    assert.deepEqual(renderer.renderCall(input, {}, context).render(80), ["native sample.txt"]);
+    emit("tool_execution_end", event);
+    sessionStart();
+
+    for (const [args, metadata] of [
+      [input, { ...event, parentToolCallId: "parent" }],
+      [{ ...input, path: "changed.txt" }, event],
+      [input, { toolCallId: "unmatched" }],
+    ]) {
+      const fallback = call(tool, args, metadata);
+      await setImmediate();
+      const dialog = dialogs.at(-1);
+      const preview = stripVTControlCharacters(dialog.render());
+      assert.match(preview, new RegExp(`${args.path}[\\s\\S]*Allow ${tool}\\?`));
+      if (tool === "write") assert.match(preview, /proposed text[\s\S]*Allow write\?/);
+      assert.doesNotMatch(preview, /Proposed contents|Edit 1: (?:before|after)|"(?:path|content|edits|oldText|newText)"/);
+      dialog.key("d");
+      assert.equal((await fallback).block, true);
+    }
+  }
+});
+
+test("TUI renders Pi's write contents above approval even if the transcript is not painted", { timeout: 2000 }, async () => {
+  const { call, dialogs, emit, resolveRenderer } = setup(undefined, "tui");
+  const toolCallId = "builtin-write";
+  const input = { path: "preview.txt", content: "first proposed line\nsecond proposed line" };
+  emit("tool_execution_start", { toolName: "write", toolCallId });
+  const pending = call("write", input, { toolCallId });
+  await setImmediate();
+  const prompt = dialogs[0];
+  const renderer = resolveRenderer("write", createWriteToolDefinition(dirs.project));
+  // The dialog was mounted before the transcript's call renderer ran.
+  const theme = { fg: (_color, text) => text, bold: (text) => text };
+  let invalidations = 0;
+  const context = { toolCallId, cwd: dirs.project, outputPad: 1, state: {},
+    invalidate: () => { invalidations++; } };
+  assert.deepEqual(renderer.renderCall(input, theme, context).render(100), []);
+  const preview = stripVTControlCharacters(prompt.render());
+  assert.match(preview, /write preview\.txt[\s\S]*first proposed line[\s\S]*second proposed line[\s\S]*Allow write\?/);
+  assert.doesNotMatch(preview, /Proposed contents|"content"/);
+  assert.equal(preview.match(/first proposed line/g)?.length, 1);
+  prompt.key("d");
+  assert.equal((await pending).block, true);
+  assert.equal(invalidations, 1);
+  assert.match(renderer.renderCall(input, theme, context).render(100).join("\n"), /first proposed line/);
+});
 
 test("Pi2 session grants for reads and searches match only the tool and path", { timeout: 2000 }, async () => {
   process.env[scopeKey] = "/mock/pi2-scope.json";

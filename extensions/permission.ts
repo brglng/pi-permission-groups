@@ -1,5 +1,6 @@
-import { isDeepStrictEqual } from "node:util";
-import type { ExtensionAPI, ExtensionContext, ToolCallEvent } from "@earendil-works/pi-coding-agent";
+import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
+import { isKeyRepeat, matchesKey, Text } from "@earendil-works/pi-tui";
+import { createEditToolDefinition, createWriteToolDefinition, formatReadLineRange, ToolExecutionComponent, type ExtensionAPI, type ExtensionContext, type MessageUpdateEvent, type ToolCallEvent, type ToolCallEventResult, type ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { isRecord, loadPolicy, pathSubject, supportsPathRules, type Policy } from "./policy.ts";
 
 type GrantSubject = string | Record<string, unknown>;
@@ -12,9 +13,145 @@ const permissionOptions = [
   { label: sessionChoice, description: "Approve this exact call for this session." },
 ];
 const denyWithReason = "Deny with Reason";
+const tuiChoices = [
+  { key: "a", label: "Allow" },
+  { key: "s", label: sessionChoice },
+  { key: "d", label: "Deny" },
+  { key: "r", label: denyWithReason },
+] as const;
 
-async function selectPermission(ctx: ExtensionContext, toolName: string, input: Record<string, unknown>,
-  isPi2Rpc: boolean, sessionDescription: string): Promise<string | { denialReason: string } | undefined> {
+// Make terminal controls visible without interpreting them as part of the UI.
+function displayText(text: string): string {
+  return text.replace(/\p{Cc}/gu, (char) => {
+    if (char === "\n" || char === "\t") return char;
+    return `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`;
+  });
+}
+
+function singleLine(text: string, lineBreak = " ↵ "): string {
+  return displayText(text.replaceAll("\r\n", "\n")).replaceAll("\n", lineBreak);
+}
+
+function formatFields(input: Record<string, unknown>, formatKey: (key: string) => string, inline: boolean): string {
+  const valueText = (value: unknown): string => {
+    if (typeof value === "string") return inline ? singleLine(value, " ") : displayText(value);
+    if (Array.isArray(value)) return `[${value.map(valueText).join(", ")}]`;
+    if (isRecord(value)) return `{${fields(value, true)}}`;
+    return String(value);
+  };
+  const fields = (record: Record<string, unknown>, compact: boolean) => Object.entries(record)
+    .map(([key, value]) => {
+      const text = valueText(value);
+      return `${formatKey(inline ? singleLine(key, " ") : singleLine(key))}: ${compact ? text : text.replaceAll("\n", "\n  ")}`;
+    }).join(compact ? ", " : "\n");
+  const text = fields(input, inline);
+  return inline ? `{${text}}` : text || "No arguments";
+}
+
+type FilePreviewSource = { renderer?: ToolRenderers; outputPad?: number; hide: () => () => void };
+
+function selectTuiPermission(ctx: ExtensionContext, event: ToolCallEvent, sessionDescription: string,
+  source?: FilePreviewSource) {
+  const { toolName, input } = event;
+  const title = `Allow ${singleLine(toolName)}?`;
+  const isFileCall = toolName === "edit" || toolName === "write";
+  const command = (toolName === "bash" || toolName === "powershell") && typeof input.command === "string"
+    ? displayText(input.command) : undefined;
+  const scope = supportsPathRules(toolName) ? `\n${sessionChoice}: ${sessionDescription}` : "";
+  return ctx.ui.custom<string | undefined>((tui, theme, kb, done) => {
+    let selected = 0;
+    const bold = (text: string) => theme.bold(text);
+    let question = theme.fg("accent", bold(title));
+    const compactRead = toolName === "read" && Object.keys(input).every((key) =>
+      key === "path" || key === "offset" || key === "limit");
+    const readPath = compactRead && typeof input.path === "string" ? input.path : undefined;
+    if (toolName === "read" && readPath !== undefined) {
+      question += ` ${singleLine(readPath)}${formatReadLineRange(input.offset, input.limit)}`;
+    }
+    const heading = new Text(`${question}${scope}`, 1, 0);
+    const commandLabel = "command: ";
+    let previewText: string;
+    if (command !== undefined) {
+      previewText = `${bold(commandLabel)}${command.replaceAll("\n", `\n${" ".repeat(commandLabel.length)}`)}`;
+    } else if (isFileCall || readPath !== undefined) previewText = "";
+    else previewText = formatFields(input, bold, false);
+    const body = new Text(previewText, 1, 0);
+    function createFilePreview(renderer?: ToolRenderers) {
+      const resolved = renderer ?? (toolName === "write"
+        ? createWriteToolDefinition(ctx.cwd) : createEditToolDefinition(ctx.cwd));
+      const component = new ToolExecutionComponent(toolName, event.toolCallId, input,
+        { outputPad: source?.outputPad }, resolved, tui, ctx.cwd);
+      component.setArgsComplete();
+      component.setExpanded(ctx.ui.getToolsExpanded());
+      return component;
+    }
+    let native = isFileCall ? createFilePreview(source?.renderer) : undefined;
+    let usingFallback = !source?.renderer;
+    // Acquire the transcript slot even if its renderer has not run yet.
+    const restoreTranscript = native && source?.hide();
+    function renderBody(width: number): readonly string[] {
+      if (native) {
+        const lines = native.render(width);
+        if (usingFallback || lines.some((line) => stripVTControlCharacters(line).trim() !== "")) return lines;
+        usingFallback = true;
+        native = createFilePreview();
+        return native.render(width);
+      }
+      if (readPath !== undefined || width < 4) return body.render(width);
+      const edge = (text: string) => theme.fg("muted", text);
+      const rail = edge("│");
+      const horizontal = "─".repeat(width - 2);
+      return [edge(`╭${horizontal}╮`), ...body.render(width - 2).map((line) => `${rail}${line}${rail}`),
+        edge(`╰${horizontal}╯`)];
+    }
+    const choices = new Text("", 1, 0);
+    function refresh() {
+      const lines = tuiChoices.map(({ key, label }, index) =>
+        theme.fg(index === selected ? "accent" : "text", `${index === selected ? "→" : " "} [${key}] ${label}`)
+      );
+      choices.setText(["", ...lines].join("\n"));
+      tui.requestRender();
+    }
+    refresh();
+    return {
+      render(width: number) {
+        const preview = renderBody(width);
+        const prompt = heading.render(width);
+        if (preview.length === 0) return [...prompt, ...choices.render(width)];
+        return isFileCall
+          ? [...preview, "", ...prompt, ...choices.render(width)]
+          : [...prompt, "", ...preview, ...choices.render(width)];
+      },
+      invalidate: () => { heading.invalidate(); body.invalidate(); native?.invalidate(); choices.invalidate(); },
+      dispose: () => restoreTranscript?.(),
+      handleInput(data) {
+        if (kb.matches(data, "app.tools.expand")) {
+          const expanded = !ctx.ui.getToolsExpanded();
+          ctx.ui.setToolsExpanded(expanded);
+          native?.setExpanded(expanded);
+        } else if (kb.matches(data, "tui.select.cancel")) {
+          done(undefined);
+        } else if (kb.matches(data, "tui.select.confirm") || data === "\n") {
+          if (!isKeyRepeat(data)) done(tuiChoices[selected]?.label);
+        } else if (kb.matches(data, "tui.select.up") || matchesKey(data, "k")) {
+          selected = Math.max(0, selected - 1);
+          refresh();
+        } else if (kb.matches(data, "tui.select.down") || matchesKey(data, "j")) {
+          selected = Math.min(tuiChoices.length - 1, selected + 1);
+          refresh();
+        } else {
+          const choice = tuiChoices.find(({ key }) => matchesKey(data, key));
+          if (choice && !isKeyRepeat(data)) done(choice.label);
+        }
+      },
+    };
+  }, { blocked: { kind: "permission", message: title } });
+}
+
+async function selectPermission(ctx: ExtensionContext, event: ToolCallEvent,
+  isPi2Rpc: boolean, sessionDescription: string, source?: FilePreviewSource): Promise<string | { denialReason: string } | undefined> {
+  const { toolName, input } = event;
+  if (ctx.mode === "tui") return selectTuiPermission(ctx, event, sessionDescription, source);
   if (isPi2Rpc) {
     const options = permissionOptions.map((option) => option.label === sessionChoice
       ? { ...option, description: sessionDescription }
@@ -101,12 +238,148 @@ function formatNotes(notes: unknown): string | undefined {
   return formatted.length > 0 ? `\n\nReview notes:\n${formatted.join("\n")}` : "";
 }
 
+function showsPreviewBeforeApproval(toolName: string): boolean {
+  return toolName === "edit" || toolName === "write";
+}
+
+// Pause only the call body. Pi still owns the row, its shell, and result rendering.
+function deferToolPreviews(pi: ExtensionAPI) {
+  type Gate = { toolName: string; status: "pending" | "allowed" | "blocked"; invalidate?: () => void };
+  type FileRow = { renderer?: ToolRenderers; outputPad?: number; invalidate?: () => void; hidden?: boolean };
+  const fileRows = new Map<string, FileRow>();
+  const resolvedFileRenderers = new Map<string, ToolRenderers>();
+  const gates = new Map<string, Gate>();
+  const empty = new Text("", 0, 0);
+  let enabled = false;
+  function track(toolName: string, toolCallId: string) {
+    if (!enabled) return;
+    if (showsPreviewBeforeApproval(toolName)) {
+      if (!fileRows.has(toolCallId)) fileRows.set(toolCallId, {});
+      return;
+    }
+    if (!gates.has(toolCallId)) gates.set(toolCallId, { toolName, status: "pending" });
+  }
+  function trackMessage({ message }: Pick<MessageUpdateEvent, "message">) {
+    if (message.role !== "assistant") return;
+    for (const part of message.content) {
+      if (part.type === "toolCall") track(part.name, part.id);
+    }
+  }
+  pi.on("message_start", trackMessage);
+  pi.on("message_update", trackMessage);
+  pi.on("tool_execution_start", (event) => {
+    if (!event.parentToolCallId) track(event.toolName, event.toolCallId);
+  });
+  pi.on("tool_execution_end", ({ toolCallId }) => {
+    fileRows.delete(toolCallId);
+    const gate = gates.get(toolCallId);
+    if (!gate) return;
+    if (gate.status === "pending") gate.status = "blocked";
+    gate.invalidate = undefined;
+  });
+  pi.registerToolRenderer?.((toolName, next) => {
+    const renderer = next();
+    if (!enabled || !renderer) return renderer;
+    const downstream = renderer.renderCall;
+    if (showsPreviewBeforeApproval(toolName)) {
+      if (!downstream) return renderer;
+      resolvedFileRenderers.set(toolName, renderer);
+      return {
+        ...renderer,
+        renderCall(args, theme, context) {
+          const row = fileRows.get(context.toolCallId);
+          if (row) {
+            row.renderer = renderer;
+            row.outputPad = context.outputPad;
+            row.invalidate = context.invalidate;
+            if (row.hidden) return empty;
+          }
+          return downstream(args, theme, context.lastComponent === empty
+            ? { ...context, lastComponent: undefined } : context);
+        },
+      };
+    }
+    let rowId: string | undefined;
+    const renderCall: NonNullable<ToolRenderers["renderCall"]> = (args, theme, context) => {
+      rowId = context.toolCallId;
+      const gate = gates.get(rowId);
+      if (gate && gate.status !== "allowed") {
+        if (gate.status === "pending") gate.invalidate = context.invalidate;
+        return empty;
+      }
+      if (!downstream) {
+        // A resolver may copy the getter or Pi may reconstruct history while a
+        // call is pending. In that case render a generic header rather than
+        // repeatedly invalidating the row to get Pi's default header back.
+        const title = theme.fg("toolTitle", theme.bold(toolName));
+        const fields = isRecord(args) ? formatFields(args, (key) => key, !context.expanded) : "";
+        return new Text(fields ? `${title}${context.expanded ? "\n" : " "}${fields}` : title, 0, 0);
+      }
+      return downstream(args, theme, context.lastComponent === empty
+        ? { ...context, lastComponent: undefined } : context);
+    };
+    return {
+      ...renderer,
+      get renderCall() {
+        if (downstream) return renderCall;
+        const gated = rowId === undefined
+          ? [...gates.values()].some((gate) => gate.toolName === toolName && gate.status === "pending")
+          : gates.has(rowId) && gates.get(rowId)?.status !== "allowed";
+        return gated ? renderCall : undefined;
+      },
+    };
+  });
+  return {
+    reset(ctx: ExtensionContext) {
+      enabled = ctx.mode === "tui";
+      fileRows.clear();
+      resolvedFileRenderers.clear();
+      gates.clear();
+    },
+    source(event: ToolCallEvent): FilePreviewSource | undefined {
+      if (event.parentToolCallId || !showsPreviewBeforeApproval(event.toolName)) return;
+      track(event.toolName, event.toolCallId);
+      const row = fileRows.get(event.toolCallId);
+      if (!row) return;
+      return {
+        renderer: row.renderer ?? resolvedFileRenderers.get(event.toolName),
+        outputPad: row.outputPad,
+        hide() {
+          row.hidden = true;
+          row.invalidate?.();
+          return () => {
+            row.hidden = false;
+            row.invalidate?.();
+          };
+        },
+      };
+    },
+    trackMessage,
+    async decide(event: ToolCallEvent, ctx: ExtensionContext, decide: () => Promise<ToolCallEventResult | undefined>) {
+      const gate = event.parentToolCallId ? undefined : gates.get(event.toolCallId);
+      const decision = await decide();
+      if (gate && gates.get(event.toolCallId) === gate) {
+        gate.status = decision?.block || ctx.signal?.aborted ? "blocked" : "allowed";
+        const invalidate = gate.invalidate;
+        gate.invalidate = undefined;
+        try {
+          if (gate.status === "allowed") invalidate?.();
+        } catch {
+          // A failed redraw must not change the authorization decision.
+        }
+      }
+      return decision;
+    },
+  };
+}
+
 function rejected(reason: string, terminate = false) {
   const result = { block: true, reason: `[rejected] ${reason}` };
   return terminate ? { ...result, terminate: true } : result;
 }
 
 export default function permission(pi: ExtensionAPI) {
+  const previews = deferToolPreviews(pi);
   let sessionGrants: SessionGrant[] = [];
   let policy: Policy = () => "ask";
   let policyError: string | undefined;
@@ -114,6 +387,7 @@ export default function permission(pi: ExtensionAPI) {
 
   // Pi rebinds extensions for new/resumed/forked sessions and on reload.
   pi.on("session_start", (_event, ctx) => {
+    previews.reset(ctx);
     sessionGrants = [];
     approvedDiffs.clear();
     policy = () => "ask";
@@ -191,16 +465,19 @@ export default function permission(pi: ExtensionAPI) {
       // Capture this session's list so a late response cannot grant in a new session.
       const grants = sessionGrants;
       const pathScoped = supportsPathRules(toolName);
-      const subject = pathScoped ? pathSubject(toolName, input) : input;
-      const validPath = typeof subject === "string" && subject.trim() !== "" && !subject.includes("\0");
-      const key = pathScoped ? (validPath ? subject : undefined) : input;
+      let key: GrantSubject | undefined = input;
+      let sessionDescription = "Approve this exact call for this session.";
+      if (pathScoped) {
+        const path = pathSubject(toolName, input);
+        const validPath = typeof path === "string" && path.trim() !== "" && !path.includes("\0");
+        key = validPath ? path : undefined;
+        sessionDescription = validPath
+          ? "Approve this tool for the same path, regardless of other arguments."
+          : "No valid path is available; approve this call once.";
+      }
       if (key !== undefined && grants.some((grant) => grant.tool === toolName && isDeepStrictEqual(grant.subject, key))) return;
-      const snapshot = typeof key === "string" ? key : key === undefined ? undefined : snapshotInput(key);
-      const sessionDescription = pathScoped
-        ? (validPath ? "Approve this tool for the same path, regardless of other arguments."
-          : "No valid path is available; approve this call once.")
-        : "Approve this exact call for this session.";
-      const choice = await selectPermission(ctx, toolName, input, isPi2Rpc, sessionDescription);
+      const snapshot = isRecord(key) ? snapshotInput(key) : key;
+      const choice = await selectPermission(ctx, event, isPi2Rpc, sessionDescription, previews.source(event));
       if (choice === "Allow") return;
       if (choice === sessionChoice) {
         if (snapshot !== undefined) grants.push({ tool: toolName, subject: snapshot });
@@ -221,13 +498,14 @@ export default function permission(pi: ExtensionAPI) {
   let permissionTail = Promise.resolve();
   pi.on("tool_call", (event, ctx) => {
     // Hold the turn through diff review or the optional follow-up input, not just select.
-    const decision = permissionTail.then(() => decide(event, ctx));
+    const decision = permissionTail.then(() => previews.decide(event, ctx, () => decide(event, ctx)));
     permissionTail = decision.then(() => {}, () => {});
     return decision;
   });
 
   // Pi 1.7 skips tool_result for blocked calls; fix the finalized message instead.
   pi.on("message_end", (event) => {
+    previews.trackMessage(event);
     const { message } = event;
     if (message.role === "toolResult" && approvedDiffs.delete(message.toolCallId)) {
       return { message: { ...message, isError: false } };

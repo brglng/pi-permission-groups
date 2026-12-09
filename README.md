@@ -161,9 +161,25 @@ approval.
 
 ## Approval
 
-`allow` runs without prompting, even without a UI. `deny` blocks. By default,
-interactive `ask` calls use Pi's standard selection dialog with Allow, Deny,
-Allow in this session, and Deny with Reason. A session grant for `read`,
+`allow` runs without prompting, even without a UI. `deny` blocks. In Pi’s TUI,
+`ask` offers `[a]` Allow, `[s]` Allow in this session, `[d]` Deny, and `[r]`
+Deny with Reason, in that order. Arrow keys and Enter also work; Esc cancels.
+
+The `bash` and `powershell` prompts show the command in a rounded box with a
+bold **command:** label. Multiline commands align under the command text.
+For `edit` and `write`, the dialog shows the file preview above the question,
+using Pi’s built-in renderer or an installed renderer such as
+[pi-tidy](https://github.com/Andy8647/pi-tidy) when available. If the active
+renderer has not initialized, the dialog uses Pi’s renderer instead of
+printing a second copy of the proposed text. Pi’s tool expansion key (Ctrl+O
+by default) works while the prompt is open.
+
+A standard `read` prompt shows only the path and requested line range; its
+normal preview appears after approval. For other tools, the prompt shows
+structured arguments in a rounded box with bold keys and literal values,
+and holds back the normal tool-call preview until approval.
+
+A session grant for `read`,
 `write`, `edit`, `grep`, `find`, `fffind`, `ffgrep`, or `ls` matches the same
 tool and exact `path` value, regardless of changes to other arguments. An
 omitted search path (or an empty `ls` path) is treated as `.`. The grant does
@@ -197,8 +213,7 @@ reason and never authorizes the call. If free text is disabled in pi2.nvim,
 Deny still works without a reason. Cancelling also blocks the call.
 
 This requires a pi2.nvim version with the native float, but not its
-model-callable `ask` tool. Pi's TUI still uses the standard Pi selection dialog
-with its separate Deny with Reason option.
+model-callable `ask` tool.
 
 No separate permission policy is needed: `allow` still runs without review
 and `deny` still blocks. Subagent calls can use the same approval flow if the
