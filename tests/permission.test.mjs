@@ -380,9 +380,9 @@ test("TUI shell permissions show command bodies and support shortcuts and naviga
   assert.match(dialogs[4].render(), /→ \[s\] Allow in this session/);
   dialogs[4].key("\r");
   assert.equal(await session, undefined);
-  assert.equal(await call("bash", { ...input }), undefined);
+  assert.equal(await call("bash", { ...input, timeout: 32 }), undefined);
 
-  const cancelled = call("bash", { ...input, timeout: 32 });
+  const cancelled = call("bash", { ...input, command: "echo changed" });
   await setImmediate();
   dialogs[5].key("\x1b");
   assert.equal((await cancelled).block, true);
@@ -562,7 +562,7 @@ test("TUI renders Pi's write contents above approval even if the transcript is n
   assert.match(renderer.renderCall(input, theme, context).render(100).join("\n"), /first proposed line/);
 });
 
-test("Pi2 session grants for reads and searches match only the tool and path", { timeout: 2000 }, async () => {
+test("Pi2 session grants for reads and searches match only crucial arguments", { timeout: 2000 }, async () => {
   process.env[scopeKey] = "/mock/pi2-scope.json";
   const tools = ["read", "grep", "find", "fffind", "ffgrep", "ls"];
   const { call, dialogs } = setup({ groups: { default: { tools: {
@@ -571,22 +571,31 @@ test("Pi2 session grants for reads and searches match only the tool and path", {
   } } } });
   for (const tool of tools) {
     const index = dialogs.length;
-    const input = tool === "read" ? { path: "file.txt", offset: 1 } : { limit: 1 };
+    const usesPattern = tool !== "read" && tool !== "ls";
+    const input = tool === "read" ? { path: "file.txt", offset: 1 }
+      : usesPattern ? { pattern: "needle", limit: 1 } : { limit: 1 };
     const pending = call(tool, input);
     await setImmediate();
     assert.equal(dialogs.length, index + 1); // Previous tools cannot grant this call.
     assert.equal(dialogs[index].title, "__pi_ask__");
-    assert.match(JSON.parse(dialogs[index].options[0]).questions[0].options[1].description, /same path/);
+    assert.match(JSON.parse(dialogs[index].options[0]).questions[0].options[1].description,
+      usesPattern ? /same path and pattern/ : /same path, /);
     dialogs[index].resolve(askAnswer(2));
     assert.equal(await pending, undefined);
-    const same = tool === "read" ? { path: "file.txt", offset: 5 } : { path: ".", limit: 5 };
+    const same = tool === "read" ? { path: "file.txt", offset: 5 }
+      : { ...input, path: ".", limit: 5, sort: "mtime" };
     assert.equal(await call(tool, same), undefined);
     if (tool === "ls") assert.equal(await call(tool, { path: "" }), undefined);
-    const changed = call(tool, { ...same, path: "elsewhere" });
-    await setImmediate();
-    assert.equal(dialogs.length, index + 2);
-    dialogs[index + 1].resolve(askAnswer(3));
-    assert.equal((await changed).block, true);
+    const changes = [{ ...same, path: "elsewhere" }];
+    if (usesPattern) changes.push({ ...same, pattern: "different" });
+    for (const args of changes) {
+      const dialogIndex = dialogs.length;
+      const changed = call(tool, args);
+      await setImmediate();
+      assert.equal(dialogs.length, dialogIndex + 1);
+      dialogs[dialogIndex].resolve(askAnswer(3));
+      assert.equal((await changed).block, true);
+    }
   }
   assert.match((await call("write", { path: "file.txt", content: "new" })).reason, /policy denied/);
 });
@@ -603,12 +612,15 @@ test("a path-aware tool with no valid path cannot create a session grant", { tim
   }
 });
 
-test("checks the full session grant inside the queue and clears it on session start", { timeout: 2000 }, async () => {
+test("checks filtered session grants inside the queue and clears them on session start", { timeout: 2000 }, async () => {
   const { call, dialogs, sessionStart } = setup();
-  const input = { command: "echo  hi", nested: { count: 1, args: [true, null] } };
+  const input = { command: "echo  hi", timeout: 1, nested: { count: 1, args: [true, null] } };
   const reordered = { nested: { args: [true, null], count: 1 }, command: "echo  hi" };
   const first = call("bash", input);
-  const next = call("bash", reordered);
+  const next = call("bash", {
+    ...reordered, timeout: 5, timeoutMs: 5000, timeout_ms: 5000, timeoutMinutes: 1, waitMs: 100,
+    limit: 5, maxLines: 50,
+  });
   await setImmediate();
   dialogs[0].resolve(sessionChoice);
   assert.equal(await first, undefined);
@@ -621,6 +633,8 @@ test("checks the full session grant inside the queue and clears it on session st
     ["bash", input],
     ["bash", { ...reordered, nested: { args: [null, true], count: 1 } }],
     ["bash", { ...reordered, nested: { args: [true, null], count: "1" } }],
+    ["bash", { ...reordered, nested: { ...reordered.nested, maxLines: 50 } }],
+    ["bash", { ...reordered, output: "file" }],
     ["bash", { ...reordered, nested: { args: [true, null] } }],
     // JSON.stringify omits this key, but it must not inherit a grant.
     ["bash", { ...reordered, extra: undefined }],

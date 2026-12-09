@@ -10,10 +10,12 @@ type SessionGrant = { tool: string; subject: GrantSubject };
 
 const sessionChoice = "Allow in this session";
 const missingPathDescription = "No valid path is available; approve this call once.";
+const ignoredSessionKeys = new Set(["timeout", "timeoutMs", "timeout_ms", "timeoutMinutes", "waitMs", "limit", "maxLines"]);
+const filteredSessionDescription = `Approve this call for this session, ignoring ${[...ignoredSessionKeys].join(", ")}.`;
 const permissionOptions = [
   { label: "Allow", description: "Approve this call once." },
   { label: "Deny", description: "Block this call." },
-  { label: sessionChoice, description: "Approve this exact call for this session." },
+  { label: sessionChoice, description: filteredSessionDescription },
 ];
 const pi2PermissionOptions = [permissionOptions[0], permissionOptions[2], permissionOptions[1]];
 const denyWithReason = "Deny with Reason";
@@ -537,16 +539,22 @@ export default function permission(pi: ExtensionAPI) {
     try {
       // Capture this session's list so a late response cannot grant in a new session.
       const grants = sessionGrants;
-      const pathScoped = supportsPathRules(toolName);
-      let key: GrantSubject | undefined = input;
-      let sessionDescription = "Approve this exact call for this session.";
-      if (pathScoped) {
+      let key: GrantSubject | undefined;
+      let sessionDescription: string;
+      if (supportsPathRules(toolName)) {
         const path = pathSubject(toolName, input);
-        const validPath = typeof path === "string" && path.trim() !== "" && !path.includes("\0");
-        key = validPath ? path : undefined;
-        sessionDescription = validPath
-          ? "Approve this tool for the same path, regardless of other arguments."
-          : missingPathDescription;
+        if (path === undefined || !path.trim() || path.includes("\0")) {
+          sessionDescription = missingPathDescription;
+        } else if (toolName === "grep" || toolName === "find" || toolName === "ffgrep" || toolName === "fffind") {
+          key = { path, pattern: input.pattern };
+          sessionDescription = "Approve this tool for the same path and pattern, regardless of other arguments.";
+        } else {
+          key = path;
+          sessionDescription = "Approve this tool for the same path, regardless of other arguments.";
+        }
+      } else {
+        key = Object.fromEntries(Object.entries(input).filter(([name]) => !ignoredSessionKeys.has(name)));
+        sessionDescription = filteredSessionDescription;
       }
       if (key !== undefined && grants.some((grant) => grant.tool === toolName && isDeepStrictEqual(grant.subject, key))) return;
       const snapshot = isRecord(key) ? snapshotInput(key) : key;

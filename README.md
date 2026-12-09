@@ -189,14 +189,16 @@ normal preview appears after approval. For other tools, the prompt shows
 structured arguments in a rounded box with bold keys and literal values,
 and holds back the normal tool-call preview until approval.
 
-A session grant for `read`,
-`write`, `edit`, `grep`, `find`, `fffind`, `ffgrep`, or `ls` matches the same
-tool and exact `path` value, regardless of changes to other arguments. An
-omitted search path (or an empty `ls` path) is treated as `.`. The grant does
-not extend to aliases, other spellings, or other paths matching a glob. A call
-without a valid path cannot create a reusable path grant. For other tools,
-both the tool name and the complete input must match. Grants do not override a
-policy denial and expire at session start or reload.
+A session grant always matches the same tool. For `grep`, `find`, `ffgrep`,
+and `fffind`, only the exact `path` and `pattern` must match. For `read`,
+`write`, `edit`, and `ls`, only the exact `path` must match. An omitted search
+path (or an empty `ls` path) is treated as `.`. The grant does not extend to
+aliases, other spellings, or other paths matching a glob. A call without a
+valid path cannot create a reusable path grant. For other tools, all input
+must match except these top-level keys: `timeout`, `timeoutMs`, `timeout_ms`,
+`timeoutMinutes`, `waitMs`, `limit`, and `maxLines`. Nested keys still match
+exactly.
+Grants do not override a policy denial and expire at session start or reload.
 
 Subagent tool calls can request approval through the same hook when the host
 provides an interactive UI. A standalone headless child without UI cannot ask
