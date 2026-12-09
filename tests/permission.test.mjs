@@ -48,9 +48,11 @@ function config(scope, value) {
 function setup(policy, mode = "rpc", trusted = true) {
   if (policy) config("global", policy);
   const handlers = new Map();
+  const commands = new Map();
   let resolveRenderer;
   const pi = {
     on: (event, handler) => handlers.set(event, handler),
+    registerCommand: (name, command) => commands.set(name, command),
     registerToolRenderer: (resolver) => { resolveRenderer = resolver; },
   };
   permission(pi);
@@ -85,10 +87,55 @@ function setup(policy, mode = "rpc", trusted = true) {
   const sessionStart = () => handlers.get("session_start")({}, ctx);
   sessionStart();
   return { call, dialogs, notifications, sessionStart, messageEnd: handlers.get("message_end"),
+    command: (args) => commands.get("permission-groups").handler(args, ctx),
     getToolsExpanded: ctx.ui.getToolsExpanded,
     emit: (event, data) => handlers.get(event)?.(data, ctx),
     resolveRenderer: (toolName, renderer) => resolveRenderer(toolName, () => renderer) };
 }
+
+test("slash command bypasses policy and all Pi2 approvals only while disabled", { timeout: 2000 }, async () => {
+  process.env[scopeKey] = "/mock/pi2-scope.json";
+  const { call, command, dialogs, notifications, sessionStart } = setup({
+    groups: { default: { tools: { read: "deny" } } },
+  });
+  const read = () => call("read", { path: "notes.txt" });
+  const write = () => call("write", { path: "notes.txt", content: "hello" });
+  const bash = () => call("bash", { command: "echo hello" });
+
+  assert.equal((await read()).block, true);
+  await command(" disable ");
+  assert.equal(notifications.at(-1)[1], "warning");
+  assert.equal(await read(), undefined);
+  assert.equal(await write(), undefined);
+  assert.equal(await bash(), undefined);
+  assert.equal(dialogs.length, 0);
+
+  await command("enable extra");
+  assert.match(notifications.at(-1)[0], /Usage:/);
+  assert.equal(await read(), undefined);
+  await command("enable");
+  assert.equal((await read()).block, true);
+  const diff = write();
+  await setImmediate();
+  assert.deepEqual(dialogs[0].options, ["Accept", "Reject"]);
+  dialogs[0].resolve("Reject");
+  assert.equal((await diff).block, true);
+
+  await command("disable");
+  sessionStart();
+  assert.equal((await read()).block, true);
+});
+
+test("YOLO mode bypasses policy load errors without changing the loaded policy", async () => {
+  const { call, command, dialogs } = setup("{");
+  const read = () => call("read", { path: "notes.txt" });
+  assert.match((await read()).reason, /Unable to load permission policy/);
+  await command("disable");
+  assert.equal(await read(), undefined);
+  await command("enable");
+  assert.match((await read()).reason, /Unable to load permission policy/);
+  assert.equal(dialogs.length, 0);
+});
 
 test("Pi2 serializes ask floats and diff review without a second prompt for denial reasons", { timeout: 2000 }, async () => {
   process.env[scopeKey] = "/mock/pi2-scope.json";

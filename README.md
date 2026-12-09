@@ -11,6 +11,16 @@ From a checkout, run `pi install /absolute/path/to/pi-permission-groups`, or add
 that path to `packages` in `~/.pi/agent/settings.json`. From npm, run
 `pi install npm:@brglng/pi-permission-groups`. Load only one copy.
 
+## Slash Command
+
+- `/permission-groups disable` enters YOLO mode: this extension skips all
+  permission checks, including policy denials, approval prompts, and pi2.nvim
+  diff review. Pi's own tool validation and other extensions still apply.
+- `/permission-groups enable` restores policy enforcement and prompts.
+
+The toggle applies to subsequent permission decisions in the current session.
+It is not saved; starting, resuming, or reloading a session enables enforcement.
+
 ## Configuration
 
 - Global: `~/.pi/agent/extensions/pi-permission-groups/config.json`. If Pi is

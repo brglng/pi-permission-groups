@@ -424,13 +424,35 @@ function rejected(reason: string, terminate = false) {
 
 export default function permission(pi: ExtensionAPI) {
   const previews = deferToolPreviews(pi);
+  let permissionsEnabled = true;
   let sessionGrants: SessionGrant[] = [];
   let policy: Policy = () => "ask";
   let policyError: string | undefined;
   const approvedDiffs = new Set<string>();
 
+  pi.registerCommand("permission-groups", {
+    description: "Enable or disable tool-call permission checks for this session",
+    getArgumentCompletions: (prefix) => {
+      const matches = ["enable", "disable"].filter((action) => action.startsWith(prefix));
+      return matches.length ? matches.map((action) => ({ value: action, label: action })) : null;
+    },
+    handler: async (args, ctx) => {
+      const action = args.trim();
+      if (action === "enable") {
+        permissionsEnabled = true;
+        ctx.ui.notify("Permission checks enabled for this session.", "info");
+      } else if (action === "disable") {
+        permissionsEnabled = false;
+        ctx.ui.notify("YOLO mode: this extension will not block tool calls or ask for approval.", "warning");
+      } else {
+        ctx.ui.notify("Usage: /permission-groups enable|disable", "warning");
+      }
+    },
+  });
+
   // Pi rebinds extensions for new/resumed/forked sessions and on reload.
   pi.on("session_start", (_event, ctx) => {
+    permissionsEnabled = true;
     previews.reset(ctx);
     sessionGrants = [];
     approvedDiffs.clear();
@@ -445,6 +467,8 @@ export default function permission(pi: ExtensionAPI) {
   });
 
   async function decide(event: ToolCallEvent, ctx: ExtensionContext) {
+    // Check after queueing so the current mode applies and the preview gate still resolves.
+    if (!permissionsEnabled) return;
     const { toolName, toolCallId, input } = event;
     const isFileTool = toolName === "edit" || toolName === "write";
     if (!isRecord(input)) return rejected(`Invalid ${toolName} input.`, isFileTool);
