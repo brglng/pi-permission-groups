@@ -1,5 +1,6 @@
 {
   "allowProjectOverrideGlobalDeny": false,
+  "approvalTimeoutMs": 0,
   "groups": {
     "default": {
       "tools": {

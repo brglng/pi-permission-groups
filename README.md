@@ -223,13 +223,35 @@ matching a glob. A call without a valid path, or with a missing or blank
 `command` or `code` where required, cannot create a reusable grant. Grants do
 not override a policy denial and expire at session start or reload.
 
-Subagent tool calls can request approval through the same hook when the host
-provides an interactive UI. A standalone headless child without UI cannot ask
-its parent through this extension: its `ask` calls are blocked, while `allow`
-calls still run.
-
 This is a tool-call hook, not a sandbox. It doesn't inspect shell effects or
 govern arbitrary I/O by other tools, extensions, or child processes.
+
+## Subagent Approval
+
+The extension must be loaded in the child session. An interactive child uses
+its own UI. Without one, `ask` needs a supported route to an interactive parent
+or it blocks. `allow` still runs, `deny` still blocks, and session grants are
+never inherited.
+
+| Subagent host | Where to find approvals |
+| --- | --- |
+| **pi2.nvim native subagents** | The child has Neovim RPC UI, but a detached child has no chat tab. Its approvals can be queued rather than opening automatically. Run `:PiAttention` to open a queued request. This uses the host's UI and does not require the child to have the model-callable `ask` tool. |
+| **pi-subagents with pi-intercom** | Local background Pi children forward `ask` requests to their interactive parent over a same-user Unix socket, using the parent session identity supplied by `pi-subagents` 0.90.0. Intercom messages are not approvals. With a pi2.nvim parent, run `:PiAttention` for queued reviews and prompts. Foreground headless, remote, and non-Pi runners are not supported by this relay. A child with its own terminal UI still uses that UI. |
+| **billion-context-pi** | Its built-in `acp_delegate` launches children in print or JSON mode, so interactive approval is not supported. With `"delegate": false`, this does not apply: approval behavior depends on whichever extension launches the child. |
+
+For forwarded `edit` and `write` reviews, Neovim reviews a disposable copy and
+shows the original child path in a notification. Accept the proposed change as
+is, or reject it. Editing the diff and then accepting it does not authorize
+the call. Only the child can apply an approved proposal to its real target.
+
+Set `"approvalTimeoutMs"` in the global permission JSON to limit how long a
+forwarded request can wait. The default is `0` (no timeout). If the parent
+disconnects or the child cancels, the request cannot grant permission. The
+relay is not a sandbox against other processes running as the same OS user.
+
+For headless runs, use narrowly scoped `allow` rules for calls you intend to
+run without approval. Loading this extension only in the parent does not
+enforce policy inside a child.
 
 ## pi2.nvim Integration
 
@@ -254,8 +276,8 @@ This requires a pi2.nvim version with the native float, but not its
 model-callable `ask` tool.
 
 No separate permission policy is needed: `allow` still runs without review
-and `deny` still blocks. Subagent calls can use the same approval flow if the
-child has live RPC UI routing.
+and `deny` still blocks. For detached children, see
+[Subagent Approval](#subagent-approval).
 
 ## Version History and License
 

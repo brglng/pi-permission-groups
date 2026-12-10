@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { EventEmitter, once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
@@ -7,6 +9,7 @@ import test, { beforeEach } from "node:test";
 import { stripVTControlCharacters } from "node:util";
 import { createEditToolDefinition, createWriteToolDefinition, initTheme } from "@earendil-works/pi-coding-agent";
 import defaultConfig from "../extensions/default-config.json" with { type: "json" };
+import { requestApproval, serveApprovals } from "../extensions/approval-relay.ts";
 import permission from "../extensions/permission.ts";
 import { loadPolicy } from "../extensions/policy.ts";
 
@@ -58,12 +61,17 @@ function setup(policy, mode = "rpc", trusted = true) {
   };
   permission(pi);
   const dialogs = [];
-  const dialog = (kind) => (title, options) => new Promise((resolve, reject) => {
-    dialogs.push({ kind, title, options, resolve, reject });
+  const dialogEvents = new EventEmitter();
+  function recordDialog(entry) {
+    dialogs.push(entry);
+    dialogEvents.emit("dialog", entry);
+  }
+  const dialog = (kind) => (title, options, uiOptions) => new Promise((resolve, reject) => {
+    recordDialog({ kind, title, options, uiOptions, resolve, reject });
   });
   const notifications = [];
   let expanded = false;
-  const theme = { fg: (_color, text) => text, bold: (text) => `\x1b[1m${text}\x1b[22m` };
+  const theme = { fg: (_color, text) => text, bg: (_color, text) => text, bold: (text) => `\x1b[1m${text}\x1b[22m` };
   const bindings = { "app.tools.expand": "\x0f", "tui.select.up": "\x1b[A", "tui.select.down": "\x1b[B",
     "tui.select.confirm": "\r", "tui.select.cancel": "\x1b" };
   const kb = { matches: (data, binding) => data === bindings[binding] };
@@ -79,7 +87,7 @@ function setup(policy, mode = "rpc", trusted = true) {
           resolve(value);
         };
         component = factory({ requestRender() {} }, theme, kb, done);
-        dialogs.push({ kind: "custom", options, render: (width = 100) => component.render(width).map((line) => line.trimEnd()).join("\n"),
+        recordDialog({ kind: "custom", options, render: (width = 100) => component.render(width).map((line) => line.trimEnd()).join("\n"),
           key: (data) => component.handleInput(data), resolve: done });
       }),
     },
@@ -88,11 +96,159 @@ function setup(policy, mode = "rpc", trusted = true) {
   const sessionStart = () => handlers.get("session_start")({}, ctx);
   sessionStart();
   return { call, dialogs, notifications, sessionStart, messageEnd: handlers.get("message_end"),
+    startRelay: (t) => {
+      const alias = randomUUID();
+      ctx.sessionManager = { getSessionId: () => alias, getSessionFile: () => undefined };
+      sessionStart();
+      t.after(() => handlers.get("session_shutdown")());
+      return alias;
+    },
+    nextDialog: async (signal) => (await once(dialogEvents, "dialog", { signal }))[0],
     command: (args) => commands.get("permission-groups").handler(args, ctx),
     getToolsExpanded: ctx.ui.getToolsExpanded,
     emit: (event, data) => handlers.get(event)?.(data, ctx),
     resolveRenderer: (toolName, renderer) => resolveRenderer(toolName, () => renderer) };
 }
+
+test("approval timeout is global, defaults to zero, and rejects invalid values", () => {
+  assert.equal(loadPolicy(dirs.project, true).approvalTimeoutMs, 0);
+  config("global", { approvalTimeoutMs: 1500, groups: {} });
+  assert.equal(loadPolicy(dirs.project, true).approvalTimeoutMs, 1500);
+  config("project", { approvalTimeoutMs: 0, groups: {} });
+  assert.throws(() => loadPolicy(dirs.project, true), /approvalTimeoutMs/);
+  config("global", { approvalTimeoutMs: -1, groups: {} });
+  assert.throws(() => loadPolicy(dirs.project, false), /approvalTimeoutMs/);
+});
+
+const relayTestOptions = { skip: process.platform === "win32", timeout: 2000 };
+const relayRequest = { cwd: "/workspace", tool: "bash", input: { command: "printf test" }, sessionDescription: "Exact command" };
+
+test("approval relay only accepts a reply from the named live parent", relayTestOptions, async (t) => {
+  const alias = randomUUID();
+  const stop = serveApprovals([alias], 0, async (request) => {
+    assert.deepEqual(request, relayRequest);
+    return "Allow";
+  });
+  t.after(stop);
+  assert.equal(await requestApproval(randomUUID(), relayRequest, 0), undefined);
+  assert.equal(await requestApproval(alias, relayRequest, 0), "Allow");
+  stop();
+  assert.equal(await requestApproval(alias, relayRequest, 0), undefined);
+});
+
+test("a cancelled or timed-out request discards late approvals", relayTestOptions, async (t) => {
+  const alias = randomUUID();
+  let display;
+  const stop = serveApprovals([alias], 0, (_request, signal) => new Promise((resolve) => display({ resolve, signal })));
+  t.after(stop);
+  for (const useTimeout of [false, true]) {
+    const presented = new Promise((resolve) => { display = resolve; });
+    const controller = new AbortController();
+    const reply = requestApproval(alias, relayRequest, useTimeout ? 100 : 0, controller.signal);
+    const { resolve, signal } = await presented;
+    const disconnected = new Promise((done) => signal.addEventListener("abort", done, { once: true }));
+    if (!useTimeout) controller.abort();
+    assert.equal(await reply, undefined);
+    await disconnected;
+    resolve("Allow");
+  }
+});
+
+test("forwarded TUI approvals use the ordinary preview, options, and shortcuts", relayTestOptions, async (t) => {
+  const { call, nextDialog, notifications, startRelay } = setup(undefined, "tui");
+  const alias = startRelay(t);
+  const input = { command: "printf 'first line'\nprintf 'second line'" };
+  const directShown = nextDialog(t.signal);
+  const direct = call("bash", input);
+  const directDialog = await directShown;
+  const text = directDialog.render();
+  assert.match(text, /╭[─]+╮[\s\S]*first line[\s\S]*second line[\s\S]*\[a\] Allow/);
+  directDialog.key("a");
+  assert.equal(await direct, undefined);
+
+  const forwardedShown = nextDialog(t.signal);
+  const forwarded = requestApproval(alias, { ...relayRequest, input, cwd: dirs.project }, 0);
+  const forwardedDialog = await forwardedShown;
+  assert.equal(forwardedDialog.kind, "custom");
+  assert.equal(forwardedDialog.render(), text);
+  assert.deepEqual(forwardedDialog.options, directDialog.options);
+  assert.deepEqual(notifications, []);
+  forwardedDialog.key("a");
+  assert.equal(await forwarded, "Allow");
+});
+
+for (const native of [true, false]) {
+  test(`forwarded ${native ? "Pi2 ask" : "generic select"} preserves the ordinary payload`, relayTestOptions, async (t) => {
+    if (native) process.env[scopeKey] = "/mock/pi2-scope.json";
+    const { call, nextDialog, notifications, startRelay } = setup({ approvalTimeoutMs: 1500, groups: {} });
+    const alias = startRelay(t);
+    const input = { command: "printf test\nprintf again" };
+    const answer = native ? askAnswer(1) : "Allow";
+    const directShown = nextDialog(t.signal);
+    const direct = call("bash", input);
+    const directDialog = await directShown;
+    if (native) assert.equal(directDialog.title, "__pi_ask__");
+    directDialog.resolve(answer);
+    assert.equal(await direct, undefined);
+
+    const forwardedShown = nextDialog(t.signal);
+    const forwarded = requestApproval(alias, {
+      ...relayRequest, cwd: "/child\nwork\t\x1b[31m\u202e", input,
+      sessionDescription: "Approve this tool for the exact same command line.",
+    }, 0);
+    const forwardedDialog = await forwardedShown;
+    assert.equal(forwardedDialog.title, directDialog.title);
+    assert.deepEqual(forwardedDialog.options, directDialog.options);
+    assert.equal(forwardedDialog.uiOptions.signal.aborted, false);
+    assert.equal(forwardedDialog.uiOptions.timeout, 1500);
+    assert.deepEqual(notifications, [["Subagent working directory: /child\\u{a}work\\u{9}\\u{1b}[31m\\u{202e}", "info"]]);
+    forwardedDialog.resolve(answer);
+    assert.equal(await forwarded, "Allow");
+  });
+}
+
+test("relayed TUI cancellation closes the prompt and lets the permission queue recover", relayTestOptions, async (t) => {
+  const { call, getToolsExpanded, nextDialog, startRelay } = setup(undefined, "tui");
+  const alias = startRelay(t);
+  const controller = new AbortController();
+  const shown = nextDialog(t.signal);
+  const pending = requestApproval(alias, { ...relayRequest, cwd: dirs.project }, 0, controller.signal);
+  const dialog = await shown;
+  const nextShown = nextDialog(t.signal);
+  const next = call("bash", { command: "printf next" });
+  controller.abort();
+  assert.equal(await pending, undefined);
+
+  const replacement = await nextShown;
+  dialog.key("a");
+  dialog.key("\x0f");
+  assert.equal(getToolsExpanded(), false);
+  assert.match(replacement.render(), /printf next/);
+  replacement.key("a");
+  assert.equal(await next, undefined);
+});
+
+test("forwarded TUI edit preview uses the child cwd and needs no transcript row", relayTestOptions, async (t) => {
+  const { nextDialog, notifications, startRelay } = setup(undefined, "tui");
+  const alias = startRelay(t);
+  const cwd = join(dirs.project, "child");
+  mkdirSync(cwd, { recursive: true });
+  writeFileSync(join(dirs.project, "sample.txt"), "parent base\n");
+  writeFileSync(join(cwd, "sample.txt"), "child base\n");
+  const shown = nextDialog(t.signal);
+  const pending = requestApproval(alias, {
+    ...relayRequest, cwd, tool: "edit", input: { path: "sample.txt", edits: [{ oldText: "child base", newText: "proposed text" }] },
+  }, 0);
+  const dialog = await shown;
+  assert.deepEqual(notifications, [[`Subagent working directory: ${cwd}`, "info"]]);
+  for (let attempt = 0; attempt < 100 && !dialog.render().includes("proposed text"); attempt++) await setImmediate();
+  const preview = stripVTControlCharacters(dialog.render());
+  assert.match(preview, /edit sample\.txt[\s\S]*child base[\s\S]*proposed text[\s\S]*Allow edit\?/);
+  assert.doesNotMatch(preview, /parent base/);
+  dialog.key("a");
+  assert.equal(await pending, "Allow");
+  assert.equal(readFileSync(join(cwd, "sample.txt"), "utf8"), "child base\n");
+});
 
 test("slash command bypasses policy and all Pi2 approvals only while disabled", { timeout: 2000 }, async () => {
   process.env[scopeKey] = "/mock/pi2-scope.json";

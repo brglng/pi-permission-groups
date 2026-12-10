@@ -1,9 +1,15 @@
+import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { access, readFile } from "node:fs/promises";
+import { access, mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { basename, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import { isKeyRepeat, matchesKey, Text, visibleWidth } from "@earendil-works/pi-tui";
 import { createEditToolDefinition, createWriteToolDefinition, formatReadLineRange, ToolExecutionComponent, type ExtensionAPI, type ExtensionContext, type MessageUpdateEvent, type ToolCallEvent, type ToolCallEventResult, type ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { isRecord, loadPolicy, pathSubject, supportsPathRules, type Policy } from "./policy.ts";
+
+import { requestApproval, serveApprovals, type ApprovalRequest } from "./approval-relay.ts";
 
 type GrantSubject = string | null;
 type SessionGrant = { tool: string; subject: GrantSubject };
@@ -68,9 +74,11 @@ function formatFields(input: Record<string, unknown>, formatKey: (key: string) =
 }
 
 type FilePreviewSource = { renderer?: ToolRenderers; outputPad?: number; hide: () => () => void };
+type PermissionCall = Pick<ToolCallEvent, "toolName" | "toolCallId" | "input">;
+type ForwardedPrompt = { cwd: string; signal: AbortSignal; timeout?: number };
 
-function selectTuiPermission(ctx: ExtensionContext, event: ToolCallEvent, sessionDescription: string,
-  source?: FilePreviewSource) {
+function selectTuiPermission(ctx: ExtensionContext, event: PermissionCall, sessionDescription: string,
+  source: FilePreviewSource | undefined, cwd: string, signal?: AbortSignal) {
   const { toolName, input } = event;
   const title = `Allow ${singleLine(toolName)}?`;
   const isFileCall = toolName === "edit" || toolName === "write";
@@ -96,9 +104,9 @@ function selectTuiPermission(ctx: ExtensionContext, event: ToolCallEvent, sessio
     const body = new Text(previewText, 1, 0);
     function createFilePreview(renderer?: ToolRenderers) {
       const resolved = renderer ?? (toolName === "write"
-        ? createWriteToolDefinition(ctx.cwd) : createEditToolDefinition(ctx.cwd));
+        ? createWriteToolDefinition(cwd) : createEditToolDefinition(cwd));
       const component = new ToolExecutionComponent(toolName, event.toolCallId, input,
-        { outputPad: source?.outputPad }, resolved, tui, ctx.cwd);
+        { outputPad: source?.outputPad }, resolved, tui, cwd);
       component.setArgsComplete();
       component.setExpanded(ctx.ui.getToolsExpanded());
       return component;
@@ -130,7 +138,23 @@ function selectTuiPermission(ctx: ExtensionContext, event: ToolCallEvent, sessio
       choices.setText(lines.join("\n"));
       tui.requestRender();
     }
+    let closed = false;
+    function dispose() {
+      if (closed) return;
+      closed = true;
+      signal?.removeEventListener("abort", onAbort);
+      restoreTranscript?.();
+    }
+    function finish(choice?: string) {
+      if (closed) return;
+      // Pi may not have mounted the component yet, so done() alone may not dispose it.
+      dispose();
+      done(signal?.aborted ? undefined : choice);
+    }
+    function onAbort() { finish(); }
     refresh();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) onAbort();
     return {
       render(width: number) {
         const preview = renderBody(width);
@@ -142,16 +166,17 @@ function selectTuiPermission(ctx: ExtensionContext, event: ToolCallEvent, sessio
           : [...prompt, ...preview, ...options];
       },
       invalidate: () => { heading.invalidate(); body.invalidate(); native?.invalidate(); choices.invalidate(); },
-      dispose: () => restoreTranscript?.(),
+      dispose,
       handleInput(data) {
+        if (closed || signal?.aborted) return;
         if (kb.matches(data, "app.tools.expand")) {
           const expanded = !ctx.ui.getToolsExpanded();
           ctx.ui.setToolsExpanded(expanded);
           native?.setExpanded(expanded);
         } else if (kb.matches(data, "tui.select.cancel")) {
-          done(undefined);
+          finish();
         } else if (kb.matches(data, "tui.select.confirm") || data === "\n") {
-          if (!isKeyRepeat(data)) done(tuiChoices[selected]?.label);
+          if (!isKeyRepeat(data)) finish(tuiChoices[selected]?.label);
         } else if (kb.matches(data, "tui.select.up") || matchesKey(data, "k")) {
           selected = Math.max(0, selected - 1);
           refresh();
@@ -160,17 +185,26 @@ function selectTuiPermission(ctx: ExtensionContext, event: ToolCallEvent, sessio
           refresh();
         } else {
           const choice = tuiChoices.find(({ key }) => matchesKey(data, key));
-          if (choice && !isKeyRepeat(data)) done(choice.label);
+          if (choice && !isKeyRepeat(data)) finish(choice.label);
         }
       },
     };
   }, { blocked: { kind: "permission", message: title } });
 }
 
-async function selectPermission(ctx: ExtensionContext, event: ToolCallEvent,
-  isPi2Rpc: boolean, sessionDescription: string, source?: FilePreviewSource): Promise<string | { denialReason: string } | undefined> {
+async function selectPermission(ctx: ExtensionContext, event: PermissionCall,
+  isPi2Rpc: boolean, sessionDescription: string, source?: FilePreviewSource, forwarded?: ForwardedPrompt): Promise<string | { denialReason: string } | undefined> {
   const { toolName, input } = event;
-  if (ctx.mode === "tui") return selectTuiPermission(ctx, event, sessionDescription, source);
+  if (forwarded?.signal.aborted) return;
+  if (forwarded && forwarded.cwd !== ctx.cwd) {
+    const cwd = forwarded.cwd.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (char) =>
+      `\\u{${char.codePointAt(0)!.toString(16)}}`);
+    ctx.ui.notify(`Subagent working directory: ${cwd}`, "info");
+  }
+  if (ctx.mode === "tui") {
+    return selectTuiPermission(ctx, event, sessionDescription, source, forwarded?.cwd ?? ctx.cwd, forwarded?.signal);
+  }
+  const optionsForUI = forwarded && { signal: forwarded.signal, timeout: forwarded.timeout };
   if (isPi2Rpc) {
     const options = pi2PermissionOptions.map((option) => option.label === sessionChoice
       ? { ...option, description: sessionDescription }
@@ -189,7 +223,7 @@ async function selectPermission(ctx: ExtensionContext, event: ToolCallEvent,
         }`,
         options,
       }],
-    })]);
+    })], optionsForUI);
     if (typeof raw !== "string") return;
     const response: unknown = JSON.parse(raw);
     if (!isRecord(response) || response.v !== 1 || "error" in response || response.cancelled !== false ||
@@ -211,8 +245,8 @@ async function selectPermission(ctx: ExtensionContext, event: ToolCallEvent,
     return answer.labels[0] === label ? label : undefined;
   }
 
-  const prompt = `Allow ${toolName}?\n\n${JSON.stringify(input, null, 2)}\n\n${sessionChoice}: ${sessionDescription}`;
-  return ctx.ui.select(prompt, [...permissionOptions.map(({ label }) => label), denyWithReason]);
+  const prompt = `Allow ${singleLine(toolName)}?\n\n${JSON.stringify(input, null, 2)}\n\n${sessionChoice}: ${sessionDescription}`;
+  return ctx.ui.select(prompt, [...permissionOptions.map(({ label }) => label), denyWithReason], optionsForUI);
 }
 
 type DiffTool = "edit" | "write";
@@ -415,13 +449,85 @@ function rejected(reason: string, terminate = false) {
   return terminate ? { ...result, terminate: true } : result;
 }
 
+const snapshotLimit = 1024 * 1024;
+
+async function snapshotFile(path: string): Promise<Buffer | undefined> {
+  const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  if (!file) return;
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.size > snapshotLimit) throw new Error("Not a reviewable file");
+    const bytes = Buffer.alloc(stat.size + 1);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
+      if (!bytesRead) break;
+      offset += bytesRead;
+    }
+    const result = bytes.subarray(0, offset);
+    if (offset !== stat.size || result.includes(0) || !Buffer.from(result.toString("utf8")).equals(result)) {
+      throw new Error("Not stable UTF-8 text");
+    }
+    return result;
+  } finally {
+    await file.close();
+  }
+}
+
+// Neovim applies accepted native reviews itself. Give it only a disposable
+// snapshot: an editor response after child cancellation cannot change the target.
+async function reviewForwardedDiff(ctx: ExtensionContext, request: ApprovalRequest, signal: AbortSignal, timeout?: number) {
+  const tool = request.tool as DiffTool;
+  const path = reviewPath(tool, request.input);
+  if (!path) return;
+  // Match Pi's built-in edit/write path normalization on Unix.
+  const normalized = path.replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, " ").replace(/^@/, "");
+  const target = resolve(request.cwd, normalized === "~" ? homedir()
+    : normalized.startsWith("~/") ? join(homedir(), normalized.slice(2))
+    : normalized.startsWith("file://") ? fileURLToPath(normalized) : normalized);
+  const before = await snapshotFile(target);
+  if (signal.aborted || (before === undefined && tool === "edit")) return;
+  const dir = await mkdtemp(join(tmpdir(), "pi-subagent-review-"));
+  // pi2.nvim labels the review using the path rather than the prompt.
+  const name = basename(target).replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 100);
+  const snapshot = join(dir, `review-${name}`);
+  try {
+    if (before !== undefined) await writeFile(snapshot, before, { mode: 0o600 });
+    if (signal.aborted) return;
+    ctx.ui.notify(`Reviewing subagent ${tool}: ${singleLine(target)} (disposable preview; accept as proposed only)`, "info");
+    const title = JSON.stringify({ prompt: `Subagent ${tool}: ${target}`, toolName: tool,
+      toolInput: { ...request.input, path: snapshot } });
+    const choice = await ctx.ui.select(title, ["Accept", "Reject"], { signal, timeout });
+    if (signal.aborted || typeof choice !== "string" || choice === "Reject" || choice === "Accept") return;
+    const response: unknown = JSON.parse(choice);
+    if (!isRecord(response)) return;
+    if (response.result === "AcceptModified") return { denialReason: "Forwarded diff review only supports accepting the proposed change." };
+    const notes = formatNotes(response.notes);
+    if (notes === undefined || response.content !== undefined) return;
+    if (response.result === "Rejected" && notes) return { denialReason: `User rejected the subagent change.${notes}` };
+    if (response.result !== "Accepted") return;
+    // Reject approvals whose live base changed while the preview was visible.
+    const current = await snapshotFile(target);
+    if (signal.aborted || (before === undefined ? current !== undefined : !current?.equals(before))) return;
+    return "Allow" as const;
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
 export default function permission(pi: ExtensionAPI) {
   const previews = deferToolPreviews(pi);
   let permissionsEnabled = true;
   let sessionGrants: SessionGrant[] = [];
   let policy: Policy = () => "ask";
   let policyError: string | undefined;
+  let approvalTimeoutMs = 0;
   const approvedDiffs = new Set<string>();
+  const parent = process.env.PI_SUBAGENT_CHILD === "1" ? process.env.PI_SUBAGENT_PARENT_SESSION : undefined;
+  let stopRelay: (() => void) | undefined;
+  let permissionTail = Promise.resolve();
 
   pi.registerCommand("permission-groups", {
     description: "Enable or disable tool-call permission checks for this session",
@@ -445,19 +551,51 @@ export default function permission(pi: ExtensionAPI) {
 
   // Pi rebinds extensions for new/resumed/forked sessions and on reload.
   pi.on("session_start", (_event, ctx) => {
+    stopRelay?.();
+    stopRelay = undefined;
     permissionsEnabled = true;
     previews.reset(ctx);
     sessionGrants = [];
     approvedDiffs.clear();
     policy = () => "ask";
     policyError = undefined;
+    approvalTimeoutMs = 0;
     try {
-      policy = loadPolicy(ctx.cwd, ctx.isProjectTrusted?.() === true);
+      const loaded = loadPolicy(ctx.cwd, ctx.isProjectTrusted?.() === true);
+      policy = loaded;
+      approvalTimeoutMs = loaded.approvalTimeoutMs;
     } catch (error) {
       policyError = `Unable to load permission policy: ${error instanceof Error ? error.message : String(error)}`;
       if (ctx.hasUI) ctx.ui.notify(policyError, "error");
+      return;
+    }
+    if (ctx.hasUI && ctx.sessionManager) {
+      const aliases = [ctx.sessionManager.getSessionId(), ctx.sessionManager.getSessionFile()]
+        .filter((id): id is string => Boolean(id));
+      const timeout = approvalTimeoutMs || undefined;
+      stopRelay = serveApprovals(aliases, approvalTimeoutMs, (request, signal) => {
+        const decision = permissionTail.then(async () => {
+          if (signal.aborted) return;
+          const isPi2 = ctx.mode === "rpc" && Boolean(process.env.PI_NVIM_SCOPE_FILE);
+          if (isPi2 && (request.tool === "write" || request.tool === "edit")) {
+            return reviewForwardedDiff(ctx, request, signal, timeout);
+          }
+          const event: PermissionCall = { toolName: request.tool, input: request.input, toolCallId: `forwarded-${randomUUID()}` };
+          const choice = await selectPermission(ctx, event, isPi2, request.sessionDescription, undefined, { cwd: request.cwd, signal, timeout });
+          if (signal.aborted) return;
+          if (choice === "Allow" || choice === sessionChoice || typeof choice === "object") return choice;
+          if (choice === denyWithReason) {
+            const reason = (await ctx.ui.input(`Reason for denying ${singleLine(request.tool)}`, undefined, { signal, timeout }))?.trim();
+            if (reason && !signal.aborted) return { denialReason: reason };
+          }
+        });
+        permissionTail = decision.then(() => {}, () => {});
+        return decision;
+      });
     }
   });
+
+  pi.on("session_shutdown", () => stopRelay?.());
 
   async function decide(event: ToolCallEvent, ctx: ExtensionContext) {
     // Check after queueing so the current mode applies and the preview gate still resolves.
@@ -481,11 +619,11 @@ export default function permission(pi: ExtensionAPI) {
     } catch {
       return rejected(`Permission policy failed for ${toolName}.`, isFileTool);
     }
-    if (!ctx.hasUI) {
+    if (!ctx.hasUI && !parent) {
       return rejected(`An interactive UI is required to approve ${toolName}.`, isFileTool);
     }
 
-    if (isPi2Rpc && path !== undefined) {
+    if (ctx.hasUI && isPi2Rpc && path !== undefined) {
       const noApproval = rejected(`No diff review approval for ${path}.`, true);
       try {
         // pi2.nvim recognizes this select title and writes approved changes itself.
@@ -554,7 +692,10 @@ export default function permission(pi: ExtensionAPI) {
         sessionDescription = toolSessionDescription;
       }
       if (key !== undefined && grants.some((grant) => grant.tool === toolName && grant.subject === key)) return;
-      const choice = await selectPermission(ctx, event, isPi2Rpc, sessionDescription, previews.source(event));
+      const choice = ctx.hasUI
+        ? await selectPermission(ctx, event, isPi2Rpc, sessionDescription, previews.source(event))
+        : await requestApproval(parent!, { cwd: ctx.cwd, tool: toolName, input, sessionDescription }, approvalTimeoutMs, ctx.signal);
+      if (!ctx.hasUI && ctx.signal?.aborted) return rejected(`Permission request cancelled for ${toolName}.`, isFileTool);
       if (choice === "Allow") return;
       if (choice === sessionChoice) {
         if (key !== undefined) grants.push({ tool: toolName, subject: key });
@@ -572,7 +713,6 @@ export default function permission(pi: ExtensionAPI) {
     return rejected(`Permission not granted for ${toolName}.`);
   }
 
-  let permissionTail = Promise.resolve();
   pi.on("tool_call", (event, ctx) => {
     // Hold the turn through diff review or the optional follow-up input, not just select.
     const decision = permissionTail.then(() => previews.decide(event, ctx, () => decide(event, ctx)));

@@ -10,7 +10,7 @@ export type Action = typeof actions[number];
 type Rules<T> = Map<string, T>;
 type ToolRule = string | { raw: Rules<string>; paths?: Rules<string> };
 type Group = { tools: Rules<ToolRule> | [string, ToolRule][] };
-type Config = { groups: Map<string, Group>; allowProjectOverrideGlobalDeny: boolean };
+type Config = { groups: Map<string, Group>; allowProjectOverrideGlobalDeny: boolean; approvalTimeoutMs: number };
 type Scope = "global" | "project" | "built-in";
 type Warn = (message: string) => void;
 
@@ -86,7 +86,11 @@ function toolValue(value: unknown, pattern: string, location: string): ToolRule 
 }
 
 function parseConfig(value: unknown, global: boolean): Config {
-  const root = new Map(entries(value, "config", global ? ["groups", "allowProjectOverrideGlobalDeny"] : ["groups"]));
+  const root = new Map(entries(value, "config", global ? ["groups", "allowProjectOverrideGlobalDeny", "approvalTimeoutMs"] : ["groups"]));
+  const timeout = root.has("approvalTimeoutMs") ? root.get("approvalTimeoutMs") : defaultConfig.approvalTimeoutMs;
+  if (typeof timeout !== "number" || !Number.isInteger(timeout) || timeout < 0 || timeout > 2_147_483_647) {
+    invalid("config.approvalTimeoutMs", "expected an integer from 0 to 2147483647");
+  }
   const override = root.get("allowProjectOverrideGlobalDeny") ?? defaultConfig.allowProjectOverrideGlobalDeny;
   if (root.has("allowProjectOverrideGlobalDeny") && typeof root.get("allowProjectOverrideGlobalDeny") !== "boolean") {
     invalid("config.allowProjectOverrideGlobalDeny", "expected a boolean");
@@ -130,7 +134,7 @@ function parseConfig(value: unknown, global: boolean): Config {
     visited.add(name);
   }
   for (const name of groups.keys()) visit(name);
-  return { groups, allowProjectOverrideGlobalDeny: override === true };
+  return { groups, allowProjectOverrideGlobalDeny: override === true, approvalTimeoutMs: timeout };
 }
 
 function globRank(pattern: string): readonly [number, number, number] {
@@ -285,14 +289,14 @@ function readConfig(path: string, global: boolean): Config | undefined {
 
 export type Policy = (tool: string, input: Record<string, unknown>, warn?: Warn) => Action;
 
-export function loadPolicy(cwd: string, trusted: boolean): Policy {
+export function loadPolicy(cwd: string, trusted: boolean): Policy & { approvalTimeoutMs: number } {
   const envDir = process.env.PI_CODING_AGENT_DIR;
   let agentDir = envDir || join(homedir(), ".pi", "agent");
   if (envDir === "~") agentDir = homedir();
   else if (envDir?.startsWith("~/")) agentDir = join(homedir(), envDir.slice(2));
   const global = readConfig(join(agentDir, ...configPath), true);
   const project = trusted ? readConfig(join(cwd, ".pi", ...configPath), false) : undefined;
-  return (tool, input, warn) => {
+  const policy: Policy = (tool, input, warn) => {
     const subject = pathSubject(tool, input);
     let matcher: ReturnType<typeof pathGlobMatcher> | undefined;
     const pathMatch = typeof subject === "string" ? () => matcher ??= pathGlobMatcher(cwd, subject) : undefined;
@@ -301,4 +305,5 @@ export function loadPolicy(cwd: string, trusted: boolean): Policy {
     return resolve(project, "project", tool, input, pathMatch, warn) ?? base ??
       resolve(builtinConfig, "built-in", tool, input, pathMatch, warn) ?? "ask";
   };
+  return Object.assign(policy, { approvalTimeoutMs: global?.approvalTimeoutMs ?? builtinConfig.approvalTimeoutMs });
 }
