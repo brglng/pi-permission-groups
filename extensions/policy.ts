@@ -9,7 +9,7 @@ export type Action = typeof actions[number];
 
 type Rules<T> = Map<string, T>;
 type ToolRule = string | { raw: Rules<string>; paths?: Rules<string> };
-type Group = { tools: Rules<ToolRule> };
+type Group = { tools: Rules<ToolRule> | [string, ToolRule][] };
 type Config = { groups: Map<string, Group>; allowProjectOverrideGlobalDeny: boolean };
 type Scope = "global" | "project";
 type Warn = (message: string) => void;
@@ -72,7 +72,10 @@ function toolValue(value: unknown, pattern: string, location: string): ToolRule 
   if (!isRecord(value)) return target(value, location);
   const hasPaths = [...fileTools, ...searchTools].some((tool) => posix.matchesGlob(tool, pattern));
   const hasCommands = [...commandTools].some((tool) => posix.matchesGlob(tool, pattern));
-  if (!hasPaths && !hasCommands) invalid(location, "object rules must match at least one path or command tool");
+  const hasSource = posix.matchesGlob("codemode", pattern);
+  if (!hasPaths && !hasCommands && !hasSource) {
+    invalid(location, "object rules must match at least one path, command, or source tool");
+  }
   const raw = targets(value, location);
   const paths = hasPaths ? new Map<string, string>() : undefined;
   if (paths) {
@@ -98,12 +101,18 @@ function parseConfig(value: unknown, global: boolean): Config {
       if (group.size > 0) invalid(location, "built-in actions are terminal and cannot have rules");
       continue;
     }
-    const tools = new Map<string, ToolRule>();
-    if (group.has("tools")) {
-      for (const [pattern, rule] of entries(group.get("tools"), `${location}.tools`)) {
-        tools.set(pattern, toolValue(rule, pattern, `${location}.tools.${pattern}`));
-      }
-    }
+    const value = group.get("tools");
+    const toolsLocation = `${location}.tools`;
+    const parseRule = ([pattern, rule]: [string, unknown], at: string): [string, ToolRule] =>
+      [pattern, toolValue(rule, pattern, `${at}.${pattern}`)];
+    const tools = Array.isArray(value)
+      ? value.map((item, index) => {
+        const at = `${toolsLocation}[${index}]`;
+        const rules = entries(item, at);
+        if (rules.length !== 1) invalid(at, "expected exactly one tool rule");
+        return parseRule(rules[0], at);
+      })
+      : new Map(group.has("tools") ? entries(value, toolsLocation).map((rule) => parseRule(rule, toolsLocation)) : []);
     groups.set(name, { tools });
   }
 
@@ -115,7 +124,7 @@ function parseConfig(value: unknown, global: boolean): Config {
     const group = groups.get(name);
     if (!group) invalid("groups", `unknown group ${JSON.stringify(name)}`);
     visiting.add(name);
-    for (const rule of group.tools.values()) {
+    for (const [, rule] of group.tools) {
       if (typeof rule === "string") visit(rule);
       else for (const next of rule.raw.values()) visit(next);
     }
@@ -173,12 +182,22 @@ function resolve(config: Config | undefined, scope: Scope, tool: string, input: 
   const entry = config?.groups.get("default");
   if (!entry) return;
   const hasPath = supportsPathRules(tool);
-  const hasSubject = hasPath || commandTools.has(tool);
-  const subject = hasPath ? pathSubject(tool, input) : input.command;
-  const toolRules = (group: Group) => matches(group.tools, tool, (rule) => hasSubject || typeof rule === "string");
+  const hasSource = tool === "codemode";
+  const hasSubject = hasPath || hasSource || commandTools.has(tool);
+  const subject = hasPath ? pathSubject(tool, input) : hasSource ? input.code : input.command;
+  const applicable = (rule: ToolRule) => hasSubject || typeof rule === "string";
+  function toolRules(group: Group): ToolRule[] {
+    if (!Array.isArray(group.tools)) return matches(group.tools, tool, applicable);
+    return group.tools.flatMap(([pattern, rule]) =>
+      applicable(rule) && (pattern === tool || posix.matchesGlob(tool, pattern)) ? [rule] : []);
+  }
   type Candidate = { name: string; alias?: boolean };
   function toolTargets(rule: ToolRule): Candidate[] {
     if (typeof rule === "string") return [{ name: rule }];
+    if (hasSource) {
+      const name = typeof subject === "string" ? rule.raw.get(subject) : undefined;
+      return name === undefined ? [] : [{ name }];
+    }
     if (!hasPath) return typeof subject === "string" ? matches(rule.raw, subject).map((name) => ({ name })) : [];
     if (!rule.paths?.size || !pathMatch) return [];
     const match = pathMatch();
@@ -192,9 +211,10 @@ function resolve(config: Config | undefined, scope: Scope, tool: string, input: 
     if (isAction(name)) return name;
     if (resolved.has(name)) return resolved.get(name);
     const group = config?.groups.get(name);
-    const [rule] = group ? toolRules(group) : [];
-    const candidates = rule === undefined ? [] : toolTargets(rule);
-    const action = choose(candidates, false);
+    const rules = group ? toolRules(group) : [];
+    const action = group && Array.isArray(group.tools)
+      ? chooseRules(rules, false)
+      : choose(rules.length ? toolTargets(rules[0]) : [], false);
     resolved.set(name, action);
     return action;
   }
@@ -214,16 +234,17 @@ function resolve(config: Config | undefined, scope: Scope, tool: string, input: 
     }
   }
 
-  let decision: Action | undefined;
-  for (const rule of toolRules(entry)) {
-    const candidates = toolTargets(rule);
-    if (decision === undefined) decision = choose(candidates, true);
-    else if (candidates.some(({ alias }) => alias) && choose(candidates, false) === "deny") return "deny";
-    if (decision === "deny" || !hasPath) {
-      if (decision !== undefined) return decision;
+  function chooseRules(rules: ToolRule[], retry: boolean): Action | undefined {
+    let decision: Action | undefined;
+    for (const rule of rules) {
+      const candidates = toolTargets(rule);
+      if (decision === undefined) decision = choose(candidates, retry);
+      else if (candidates.some(({ alias }) => alias) && choose(candidates, false) === "deny") return "deny";
+      if (decision !== undefined && (decision === "deny" || !hasPath)) return decision;
     }
+    return decision;
   }
-  return decision;
+  return chooseRules(toolRules(entry), true);
 }
 
 export function supportsPathRules(tool: string): boolean {

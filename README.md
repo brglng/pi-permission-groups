@@ -57,20 +57,53 @@ Each file starts at `groups.default`. A matching rule sends the same call to its
 named group in that file; `allow`, `deny`, and `ask` are built-in terminal
 results. Missing references and cycles are configuration errors.
 
-Within a group, `tools` matches the tool name. Object-valued rules for
-`read`, `write`, and `edit` independently match `path` against their own path
-globs. `grep`, `find`, `fffind`, `ffgrep`, and `ls` also accept path glob maps:
-they match the `path` scope, or `.` when omitted (or empty for `ls`). These
-rules do not check individual files visited or returned by the tool.
-`fff-multi-grep` only accepts a string-valued policy, not a path map.
-Object-valued rules for `bash` and `powershell` match the raw
-`command` without shell parsing. A string-valued rule applies to the whole
-tool, including every tool that also accepts a path map. For example,
+### Parameter Matching
+
+Configured rules first match the tool name (literally or by glob). A
+string-valued rule matches the whole tool without checking arguments. An
+object-valued rule checks the parameter listed below. Session grants always
+require the exact same tool name, plus any parameter match shown in the table.
+
+| Tools | Configuration (object-valued rule) | Allow in this session |
+| --- | --- | --- |
+| `read`, `write`, `edit` | `path` matched against path globs | Exact `path` |
+| `grep`, `find`, `ffgrep`, `fffind`, `ls` | `path` scope matched against path globs; search patterns are ignored | Exact `path` scope; search patterns are ignored |
+| `bash`, `powershell` | Raw `command` matched against globs, without shell parsing | Exact full `command`, including whitespace |
+| `codemode` | Exact full `code`, including whitespace and newlines; source keys are literal, not globs | Exact full `code`, including whitespace and newlines |
+| All other tools, including `fff-multi-grep` | Argument maps are not supported; use a string-valued rule | Tool name only; arguments are ignored |
+
+For search tools and `ls`, an omitted `path` is treated as `.`; an empty `ls`
+path is also treated as `.`. Policy rules check the scope, not individual
+files visited or returned by the tool.
+
+For example, to allow one `codemode` snippet and ask for the rest:
+
+```json
+{
+  "groups": {
+    "default": {
+      "tools": [
+        { "codemode": { "text(1);\ntext(2);": "allow" } },
+        { "codemode": "ask" }
+      ]
+    }
+  }
+}
+```
+
+This allows the exact snippet and asks for other `codemode` calls without
+matching any other tool. In a `tools` array, each element contains exactly one
+tool name or glob and its rule. A tool may appear more than once. Entries are
+tried in order, so put exceptions before broader rules. Existing `tools`
+objects remain supported and still rank tool keys by specificity.
+
+A string-valued rule applies to the whole tool. For example,
 `"read": "allow"`, `"write": "deny"`, and `"ffgrep": "ask"` apply regardless of
 path. The legacy `filesystem` and `fallback` keys are invalid. Move any shared
 path rules into the individual file tools that should enforce them.
 
-An exact key wins. Otherwise, among matching globs, prefer fewer `**` segments,
+Within argument maps and `tools` objects, an exact key wins. Otherwise, among
+matching globs, prefer fewer `**` segments,
 then fewer other wildcard operators, then more literal characters. If all three
 counts tie, the first key in the configuration wins. For example,
 `src/private/*.txt` beats `src/**/secret.txt` for `src/private/secret.txt`.
@@ -96,17 +129,19 @@ slashes.
 
 Fallback happens within each policy file, starting at `groups.default`:
 
-1. Try matching tool rules in specificity order. For each tool rule with a
-   path or command map, try its matching argument rules in specificity order
-   before moving on to the next tool rule. A map with no matching argument is
-   skipped without a warning.
+1. Try tool rules in declaration order for a `tools` array, or specificity
+   order for a `tools` object. The first rule that reaches a decision wins,
+   subject to the symlink `deny` protection below. In either format, try
+   matching argument rules within a map in specificity order before moving to
+   the next tool rule. A map with no matching argument is skipped without a
+   warning.
 2. A candidate can decide directly (`allow`, `deny`, or `ask`) or pass the
-   same call to a named group. A named group follows only its best matching
-   tool rule and, for a map, its best matching argument rule. If that branch
-   does not reach a decision, the policy warns in Pi's UI (or on stderr when
-   there is no UI) and continues with the next untried candidate in
-   `groups.default`. It does not retry weaker rules in the named group or
-   restart `groups.default`.
+   same call to a named group. A named `tools` object follows only its best
+   matching tool rule. A named `tools` array tries its entries in order until
+   one decides. In either case, a named group tries only the best matching
+   argument rule per map, subject to symlink `deny` protection. If the named
+   group does not decide, Pi warns in its UI (or on stderr without a UI) and
+   resumes with the next candidate in `groups.default`.
 3. If no candidate decides, that file has no opinion. Global and trusted
    project decisions are combined as described above; the built-in policy
    applies only if neither decides. `ask` is a decision, not a fallback.
@@ -127,16 +162,16 @@ symlinks:
 {
   "groups": {
     "default": {
-      "tools": {
-        "write": { "docs/index.md": "generated", "docs/*.md": "ask" },
-        "writ?": { "docs/**": "deny" }
-      }
+      "tools": [
+        { "write": { "docs/index.md": "generated", "docs/generated/**": "generated" } },
+        { "write": { "docs/*.md": "ask" } },
+        { "write": { "docs/**": "deny" } }
+      ]
     },
     "generated": {
-      "tools": {
-        "write": { "docs/generated/**": "allow" },
-        "writ?": "allow"
-      }
+      "tools": [
+        { "write": { "docs/generated/**": "allow" } }
+      ]
     }
   }
 }
@@ -144,9 +179,10 @@ symlinks:
 
 | Call | How it resolves |
 | --- | --- |
-| `write` to `docs/index.md` | The exact path delegates to `generated`. Its exact `write` rule has no matching path, so its weaker `writ?` is not tried. The policy warns about `generated` and resumes at `docs/*.md` in `groups.default`, which decides `ask`. |
-| `write` to `docs/archive/index.md` | Neither path under the exact `write` rule matches. The next tool rule, `writ?`, matches along with `docs/**` and decides `deny` without a warning. |
-| `write` to `notes.txt` | Neither tool rule has a matching path. The global file has no opinion, so the built-in policy decides `ask`. |
+| `write` to `docs/generated/index.md` | The first entry delegates to `generated`, which decides `allow`. The later `docs/**` denial does not apply. |
+| `write` to `docs/index.md` | The first entry delegates to `generated`, but that group has no matching path. The policy warns and resumes at the second entry in `groups.default`, where `docs/*.md` decides `ask`. |
+| `write` to `docs/archive/index.md` | The first two entries do not match. The third entry matches `docs/**` and decides `deny` without a warning. |
+| `write` to `notes.txt` | No entry has a matching path. The global file has no opinion, so the built-in policy decides `ask`. |
 
 ### Built-in Policy
 
@@ -189,16 +225,11 @@ normal preview appears after approval. For other tools, the prompt shows
 structured arguments in a rounded box with bold keys and literal values,
 and holds back the normal tool-call preview until approval.
 
-A session grant always matches the same tool. For `grep`, `find`, `ffgrep`,
-and `fffind`, only the exact `path` and `pattern` must match. For `read`,
-`write`, `edit`, and `ls`, only the exact `path` must match. An omitted search
-path (or an empty `ls` path) is treated as `.`. The grant does not extend to
-aliases, other spellings, or other paths matching a glob. A call without a
-valid path cannot create a reusable path grant. For other tools, all input
-must match except these top-level keys: `timeout`, `timeoutMs`, `timeout_ms`,
-`timeoutMinutes`, `waitMs`, `limit`, and `maxLines`. Nested keys still match
-exactly.
-Grants do not override a policy denial and expire at session start or reload.
+See [Parameter Matching](#parameter-matching) for what a session grant covers.
+Path grants do not extend to aliases, alternate spellings, or other paths
+matching a glob. A call without a valid path, or with a missing or blank
+`command` or `code` where required, cannot create a reusable grant. Grants do
+not override a policy denial and expire at session start or reload.
 
 Subagent tool calls can request approval through the same hook when the host
 provides an interactive UI. A standalone headless child without UI cannot ask

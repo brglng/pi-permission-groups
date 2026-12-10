@@ -1008,6 +1008,78 @@ test("builtin runs only when both scopes fail to decide", () => {
   assert.equal(policy("read", { path: "./.env.global" }), "allow");
 });
 
+test("codemode source rules match exact multiline code and treat glob characters literally", () => {
+  const code = "text([1, 2]);\ntext(3 * 4);";
+  const wildcard = "text('*');";
+  config("global", { groups: {
+    default: { tools: [
+      { codemode: { [code]: "approved", [wildcard]: "deny" } },
+      { codemode: "ask" },
+      { "*": "deny" },
+    ] },
+    approved: { tools: [
+      { codemode: { "text(0);": "deny" } },
+      { codemode: { [code]: "allow" } },
+    ] },
+  } });
+  const policy = loadPolicy(dirs.project, true);
+  assert.equal(policy("codemode", { code, timeout: 1000 }), "allow");
+  assert.equal(policy("codemode", { code: wildcard }), "deny");
+  assert.equal(policy("codemode", { code: "text('other');" }), "ask");
+  assert.equal(policy("codemode", { code: code.trimEnd() + "\n" }), "ask");
+  assert.equal(policy("codemode", { command: code }), "ask");
+  assert.equal(policy("codemode", { code: 123 }), "ask");
+  assert.equal(policy("codemoda", { code }), "deny");
+  assert.equal(policy("codemodb", { code }), "deny");
+});
+
+test("ordered tools use entry order without changing argument map specificity", () => {
+  config("global", { groups: { default: { tools: [
+    { "rea?": { "docs/**": "allow", "docs/private.txt": "deny" } },
+    { read: "ask" },
+    { read: "deny" },
+  ] } } });
+  const policy = loadPolicy(dirs.project, true);
+  assert.equal(policy("read", { path: "docs/public.txt" }), "allow");
+  assert.equal(policy("read", { path: "docs/private.txt" }), "deny");
+  assert.equal(policy("read", { path: "notes.txt" }), "ask");
+});
+
+test("ordered tools validate every entry, including repeated names", () => {
+  for (const [tools, error] of [
+    [[{}], /tools\[0\]: expected exactly one tool rule/],
+    [[{ read: "allow", write: "deny" }], /tools\[0\]: expected exactly one tool rule/],
+    [[{ codemode: "ask" }, { codemode: "missing" }], /unknown group "missing"/],
+    [[{ codemode: "ask" }, { codemode: "default" }], /cycle involving "default"/],
+  ]) {
+    config("global", { groups: { default: { tools } } });
+    assert.throws(() => loadPolicy(dirs.project, true), error);
+  }
+});
+
+test("ordered tools retain symlink deny protection across entries", () => {
+  mkdirSync(join(dirs.project, "target"), { recursive: true });
+  symlinkSync("target", join(dirs.project, "alias"), "dir");
+  config("global", { groups: { default: { tools: [
+    { read: "allow" },
+    { read: { "target/**": "deny" } },
+  ] } } });
+  const policy = loadPolicy(dirs.project, true);
+  assert.equal(policy("read", { path: "alias/file.txt" }), "deny");
+  assert.equal(policy("read", { path: "target/file.txt" }), "allow");
+});
+
+test("codemode source rules respect global deny and trusted project policy", () => {
+  const code = "text(1);";
+  config("global", { groups: { default: { tools: { "codemod?": { [code]: "deny" } } } } });
+  config("project", { groups: { default: { tools: { codemode: { [code]: "allow", "text(2);": "ask" } } } } });
+  const policy = loadPolicy(dirs.project, true);
+  assert.equal(policy("codemode", { code }), "deny");
+  assert.equal(policy("codemode", { code: "text(2);" }), "ask");
+  assert.equal(policy("codemode", { code: "text(3);" }), "allow");
+  assert.equal(loadPolicy(dirs.project, false)("codemode", { code: "text(2);" }), "allow");
+});
+
 test("codemode is allowed by default but explicit rules win", () => {
   assert.equal(loadPolicy(dirs.project, true)("codemode", {}), "allow");
   config("global", { groups: { default: { tools: { codemode: "ask" } } } });
