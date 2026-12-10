@@ -3,6 +3,20 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.5.0
+
+- Support ordered `tools` arrays for per-tool exceptions and fallback
+  rules. Existing `tools` objects retain specificity-based matching.
+- Match `codemode` policy keys against the full source literally, including
+  whitespace and newlines.
+- Scope session grants to the tool and exact path, command, or source where
+  applicable. For other tools, a grant applies to the tool name regardless
+  of arguments. Existing policy denials still take precedence.
+- Add `/permission-groups enable|disable` for the current session.
+  Enforcement is enabled by default and resets on session start or reload.
+- Improve approval previews and layout in the Pi TUI and pi2.nvim, and
+  forward native edit errors to the model.
+
 ## 0.4.1
 
 - Scope session approvals for file and search tools to the same tool and path.
