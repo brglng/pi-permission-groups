@@ -217,11 +217,13 @@ test("Pi2 uses the ask float for ordinary approvals and keeps file diff review",
   assert.equal(questions[0].id, "permission");
   assert.equal(questions[0].question, 'Allow other? {query: two spaces  and a "quote"\\path next}');
   assert.deepEqual(questions[0].options.map(({ label }) => label), pi2Options);
+  assert.match(questions[0].options[1].description, /regardless of arguments/);
   dialogs[0].resolve(askAnswer(2));
   assert.equal(await first, undefined);
-  assert.equal(await call("other", { ...input }), undefined);
+  assert.equal(await call("other", { query: "different" }), undefined);
   assert.equal(dialogs.length, 1);
 
+  sessionStart();
   const changed = call("other", { query: "changed" });
   await setImmediate();
   dialogs[1].resolve(askAnswer(0, { selected: [], labels: [], custom: "Allow in this session" }));
@@ -396,7 +398,7 @@ test("TUI boxes ordinary tool arguments with bold keys and aligned literal value
   await setImmediate();
   const prompt = dialogs[0];
   const output = prompt.render(44);
-  assert.match(stripVTControlCharacters(output), /Allow other\?\n╭─{42}╮[\s\S]*╰─{42}╯\n → \[a\] Allow/);
+  assert.match(stripVTControlCharacters(output), /Allow other\?\n[\s\S]*regardless of arguments\.\n╭─{42}╮[\s\S]*╰─{42}╯\n → \[a\] Allow/);
   assert.ok(output.includes('│ \x1b[1mquery\x1b[22m:  quoted "value"\\path'));
   assert.match(output, /\n│ {9}second line/);
   assert.ok(output.includes("\x1b[1mcount\x1b[22m: 2"));
@@ -562,7 +564,7 @@ test("TUI renders Pi's write contents above approval even if the transcript is n
   assert.match(renderer.renderCall(input, theme, context).render(100).join("\n"), /first proposed line/);
 });
 
-test("Pi2 session grants for reads and searches match only crucial arguments", { timeout: 2000 }, async () => {
+test("Pi2 session grants for reads and searches match only the path", { timeout: 2000 }, async () => {
   process.env[scopeKey] = "/mock/pi2-scope.json";
   const tools = ["read", "grep", "find", "fffind", "ffgrep", "ls"];
   const { call, dialogs } = setup({ groups: { default: { tools: {
@@ -578,24 +580,20 @@ test("Pi2 session grants for reads and searches match only crucial arguments", {
     await setImmediate();
     assert.equal(dialogs.length, index + 1); // Previous tools cannot grant this call.
     assert.equal(dialogs[index].title, "__pi_ask__");
-    assert.match(JSON.parse(dialogs[index].options[0]).questions[0].options[1].description,
-      usesPattern ? /same path and pattern/ : /same path, /);
+    assert.match(JSON.parse(dialogs[index].options[0]).questions[0].options[1].description, /same path, /);
     dialogs[index].resolve(askAnswer(2));
     assert.equal(await pending, undefined);
     const same = tool === "read" ? { path: "file.txt", offset: 5 }
       : { ...input, path: ".", limit: 5, sort: "mtime" };
     assert.equal(await call(tool, same), undefined);
     if (tool === "ls") assert.equal(await call(tool, { path: "" }), undefined);
-    const changes = [{ ...same, path: "elsewhere" }];
-    if (usesPattern) changes.push({ ...same, pattern: "different" });
-    for (const args of changes) {
-      const dialogIndex = dialogs.length;
-      const changed = call(tool, args);
-      await setImmediate();
-      assert.equal(dialogs.length, dialogIndex + 1);
-      dialogs[dialogIndex].resolve(askAnswer(3));
-      assert.equal((await changed).block, true);
-    }
+    if (usesPattern) assert.equal(await call(tool, { ...same, pattern: "different" }), undefined);
+    assert.equal(dialogs.length, index + 1);
+    const changed = call(tool, { ...same, path: "elsewhere" });
+    await setImmediate();
+    assert.equal(dialogs.length, index + 2);
+    dialogs[index + 1].resolve(askAnswer(3));
+    assert.equal((await changed).block, true);
   }
   assert.match((await call("write", { path: "file.txt", content: "new" })).reason, /policy denied/);
 });
@@ -612,7 +610,69 @@ test("a path-aware tool with no valid path cannot create a session grant", { tim
   }
 });
 
-test("checks filtered session grants inside the queue and clears them on session start", { timeout: 2000 }, async () => {
+test("tool-name-only grants cover queued calls with different arguments but not other tools or sessions", { timeout: 2000 }, async () => {
+  const { call, dialogs, sessionStart } = setup({ groups: { default: { tools: { "*": "ask" } } } });
+  const first = call("lookup", { query: "first" });
+  const next = call("lookup", { query: "second", options: { limit: 10 } });
+  await setImmediate();
+  assert.match(dialogs[0].title, /regardless of arguments/);
+  dialogs[0].resolve(sessionChoice);
+  assert.equal(await first, undefined);
+  assert.equal(await next, undefined);
+  assert.equal(dialogs.length, 1);
+
+  const other = call("lookup_other", { query: "first" });
+  await setImmediate();
+  assert.equal(dialogs.length, 2);
+  dialogs[1].resolve("Deny");
+  assert.equal((await other).block, true);
+
+  sessionStart();
+  const fresh = call("lookup", { query: "first" });
+  await setImmediate();
+  assert.equal(dialogs.length, 3);
+  dialogs[2].resolve("Deny");
+  assert.equal((await fresh).block, true);
+});
+
+test("execution grants match only the exact command or source", { timeout: 2000 }, async () => {
+  const { call, dialogs } = setup({ groups: { default: { tools: { "*": "ask" } } } });
+  for (const [tool, field, value] of [
+    ["bash", "command", "echo first\necho second"],
+    ["powershell", "command", "echo first\necho second"],
+    ["codemode", "code", "text(1);\ntext(2);"],
+  ]) {
+    const before = dialogs.length;
+    const first = call(tool, { [field]: value, timeout: 1, extra: { value: 1 } });
+    await setImmediate();
+    assert.match(dialogs[before].title, /exact same (command line|source code)/);
+    dialogs[before].resolve(sessionChoice);
+    assert.equal(await first, undefined);
+    assert.equal(await call(tool, { [field]: value, timeout: 30, extra: { value: 2 } }), undefined);
+
+    const different = call(tool, { [field]: `${value}\n` });
+    await setImmediate();
+    assert.equal(dialogs.length, before + 2);
+    dialogs[before + 1].resolve("Deny");
+    assert.equal((await different).block, true);
+  }
+});
+
+test("execution calls without a valid command or source cannot create grants", { timeout: 2000 }, async () => {
+  const { call, dialogs } = setup({ groups: { default: { tools: { "*": "ask" } } } });
+  for (const [tool, input] of [["bash", {}], ["powershell", { command: 1 }], ["codemode", { code: " " }]]) {
+    for (let index = 0; index < 2; index++) {
+      const before = dialogs.length;
+      const pending = call(tool, input);
+      await setImmediate();
+      assert.match(dialogs[before].title, /No valid command or source code/);
+      dialogs[before].resolve(sessionChoice);
+      assert.equal(await pending, undefined);
+    }
+  }
+});
+
+test("checks command grants inside the queue and clears them on session start", { timeout: 2000 }, async () => {
   const { call, dialogs, sessionStart } = setup();
   const input = { command: "echo  hi", timeout: 1, nested: { count: 1, args: [true, null] } };
   const reordered = { nested: { args: [true, null], count: 1 }, command: "echo  hi" };
@@ -628,18 +688,7 @@ test("checks filtered session grants inside the queue and clears them on session
   assert.equal(dialogs.length, 1);
 
   input.command = "echo hi";
-  for (const [tool, args] of [
-    ["other", reordered],
-    ["bash", input],
-    ["bash", { ...reordered, nested: { args: [null, true], count: 1 } }],
-    ["bash", { ...reordered, nested: { args: [true, null], count: "1" } }],
-    ["bash", { ...reordered, nested: { ...reordered.nested, maxLines: 50 } }],
-    ["bash", { ...reordered, output: "file" }],
-    ["bash", { ...reordered, nested: { args: [true, null] } }],
-    // JSON.stringify omits this key, but it must not inherit a grant.
-    ["bash", { ...reordered, extra: undefined }],
-    ["bash", { ...reordered, extra: null }],
-  ]) {
+  for (const [tool, args] of [["powershell", reordered], ["bash", input]]) {
     const dialogIndex = dialogs.length;
     const pending = call(tool, args);
     await setImmediate();

@@ -1,21 +1,21 @@
 import { constants } from "node:fs";
 import { access, readFile } from "node:fs/promises";
-import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
+import { stripVTControlCharacters } from "node:util";
 import { isKeyRepeat, matchesKey, Text, visibleWidth } from "@earendil-works/pi-tui";
 import { createEditToolDefinition, createWriteToolDefinition, formatReadLineRange, ToolExecutionComponent, type ExtensionAPI, type ExtensionContext, type MessageUpdateEvent, type ToolCallEvent, type ToolCallEventResult, type ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { isRecord, loadPolicy, pathSubject, supportsPathRules, type Policy } from "./policy.ts";
 
-type GrantSubject = string | Record<string, unknown>;
+type GrantSubject = string | null;
 type SessionGrant = { tool: string; subject: GrantSubject };
 
 const sessionChoice = "Allow in this session";
 const missingPathDescription = "No valid path is available; approve this call once.";
-const ignoredSessionKeys = new Set(["timeout", "timeoutMs", "timeout_ms", "timeoutMinutes", "waitMs", "limit", "maxLines"]);
-const filteredSessionDescription = `Approve this call for this session, ignoring ${[...ignoredSessionKeys].join(", ")}.`;
+const missingExecutionDescription = "No valid command or source code is available; approve this call once.";
+const toolSessionDescription = "Approve all calls to this tool for this session, regardless of arguments.";
 const permissionOptions = [
   { label: "Allow", description: "Approve this call once." },
   { label: "Deny", description: "Block this call." },
-  { label: sessionChoice, description: filteredSessionDescription },
+  { label: sessionChoice, description: toolSessionDescription },
 ];
 const pi2PermissionOptions = [permissionOptions[0], permissionOptions[2], permissionOptions[1]];
 const denyWithReason = "Deny with Reason";
@@ -76,7 +76,8 @@ function selectTuiPermission(ctx: ExtensionContext, event: ToolCallEvent, sessio
   const isFileCall = toolName === "edit" || toolName === "write";
   const command = (toolName === "bash" || toolName === "powershell") && typeof input.command === "string"
     ? displayText(input.command) : undefined;
-  const scope = sessionDescription === missingPathDescription ? `\n${missingPathDescription}` : "";
+  const scope = sessionDescription === missingPathDescription || sessionDescription === missingExecutionDescription ||
+    sessionDescription === toolSessionDescription ? `\n${sessionDescription}` : "";
   return ctx.ui.custom<string | undefined>((tui, theme, kb, done) => {
     let selected = 0;
     const bold = (text: string) => theme.bold(text);
@@ -210,21 +211,11 @@ async function selectPermission(ctx: ExtensionContext, event: ToolCallEvent,
     return answer.labels[0] === label ? label : undefined;
   }
 
-  const scope = supportsPathRules(toolName) ? `\n\n${sessionChoice}: ${sessionDescription}` : "";
-  const prompt = `Allow ${toolName}?\n\n${JSON.stringify(input, null, 2)}${scope}`;
+  const prompt = `Allow ${toolName}?\n\n${JSON.stringify(input, null, 2)}\n\n${sessionChoice}: ${sessionDescription}`;
   return ctx.ui.select(prompt, [...permissionOptions.map(({ label }) => label), denyWithReason]);
 }
 
 type DiffTool = "edit" | "write";
-
-function snapshotInput(input: Record<string, unknown>): Record<string, unknown> | undefined {
-  try {
-    const snapshot = structuredClone(input);
-    if (isDeepStrictEqual(snapshot, input)) return snapshot;
-  } catch {
-    // An argument that cannot be copied losslessly is not eligible for a grant.
-  }
-}
 
 function reviewPath(toolName: DiffTool, input: Record<string, unknown>): string | undefined {
   const { path, content, edits } = input;
@@ -545,23 +536,28 @@ export default function permission(pi: ExtensionAPI) {
         const path = pathSubject(toolName, input);
         if (path === undefined || !path.trim() || path.includes("\0")) {
           sessionDescription = missingPathDescription;
-        } else if (toolName === "grep" || toolName === "find" || toolName === "ffgrep" || toolName === "fffind") {
-          key = { path, pattern: input.pattern };
-          sessionDescription = "Approve this tool for the same path and pattern, regardless of other arguments.";
         } else {
           key = path;
           sessionDescription = "Approve this tool for the same path, regardless of other arguments.";
         }
+      } else if (toolName === "bash" || toolName === "powershell" || toolName === "codemode") {
+        const isCode = toolName === "codemode";
+        const value = isCode ? input.code : input.command;
+        if (typeof value !== "string" || !value.trim()) {
+          sessionDescription = missingExecutionDescription;
+        } else {
+          key = value;
+          sessionDescription = `Approve this tool for the exact same ${isCode ? "source code" : "command line"}.`;
+        }
       } else {
-        key = Object.fromEntries(Object.entries(input).filter(([name]) => !ignoredSessionKeys.has(name)));
-        sessionDescription = filteredSessionDescription;
+        key = null;
+        sessionDescription = toolSessionDescription;
       }
-      if (key !== undefined && grants.some((grant) => grant.tool === toolName && isDeepStrictEqual(grant.subject, key))) return;
-      const snapshot = isRecord(key) ? snapshotInput(key) : key;
+      if (key !== undefined && grants.some((grant) => grant.tool === toolName && grant.subject === key)) return;
       const choice = await selectPermission(ctx, event, isPi2Rpc, sessionDescription, previews.source(event));
       if (choice === "Allow") return;
       if (choice === sessionChoice) {
-        if (snapshot !== undefined) grants.push({ tool: toolName, subject: snapshot });
+        if (key !== undefined) grants.push({ tool: toolName, subject: key });
         return;
       }
       if (typeof choice === "object") return rejected(choice.denialReason);
