@@ -2,7 +2,8 @@ import { lstatSync, readdirSync, readlinkSync } from "node:fs";
 import { dirname, isAbsolute, parse, posix, resolve, sep } from "node:path";
 
 const magic = /[*?\[\]{}()]/;
-const maxSteps = 25_000;
+const maxObservations = 25_000;
+const maxWalkSteps = 1_000_000;
 const maxLinks = 40;
 
 function nativePath(path: string): string {
@@ -31,10 +32,58 @@ function stat(path: string) {
   }
 }
 
+function traversal() {
+  let observations = 0;
+  let walkSteps = 0;
+  const stats = new Map<string, ReturnType<typeof stat>>();
+  const directories = new Map<string, ReturnType<typeof listDirectory>>();
+  const targets = new Map<string, string>();
+  function charge(count: number) {
+    observations += count;
+    if (observations > maxObservations) throw new Error("Permission path traversal limit exceeded");
+  }
+  function listDirectory(path: string) {
+    return readdirSync(path, { withFileTypes: true });
+  }
+  // Share observations only within one permission decision. Bound repeated
+  // in-memory work separately, including branching through overlapping globs.
+  return {
+    step() {
+      if (++walkSteps > maxWalkSteps) throw new Error("Permission path traversal limit exceeded");
+    },
+    stat(path: string) {
+      if (!stats.has(path)) {
+        charge(1);
+        stats.set(path, stat(path));
+      }
+      return stats.get(path);
+    },
+    entries(path: string) {
+      let entries = directories.get(path);
+      if (!entries) {
+        charge(1);
+        entries = listDirectory(path);
+        charge(entries.length);
+        directories.set(path, entries);
+      }
+      return entries;
+    },
+    target(path: string) {
+      let target = targets.get(path);
+      if (target === undefined) {
+        charge(1);
+        target = readlinkSync(path);
+        targets.set(path, target);
+      }
+      return target;
+    },
+  };
+}
+
 type Part = { text: string; glob: boolean };
 type Branch = { prefix: string; tail: Part[] };
 
-function trace(cwd: string, path: string, pattern: boolean, step: () => void): Branch[] {
+function trace(cwd: string, path: string, pattern: boolean, fs: ReturnType<typeof traversal>): Branch[] {
   const absolute = rulesPath(cwd, path);
   const [root, segments] = splitPath(absolute);
   const branches: Branch[] = [];
@@ -43,7 +92,7 @@ function trace(cwd: string, path: string, pattern: boolean, step: () => void): B
   for (const part of parts.slice(0, cwdParts)) part.glob = false;
 
   function walk(base: string, index: number, rest: Part[], links: ReadonlySet<string>): void {
-    step();
+    fs.step();
     if (index === rest.length) {
       if (links.size) branches.push({ prefix: base, tail: [] });
       return;
@@ -60,10 +109,10 @@ function trace(cwd: string, path: string, pattern: boolean, step: () => void): B
     }
 
     if (text === "**") walk(base, index + 1, rest, links);
-    if (!stat(base)?.isDirectory()) return;
+    if (!fs.stat(base)?.isDirectory()) return;
     const last = index === rest.length - 1;
-    for (const entry of readdirSync(base, { withFileTypes: true })) {
-      step();
+    for (const entry of fs.entries(base)) {
+      fs.step();
       if (!posix.matchesGlob(entry.name, text === "**" ? "*" : text)) continue;
       if (entry.isSymbolicLink() || (!last || text === "**") && entry.isDirectory()) {
         descend(append(base, entry.name), text === "**" ? index : index + 1, rest, links);
@@ -72,12 +121,11 @@ function trace(cwd: string, path: string, pattern: boolean, step: () => void): B
   }
 
   function descend(path: string, next: number, rest: Part[], links: ReadonlySet<string>): void {
-    const info = stat(path);
+    const info = fs.stat(path);
     if (info?.isSymbolicLink()) {
       const state = JSON.stringify([path, rest.slice(next)]);
       if (links.has(state) || links.size >= maxLinks) throw new Error("Unresolved permission path link chain");
-      const target = readlinkSync(path);
-      const [targetRoot, targetParts] = splitPath(target);
+      const [targetRoot, targetParts] = splitPath(fs.target(path));
       const base = targetRoot || nativePath(dirname(path));
       const remaining = rest.slice(next);
       const targetPath = targetParts.reduce(append, base);
@@ -111,17 +159,14 @@ function matchesBranch(path: string, branch: Branch): boolean {
 
 export function pathGlobMatcher(cwd: string, path: string) {
   if (!path || path.includes("\0")) throw new Error("Invalid permission path");
-  let steps = 0;
-  function step() {
-    if (++steps > maxSteps) throw new Error("Permission path traversal limit exceeded");
-  }
-  const subjects = trace(cwd, path, false, step).map(literalBranch);
+  const fs = traversal();
+  const subjects = trace(cwd, path, false, fs).map(literalBranch);
   const absolute = nativePath(resolve(cwd, path));
   const cache = new Map<string, { direct: boolean; linked: boolean }>();
   return (glob: string) => {
     const cached = cache.get(glob);
     if (cached) return cached;
-    const links = trace(cwd, glob, true, step);
+    const links = trace(cwd, glob, true, fs);
     const [root, parts] = splitPath(isAbsolute(glob) ? glob : cwd);
     const original: Branch = isAbsolute(glob)
       ? { prefix: root, tail: parts.map((text) => ({ text, glob: magic.test(text) })) }
@@ -136,8 +181,5 @@ export function pathGlobMatcher(cwd: string, path: string) {
 }
 
 export function linkedPaths(cwd: string, path: string): string[] {
-  let steps = 0;
-  return trace(cwd, path, false, () => {
-    if (++steps > maxSteps) throw new Error("Permission path traversal limit exceeded");
-  }).map(literalBranch);
+  return trace(cwd, path, false, traversal()).map(literalBranch);
 }

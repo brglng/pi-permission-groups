@@ -946,6 +946,21 @@ test("the default rules behave identically in each policy scope", () => {
   }
 });
 
+test("built-in search globs share a traversal budget in nontrivial workspaces", () => {
+  const source = join(dirs.project, "src");
+  mkdirSync(source, { recursive: true });
+  for (let i = 0; i < 3_000; i++) writeFileSync(join(source, `file-${i}.txt`), "");
+  writeFileSync(join(source, ".env"), "fixture");
+  symlinkSync("src/.env", join(dirs.project, "credential-link"));
+
+  const policy = loadPolicy(dirs.project, true);
+  assert.equal(policy("grep", {}), "allow");
+  assert.equal(policy("grep", { path: "src/file-0.txt" }), "allow");
+  assert.equal(policy("grep", { path: ".." }), "ask");
+  assert.equal(policy("grep", { path: "src/.env" }), "deny");
+  assert.equal(policy("grep", { path: "credential-link" }), "deny");
+});
+
 test("fffind without a path uses the project scope without prompting", { timeout: 2000 }, async () => {
   mkdirSync(dirs.project);
   process.env[scopeKey] = "/mock/pi2-scope.json";
