@@ -3,6 +3,16 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.6.0
+
+- Ship the built-in policy as `extensions/default-config.json` and link to
+  it from the README. Built-in and file-based policies use the same parser
+  and matcher. Built-in rules still apply only when neither scope decides.
+- Replace the built-in filesystem checks with ordinary path globs. The
+  `./**` fallback for reads and searches does not require paths to exist or
+  symlink targets to stay inside the project. Review the default rules and
+  add explicit policy rules if you relied on the previous checks.
+
 ## 0.5.0
 
 - Support ordered `tools` arrays for per-tool exceptions and fallback
