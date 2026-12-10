@@ -16,7 +16,7 @@
     "@earendil-works/pi-coding-agent": "*",
     "@earendil-works/pi-tui": "*"
   },
-  "files": ["extensions/permission.ts", "extensions/policy.ts", "extensions/path-globs.ts"],
+  "files": ["extensions/permission.ts", "extensions/policy.ts", "extensions/path-globs.ts", "extensions/default-config.json"],
   "scripts": {
     "test": "node --test tests/permission.test.mjs"
   },

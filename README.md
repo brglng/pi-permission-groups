@@ -186,24 +186,16 @@ symlinks:
 
 ### Built-in Policy
 
-When neither scope decides, `read` denies paths containing a `.ssh`, `.gnupg`,
-`.aws`, or `.kube` segment, or a basename matching `.env`, `.env.*`, `.netrc`,
-`.npmrc`, `*.pem`, `*.key`, `id_rsa`, `id_dsa`, `id_ecdsa`, or `id_ed25519`
-(case-insensitive). It checks the normalized path, link hops, and real path.
-Otherwise, `read` allows existing regular files whose real paths are inside
-Pi's working directory. `grep`, `find`, `fffind`, `ffgrep`, and `ls` apply the
-same checks to their scopes, allowing existing project directories (`ls`
-only allows directories by default). An omitted scope means the working
-directory. The built-in search policy checks only `path`, not other arguments
-such as `cursor`. For `fffind` and `ffgrep`, blank paths use the working
-directory; glob filters such as `*.ts` and `src/**` are allowed when their
-literal directory prefix is verified to be inside the project. These checks
-do not filter individual entries.
+When neither the global nor the trusted project configuration decides, the
+extension uses the [built-in configuration](extensions/default-config.json).
 
-`codemode` defaults to `allow`. Outside or unresolved paths, `write`, `edit`,
-and other tools (including `fff-multi-grep`) default to `ask`. These checks are
-not a sandbox and do not inspect commands or prevent links from changing after
-approval.
+Built-in rules are parsed and matched the same way as rules loaded from a
+file. Only their precedence differs: the built-in rules are the fallback.
+The tool-specific credential denials take precedence over the `./**` fallback.
+That fallback matches paths relative to the working directory; it does not
+require that a path exist or that a symlink target stay inside the project.
+Search rules match the scope, not individual results. The policy is not a
+sandbox.
 
 ## Approval
 

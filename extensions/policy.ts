@@ -1,8 +1,8 @@
-import { accessSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, posix, relative, resolve as resolvePath, sep } from "node:path";
-import { fileURLToPath } from "node:url";
-import { linkedPaths, pathGlobMatcher } from "./path-globs.ts";
+import { join, posix, sep } from "node:path";
+import defaultConfig from "./default-config.json" with { type: "json" };
+import { pathGlobMatcher } from "./path-globs.ts";
 
 const actions = ["allow", "deny", "ask"] as const;
 export type Action = typeof actions[number];
@@ -11,14 +11,12 @@ type Rules<T> = Map<string, T>;
 type ToolRule = string | { raw: Rules<string>; paths?: Rules<string> };
 type Group = { tools: Rules<ToolRule> | [string, ToolRule][] };
 type Config = { groups: Map<string, Group>; allowProjectOverrideGlobalDeny: boolean };
-type Scope = "global" | "project";
+type Scope = "global" | "project" | "built-in";
 type Warn = (message: string) => void;
 
 const fileTools = new Set(["read", "write", "edit"]);
 const searchTools = new Set(["grep", "find", "fffind", "ffgrep", "ls"]);
 const commandTools = new Set(["bash", "powershell"]);
-const credentialDirs = new Set([".ssh", ".gnupg", ".aws", ".kube"]);
-const credentialFiles = new Set([".env", ".netrc", ".npmrc", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"]);
 const configPath = ["extensions", "pi-permission-groups", "config.json"];
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -89,7 +87,7 @@ function toolValue(value: unknown, pattern: string, location: string): ToolRule 
 
 function parseConfig(value: unknown, global: boolean): Config {
   const root = new Map(entries(value, "config", global ? ["groups", "allowProjectOverrideGlobalDeny"] : ["groups"]));
-  const override = root.get("allowProjectOverrideGlobalDeny") ?? false;
+  const override = root.get("allowProjectOverrideGlobalDeny") ?? defaultConfig.allowProjectOverrideGlobalDeny;
   if (root.has("allowProjectOverrideGlobalDeny") && typeof root.get("allowProjectOverrideGlobalDeny") !== "boolean") {
     invalid("config.allowProjectOverrideGlobalDeny", "expected a boolean");
   }
@@ -257,72 +255,7 @@ export function pathSubject(tool: string, input: Record<string, unknown>): strin
   return typeof path === "string" ? path : undefined;
 }
 
-function isCredentialPath(path: string): boolean {
-  const segments = path.toLowerCase().split(/[\\/]/);
-  const name = segments.at(-1) ?? "";
-  return segments.some((segment) => credentialDirs.has(segment)) || credentialFiles.has(name) ||
-    name.startsWith(".env.") || name.endsWith(".pem") || name.endsWith(".key");
-}
-
-function readPath(cwd: string, input: string): string {
-  // Match the primary path normalization used by Pi's read tool.
-  let path = input.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ").replace(/^@/, "");
-  if (process.platform === "win32" && !path.includes("\\")) {
-    path = path.replace(/^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i,
-      (_, drive: string, rest?: string) => `${drive}:\\${rest?.replaceAll("/", "\\") ?? ""}`);
-  }
-  if (path === "~") path = homedir();
-  else if (path.startsWith("~/") || (process.platform === "win32" && path.startsWith("~\\"))) {
-    path = join(homedir(), path.slice(2));
-  } else if (path.startsWith("file://")) path = fileURLToPath(path);
-  return resolvePath(cwd, path);
-}
-
-function isWithin(root: string, path: string): boolean {
-  const child = relative(root, path);
-  return !isAbsolute(child) && child !== ".." && !child.startsWith(`..${sep}`);
-}
-
-function builtin(cwd: string, tool: string, input: Record<string, unknown>): Action {
-  if (tool === "codemode") return "allow";
-  const isSearch = searchTools.has(tool);
-  if (tool !== "read" && !isSearch) return "ask";
-  const scope = isSearch && (input.path === undefined || input.path === "") ? "." : input.path;
-  if (typeof scope !== "string" || scope.includes("\0")) return "ask";
-  try {
-    const isFff = tool === "fffind" || tool === "ffgrep";
-    // FFF treats blank constraints as an unfiltered workspace search.
-    const literal = isFff ? scope.trim() || "." : scope;
-    if (!literal.trim()) return "ask";
-    let path = isFff
-      ? resolvePath(cwd, literal === "~" || literal.startsWith("~/") ? join(homedir(), literal.slice(1)) : literal)
-      : readPath(cwd, literal);
-    if (isCredentialPath(path)) return "deny";
-    const isFffGlob = isFff && /[*?[{]/.test(literal);
-    if (isFff && literal.includes("!")) return "ask";
-    if (isFffGlob) {
-      // Check the literal directory before the first glob segment, not the glob as a file.
-      if (literal.split(sep === "\\" ? /[\\/]/ : "/").includes("..")) return "ask";
-      const segments = path.split(sep);
-      const boundary = segments.findIndex((segment) => /[*?[{]/.test(segment));
-      if (boundary < 0) return "ask";
-      path = segments.slice(0, boundary).join(sep) + sep;
-      if (!isWithin(cwd, path)) return "ask";
-    }
-    if (linkedPaths(cwd, path).some(isCredentialPath)) return "deny";
-    const real = realpathSync.native(path);
-    if (isCredentialPath(real)) return "deny";
-    // If the primary path is unavailable, Pi may try alternate filename spellings.
-    accessSync(path);
-    if (isWithin(realpathSync.native(cwd), real)) {
-      const stat = statSync(real);
-      if ((!isFffGlob && tool !== "ls" && stat.isFile()) || (isSearch && stat.isDirectory())) return "allow";
-    }
-  } catch {
-    // Never auto-allow a path we cannot resolve or inspect.
-  }
-  return "ask";
-}
+const builtinConfig = parseConfig(defaultConfig, true);
 
 function isMissing(error: unknown): boolean {
   return isRecord(error) && error.code === "ENOENT";
@@ -365,6 +298,7 @@ export function loadPolicy(cwd: string, trusted: boolean): Policy {
     const pathMatch = typeof subject === "string" ? () => matcher ??= pathGlobMatcher(cwd, subject) : undefined;
     const base = resolve(global, "global", tool, input, pathMatch, warn);
     if (base === "deny" && !global?.allowProjectOverrideGlobalDeny) return base;
-    return resolve(project, "project", tool, input, pathMatch, warn) ?? base ?? builtin(cwd, tool, input);
+    return resolve(project, "project", tool, input, pathMatch, warn) ?? base ??
+      resolve(builtinConfig, "built-in", tool, input, pathMatch, warn) ?? "ask";
   };
 }

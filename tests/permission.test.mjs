@@ -6,6 +6,7 @@ import { setImmediate } from "node:timers/promises";
 import test, { beforeEach } from "node:test";
 import { stripVTControlCharacters } from "node:util";
 import { createEditToolDefinition, createWriteToolDefinition, initTheme } from "@earendil-works/pi-coding-agent";
+import defaultConfig from "../extensions/default-config.json" with { type: "json" };
 import permission from "../extensions/permission.ts";
 import { loadPolicy } from "../extensions/policy.ts";
 
@@ -144,7 +145,7 @@ test("Pi2 serializes ask floats and diff review without a second prompt for deni
   const input = { command: "echo  hello\tworld\n" };
   const first = call("bash", input);
   const diff = call("write", { path: "a.txt", content: "hello" }, { parentToolCallId: "parent" });
-  const last = call("read", { path: "a.txt" });
+  const last = call("read", { path: "../a.txt" });
   await setImmediate();
   assert.equal(dialogs.length, 1);
   assert.equal(dialogs[0].title, "__pi_ask__");
@@ -409,7 +410,7 @@ test("TUI boxes ordinary tool arguments with bold keys and aligned literal value
 });
 
 test("TUI defers native read and generic tool renderers until approval", { timeout: 2000 }, async () => {
-  const { call, dialogs, emit, resolveRenderer } = setup(undefined, "tui");
+  const { call, dialogs, emit, resolveRenderer } = setup({ groups: { default: { tools: { read: "ask" } } } }, "tui");
   const component = { render: () => ["native call"], invalidate() {} };
   const renderer = {
     renderShell: "self",
@@ -450,7 +451,7 @@ test("TUI defers native read and generic tool renderers until approval", { timeo
 });
 
 test("TUI keeps denied previews hidden but leaves file previews and history alone", { timeout: 2000 }, async () => {
-  const { call, dialogs, emit, resolveRenderer } = setup(undefined, "tui");
+  const { call, dialogs, emit, resolveRenderer } = setup({ groups: { default: { tools: { read: "ask" } } } }, "tui");
   const component = { render: () => ["native call"], invalidate() {} };
   const renderer = { renderCall: () => component };
   const toolCallId = "denied-read";
@@ -710,10 +711,10 @@ test("checks command grants inside the queue and clears them on session start", 
 
 test("a pending approval cannot populate the next session's grants", { timeout: 2000 }, async () => {
   const { call, dialogs, sessionStart } = setup();
-  const first = call("read", { path: "a.txt" });
+  const first = call("read", { path: "../a.txt" });
   await setImmediate();
   sessionStart();
-  const next = call("read", { path: "a.txt" });
+  const next = call("read", { path: "../a.txt" });
   dialogs[0].resolve(sessionChoice);
   assert.equal(await first, undefined);
   await setImmediate();
@@ -896,51 +897,53 @@ test("invalid configuration fails closed", async () => {
   assert.match((await call("read", { path: "a" })).reason, /Unable to load permission policy/);
   rmSync(configPath("global"));
   sessionStart();
-  assert.match((await call("read", { path: "a" }, {}, { hasUI: false })).reason, /interactive UI/);
+  assert.match((await call("read", { path: "../a" }, {}, { hasUI: false })).reason, /interactive UI/);
 });
 
-test("builtin denies common credential reads and asks for other tools", () => {
-  const policy = loadPolicy(dirs.project, true);
-  for (const tool of ["read", "write", "edit"]) {
-    for (const path of [
-      ".env", ".env.example", "config/.env.local", "a/.ssh", "a/.gnupg/pubring.kbx",
-      "a/.aws/credentials", "C:\\Users\\me\\.kube\\config", ".netrc", ".npmrc", "server.pem",
-      "data/server.key", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "a\\..\\.env", "@.env", ".ENV",
-    ]) assert.equal(policy(tool, { path }), tool === "read" ? "deny" : "ask", `${tool}: ${path}`);
-    for (const path of [
-      "app.env", ".envrc", "env.example", ".ssh-backup/config", ".awstats/file", ".gnupg.txt",
-      ".kubeconfig", ".netrc.bak", ".npmrc-template", "server.pem.txt", "server.key.pub",
-      "id_rsa.pub", "my_id_rsa", "docs/.aws/../notes.md", "docs/.env/example.txt",
-    ]) assert.equal(policy(tool, { path }), "ask", `${tool}: ${path}`);
-  }
-  assert.equal(loadPolicy(join(dirs.project, ".ssh"), true)("read", { path: "config" }), "deny");
-  for (const tool of ["bash", "powershell", "other"]) {
-    assert.equal(policy(tool, { path: ".env", command: "cat .env" }), "ask");
-  }
-  assert.equal(policy("read", { path: null }), "ask");
+test("README links to the built-in configuration", () => {
+  const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+  const builtInSection = readme.split("### Built-in Policy\n")[1]?.split("\n## ")[0];
+  assert.match(builtInSection, /\]\(extensions\/default-config\.json\)/);
 });
 
-test("builtin only allows existing project files with contained real paths", () => {
-  mkdirSync(dirs.project, { recursive: true });
-  const sibling = `${dirs.project}-sibling`;
-  mkdirSync(sibling);
-  const local = join(dirs.project, "notes.md");
-  const outside = join(sibling, "notes.md");
-  const credential = join(dirs.project, ".env.local");
-  for (const path of [local, outside, credential]) writeFileSync(path, "fixture");
-  symlinkSync(local, join(dirs.project, "local-link"));
+test("the default rules behave identically in each policy scope", () => {
+  mkdirSync(dirs.project);
+  const outside = join(dirs.project, "..", "outside.txt");
+  writeFileSync(outside, "fixture");
+  writeFileSync(join(dirs.project, ".env.local"), "fixture");
   symlinkSync(outside, join(dirs.project, "outside-link"));
-  symlinkSync(credential, join(dirs.project, "credential-link"));
-  const policy = loadPolicy(dirs.project, true);
-  const read = (path) => policy("read", { path });
-  for (const path of [local, "notes.md", "./notes.md", "@notes.md", "local-link"]) {
-    assert.equal(read(path), "allow", path);
+  symlinkSync(join(dirs.project, ".env.local"), join(dirs.project, "credential-link"));
+
+  const builtin = loadPolicy(dirs.project, true);
+  config("global", defaultConfig);
+  const global = loadPolicy(dirs.project, true);
+  rmSync(configPath("global"));
+  config("project", { groups: defaultConfig.groups });
+  const project = loadPolicy(dirs.project, true);
+
+  for (const [tool, input, expected] of [
+    ["read", { path: "missing.txt" }, "allow"],
+    ["read", { path: "outside-link" }, "allow"],
+    ["read", { path: "../unmatched.txt" }, "ask"],
+    ["read", { path: "credential-link" }, "deny"],
+    ["read", { path: ".env.local" }, "deny"],
+    ["read", { path: "src/.ssh/credentials" }, "deny"],
+    ["read", { path: "server.key" }, "deny"],
+    ["read", { path: null }, "ask"],
+    ["ls", { path: "" }, "allow"],
+    ["fffind", { path: "src/**", cursor: "opaque" }, "allow"],
+    ["ffgrep", {}, "allow"],
+    ["grep", {}, "allow"],
+    ["find", {}, "allow"],
+    ["codemode", {}, "allow"],
+    ["write", { path: ".env.local" }, "ask"],
+    ["edit", { path: ".env.local" }, "ask"],
+    ["other/tool", {}, "ask"],
+  ]) {
+    for (const policy of [builtin, global, project]) {
+      assert.equal(policy(tool, input), expected, `${tool}: ${JSON.stringify(input)}`);
+    }
   }
-  for (const path of [outside, "../project-sibling/notes.md", "outside-link", "missing.md", "."]) {
-    assert.equal(read(path), "ask", path);
-  }
-  assert.equal(read("credential-link"), "deny");
-  assert.equal(read(credential), "deny");
 });
 
 test("fffind without a path uses the project scope without prompting", { timeout: 2000 }, async () => {
@@ -952,43 +955,6 @@ test("fffind without a path uses the project scope without prompting", { timeout
   await setImmediate();
   assert.deepEqual(dialogs, []);
   assert.equal(await result, undefined);
-});
-
-test("builtin search policy checks project scope, credentials and external paths", () => {
-  mkdirSync(dirs.project);
-  mkdirSync(join(dirs.project, "src"));
-  const outside = `${dirs.project}-outside`;
-  mkdirSync(outside);
-  mkdirSync(join(dirs.project, ".ssh"));
-  symlinkSync(outside, join(dirs.project, "external"), "dir");
-  symlinkSync(join(dirs.project, ".ssh"), join(dirs.project, "private"), "dir");
-  const policy = loadPolicy(dirs.project, true);
-  for (const tool of ["grep", "find", "fffind", "ffgrep", "ls"]) {
-    assert.equal(policy(tool, {}), "allow", tool);
-    for (const path of [".", "src/", join(dirs.project, "src")]) assert.equal(policy(tool, { path }), "allow", tool);
-    for (const path of [outside, "../project-outside", "external", "missing"]) assert.equal(policy(tool, { path }), "ask", tool);
-    for (const path of [".env.local", ".ssh/", "private"]) assert.equal(policy(tool, { path }), "deny", tool);
-  }
-  for (const tool of ["fffind", "ffgrep"]) {
-    for (const path of [" ", "./", "**", "**/", "**/*", "*.ts", "./**/*.ts", "src/**", "src/**/*.ts",
-      "{src,lib}/**", join(dirs.project, "src", "**", "*.ts")]) {
-      assert.equal(policy(tool, { path }), "allow", `${tool}: ${path}`);
-    }
-    for (const path of ["../project-outside/**", join(outside, "**"), "external/**", "missing/**", "src/../**"]) {
-      assert.equal(policy(tool, { path }), "ask", `${tool}: ${path}`);
-    }
-    for (const path of [".ssh/**", "private/**"]) {
-      assert.equal(policy(tool, { path }), "deny", `${tool}: ${path}`);
-    }
-    assert.equal(policy(tool, { cursor: "opaque" }), "allow");
-    assert.equal(policy(tool, { path: "src", cursor: "opaque" }), "allow");
-    assert.equal(policy(tool, { path: outside, cursor: "opaque" }), "ask");
-    assert.equal(policy(tool, { path: ".ssh", cursor: "opaque" }), "deny");
-  }
-  assert.equal(policy("ls", { path: "" }), "allow");
-  writeFileSync(join(dirs.project, "notes.txt"), "fixture");
-  assert.equal(policy("ls", { path: "notes.txt" }), "ask");
-  assert.equal(policy("fff-multi-grep", {}), "ask");
 });
 
 test("builtin runs only when both scopes fail to decide", () => {
@@ -1133,6 +1099,7 @@ test("path globs expand environment variables and home in both scopes", (t) => {
     [`${root}/docs/**`]: "deny",
     "${PI_PERMISSION_GROUPS_TEST_ROOT}/docs/private": "deny",
     "~/review/**": "allow",
+    "./~/review/**": "ask",
   }])) } } });
   const policy = loadPolicy(dirs.project, true);
   for (const tool of tools) {
@@ -1166,7 +1133,7 @@ test("command globs match the raw line, including whitespace and slashes", async
 
 test("nested calls can request approval through their RPC UI", { timeout: 2000 }, async () => {
   const { call, dialogs } = setup();
-  const child = call("read", { path: "child.txt" }, { parentToolCallId: "subagent" });
+  const child = call("read", { path: "../child.txt" }, { parentToolCallId: "subagent" });
   await setImmediate();
   assert.deepEqual(dialogs[0].options, ordinaryOptions);
   dialogs[0].resolve("Allow");
@@ -1220,7 +1187,7 @@ test("dialog errors and rejected turns do not strand later calls", { timeout: 20
   const { call, dialogs } = setup();
   const failure = call("bash", {});
   const unexpected = assert.rejects(call("write", { get path() { throw new Error("bad input"); } }), /bad input/);
-  const later = call("ls", {});
+  const later = call("ls", { path: ".." });
   await setImmediate();
   dialogs[0].resolve("Deny with Reason");
   await setImmediate();

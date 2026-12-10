@@ -1,0 +1,30 @@
+{
+  "allowProjectOverrideGlobalDeny": false,
+  "groups": {
+    "default": {
+      "tools": {
+        "{read,grep,find,fffind,ffgrep,ls}": {
+          "**/{.ssh,.gnupg,.aws,.kube}": "deny",
+          "**/{.ssh,.gnupg,.aws,.kube}/**": "deny",
+          "**/{.ssh,.gnupg,.aws,.kube}/**/.*": "deny",
+          "**/{.ssh,.gnupg,.aws,.kube}/**/.*/**": "deny",
+          "**/.*/**/{.ssh,.gnupg,.aws,.kube}": "deny",
+          "**/.*/**/{.ssh,.gnupg,.aws,.kube}/**": "deny",
+          "**/{.env,.netrc,.npmrc,id_rsa,id_dsa,id_ecdsa,id_ed25519}": "deny",
+          "**/.env.*": "deny",
+          "**/*.{pem,key}": "deny",
+          "**/.*.{pem,key}": "deny",
+          "**/.*/**/{.env,.netrc,.npmrc,id_rsa,id_dsa,id_ecdsa,id_ed25519,.env.*}": "deny",
+          "**/.*/**/{*,.*}.{pem,key}": "deny"
+        },
+        "write": "ask",
+        "edit": "ask",
+        "bash": "ask",
+        "powershell": "ask",
+        "codemode": "allow",
+        "*": { "./**": "allow" },
+        "**": "ask"
+      }
+    }
+  }
+}
