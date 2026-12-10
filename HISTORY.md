@@ -5,9 +5,10 @@ at the top.
 
 ## 0.6.1
 
-- Fix project-local `grep` calls that were rejected when overlapping permission
-  globs exhausted the path traversal budget. Reuse directory listings and
-  symlink checks within each permission decision while keeping traversal bounded.
+- Fix project-local `grep` and `ffgrep` denials in large workspaces. Reuse
+  filesystem observations within each decision without a traversal limit.
+  Skip cyclic symlink branches in rule globs; a requested path that cannot be
+  resolved because of a symlink cycle still fails closed.
 
 ## 0.6.0
 

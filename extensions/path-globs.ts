@@ -2,9 +2,6 @@ import { lstatSync, readdirSync, readlinkSync } from "node:fs";
 import { dirname, isAbsolute, parse, posix, resolve, sep } from "node:path";
 
 const magic = /[*?\[\]{}()]/;
-const maxObservations = 25_000;
-const maxWalkSteps = 1_000_000;
-const maxLinks = 40;
 
 function nativePath(path: string): string {
   return path.split(sep).join("/");
@@ -33,37 +30,22 @@ function stat(path: string) {
 }
 
 function traversal() {
-  let observations = 0;
-  let walkSteps = 0;
   const stats = new Map<string, ReturnType<typeof stat>>();
   const directories = new Map<string, ReturnType<typeof listDirectory>>();
   const targets = new Map<string, string>();
-  function charge(count: number) {
-    observations += count;
-    if (observations > maxObservations) throw new Error("Permission path traversal limit exceeded");
-  }
   function listDirectory(path: string) {
     return readdirSync(path, { withFileTypes: true });
   }
-  // Share observations only within one permission decision. Bound repeated
-  // in-memory work separately, including branching through overlapping globs.
+  // Share observations only within one permission decision.
   return {
-    step() {
-      if (++walkSteps > maxWalkSteps) throw new Error("Permission path traversal limit exceeded");
-    },
     stat(path: string) {
-      if (!stats.has(path)) {
-        charge(1);
-        stats.set(path, stat(path));
-      }
+      if (!stats.has(path)) stats.set(path, stat(path));
       return stats.get(path);
     },
     entries(path: string) {
       let entries = directories.get(path);
       if (!entries) {
-        charge(1);
         entries = listDirectory(path);
-        charge(entries.length);
         directories.set(path, entries);
       }
       return entries;
@@ -71,7 +53,6 @@ function traversal() {
     target(path: string) {
       let target = targets.get(path);
       if (target === undefined) {
-        charge(1);
         target = readlinkSync(path);
         targets.set(path, target);
       }
@@ -91,55 +72,108 @@ function trace(cwd: string, path: string, pattern: boolean, fs: ReturnType<typeo
   const cwdParts = isAbsolute(path) ? 0 : splitPath(cwd)[1].length;
   for (const part of parts.slice(0, cwdParts)) part.glob = false;
 
-  function walk(base: string, index: number, rest: Part[], links: ReadonlySet<string>): void {
-    fs.step();
-    if (index === rest.length) {
-      if (links.size) branches.push({ prefix: base, tail: [] });
-      return;
-    }
-    const part = rest[index];
-    const text = part.text;
-    if (!part.glob) {
-      if (text === "." || text === "..") {
-        walk(text === "." ? base : nativePath(dirname(base)), index + 1, rest, links);
-        return;
-      }
-      descend(append(base, text), index + 1, rest, links);
-      return;
-    }
+  const activeLinks = new Set<string>();
+  const activeGlobstars = new Map<number, Set<string>>();
 
-    if (text === "**") walk(base, index + 1, rest, links);
-    if (!fs.stat(base)?.isDirectory()) return;
-    const last = index === rest.length - 1;
-    for (const entry of fs.entries(base)) {
-      fs.step();
-      if (!posix.matchesGlob(entry.name, text === "**" ? "*" : text)) continue;
-      if (entry.isSymbolicLink() || (!last || text === "**") && entry.isDirectory()) {
-        descend(append(base, entry.name), text === "**" ? index : index + 1, rest, links);
+  // Resolve each target before resuming the original path. The same link can
+  // legitimately appear again in the original path after its target resolves.
+  function follow(link: string, tail: Part[], via: Branch[]): string | undefined {
+    if (activeLinks.has(link)) return;
+    activeLinks.add(link);
+    try {
+      const [targetRoot, targetParts] = splitPath(fs.target(link));
+      let base = targetRoot || nativePath(dirname(link));
+      via.push({ prefix: targetParts.reduce(append, base), tail });
+      for (const [index, part] of targetParts.entries()) {
+        if (part === ".") continue;
+        if (part === "..") {
+          base = nativePath(dirname(base));
+          continue;
+        }
+        const next = append(base, part);
+        const info = fs.stat(next);
+        if (info?.isSymbolicLink()) {
+          const remaining = targetParts.slice(index + 1).map((text) => ({ text, glob: false }));
+          const target = follow(next, remaining.concat(tail), via);
+          if (target === undefined) return;
+          base = target;
+        } else {
+          base = next;
+          if (!info || !info.isDirectory() && index + 1 < targetParts.length) {
+            return targetParts.slice(index + 1).reduce(append, base);
+          }
+        }
       }
+      return base;
+    } finally {
+      activeLinks.delete(link);
     }
   }
 
-  function descend(path: string, next: number, rest: Part[], links: ReadonlySet<string>): void {
+  function walk(base: string, index: number, linked: boolean): void {
+    if (index === parts.length) {
+      if (linked) branches.push({ prefix: base, tail: [] });
+      return;
+    }
+    const { text, glob } = parts[index];
+    if (!glob) {
+      if (text === "." || text === "..") {
+        walk(text === "." ? base : nativePath(dirname(base)), index + 1, linked);
+      } else {
+        descend(append(base, text), index + 1, linked);
+      }
+      return;
+    }
+
+    if (text !== "**") {
+      expand(base, index, linked);
+      return;
+    }
+    // A directory link can return to the same directory with the same globstar
+    // still to match. Skip only that recursive branch.
+    let ancestors = activeGlobstars.get(index);
+    if (!ancestors) activeGlobstars.set(index, ancestors = new Set());
+    if (ancestors.has(base)) return;
+    ancestors.add(base);
+    try {
+      walk(base, index + 1, linked);
+      expand(base, index, linked);
+    } finally {
+      ancestors.delete(base);
+    }
+  }
+
+  function expand(base: string, index: number, linked: boolean): void {
+    if (!fs.stat(base)?.isDirectory()) return;
+    const text = parts[index].text;
+    const recursive = text === "**";
+    const last = index === parts.length - 1;
+    for (const entry of fs.entries(base)) {
+      if (!entry.isSymbolicLink() && ((!recursive && last) || !entry.isDirectory())) continue;
+      if (!posix.matchesGlob(entry.name, recursive ? "*" : text)) continue;
+      descend(append(base, entry.name), recursive ? index : index + 1, linked);
+    }
+  }
+
+  function descend(path: string, next: number, linked: boolean): void {
     const info = fs.stat(path);
     if (info?.isSymbolicLink()) {
-      const state = JSON.stringify([path, rest.slice(next)]);
-      if (links.has(state) || links.size >= maxLinks) throw new Error("Unresolved permission path link chain");
-      const [targetRoot, targetParts] = splitPath(fs.target(path));
-      const base = targetRoot || nativePath(dirname(path));
-      const remaining = rest.slice(next);
-      const targetPath = targetParts.reduce(append, base);
-      branches.push({ prefix: targetPath, tail: remaining });
-      const redirected = targetParts.map((text) => ({ text, glob: false }));
-      walk(base, 0, redirected.concat(remaining), new Set([...links, state]));
+      const via: Branch[] = [];
+      const target = follow(path, parts.slice(next), via);
+      if (target === undefined) {
+        if (!pattern) throw new Error("Unresolved permission path link chain");
+        return;
+      }
+      for (const branch of via) branches.push(branch);
+      descend(target, next, true);
     } else if (info?.isDirectory()) {
-      walk(path, next, rest, links);
-    } else if (links.size && (next === rest.length || !info)) {
-      branches.push({ prefix: path, tail: rest.slice(next) });
+      walk(path, next, linked);
+    } else if (linked && (next === parts.length || !info)) {
+      branches.push({ prefix: path, tail: parts.slice(next) });
     }
   }
 
-  walk(root, 0, parts, new Set());
+  walk(root, 0, false);
   return branches;
 }
 

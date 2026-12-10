@@ -946,19 +946,25 @@ test("the default rules behave identically in each policy scope", () => {
   }
 });
 
-test("built-in search globs share a traversal budget in nontrivial workspaces", () => {
+test("built-in search globs handle wide workspaces and skip cyclic branches", () => {
   const source = join(dirs.project, "src");
   mkdirSync(source, { recursive: true });
-  for (let i = 0; i < 3_000; i++) writeFileSync(join(source, `file-${i}.txt`), "");
+  for (let i = 0; i < 26_000; i++) writeFileSync(join(source, `file-${i}.txt`), "");
   writeFileSync(join(source, ".env"), "fixture");
   symlinkSync("src/.env", join(dirs.project, "credential-link"));
+  symlinkSync("growing/child", join(dirs.project, "growing"));
+  symlinkSync("..", join(source, "parent"), "dir");
+  symlinkSync(".", join(dirs.project, "here"), "dir");
 
   const policy = loadPolicy(dirs.project, true);
   assert.equal(policy("grep", {}), "allow");
+  assert.equal(policy("ffgrep", { path: "src" }), "allow");
   assert.equal(policy("grep", { path: "src/file-0.txt" }), "allow");
   assert.equal(policy("grep", { path: ".." }), "ask");
   assert.equal(policy("grep", { path: "src/.env" }), "deny");
   assert.equal(policy("grep", { path: "credential-link" }), "deny");
+  assert.equal(policy("grep", { path: "here/here/src/.env" }), "deny");
+  assert.throws(() => policy("grep", { path: "growing" }), /link chain/);
 });
 
 test("fffind without a path uses the project scope without prompting", { timeout: 2000 }, async () => {
