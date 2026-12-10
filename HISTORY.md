@@ -3,6 +3,12 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.6.1
+
+- Fix project-local `grep` calls that were rejected when overlapping permission
+  globs exhausted the path traversal budget. Reuse directory listings and
+  symlink checks within each permission decision while keeping traversal bounded.
+
 ## 0.6.0
 
 - Ship the built-in policy as `extensions/default-config.json` and link to
