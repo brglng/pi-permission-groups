@@ -3,6 +3,17 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.7.0
+
+- Forward permission requests from supported local headless Pi subagents to
+  an interactive parent. Requests without a live approval route fail closed,
+  and session grants remain local to the requesting child.
+- Match direct approval prompts in the Pi TUI and pi2.nvim, including the
+  TUI's single-letter shortcuts. Forwarded pi2.nvim file reviews use a
+  disposable snapshot and only authorize the original proposal.
+- Add the global `approvalTimeoutMs` setting for forwarded requests. It
+  defaults to `0` (no timeout); cancellation or disconnect blocks approval.
+
 ## 0.6.1
 
 - Fix project-local `grep` and `ffgrep` denials in large workspaces. Reuse
