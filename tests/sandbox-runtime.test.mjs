@@ -108,6 +108,22 @@ test("buildSandboxFilesystem refuses unrepresentable overlaps and enforces exact
   assert.throws(() => buildSandboxFilesystem(normal.rules, normal.cwd, [grant], "darwin"), /approved target changed/);
 });
 
+test("buildSandboxFilesystem rejects an approval that conflicts with a restricted path alias", (t) => {
+  const { cwd, rules } = fixture(t, { default: { sandbox: { filesystem: { "alias/review.txt": "ask" } } } });
+  const directory = join(cwd, "documents");
+  const alias = join(cwd, "alias");
+  mkdirSync(directory);
+  symlinkSync(directory, alias, "dir");
+  const path = join(directory, "review.txt");
+  writeFileSync(path, "fixture");
+  const grant = shellGrantTarget(cwd, join(alias, "review.txt"), "read");
+  assert.equal(grant.path, path);
+  const baseline = buildSandboxFilesystem(rules, cwd, [], "darwin");
+  assert.ok(baseline.denyRead.includes(path));
+  assert.ok(baseline.denyRead.includes(join(alias, "review.txt")));
+  assert.throws(() => buildSandboxFilesystem(rules, cwd, [grant], "darwin"), /approved target overlaps a restricted path alias/);
+});
+
 test("buildSandboxFilesystem requires Linux writable mount roots to exist or have writable coverage", (t) => {
   const { root, cwd, rules } = fixture(t, { default: { sandbox: { filesystem: { "nested/output": "allow" } } } });
   const nested = join(cwd, "nested", "output");

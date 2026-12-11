@@ -55,6 +55,10 @@ export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grant
     if (canonical(path) !== path || (existsSync(path) && statSync(path).isDirectory() !== directory)) {
       cannotCompile("approved target changed", path);
     }
+    const mode = roots.get(path);
+    if ((mode === "read" || mode === "write") && restrict.some((root) => root !== path && canonical(root) === path)) {
+      cannotCompile("approved target overlaps a restricted path alias; use canonical workspace and policy paths", path);
+    }
   }
   for (const path of restrict) {
     if (linux && (isWithin(path, "/dev") || isWithin(path, "/proc"))) cannotCompile("protected runtime mount", path);

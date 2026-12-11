@@ -1921,12 +1921,23 @@ test("sandbox_request_access binds a once approval to the exact named command", 
   const readCheck = `printf 'started\\n'; test "$(cat review.txt)" = granted`;
   const command = `${readCheck} && printf approved`;
   const unrelated = `${readCheck} && printf different`;
+  mkdirSync(dirs.project);
   const { workspace, execute, nextDialog } = setup({ groups: {
     default: { tools: { bash: { [command]: "review", [unrelated]: "review" } } },
     review: { sandbox: { filesystem: { "review.txt": "ask" } } },
-  } });
-  mkdirSync(workspace);
+  } }, undefined, undefined, { cwd: realpathSync(dirs.project) });
   writeFileSync(join(workspace, "review.txt"), "granted");
+  const assertReadNotGranted = async (command) => {
+    const result = await execute("bash", { command });
+    assertBashFailure(result);
+    // The backend may hide file content or report an explicit read error.
+    const { output } = result.structuredContent;
+    assert.match(output, /^started$/m);
+    const diagnostic = /^cat: review\.txt: (?:Operation not permitted|Permission denied)$/m;
+    if (process.platform === "darwin" || output.trimEnd() !== "started") assert.match(output, diagnostic);
+    assert.doesNotMatch(output, /granted|approved|different/);
+  };
+  await assertReadNotGranted(command);
   const shown = nextDialog(t.signal);
   const approval = execute("sandbox_request_access", { kind: "read", path: "review.txt", reason: "Exact approval fixture", command });
   const dialog = await shown;
@@ -1934,16 +1945,6 @@ test("sandbox_request_access binds a once approval to the exact named command", 
   assert.match(dialog.title, /printf approved/);
   dialog.resolve("Allow");
   assert.match((await approval).content[0].text, /next matching sandboxed bash attempt/);
-  const assertReadNotGranted = async (command) => {
-    const result = await execute("bash", { command });
-    assertBashFailure(result);
-    // Linux masks a denied regular file with /dev/null rather than returning
-    // a read error. Require evidence the command ran and the content check failed.
-    const { output } = result.structuredContent;
-    assert.match(output, /^started$/m);
-    if (process.platform === "darwin") assert.match(output, /not permitted|denied/i);
-    else assert.equal(output.trimEnd(), "started");
-  };
   await assertReadNotGranted(unrelated);
   const result = await execute("bash", { command });
   assert.equal(result.structuredContent.exit_code, 0, result.content[0].text);
