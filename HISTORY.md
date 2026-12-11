@@ -3,6 +3,30 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.8.0
+
+- Agent `bash` and operator `!`/`!!` now use the OS sandbox by default.
+  Requires `@brglng/sandbox-runtime` 0.0.83 for this release and a working
+  platform backend. Unsupported backends or unrepresentable rules fail
+  closed, not back to an unconfined shell. Native file tools check requested
+  paths; search tools check only their starting scope, not every result.
+- Migrate ordinary tool `allow` rules to `pass` to skip tool prompts without
+  bypassing sandbox checks. Keep `allow` only for intentional bypass. An
+  approved tool `ask` still applies the sandbox. The built-in tool policy
+  passes only `read`; other tools ask unless configured otherwise.
+- Replace `/permission-groups enable|disable` with `enforce|yolo`. Tool,
+  filesystem, network, and operator-shell enforcement can be changed
+  separately for the session. Set a group's `sandbox.userShell` to `false`
+  to opt operator shells out in policy without changing agent `bash`.
+- Add per-group filesystem, domain, Unix socket, and unauthenticated SOCKS
+  rules, including filesystem `allowRead`, and session rule overrides.
+  `sandbox_request_access` requests exact one-time or session filesystem
+  grants for Bash without editing policy files or overriding a deny.
+- Runtime 0.0.83 enables Linux filesystem-only wrapping when networking is
+  unenforced, exact macOS Unix socket grants, and destination-scoped
+  unauthenticated SOCKS for the built-in listener. Ordinary network
+  authorization still applies to those SOCKS connections.
+
 ## 0.7.0
 
 - Forward permission requests from supported local headless Pi subagents to
