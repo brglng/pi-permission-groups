@@ -37,7 +37,9 @@ beforeEach((t) => {
       else process.env[key] = previous;
     });
   }
-  const root = mkdtempSync(join(tmpdir(), "pi-permission-groups-"));
+  // Use the real workspace path for approval fixtures (macOS temp paths may
+  // be exposed through a system alias). Alias-specific cases create their own.
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-permission-groups-")));
   dirs = { agent: join(root, "agent"), project: join(root, "project") };
   process.env[agentDirKey] = dirs.agent;
   t.after(() => rmSync(root, { recursive: true, force: true }));
