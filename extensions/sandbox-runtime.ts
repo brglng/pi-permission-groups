@@ -23,9 +23,11 @@ export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grant
   const optionalLogs = new Set([join(homedir(), ".npm/_logs"), join(homedir(), ".claude/debug")]);
   const runtimePaths = getDefaultWritePaths();
   const optionalWrites = runtimePaths.filter((path) => optionalLogs.has(path));
-  // Linux handles /dev itself. Its fd aliases can be procfs magic links.
+  // The host's /dev fd aliases can be procfs magic links even when compiling
+  // for a different backend. Keep these runtime-owned paths literal on Linux.
+  const linuxHost = process.platform === "linux" || process.platform === "android";
   const requiredWrites = runtimePaths.filter((path) => !optionalLogs.has(path))
-    .map((path) => linux && isWithin(path, "/dev") ? path : canonical(path));
+    .map((path) => linuxHost && isWithin(path, "/dev") ? path : canonical(path));
   const denyRead = new Set<string>();
   const denyWrite = new Set<string>();
   const allowRead = new Set<string>();

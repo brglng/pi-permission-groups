@@ -224,12 +224,13 @@ test("sandboxedBash keeps wrapping when one resource layer is off", { timeout: 1
   assert.equal(existsSync(join(root, "blocked.txt")), false);
 });
 
-test("Linux filesystem compilation accepts the runtime fd paths with piped stdio", { skip: process.platform !== "linux" }, () => {
+test("buildSandboxFilesystem accepts Linux host fd paths with piped stdio for native and simulated backends", { skip: process.platform !== "linux" }, () => {
   const runtime = new URL("../extensions/sandbox-runtime.ts", import.meta.url);
   const source = `import { buildSandboxFilesystem } from ${JSON.stringify(runtime.href)};
     import { loadPolicy } from ${JSON.stringify(new URL("../extensions/policy.ts", import.meta.url).href)};
     const cwd = process.cwd();
-    buildSandboxFilesystem(loadPolicy(cwd, false).defaultSandbox(), cwd, []);`;
+    const rules = loadPolicy(cwd, false).defaultSandbox();
+    for (const platform of ["linux", "darwin"]) buildSandboxFilesystem(rules, cwd, [], platform);`;
   const probe = spawnSync(process.execPath, ["--input-type=module", "-e", source], { encoding: "utf8" });
   assert.equal(probe.status, 0, probe.stderr);
 });

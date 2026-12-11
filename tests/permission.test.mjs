@@ -1840,14 +1840,28 @@ test("native sandbox approval is exact, session-only, and never offered on expli
   assert.match((await second).reason, /Sandbox access not granted/);
 });
 
+function assertBashFailure(result) {
+  assert.equal(result.structuredContent.exit_code, 1, result.content[0].text);
+  assert.equal(result.isError, true);
+}
+
 test("explicit bash allow and session toggle bypass OS policy; pass and tool ask do not", { skip: process.platform !== "darwin", timeout: 6000 }, async (t) => {
   const fixture = setup({ groups: { default: { tools: { bash: "pass" } } } });
   mkdirSync(fixture.workspace);
   writeFileSync(join(fixture.workspace, ".env"), "synthetic fixture");
   const escapePath = { command: "cat .env" };
   const available = hasLiveSandbox(t, { skip: false });
-  if (available) await assert.rejects(fixture.execute("bash", escapePath), /not permitted|denied/i);
-  else await assert.rejects(fixture.execute("bash", escapePath), /OS sandbox unavailable/);
+  const assertConfined = async (id) => {
+    const execution = fixture.execute("bash", escapePath, undefined, id);
+    if (!available) {
+      await assert.rejects(execution, /OS sandbox unavailable/);
+      return;
+    }
+    const result = await execution;
+    assertBashFailure(result);
+    assert.match(result.content[0].text, /not permitted|denied/i);
+  };
+  await assertConfined();
   await fixture.command("yolo");
   assert.match((await fixture.execute("bash", escapePath)).content[0].text, /synthetic fixture/);
   await fixture.command("enforce");
@@ -1855,7 +1869,7 @@ test("explicit bash allow and session toggle bypass OS policy; pass and tool ask
   fixture.sessionStart();
   assert.match((await fixture.execute("bash", escapePath)).content[0].text, /synthetic fixture/);
   await fixture.command("tool yolo");
-  await assert.rejects(fixture.execute("bash", escapePath), available ? /not permitted|denied/i : /OS sandbox unavailable/);
+  await assertConfined();
   config("global", { groups: { default: { tools: { bash: "ask" } } } });
   fixture.sessionStart();
   const shown = fixture.nextDialog();
@@ -1863,7 +1877,7 @@ test("explicit bash allow and session toggle bypass OS policy; pass and tool ask
   const approved = fixture.call("bash", escapePath, { toolCallId: id });
   (await shown).resolve("Allow");
   assert.equal(await approved, undefined);
-  await assert.rejects(fixture.execute("bash", escapePath, undefined, id), available ? /not permitted|denied/i : /OS sandbox unavailable/);
+  await assertConfined(id);
 });
 
 test("sandbox_request_access refuses denies, sandbox bypass, and wildcard grants without prompting", async () => {
@@ -1904,8 +1918,9 @@ test("sandbox_request_access keeps resource approval reachable after its shipped
 
 test("sandbox_request_access binds a once approval to the exact named command", { timeout: 10000 }, async (t) => {
   if (!hasLiveSandbox(t)) return;
-  const command = 'test "$(cat review.txt)" = granted && printf approved';
-  const unrelated = 'test "$(cat review.txt)" = granted && printf different';
+  const readCheck = `printf 'started\\n'; test "$(cat review.txt)" = granted`;
+  const command = `${readCheck} && printf approved`;
+  const unrelated = `${readCheck} && printf different`;
   const { workspace, execute, nextDialog } = setup({ groups: {
     default: { tools: { bash: { [command]: "review", [unrelated]: "review" } } },
     review: { sandbox: { filesystem: { "review.txt": "ask" } } },
@@ -1919,9 +1934,21 @@ test("sandbox_request_access binds a once approval to the exact named command", 
   assert.match(dialog.title, /printf approved/);
   dialog.resolve("Allow");
   assert.match((await approval).content[0].text, /next matching sandboxed bash attempt/);
-  await assert.rejects(execute("bash", { command: unrelated }));
-  assert.match((await execute("bash", { command })).content[0].text, /approved/);
-  await assert.rejects(execute("bash", { command }));
+  const assertReadNotGranted = async (command) => {
+    const result = await execute("bash", { command });
+    assertBashFailure(result);
+    // Linux masks a denied regular file with /dev/null rather than returning
+    // a read error. Require evidence the command ran and the content check failed.
+    const { output } = result.structuredContent;
+    assert.match(output, /^started$/m);
+    if (process.platform === "darwin") assert.match(output, /not permitted|denied/i);
+    else assert.equal(output.trimEnd(), "started");
+  };
+  await assertReadNotGranted(unrelated);
+  const result = await execute("bash", { command });
+  assert.equal(result.structuredContent.exit_code, 0, result.content[0].text);
+  assert.equal(result.structuredContent.output.trimEnd(), "started\napproved");
+  await assertReadNotGranted(command);
 });
 
 test("native sandbox approval refuses a path retargeted while the prompt is open", { timeout: 2000 }, async () => {
