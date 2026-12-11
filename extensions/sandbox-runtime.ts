@@ -1,0 +1,340 @@
+import { spawn, spawnSync } from "node:child_process";
+import { constants, accessSync, existsSync, lstatSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { createSandboxManager, getDefaultWritePaths, NetworkConfigSchema, type SandboxRuntimeConfig } from "@brglng/sandbox-runtime";
+import { getShellConfig, type BashOperations } from "@earendil-works/pi-coding-agent";
+import type { SandboxPolicy } from "./policy.ts";
+import { filesystemPaths, filesystemPattern, homeSshPublicFile, isWithin, nativePathMatcher, sandboxGlobBase, sandboxGlobMatcher, unaliasedRegularFile } from "./sandbox-policy.ts";
+
+export type FilesystemGrant = { kind: "read" | "write"; path: string; directory: boolean };
+export type ShellGrant = FilesystemGrant & { selection: string; command?: string };
+
+export function matchesShellGrant(grant: ShellGrant, selection: string, command?: string): boolean {
+  return grant.selection === selection && (grant.command === undefined || grant.command === command);
+}
+type Filesystem = SandboxRuntimeConfig["filesystem"];
+
+export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grants: FilesystemGrant[], platform = process.platform): Filesystem {
+  const linux = platform === "linux" || platform === "android";
+  const canonical = (path: string) => filesystemPaths(cwd, path).at(-1)!;
+  // The runtime injects these write allowances independently of our config.
+  // Keep its scratch and device access, but suppress optional home log writes.
+  const optionalLogs = new Set([join(homedir(), ".npm/_logs"), join(homedir(), ".claude/debug")]);
+  const runtimePaths = getDefaultWritePaths();
+  const optionalWrites = runtimePaths.filter((path) => optionalLogs.has(path));
+  // Linux handles /dev itself. Its fd aliases can be procfs magic links.
+  const requiredWrites = runtimePaths.filter((path) => !optionalLogs.has(path))
+    .map((path) => linux && isWithin(path, "/dev") ? path : canonical(path));
+  const denyRead = new Set<string>();
+  const denyWrite = new Set<string>();
+  const allowRead = new Set<string>();
+  const allowWrite = new Set<string>();
+  const permission = (path: string) => {
+    const paths = filesystemPaths(cwd, path);
+    const read = policy.literalPath(paths, true, "read");
+    if (read === "deny") return "deny";
+    const write = policy.literalPath(paths, true, "write");
+    const matching = grants.filter((grant) => grant.path === path);
+    if (write === "allow" || write === "pass" || (write === "ask" && matching.some(({ kind }) => kind === "write"))) return "write";
+    return read !== "ask" || matching.some(({ kind }) => kind === "read") ? "read" : "ask";
+  };
+  const roots = new Map([...new Set([...policy.filesystemRoots(), ...grants.map(({ path }) => path)])]
+    .map((path) => [path, permission(path)] as const));
+  const restrict = [...roots].filter(([, mode]) => mode === "ask" || mode === "deny").map(([path]) => path);
+  const readOnly = [...roots].filter(([, mode]) => mode === "read").map(([path]) => path);
+  const cannotCompile = (reason: string, path: string) => {
+    throw new Error(`Cannot enforce sandbox filesystem policy: ${reason} (${JSON.stringify(path)}). Adjust the overlapping rules or explicitly allow the tool to bypass the sandbox.`);
+  };
+  for (const path of [...roots.keys(), ...requiredWrites, ...optionalWrites]) {
+    if (!filesystemPattern(path)) cannotCompile("unsupported characters in resolved path", path);
+  }
+  for (const { path, directory } of grants) {
+    if (canonical(path) !== path || (existsSync(path) && statSync(path).isDirectory() !== directory)) {
+      cannotCompile("approved target changed", path);
+    }
+  }
+  for (const path of restrict) {
+    if (linux && (isWithin(path, "/dev") || isWithin(path, "/proc"))) cannotCompile("protected runtime mount", path);
+    if (requiredWrites.some((root) => isWithin(root, path))) cannotCompile("required runtime write path inside a restriction", path);
+    denyRead.add(path);
+    denyWrite.add(path);
+  }
+  for (const path of readOnly) {
+    if (linux && (isWithin(path, "/dev") || isWithin(path, "/proc"))) cannotCompile("protected runtime mount", path);
+    if (requiredWrites.some((root) => isWithin(root, path))) cannotCompile("required runtime write path inside a read-only grant", path);
+    // A read approval for a target inside a writable tree must not restore writes.
+    denyWrite.add(path);
+  }
+  for (const path of optionalWrites) {
+    const resolved = canonical(path);
+    if (!filesystemPattern(resolved)) cannotCompile("unsupported characters in runtime log path", resolved);
+    if (linux && restrict.some((root) => isWithin(resolved, root) || isWithin(path, root))) {
+      cannotCompile("runtime log mount inside a read restriction", path);
+    }
+    if (permission(path) === "write") continue;
+    if (requiredWrites.some((root) => isWithin(root, resolved))) cannotCompile("runtime log aliases a required write path", path);
+    if (resolved !== path && permission(resolved) === "write") cannotCompile("runtime log aliases a writable policy path", path);
+    denyWrite.add(path);
+    denyWrite.add(resolved);
+    readOnly.push(resolved);
+  }
+  const writableAncestors = linux ? [...new Set([
+    ...[...roots].filter(([, mode]) => mode === "write").map(([path]) => path),
+    ...runtimePaths.filter((path) => !optionalLogs.has(path) || permission(path) === "write"),
+  ])].filter((path) => !isWithin(path, "/dev") && !isWithin(path, "/proc") && existsSync(path) &&
+    statSync(path, { throwIfNoEntry: false })?.isDirectory() && canonical(path) === path) : [];
+  for (const [path, mode] of roots) {
+    if (mode === "ask" || mode === "deny") continue;
+    const restrictions = restrict.filter((root) => isWithin(path, root));
+    const verifiedSshRead = mode === "read" && restrictions.length > 0 &&
+      restrictions.every((root) => root === dirname(path)) && homeSshPublicFile(path);
+    if (restrictions.length && !verifiedSshRead) cannotCompile("grant inside an explicit ask or deny subtree", path);
+    if (mode === "write" && readOnly.some((root) => isWithin(path, root))) cannotCompile("write grant inside a read-only grant", path);
+    if (mode === "read" && restrict.some((root) => isWithin(root, path))) cannotCompile("directory read grant contains a restriction", path);
+    if (linux && !existsSync(path)) {
+      if (grants.some((grant) => grant.path === path)) cannotCompile("Linux can only mount an existing access-grant target", path);
+      // Bubblewrap skips absent writable mounts. An existing writable directory
+      // can still cover the path unless the overlap checks above rejected it.
+      if (mode === "write" && !writableAncestors.some((root) => isWithin(canonical(path), root))) {
+        cannotCompile("Linux requires a writable root to exist or have an existing writable ancestor", path);
+      }
+    }
+    // Seatbelt's literal-config paths are subpath filters. The singleton
+    // class forces an anchored runtime regex for this exact file only.
+    allowRead.add(verifiedSshRead && platform === "darwin" ? `${path.slice(0, -1)}[${path.at(-1)}]` : path);
+    if (mode === "write") allowWrite.add(path);
+  }
+  const globs = policy.filesystemGlobRules().map((rule) => ({ ...rule, base: sandboxGlobBase(rule.pattern) }));
+  const overlaps = (a: string, b: string) => Boolean(nativePathMatcher(a)(b) || nativePathMatcher(b)(a));
+  for (const { pattern, base, read, write } of globs) {
+    if (base === "/" || [...requiredWrites, ...optionalWrites].some((path) => isWithin(path, base))) {
+      cannotCompile("glob may cover a required runtime path", pattern);
+    }
+    if (linux) {
+      const enclosing = restrict.find((root) => isWithin(base, root) &&
+        policy.literalPath([root], true, "read") === "deny" && canonical(root) === root &&
+        lstatSync(root, { throwIfNoEntry: false })?.isDirectory());
+      if (read !== "allow" || write !== "deny" || !enclosing ||
+          restrict.some((root) => root !== enclosing && nativePathMatcher(root)(base)) ||
+          policy.filesystemCredentialRoots().some((root) => overlaps(root, base))) {
+        cannotCompile("Linux only supports read-only glob snapshots inside an existing literal read-denied directory", pattern);
+      }
+      const matcher = sandboxGlobMatcher(pattern);
+      if (!existsSync(base)) continue;
+      for (const entry of readdirSync(base, { recursive: true, withFileTypes: true })) {
+        const path = join(entry.parentPath, entry.name);
+        if (!matcher.test(path)) continue;
+        if (!filesystemPattern(path) || !unaliasedRegularFile(path) ||
+            policy.path([path], true, "read") !== "allow" || policy.path([path], true, "write") !== "deny") {
+          cannotCompile("Linux snapshot match is not an unaliased, read-only regular file", path);
+        }
+        allowRead.add(path);
+      }
+      continue;
+    }
+    if (platform !== "darwin") cannotCompile("filesystem globs are not supported on this platform", pattern);
+    if (globs.some((other) => other.pattern !== pattern && overlaps(base, other.base) &&
+        (other.read !== read || other.write !== write))) cannotCompile("overlapping globs have different permissions", pattern);
+    if (read === "deny" || read === "ask") {
+      if ([...allowRead, ...allowWrite].some((path) => Boolean(nativePathMatcher(path)(base)) && path !== base)) {
+        cannotCompile("read-deny glob may overlap a narrower access grant", pattern);
+      }
+      denyRead.add(pattern);
+      denyWrite.add(pattern);
+    } else {
+      if (restrict.some((path) => overlaps(path, base))) cannotCompile("glob grant may overlap a literal read restriction", pattern);
+      if (write === "allow" || write === "pass") {
+        if (readOnly.some((path) => overlaps(path, base))) cannotCompile("glob write grant may overlap a literal read-only rule", pattern);
+        allowWrite.add(pattern);
+      } else {
+        if ([...allowWrite].some((path) => Boolean(nativePathMatcher(path)(base)) && path !== base)) {
+          cannotCompile("read-only glob may overlap a narrower write grant", pattern);
+        }
+        denyWrite.add(pattern);
+      }
+    }
+  }
+  // Only explicit rules or grants can emit a root allowance; the builtin
+  // baseline relies on the runtime's default read access. Older runtimes do
+  // not preserve nested denies after emitting a root allowance on macOS.
+  if (platform === "darwin" && allowRead.has("/") && denyRead.size > 0) {
+    cannotCompile("macOS root read grant overlaps read restrictions", "/");
+  }
+  return { denyRead: [...denyRead], denyWrite: [...denyWrite], allowRead: [...allowRead], allowWrite: [...allowWrite] };
+}
+
+let macSandboxVerified = false;
+
+export function checkMacSandbox(): void {
+  if (macSandboxVerified) return;
+  try { accessSync("/usr/bin/sandbox-exec", constants.X_OK); }
+  catch { throw new Error("OS sandbox unavailable: /usr/bin/sandbox-exec is not executable."); }
+  const dir = mkdtempSync(join(tmpdir(), "pi-sandbox-probe-"));
+  try {
+    const readable = join(dir, "readable");
+    const absent = join(dir, "absent");
+    writeFileSync(readable, "sandbox capability probe");
+    const root = filesystemPaths(dir, dir).at(-1)!;
+    const profile = `(version 1)(allow default)(deny file-read-data (subpath ${JSON.stringify(root)}))(deny file-write* (subpath ${JSON.stringify(root)}))`;
+    const probe = spawnSync("/usr/bin/sandbox-exec", ["-p", profile, "/bin/sh", "-c",
+      '/bin/echo started; /bin/cat "$1" >/dev/null 2>&1 && exit 1; ( : > "$2" ) 2>/dev/null && exit 1; exit 0', "probe", readable, absent],
+      { encoding: "utf8", env: { PATH: "/usr/bin:/bin" }, timeout: 3000 });
+    if (probe.status !== 0 || probe.stdout !== "started\n" || existsSync(absent)) {
+      throw new Error("OS sandbox unavailable: sandbox-exec did not enforce the macOS filesystem capability probe.");
+    }
+    macSandboxVerified = true;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function outerShell(platform: NodeJS.Platform): string {
+  if (platform === "darwin") {
+    checkMacSandbox();
+    return "/bin/sh";
+  }
+  if (platform === "linux") return "/bin/sh";
+  if (platform === "android") return "/system/bin/sh";
+  throw new Error(`OS sandbox unavailable on ${platform}.`);
+}
+
+export function checkSandboxBackend(platform = process.platform, manager = createSandboxManager()): string {
+  const shell = outerShell(platform);
+  const { errors, warnings } = manager.checkDependencies();
+  const failures = [...errors, ...warnings];
+  if (failures.length) throw new Error(`OS sandbox unavailable: ${failures.join(", ")}`);
+  return shell;
+}
+
+export function sandboxNetworkFilter(policy: SandboxPolicy, ask: (host: string, signal: AbortSignal) => Promise<boolean>, signal: AbortSignal) {
+  return async ({ host }: { host: string }) => {
+    if (signal.aborted) return false;
+    const action = policy.domain(host);
+    if (action === "deny") return false;
+    return action !== "ask" || (await ask(host, signal) && !signal.aborted);
+  };
+}
+
+export function buildSandboxNetwork(policy: SandboxPolicy, platform = process.platform,
+  liveSocksFilter?: (host: string) => Promise<boolean>): SandboxRuntimeConfig["network"] {
+  const { subtree: allowUnixSockets, literal: allowUnixSocketPaths } = policy.unixSocketPaths();
+  if (platform !== "darwin" && (allowUnixSockets.length || allowUnixSocketPaths.length)) throw new Error("Unix socket path grants are only supported on macOS.");
+  const filter = policy.unauthenticatedSocksFilter();
+  const network = {
+    allowedDomains: [], deniedDomains: [], allowUnixSockets,
+    ...(allowUnixSocketPaths.length && { allowUnixSocketPaths }),
+    ...(filter && { filterUnauthenticatedSocksDestination: liveSocksFilter ?? filter }),
+  };
+  const parsed = NetworkConfigSchema.safeParse(network);
+  if (allowUnixSocketPaths.length && (!parsed.success || !("allowUnixSocketPaths" in parsed.data))) {
+    throw new Error("Exact sandbox Unix socket grants require a runtime with literal socket path support; the pinned runtime only supports explicit /** subtrees.");
+  }
+  if (filter) {
+    if (!parsed.success || !("filterUnauthenticatedSocksDestination" in parsed.data) ||
+        parsed.data.filterUnauthenticatedSocksDestination !== network.filterUnauthenticatedSocksDestination) {
+      throw new Error("Configured unauthenticatedSocksProxy requires a sandbox runtime that supports destination-scoped SOCKS authentication; the pinned runtime does not.");
+    }
+  }
+  return network;
+}
+
+function supportsFilesystemOnlyWrap(manager: ReturnType<typeof createSandboxManager>): manager is ReturnType<typeof createSandboxManager> & {
+  wrapWithFilesystemOnly(command: string, shell: string, filesystem: Filesystem, signal: AbortSignal): Promise<string>;
+} {
+  return "wrapWithFilesystemOnly" in manager && typeof manager.wrapWithFilesystemOnly === "function";
+}
+
+export function sandboxedBash(policy: SandboxPolicy, grants: FilesystemGrant[],
+  askDomain: (host: string, signal: AbortSignal) => Promise<boolean>, sessionSignal: AbortSignal,
+  shellPath?: string, platform = process.platform,
+  { filesystem: enforceFilesystem, network: enforceNetwork, beforeLaunch, liveSocksFilter }:
+    { filesystem: boolean; network: boolean; beforeLaunch?: () => Promise<void>; liveSocksFilter?: (host: string) => Promise<boolean> } = { filesystem: true, network: true }): BashOperations {
+  return {
+    async exec(command, cwd, { onData, signal, timeout, env }) {
+      const controller = new AbortController();
+      const active = AbortSignal.any([sessionSignal, controller.signal, ...(signal ? [signal] : [])]);
+      const manager = createSandboxManager();
+      let timer: NodeJS.Timeout | undefined;
+      let timedOut = false;
+      let wrappedCommand = false;
+      try {
+        active.throwIfAborted();
+        const linuxFilesystemOnly = !enforceNetwork && (platform === "linux" || platform === "android");
+        if (linuxFilesystemOnly && !supportsFilesystemOnlyWrap(manager)) {
+          throw new Error("Linux filesystem enforcement with network YOLO requires a sandbox runtime with filesystem-only wrapping; the pinned runtime cannot disable its Unix socket filter independently.");
+        }
+        const wrapperShell = checkSandboxBackend(platform, manager);
+        const { shell } = getShellConfig(shellPath);
+        const filesystem: Filesystem = enforceFilesystem ? buildSandboxFilesystem(policy, cwd, grants, platform)
+          : { disabled: true, denyRead: [], denyWrite: [], allowWrite: [] };
+        if (timeout && timeout > 0) timer = setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeout * 1000);
+        // Initializing with even an empty allowedDomains list enables network isolation.
+        if (enforceNetwork) {
+          await manager.initialize({ network: buildSandboxNetwork(policy, platform, liveSocksFilter), filesystem }, sandboxNetworkFilter(policy, askDomain, active));
+        }
+        const wrapped = linuxFilesystemOnly && supportsFilesystemOnlyWrap(manager)
+          ? await manager.wrapWithFilesystemOnly(command, shell, filesystem, active)
+          : await manager.wrapWithSandbox(command, shell, enforceNetwork ? undefined : { filesystem }, active);
+        if (wrapped === command) throw new Error("OS sandbox unavailable: runtime did not wrap the command.");
+        wrappedCommand = true;
+        await beforeLaunch?.();
+        active.throwIfAborted();
+        return { exitCode: await runWrapped(wrapperShell, wrapped, cwd, env, onData, active) };
+      } catch (error) {
+        if (timedOut) throw new Error(`timeout:${timeout}`);
+        if (active.aborted) throw new Error("aborted");
+        throw error;
+      } finally {
+        controller.abort();
+        if (timer) clearTimeout(timer);
+        try {
+          if (wrappedCommand) manager.cleanupAfterCommand();
+        } finally {
+          await manager.reset();
+        }
+      }
+    },
+  };
+}
+
+function runWrapped(shell: string, command: string, cwd: string, env: NodeJS.ProcessEnv | undefined,
+  onData: (data: Buffer) => void, signal: AbortSignal): Promise<number | null> {
+  return new Promise((resolve, reject) => {
+    // The host shell only parses the runtime's quoted wrapper. Do not load
+    // shell startup code from user/configured shell environment on this side.
+    const shellEnv = { ...(env ?? process.env) };
+    delete shellEnv.ENV;
+    delete shellEnv.BASH_ENV;
+    const child = spawn(shell, ["-c", command], { cwd, env: shellEnv, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    const kill = () => {
+      if (child.pid) {
+        try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
+      }
+    };
+    const done = () => signal.removeEventListener("abort", kill);
+    child.stdout.on("data", onData);
+    child.stderr.on("data", onData);
+    signal.addEventListener("abort", kill, { once: true });
+    if (signal.aborted) kill();
+    child.once("error", (error) => { done(); reject(error); });
+    child.once("exit", kill);
+    child.once("close", (code) => {
+      done();
+      if (signal.aborted) reject(new Error("aborted"));
+      else resolve(code);
+    });
+  });
+}
+
+export function shellGrantTarget(cwd: string, input: string, kind: FilesystemGrant["kind"]): FilesystemGrant {
+  if (!filesystemPattern(input) || input.endsWith("/**")) throw new Error("Sandbox access requests need a literal path.");
+  const paths = filesystemPaths(cwd, input);
+  const path = paths.at(-1)!;
+  const stat = statSync(path, { throwIfNoEntry: false });
+  if (stat && !stat.isDirectory() && !stat.isFile()) throw new Error("Sandbox access requests need a regular file or directory.");
+  return { kind, path, directory: stat?.isDirectory() === true };
+}

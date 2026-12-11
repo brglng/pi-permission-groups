@@ -3,28 +3,38 @@
   "approvalTimeoutMs": 0,
   "groups": {
     "default": {
-      "tools": {
-        "{read,grep,find,fffind,ffgrep,ls}": {
-          "**/{.ssh,.gnupg,.aws,.kube}": "deny",
-          "**/{.ssh,.gnupg,.aws,.kube}/**": "deny",
-          "**/{.ssh,.gnupg,.aws,.kube}/**/.*": "deny",
-          "**/{.ssh,.gnupg,.aws,.kube}/**/.*/**": "deny",
-          "**/.*/**/{.ssh,.gnupg,.aws,.kube}": "deny",
-          "**/.*/**/{.ssh,.gnupg,.aws,.kube}/**": "deny",
-          "**/{.env,.netrc,.npmrc,id_rsa,id_dsa,id_ecdsa,id_ed25519}": "deny",
-          "**/.env.*": "deny",
-          "**/*.{pem,key}": "deny",
-          "**/.*.{pem,key}": "deny",
-          "**/.*/**/{.env,.netrc,.npmrc,id_rsa,id_dsa,id_ecdsa,id_ed25519,.env.*}": "deny",
-          "**/.*/**/{*,.*}.{pem,key}": "deny"
-        },
-        "write": "ask",
-        "edit": "ask",
-        "bash": "ask",
-        "powershell": "ask",
-        "codemode": "allow",
-        "*": { "./**": "allow" },
-        "**": "ask"
+      "tools": { "read": "pass", "**": "ask" },
+      "sandbox": {
+        "filesystem": {
+          "/**": "allowRead",
+          "./**": "allow",
+          "./.env": "deny",
+          "./.netrc": "deny",
+          "./.npmrc": "deny",
+          "./.ssh": "deny",
+          "./.gnupg": "deny",
+          "./.aws": "deny",
+          "./.kube": "deny",
+          "./id_rsa": "deny",
+          "./id_dsa": "deny",
+          "./id_ecdsa": "deny",
+          "./id_ed25519": "deny",
+          "~/.ssh": "deny",
+          "~/.ssh/authorized_keys": "allowRead",
+          "~/.ssh/known_hosts": "allowRead",
+          "~/.ssh/id_rsa.pub": "allowRead",
+          "~/.ssh/id_dsa.pub": "allowRead",
+          "~/.ssh/id_ecdsa.pub": "allowRead",
+          "~/.ssh/id_ed25519.pub": "allowRead",
+          "~/.ssh/id_ecdsa_sk.pub": "allowRead",
+          "~/.ssh/id_ed25519_sk.pub": "allowRead",
+          "~/.gnupg": "deny",
+          "~/.aws": "deny",
+          "~/.kube": "deny",
+          "~/.env": "deny",
+          "~/.netrc": "deny",
+          "~/.npmrc": "deny"
+        }
       }
     }
   }

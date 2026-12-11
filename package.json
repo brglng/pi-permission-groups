@@ -4,7 +4,9 @@
   "description": "Tool-call permission rules and approvals for Pi, with Pi2.nvim diff review",
   "type": "module",
   "license": "MPL-2.0",
-  "keywords": ["pi-package"],
+  "keywords": [
+    "pi-package"
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/brglng/pi-permission-groups.git"
@@ -14,13 +16,28 @@
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "*"
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
   },
-  "files": ["extensions/permission.ts", "extensions/approval-relay.ts", "extensions/policy.ts", "extensions/path-globs.ts", "extensions/default-config.json"],
+  "files": [
+    "extensions/permission.ts",
+    "extensions/approval-relay.ts",
+    "extensions/session-state.ts",
+    "extensions/policy.ts",
+    "extensions/path-globs.ts",
+    "extensions/default-config.json",
+    "extensions/sandbox-policy.ts",
+    "extensions/sandbox-runtime.ts"
+  ],
   "scripts": {
-    "test": "node --test tests/permission.test.mjs"
+    "test": "node --test tests/*.test.mjs"
   },
   "pi": {
-    "extensions": ["./extensions/permission.ts"]
+    "extensions": [
+      "./extensions/permission.ts"
+    ]
+  },
+  "dependencies": {
+    "@brglng/sandbox-runtime": "0.0.82"
   }
 }

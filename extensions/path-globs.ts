@@ -197,19 +197,20 @@ export function pathGlobMatcher(cwd: string, path: string) {
   const subjects = trace(cwd, path, false, fs).map(literalBranch);
   const absolute = nativePath(resolve(cwd, path));
   const cache = new Map<string, { direct: boolean; linked: boolean }>();
-  return (glob: string) => {
-    const cached = cache.get(glob);
+  return (glob: string, ruleCwd = cwd) => {
+    const key = JSON.stringify([ruleCwd, glob]);
+    const cached = cache.get(key);
     if (cached) return cached;
-    const links = trace(cwd, glob, true, fs);
-    const [root, parts] = splitPath(isAbsolute(glob) ? glob : cwd);
+    const links = trace(ruleCwd, glob, true, fs);
+    const [root, parts] = splitPath(isAbsolute(glob) ? glob : ruleCwd);
     const original: Branch = isAbsolute(glob)
       ? { prefix: root, tail: parts.map((text) => ({ text, glob: magic.test(text) })) }
-      : { prefix: nativePath(cwd), tail: glob.split("/").filter(Boolean).map((text) => ({ text, glob: magic.test(text) })) };
-    const direct = glob === path || posix.matchesGlob(path, glob) || matchesBranch(absolute, original);
+      : { prefix: nativePath(ruleCwd), tail: glob.split("/").filter(Boolean).map((text) => ({ text, glob: magic.test(text) })) };
+    const direct = ((ruleCwd === cwd || isAbsolute(glob)) && (glob === path || posix.matchesGlob(path, glob))) || matchesBranch(absolute, original);
     const linked = subjects.some((subject) => matchesBranch(subject, original)) ||
       links.some((branch) => [absolute, ...subjects].some((subject) => matchesBranch(subject, branch)));
     const result = { direct, linked };
-    cache.set(glob, result);
+    cache.set(key, result);
     return result;
   };
 }
