@@ -53,7 +53,10 @@ test("buildSandboxFilesystem protects present and absent credential paths inside
 });
 
 test("buildSandboxFilesystem rejects custom macOS root read grants with read restrictions", (t) => {
-  for (const restriction of ["private", "private/*.txt"]) {
+  // The host parser only accepts rich deny globs on macOS. The literal
+  // case still exercises macOS compilation on every supported test host.
+  const restrictions = process.platform === "darwin" ? ["private", "private/*.txt"] : ["private"];
+  for (const restriction of restrictions) {
     const { cwd, rules } = fixture(t, { default: { sandbox: { filesystem: { "/**": "allow", [restriction]: "deny" } } } });
     assert.throws(() => buildSandboxFilesystem(rules, cwd, [], "darwin"), /macOS root read grant overlaps read restrictions/);
   }
