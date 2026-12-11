@@ -22,6 +22,10 @@ at the top.
   rules, including filesystem `allowRead`, and session rule overrides.
   `sandbox_request_access` requests exact one-time or session filesystem
   grants for Bash without editing policy files or overriding a deny.
+- Running and new local subagents follow the root session's current rules and
+  enforcement modes. A confirmed session approval is shared at its original
+  scope; one-time approvals stay with the requesting call. Restart existing
+  Pi sessions so the parent and child load the same relay protocol.
 - Runtime 0.0.83 enables Linux filesystem-only wrapping when networking is
   unenforced, exact macOS Unix socket grants, and destination-scoped
   unauthenticated SOCKS for the built-in listener. Ordinary network
