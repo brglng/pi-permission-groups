@@ -629,6 +629,18 @@ function formatSandboxPath(path: string): string {
     character.split("").map((unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`).join(""));
 }
 
+export function formatSandboxFilesystemDiagnostics(diagnostics: readonly SandboxFilesystemDiagnostic[]): string {
+  if (diagnostics[0]?.quality === "possible-blocked-write") {
+    return `Sandbox filesystem diagnostics (Linux possible blocked writes for this invocation):\n${diagnostics.map(({ path }) =>
+      `- write ${formatSandboxPath(path)}`).join("\n")}\nThese are hints: a reported write may have been allowed. They are not denials or permission decisions and do not establish the command's exit cause or eligibility for approval.`;
+  }
+  if (diagnostics.length) {
+    return `Sandbox filesystem diagnostics (macOS kernel-reported denials for this invocation):\n${diagnostics.map(({ path, access }) =>
+      `- ${access} ${formatSandboxPath(path)}`).join("\n")}\nThese reports do not establish the command's exit cause or whether access is eligible for approval.`;
+  }
+  return "Sandbox filesystem diagnostic: cause, path, and access type are unverified. A nonzero exit does not establish a sandbox denial.";
+}
+
 const sandboxSideEffects = "Partial side effects may already have occurred. Check for them before retrying.";
 const filesystemAccessSchema = Type.Optional(Type.Array(Type.Object({
   path: Type.String({ minLength: 1 }),
@@ -1371,13 +1383,7 @@ export default function permission(pi: ExtensionAPI) {
     const status = result.structuredContent;
     if (!filesystem || active.aborted) return result;
     const failed = isRecord(status) && typeof status.exit_code === "number" && status.exit_code !== 0;
-    const diagnostic = diagnostics[0]?.quality === "possible-blocked-write"
-      ? `Sandbox filesystem diagnostics (Linux possible blocked writes for this invocation):\n${diagnostics.map(({ path }) =>
-          `- write ${formatSandboxPath(path)}`).join("\n")}\nThese are hints: a reported write may have been allowed. They are not denials or permission decisions and do not establish the command's exit cause or eligibility for approval.`
-      : diagnostics.length
-        ? `Sandbox filesystem diagnostics (macOS kernel-reported denials for this invocation):\n${diagnostics.map(({ path, access }) =>
-            `- ${access} ${formatSandboxPath(path)}`).join("\n")}\nThese reports do not establish the command's exit cause or whether access is eligible for approval.`
-        : "Sandbox filesystem diagnostic: cause, path, and access type are unverified. A nonzero exit does not establish a sandbox denial.";
+    const diagnostic = formatSandboxFilesystemDiagnostics(diagnostics);
     if (!failed) return diagnostics.length ? { ...result, content: [...result.content, { type: "text" as const, text: diagnostic }] } : result;
 
     const latest = (isChild ? Boolean(parent) : ctx.hasUI) ? await liveState(active) : undefined;

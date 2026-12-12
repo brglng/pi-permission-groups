@@ -141,6 +141,18 @@ test("finishFilesystemDiagnostics accepts only bounded Linux possible blocked wr
   assert.deepEqual(await finishFilesystemDiagnostics(diagnostics, signal, "possible-blocked-write"), [record]);
 });
 
+test("finishFilesystemDiagnostics prioritizes Linux file hints without dropping device and process hints that fit", async () => {
+  const signal = new AbortController().signal;
+  const hint = (path) => ({ path, access: "write", quality: "possible-blocked-write" });
+  const startup = [hint("/dev/tty"), ...Array.from({ length: 10 }, (_, i) => hint(`/proc/self/task/${i + 1}/comm`))];
+  const files = [hint("/tmp/example/powershell-cache/powershell"), hint("/tmp/example/read-only/pwsh-blocked.txt")];
+  const finish = (records) => finishFilesystemDiagnostics({ availability: "enabled", async finish() { return records; }, cancel() {} },
+    signal, "possible-blocked-write");
+  assert.deepEqual(await finish([...startup, ...files]), [...files, ...startup.slice(0, 6)]);
+  assert.deepEqual(await finish(startup), startup.slice(0, 8));
+  assert.deepEqual(await finish([hint(`/${"a".repeat(4095)}`), ...files]), [hint(`/${"a".repeat(4095)}`)]);
+});
+
 test("drainFilesystemDiagnostics starts at process close without delaying the stock Bash result or racing cleanup", async (t) => {
   const { cwd } = fixture(t);
   const steps = [];

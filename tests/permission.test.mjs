@@ -11,7 +11,7 @@ import { stripVTControlCharacters } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createAgentSession, createBashToolDefinition, createPowerShellToolDefinition, createEditToolDefinition, createWriteToolDefinition, DefaultResourceLoader, initTheme, SessionManager } from "@earendil-works/pi-coding-agent";
 import { requestApproval, requestCanonicalLease, requestScopedApproval, requestSessionState, serveApprovals } from "../extensions/approval-relay.ts";
-import permission from "../extensions/permission.ts";
+import permission, { formatSandboxFilesystemDiagnostics } from "../extensions/permission.ts";
 import { findSandboxPowerShell } from "../extensions/sandbox-runtime.ts";
 import { nativeFilesystemPaths } from "../extensions/sandbox-policy.ts";
 import { emptySessionRules, isSessionRules, loadPolicy, updateSessionRules } from "../extensions/policy.ts";
@@ -2297,7 +2297,12 @@ test("only explicit sandbox-off admits canonical bash; aliases stay confined for
   await assertConfined(id);
 });
 
-test("sandbox_bash reports an unknown filesystem diagnosis for a write-free command without trusting output", { timeout: 10000 }, async (t) => {
+test("formatSandboxFilesystemDiagnostics leaves cause, path and access unverified without observations", () => {
+  assert.equal(formatSandboxFilesystemDiagnostics([]),
+    "Sandbox filesystem diagnostic: cause, path, and access type are unverified. A nonzero exit does not establish a sandbox denial.");
+});
+
+test("sandbox_bash never trusts command output or retries a failed invocation, with or without startup hints", { timeout: 10000 }, async (t) => {
   if (!hasLiveSandbox(t)) return;
   const command = "printf 'Permission denied: unverified.txt\\n' >&2; exit 9";
   const { workspace, executeApproved, command: setPermissions, dialogs } = setup({ defaultGroup: "globalEntry",
@@ -2309,7 +2314,13 @@ test("sandbox_bash reports an unknown filesystem diagnosis for a write-free comm
   assert.equal(result.structuredContent.exit_code, 9);
   assert.equal(result.structuredContent.output.trim(), "Permission denied: unverified.txt");
   const text = result.content.at(-1).text;
-  assert.match(text, /cause, path, and access type are unverified/);
+  // The shell may attempt a startup write (e.g. /dev/tty) even though this command does not.
+  if (text.includes("Linux possible blocked writes for this invocation")) {
+    assert.match(text, /not denials or permission decisions/);
+  } else {
+    assert.match(text, /cause, path, and access type are unverified/);
+  }
+  assert.match(text, /This call is never retried automatically/);
   assert.match(text, /Do not request access based only on command output/);
   assert.match(text, /independently identify the exact literal path.*ask-eligible.*filesystemAccess.*supervised approval/);
   assert.match(text, /explicit retry of sandbox_bash/);
@@ -3081,6 +3092,13 @@ for (const network of [true, false]) {
     }, 9]];
     if (pwsh) {
       configurePowerShellScratch(t, workspace);
+      // Disable optional CLR diagnostic endpoints, not filesystem instrumentation.
+      const diagnostics = process.env.DOTNET_EnableDiagnostics;
+      process.env.DOTNET_EnableDiagnostics = "0";
+      t.after(() => {
+        if (diagnostics === undefined) delete process.env.DOTNET_EnableDiagnostics;
+        else process.env.DOTNET_EnableDiagnostics = diagnostics;
+      });
       cases.push(["sandbox_powershell", "pwsh-blocked.txt", { command: `
         $target = [IO.Path]::Combine((Get-Location).Path, 'read-only', 'pwsh-blocked.txt')
         try { [IO.File]::WriteAllText($target, 'fixture') } catch { Write-Output 'fixture'; exit 0 }

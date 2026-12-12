@@ -421,7 +421,15 @@ export async function finishFilesystemDiagnostics(diagnostics: InvocationDiagnos
     if (signal.aborted || !Array.isArray(records) || (reportComplete && !reportComplete())) return [];
     const accepted: SandboxFilesystemDiagnostic[] = [];
     let bytes = 0;
-    for (const record of records.slice(0, 64)) {
+    const candidates = records.slice(0, 64);
+    if (quality === "possible-blocked-write") {
+      // Linux program startup can touch many process and device paths. Keep those
+      // hints, but let ordinary file paths use the limited display budget first.
+      const virtualPath = (record: unknown) => typeof record === "object" && record !== null &&
+        "path" in record && typeof record.path === "string" && /^\/(?:proc|dev)(?:\/|$)/.test(record.path);
+      candidates.sort((a, b) => Number(virtualPath(a)) - Number(virtualPath(b)));
+    }
+    for (const record of candidates) {
       if (accepted.length === 8) break;
       if (record?.quality !== quality || (record.access !== "write" && (quality !== "kernel-denial" || record.access !== "read")) ||
           typeof record.path !== "string" || record.path.length > 4096 || !record.path.startsWith("/") ||
