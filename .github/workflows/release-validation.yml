@@ -26,7 +26,7 @@ jobs:
         run: |
           case "$GITHUB_REF_NAME" in
             release/file-only-grants)
-              runtime_commit='ba07d920722e9b3524c1cda2a6b1d0d1172296f0' ;;
+              runtime_commit='c8a270066d18210a92fcc6abc06cbe544a771f96' ;;
             release-validation/0.10.0-0.0.84)
               runtime_commit='1f61e26e3ab5ca079bd0a287326d838ece5e58f7' ;;
             *) exit 1 ;;
