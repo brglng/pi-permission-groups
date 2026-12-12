@@ -8,7 +8,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { createSandboxManager, NetworkConfigSchema } from "@brglng/sandbox-runtime";
 import { loadPolicy } from "../extensions/policy.ts";
-import { buildSandboxFilesystem, buildSandboxNetwork, checkSandboxBackend, matchesShellGrant, sandboxedBash, sandboxNetworkFilter, shellGrantTarget } from "../extensions/sandbox-runtime.ts";
+import { buildSandboxFilesystem, buildSandboxNetwork, checkSandboxBackend, matchesShellGrant, sandboxedBash, sandboxNetworkFilter, shellGrantTarget, linuxWorkloadEnvironment } from "../extensions/sandbox-runtime.ts";
 import { hasLiveSandbox, requireLiveSandbox } from "./live-sandbox.mjs";
 
 function fixture(t, groups) {
@@ -371,7 +371,19 @@ test("sandboxedBash refuses pinned Linux mixed mode before a backend or process 
   const { cwd, rules } = fixture(t);
   const ops = sandboxedBash(rules, [], async () => false, new AbortController().signal, undefined, "linux",
     { filesystem: true, network: false });
-  await assert.rejects(ops.exec("true", cwd, { onData() {} }), /pinned runtime cannot disable its Unix socket filter/);
+  await assert.rejects(ops.exec("true", cwd, { onData() {} }), /trusted Linux bootstrap|pinned runtime cannot disable its Unix socket filter/);
+});
+
+test("sandboxedBash refuses Android/Termux without trusted Linux bootstrap", async (t) => {
+  const { cwd, rules } = fixture(t);
+  const ops = sandboxedBash(rules, [], async () => false, new AbortController().signal, undefined, "android");
+  await assert.rejects(ops.exec("printf fixture", cwd, { onData: () => assert.fail("command was launched") }), /trusted Linux bootstrap is not supported on Android\/Termux/);
+});
+
+test("linuxWorkloadEnvironment preserves workload PATH and omits inherited startup and loader hooks", () => {
+  const inner = { PATH: "/workspace/bin", LANG: "C", LD_PRELOAD: "fixture", BASH_FUNC_fixture: "fixture", ENV: "fixture" };
+  assert.deepEqual(linuxWorkloadEnvironment(inner), { PATH: "/workspace/bin", LANG: "C" });
+  assert.equal(inner.ENV, "fixture");
 });
 
 test("buildSandboxNetwork routes compiled no-auth decisions through a capable local SOCKS listener", {
