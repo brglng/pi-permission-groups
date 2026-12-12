@@ -26,7 +26,7 @@ jobs:
         run: |
           case "$GITHUB_REF_NAME" in
             release/file-only-grants)
-              runtime_commit='c8a270066d18210a92fcc6abc06cbe544a771f96' ;;
+              runtime_commit='f88afb2defe388ffcab446d4ad64c83cac6931af' ;;
             release-validation/0.10.0-0.0.84)
               runtime_commit='1f61e26e3ab5ca079bd0a287326d838ece5e58f7' ;;
             *) exit 1 ;;
@@ -52,6 +52,21 @@ jobs:
           sudo sysctl -w kernel.unprivileged_userns_clone=1
           bwrap --ro-bind / / --unshare-user --unshare-net --unshare-pid \
             --cap-drop ALL --proc /proc /bin/true
+
+      - name: Verify PowerShell for Linux diagnostic tests
+        if: >-
+          runner.os == 'Linux' && github.ref_name == 'release/file-only-grants'
+        run: |
+          if ! command -v pwsh >/dev/null; then
+            source=https://packages.microsoft.com/config/ubuntu/24.04
+            package=packages-microsoft-prod.deb
+            curl --fail --silent --show-error --location \
+              "$source/$package" --output "$RUNNER_TEMP/$package"
+            sudo dpkg -i "$RUNNER_TEMP/$package"
+            sudo apt-get update
+            sudo apt-get install -y powershell
+          fi
+          pwsh -NoProfile -NonInteractive -Command 'Get-Host | Select Version'
 
       - uses: oven-sh/setup-bun@v2
         if: runner.os == 'Linux'
@@ -86,6 +101,9 @@ jobs:
         working-directory: pi-permission-groups
         env:
           PI_PERMISSION_GROUPS_REQUIRE_LIVE_SANDBOX: '1'
+          PI_PERMISSION_GROUPS_REQUIRE_LINUX_DIAGNOSTICS: >-
+            ${{ runner.os == 'Linux' &&
+            github.ref_name == 'release/file-only-grants' && '1' || '0' }}
         run: npm test
 
       - name: Require exact-file grants from the installed runtime (macOS)
