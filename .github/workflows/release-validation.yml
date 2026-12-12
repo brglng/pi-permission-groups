@@ -76,28 +76,33 @@ jobs:
           npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
 
       - name: Install extension dependencies with the local runtime tarball
+        id: install-extension
         working-directory: pi-permission-groups
         run: |
           npm install --no-save --package-lock=false \
             "$RUNNER_TEMP"/brglng-sandbox-runtime-*.tgz
-
-      - name: Require exact-file grants from the installed runtime (macOS)
-        if: >-
-          runner.os == 'macOS' && github.ref_name == 'release/file-only-grants'
-        working-directory: pi-permission-groups
-        run: |
-          node --input-type=module <<'JS'
-          import * as runtime from '@brglng/sandbox-runtime';
-          if (runtime.checkMacOSRegularFileReadGrantSupport?.() !== true) {
-            throw new Error('Native macOS exact-file read grants are required');
-          }
-          JS
 
       - name: Test extension with required live confinement
         working-directory: pi-permission-groups
         env:
           PI_PERMISSION_GROUPS_REQUIRE_LIVE_SANDBOX: '1'
         run: npm test
+
+      - name: Require exact-file grants from the installed runtime (macOS)
+        if: >-
+          ${{ !cancelled() && steps.install-extension.outcome == 'success' &&
+          runner.os == 'macOS' &&
+          github.ref_name == 'release/file-only-grants' }}
+        working-directory: pi-permission-groups
+        run: |
+          node --input-type=module <<'JS'
+          import * as runtime from '@brglng/sandbox-runtime';
+          const probe = runtime.checkMacOSRegularFileReadGrantSupport;
+          const supported = await probe?.();
+          if (supported !== true) {
+            throw new Error('Native macOS exact-file read grants are required');
+          }
+          JS
 
       - name: Verify extension package contents
         working-directory: pi-permission-groups
