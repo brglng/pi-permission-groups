@@ -28,7 +28,7 @@ jobs:
             --branch release-validation/0.9.0-0.0.84 \
             https://github.com/brglng/sandbox-runtime.git sandbox-runtime
           git -C sandbox-runtime log -1 --format='Runtime candidate: %H'
-          expected='3039d94e90fb27451b3bb9b913b46c5003a6059b'
+          expected='e1f4e3d8ce19bf8cab7fb0eed0923b679f6d8410'
           test "$(git -C sandbox-runtime rev-parse HEAD)" = "$expected"
 
       - uses: actions/setup-node@v6
