@@ -97,7 +97,7 @@ test('compileCompanionFilesystem rechecks restrictive paths and rejects mutable 
   const agent = join(root, 'agent');
   const config = join(agent, 'extensions', 'pi-permission-groups');
   mkdirSync(config, { recursive: true });
-  writeFileSync(join(config, 'config.json'), JSON.stringify({ groups: { default: { sandbox: { filesystem: { './restricted': 'deny' } } } } }));
+  writeFileSync(join(config, 'config.json'), JSON.stringify({ defaultGroup: 'custom', groups: { custom: { sandbox: { filesystem: { './restricted': 'deny' } } } } }));
   environment(t, 'PI_CODING_AGENT_DIR', agent);
   const policy = loadPolicy(cwd, false);
   const first = policy.sandbox('grep', {});
@@ -127,7 +127,8 @@ test('compileCompanionFilesystem rejects a deny glob instead of sending it as a 
 test('compiled companion policy refuses a runtime without the exact filesystem capability', {
   skip: Reflect.get(runtime, 'supportsMacOSExactFilesystem') === true,
 }, async (t) => {
-  const { cwd } = fixture(t);
+  const { root, cwd } = fixture(t);
+  environment(t, 'PI_CODING_AGENT_DIR', join(root, 'agent'));
   const policy = loadPolicy(cwd, false).sandbox('grep', {});
   const operations = sandboxedBash(policy, [], async () => false, new AbortController().signal, '/bin/sh', 'darwin', {
     filesystem: true, network: false, compiledFilesystem: {

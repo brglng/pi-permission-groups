@@ -18,10 +18,10 @@ The operator can temporarily turn enforcement off (`yolo`) or back on
 
 | Command arguments | Effect of `yolo` |
 | --- | --- |
-| `tool yolo\|enforce` | Skip tool rule decisions, tool approvals and pi2.nvim diff review. Tool calls are treated as `pass`; sandboxed tools still use the selected sandbox. |
+| `tool yolo\|enforce` | Skip tool rule decisions, tool approvals and pi2.nvim diff review. Sandboxed tools still use the selected sandbox; this is not a configured `pass` rule. |
 | `sandbox filesystem yolo\|enforce` | Skip sandbox path checks and filesystem prompts; `sandbox_request_access` cannot grant access. The Bash wrapper still enforces the network policy if it is active. |
 | `sandbox network yolo\|enforce` | Disable domain checks, Unix socket restrictions, and the built-in proxy for Bash. Filesystem enforcement stays active if enabled. |
-| `sandbox userShell yolo\|enforce` | Run operator `!`/`!!` outside the sandbox with `yolo`; `enforce` opts back into the active layers even if configuration opts out. Neither changes agent `bash`. |
+| `sandbox userShell yolo\|enforce` | Run operator `!`/`!!` outside the sandbox with `yolo`; `enforce` treats a configured `allow` as `pass`, without overriding `ask` or `deny`. Neither changes agent `bash`. |
 | `sandbox yolo\|enforce` | Toggle both sandbox resource layers together. With both off, the original `bash`, `grep`, and `find` follow ordinary tool policy; confined aliases do not run. |
 | `yolo\|enforce` | Toggle all three layers together. With all off, Pi's own tool validation and other extensions still apply. |
 
@@ -40,7 +40,7 @@ The operator can also add rules without editing either policy file:
 /permission-groups sandbox filesystem allow|allowRead|deny|pass <path-pattern> ...
 /permission-groups sandbox network allow|deny|pass <domain-pattern> ...
 /permission-groups sandbox unixSockets allow|deny|pass <path-pattern> ...
-/permission-groups sandbox unauthenticatedSocksProxy allow|deny|pass <destination-pattern> ...
+/permission-groups sandbox unauthenticatedSocksProxy allow|deny|pass <listener-endpoint-glob> ...
 ```
 
 Examples:
@@ -63,9 +63,10 @@ form. An identical tool or resource key is updated in place; otherwise config
 specificity and stable tie ordering apply.
 
 Session rules win over configured rules, **including protected global denies**.
-While tool enforcement is active, tool `allow` bypasses native path checks on
-original tools, but never the sandbox on a `sandbox_*` alias. Sandbox rules
-affect only their resource and never skip a tool prompt. Relative
+Tool `allow` skips the tool prompt where the call is otherwise eligible,
+but never opens a blocked canonical route or disables enforcement on a
+`sandbox_*` alias. Sandbox rules affect only their resource and never skip a
+tool prompt. Relative
 path rules remain anchored to the session that issued them. Toggles affect
 subsequent decisions and do not change the OS restrictions of already-running
 processes. Session settings are not saved. Starting, resuming, or reloading
@@ -81,15 +82,16 @@ resets all layers to enforcement and clears session rules and grants.
 
 Files are read on session start and `/reload`. Missing files are fine; an
 invalid or unreadable policy blocks calls and reports the configuration error.
-The two files are evaluated independently. An explicit project decision wins
-unless the global decision is `deny`. To allow overriding global `deny`, set
+Each file can select its own entry group with `defaultGroup`. An explicit
+project decision wins unless the global decision is `deny`. To allow overriding global `deny`, set
 `"allowProjectOverrideGlobalDeny": true` at the root of the **global** file.
 Only when neither scope decides does the built-in policy apply.
 
 ```json
 {
+  "defaultGroup": "workspace",
   "groups": {
-    "default": {
+    "workspace": {
       "tools": {
         "read": { "private/**": "deny", "docs/**": "allow" },
         "write": { "generated/**": "allow" },
@@ -100,7 +102,7 @@ Only when neither scope decides does the built-in policy apply.
       },
       "sandbox": {
         "network": { "*.example.com": "pass", "private.example.com": "deny" },
-        "userShell": true,
+        "userShell": "pass",
         "filesystem": { "./**": "pass", "./.env": "deny" }
       }
     }
@@ -108,13 +110,24 @@ Only when neither scope decides does the built-in policy apply.
 }
 ```
 
-Each file starts at `groups.default`. A matching rule sends the same call to its
-named group in that file. `pass`, `allow`, `deny`, and `ask` are built-in terminal
-results. Missing references and cycles are configuration errors. Tool-level
-`allow` skips the tool prompt and any native path check on an original tool.
-`pass` skips the tool prompt; `ask` requires approval. Both retain applicable
-path checks. None of these actions disables enforcement on a `sandbox_*`
-alias. `deny` blocks before execution.
+The built-in `default` group cannot be redefined. Omitting `defaultGroup`
+leaves the built-in group as the fallback, without overriding decisions from
+the other file. An explicit `defaultGroup` may select `default` or another
+visible group. Trusted project files can reference groups defined globally in
+`defaultGroup` and in rules, but cannot redefine them. Global files cannot
+reference project groups. `groups` can be omitted when selecting a group
+already defined. Duplicate group definitions, missing references, and cycles
+are configuration errors. To migrate an external `groups.default`, rename it
+and set `defaultGroup` to that name. `pass`, `allow`, `deny`, and `ask` are
+built-in terminal results, not names you can declare under `groups`. Tool-level
+`allow` skips the tool prompt for an eligible call. On the guarded `read`,
+`write`, and `edit` routes it also bypasses filesystem policy for that call.
+It cannot open a blocked canonical route or bypass sandbox checks on an alias.
+`pass` skips the tool prompt only when the tool has a supported sandbox
+route under the active layers. Otherwise it rejects the call with an error;
+it never falls back to an unconfined executor. `ask` requires approval and
+retains applicable path checks. None of these actions disables enforcement on
+a `sandbox_*` alias. `deny` blocks before execution.
 
 ### Parameter Matching
 
@@ -140,8 +153,9 @@ For example, to allow one `codemode` snippet and ask for the rest:
 
 ```json
 {
+  "defaultGroup": "workspace",
   "groups": {
-    "default": {
+    "workspace": {
       "tools": [
         { "codemode": { "text(1);\ntext(2);": "allow" } },
         { "codemode": "ask" }
@@ -169,25 +183,35 @@ counts tie, the first key in the configuration wins. For example,
 `src/private/*.txt` beats `src/**/secret.txt` for `src/private/secret.txt`.
 Globs use Node's POSIX matching: `*` is limited to one slash-delimited segment;
 `**` as a full segment can span directories. This applies to the raw command
-string too. In configured path glob keys, `${NAME}` is expanded from Pi's
-process environment, and a leading `~` or `~/` uses the home directory. This
-happens when the policy loads. Empty or unset variables and substituted values
-containing glob metacharacters are configuration errors. Tool inputs, tool-name
-globs, and command globs are not rewritten.
+string too. In configured tool-argument path glob keys, `${NAME}` uses Pi's
+process environment only if the group containing that glob lists `NAME` in
+`allowedEnvironmentVariables`, for example `"allowedEnvironmentVariables":
+["DOCS_ROOT"]` with the glob `"${DOCS_ROOT}/**"`. Each list accepts only shell
+variable names and defaults to allowing none. Unlisted, empty, unset, or unsafe
+values (such as ones containing glob metacharacters) are configuration errors.
+A leading `~` or `~/` still uses the home directory. Expansion happens when the
+policy loads and does not rewrite tool inputs, tool selectors, command or
+source keys, or sandbox rules. Session path patterns accept `~` but not
+`${NAME}`.
 
 Relative paths, including `read`, `write`, and `edit` inputs, are resolved
 against the current project directory (Pi's working directory). Path matching
 checks original paths, intermediate symbolic link hops, and final targets on
-both the rule and input sides, including links in wildcard branches. It does not scan for
-unrelated aliases pointing back at a target. Within a scope, a conflicting
-`deny` reached through a link takes precedence. Traversal is done at decision
-time; errors such as link loops or exceeding the traversal limit block the call.
+both the rule and input sides, including links in wildcard branches. An
+in-project link can match an in-project target: `*/e` can match `d/e` via
+`c -> d`. A project link escaping the workspace cannot confer a match, even
+under its original spelling. An explicit path outside the workspace can still
+match without symlink traversal. Within a scope, a conflicting `deny` reached
+through a valid link takes precedence. Invalid traversal fails closed when
+a path rule for the tool could reach `deny` or `ask`; otherwise the path
+rules do not match. Symlink loops in the requested path fail closed. Sandbox
+filesystem rules use separate matching and enforcement.
 Use `"**"` for a catch-all tool glob that should also cover names containing
 slashes.
 
 ### Group Fallback
 
-Fallback happens within each policy file, starting at `groups.default`:
+Each policy layer starts at its selected `defaultGroup`:
 
 1. Try tool rules in declaration order for a `tools` array, or specificity
    order for a `tools` object. The first rule that reaches a decision wins,
@@ -199,17 +223,15 @@ Fallback happens within each policy file, starting at `groups.default`:
    same call to a named group. A named `tools` object follows only its best
    matching tool rule. A named `tools` array tries its entries in order until
    one decides. In either case, a named group tries only the best matching
-   argument rule per map, subject to symlink `deny` protection. If the named
-   group has sandbox rules but does not decide the tool, enter its sandbox
+   argument rule per map, subject to symlink `deny` protection. The built-in
+   `default` uses its full tool rules, including the wildcard, even when
+   referenced as a named group. If a named group has sandbox rules but does
+   not decide the tool, enter its sandbox
    with `pass`. Otherwise Pi warns in its UI (or on stderr without a UI) and
-   resumes with the next candidate in `groups.default`.
+   resumes with the next candidate in the entry group.
 3. If no candidate decides, that file has no opinion. Global and trusted
    project decisions are combined as described above; the built-in policy
    applies only if neither decides. `ask` is a decision, not a fallback.
-
-The built-in tool rules pass only the exact `read` name without a tool prompt.
-All other tools ask unless configured otherwise, even when their resource
-checks would pass (for example, `fffind` scoped to the project).
 
 This is the ordinary ranking order; the symlink `deny` precedence described
 above still applies. Missing group references and cycles fail configuration
@@ -220,8 +242,9 @@ symlinks:
 
 ```json
 {
+  "defaultGroup": "workspace",
   "groups": {
-    "default": {
+    "workspace": {
       "tools": [
         { "write": { "docs/index.md": "generated", "docs/generated/**": "generated" } },
         { "write": { "docs/*.md": "ask" } },
@@ -240,25 +263,33 @@ symlinks:
 | Call | How it resolves |
 | --- | --- |
 | `write` to `docs/generated/index.md` | The first entry delegates to `generated`, which decides `allow`. The later `docs/**` denial does not apply. |
-| `write` to `docs/index.md` | The first entry delegates to `generated`, but that group has no matching path. The policy warns and resumes at the second entry in `groups.default`, where `docs/*.md` decides `ask`. |
+| `write` to `docs/index.md` | The first entry delegates to `generated`, but that group has no matching path. The policy warns and resumes at the second entry in `workspace`, where `docs/*.md` decides `ask`. |
 | `write` to `docs/archive/index.md` | The first two entries do not match. The third entry matches `docs/**` and decides `deny` without a warning. |
-| `write` to `notes.txt` | No entry has a matching path. The built-in tool `ask` requires approval; the sandbox permits the in-project path. |
+| `write` to `notes.txt` | No entry has a matching path. The built-in tool policy resolves to `ask`; the guarded tool checks filesystem policy before asking. |
 
 ### Sandbox
 
 **Use `sandbox_bash`, `sandbox_grep`, `sandbox_find`, and `sandbox_ls` for confined agent calls.**
-The extension leaves the canonical `bash`, `grep`, and `find` registrations to
-Pi or the extension that owns them. This also applies to stock Pi tools:
-registering a canonical wrapper would compete with late-loading extensions.
-Original tools follow ordinary tool decisions and applicable path checks.
-Permission to call an original `bash`, `grep`, `find`, or FFF tool does not
-mean it runs under OS confinement. Use the corresponding `sandbox_*` tool
-when OS confinement is required; permission-groups does not inject extra
-alias guidance into the system prompt or require choosing an alias.
+The extension blocks canonical `bash`, `grep`, `find`, and `ls` while their
+sandbox layer is active, even under tool `allow`, `ask`, `pass`, or tool-only
+YOLO. Explicit filesystem YOLO lifts the block for `grep`, `find`, and `ls`;
+canonical `bash` requires both filesystem and network enforcement off. Tool
+policy still applies unless it is also disabled. Canonical shell and search
+calls are not confined when they run. Alias guidance is provided on rejection,
+not injected into the system prompt.
 
-Pi can approve a batch before starting any of its tools. While any original
-`bash`, `grep`, or `find` call is authorized but not confirmed finished, the
-parent rejects permission changes and session switches or forks. Retry after Pi
+With filesystem enforcement active, canonical `read`, `write`, and `edit`
+are eligible only when the live registry identifies this extension's guarded
+stock implementation as the effective owner. Unknown owners and ordinary
+overrides are blocked, even with tool `allow`; there are no file-tool aliases.
+This assumes stable registrations: live registry metadata does not verify the
+executable Pi retained for dispatch. Guarded file tools use native path checks,
+not OS process isolation. `pass` keeps those checks without a tool prompt;
+`ask` keeps them and requests scoped tool approval, and `deny` blocks.
+
+Pi can approve a batch before starting any of its tools. While any of those canonical
+calls is authorized but not confirmed finished, the parent rejects permission
+changes and session switches or forks. Retry after Pi
 reports completion or cancellation. Once a switch or fork starts, original-tool
 admission closes. If another extension cancels the transition or it otherwise
 fails, run `/reload` to reopen admission; Pi does not report unsuccessful
@@ -277,39 +308,16 @@ its sandbox. Aliases follow the availability of the original tools, not mode or
 permission changes, and fail closed if called without active enforcement or a
 working backend. A Pi tool allowlist must include both the original and its alias;
 this extension does not activate excluded originals or override a reserved alias
-already occupied by another tool. The standard `sandbox_grep` and `sandbox_find`
-use `rg` or `fd` from `PATH` inside the sandbox and accept the stock options.
-`sandbox_bash` uses standard Pi command and timeout behavior unless the
-same trusted Pi2 installation described below also owns the effective `bash`
-through `extensions/bg-tasks.ts`. In that case it supports `run_in_background`
-and `deadline_ms` without loading Pi2's background extension. Each command
-runs attached to its own sandbox wrapper; the call returns after wrapper
-startup for an explicit background run, or detaches after an attached call
-exceeds its `timeout` (seconds, default 120, clamped to 1–600). Wrapper startup
-is not command readiness. `deadline_ms` is one operator-only check-in for
-an explicit background run, not a kill timer. Do not append `&` to detach.
-
-The separate `sbx-…` IDs work only with `sandbox_wait_task`, `sandbox_stop_task`,
-`sandbox_task_input`, and `sandbox_list_tasks`. Include these tools in any
-explicit allowlist if needed. Each follows its own ordinary tool policy
-(including catch-all `ask`); granting input lets text reach a running command
-or interactive shell. Only explicit background tasks have an input pipe.
-`until` in a wait matches literal text in the retained output tail. Stop is
-asynchronous; use wait to check that cleanup finished. The extension retains
-up to 8 active/cleaning tasks and 32 finished records with up to 32 KiB of
-combined output per task. Notifications contain only an ID and status; no
-output log, host task adoption, Pi2 panel integration, or new model turn.
-
-The authorization lease lasts through confirmed sandbox cleanup. Permission
-changes and session switches/forks can be blocked until cleanup completes;
-there is a budget of 256 managed starts per permission version. Cancelling an
-attached call requests cleanup, but cancelling a wait or ending a turn after
-detach leaves the task running. Session shutdown/reload requests process-group
-cleanup. Child reload retains the cleanup reservation but not task IDs or
-output. This uses the existing process-group guarantee: a job that leaves the
-group or an abrupt Pi process crash can outlive that cleanup; the task tools
-cannot adopt surviving processes. Task IDs and output do not survive session
-rebind or permission version changes.
+already occupied by another tool. The alias implementations check ownership
+and permission state, but Pi does not expose dispatch identity for alias names
+or canonical names. Do not rely on alias confinement in a session where
+another extension can take over a `sandbox_*` name. The standard `sandbox_grep`
+and `sandbox_find` use `rg` or `fd` from `PATH` inside the sandbox and accept the
+stock options.
+`sandbox_bash` always uses Pi's built-in Bash arguments, timeout behavior,
+and result format, with the OS sandbox as its execution backend. In Pi2 it
+still supports only built-in Pi Bash features, not Pi2 Bash features such as
+background tasks, deadlines, or task controls.
 
 When `PI_PERMISSION_GROUPS_PI2_ROOT` is set to a trusted absolute installation
 outside the workspace before launching Pi, `sandbox_grep` and `sandbox_find`
@@ -341,75 +349,125 @@ same tool and arguments. Cursors expire on worker exit, owner, workspace, or
 effective permission changes, and after idle timeout.
 `sandbox_ls` uses Pi's stock directory listing schema and formatting. It hides
 entries blocked by filesystem policy, including entries awaiting approval,
-before sorting or applying output limits. The canonical `ls` behavior is unchanged.
+before sorting or applying output limits. It requires active filesystem enforcement.
 
-Pi's operator `!` and `!!` use the OS sandbox by default. Operator commands
-use the active sandbox layers and any sandbox group selected
-by the command, but do not request agent tool approval. An unmatched network
-request from an operator shell is denied unless an existing session host grant
-covers it; it does not open a prompt. Set `groups.<group>.sandbox.userShell`
-to `false` to opt out, or use the session command above. `!!` still excludes
-the output from agent context.
+Pi's operator `!` and `!!` use the OS sandbox by default. They use the
+active sandbox layers and any group selected by the command, but do not
+request agent tool approval. `sandbox.userShell` accepts `pass` (wrap without
+prompting), `ask` (request interactive approval for this command, then wrap),
+`deny` (block), `allow` (run outside the sandbox), or a visible group name.
+A reference resolves that group's `sandbox.userShell` value without importing
+its other resource rules. The global overlay and entry take precedence over
+the trusted project overlay and entry, then the shipped default. To migrate
+legacy booleans, use `pass` for `true` and `allow` for `false`.
 
-The extension checks the path argument of `read`, `write`, and `edit`, and
-only the **starting scope** of `ffgrep`, `fffind`, and `ls`. These checks do
-not isolate in-process tools or prevent recursive searches from visiting
-protected files. Other tools, including `powershell`, `codemode`, and arbitrary
-extension tools, are not OS-confined by this extension.
+An operator command that needs approval or confinement does not fall back to
+unwrapped execution if either is unavailable. Network access requiring a
+separate resource approval is denied unless an existing session host grant
+covers it; it does not open a second prompt. `!!` still excludes the output
+from agent context.
+
+With the sandbox active, `pass` requires a supported confined alias or a
+guarded `read`, `write`, or `edit` route. FFF's own original names, `codemode`,
+and arbitrary extension tool names do not acquire a confined route under
+`pass`. Starting-path checks on original search tools do not restrict recursive
+access to denied descendants.
 
 The `sandbox.network`, `sandbox.filesystem`, `sandbox.unixSockets`, and
 `sandbox.unauthenticatedSocksProxy` sections in `groups.<name>`
-map patterns to `pass`, `allow`, `deny`, `ask`, or another group in the same
-file. Sandbox `pass` and `allow` both grant the matching resource check only;
+map patterns to `pass`, `allow`, `deny`, `ask`, or another group visible to
+that file. Sandbox `pass` and `allow` both grant the matching resource check only;
 for filesystem rules, both permit reads and writes. Filesystem rules also accept
 `allowRead`, which permits reads and denies writes without a grant prompt.
 `allowRead` is not a tool or network action and cannot be used as a group name.
-A named group reached from `tools` overlays that file's default sandbox; when
-it has no resource decision, the default sandbox still applies. A global sandbox
-restriction that decides `deny` (including `allowRead` for writes) from either
+A named group reached from `tools` overlays the entry group's sandbox for that
+layer. When the named group has no resource decision, that layer still uses
+its entry group's sandbox. A global sandbox restriction that decides `deny` (including `allowRead` for writes) from either
 the selected group or global default remains in force unless
 `allowProjectOverrideGlobalDeny` is set in the global file and a trusted
-project sandbox rule explicitly decides. Unmatched resources default to
-`ask`, subject to the shell runtime exceptions below.
+project sandbox rule explicitly decides. Resource defaults vary by layer,
+as described below.
 
-- **Network:** Use an exact hostname/address or `*.example.com` (subdomains at
-  any depth, not the apex). Exact and then longer matching suffixes win. Use
-  ASCII hostnames (punycode for internationalized names); ports, URL schemes
-  and paths, and other wildcard syntax (including `*` alone) are not supported. The
-  runtime confines networking through its proxies. Unmatched or `ask` hosts
-  prompt on a proxied connection; an unavailable approval route means denial.
-  A session grant applies to the exact host, not all hosts matching a rule.
+- **Network:** Use an exact hostname/address, `*.example.com` (subdomains at
+  any depth, not the apex), or `*` (any valid host or address). Exact matches
+  come first, then longer suffixes, then `*`. Use ASCII hostnames (punycode for
+  internationalized names); ports, URL schemes and paths, and other wildcard
+  syntax are not supported. The runtime confines networking through its proxies.
+  The shipped `*` rule allows otherwise-unmatched valid destinations through
+  those proxies, not direct outbound connections. Configured `ask` rules still
+  require approval; an unavailable approval route means denial. A session grant
+  applies to the exact host, not all hosts matching a rule.
 - **Filesystem:** Use literal paths (a directory covers its subtree), or a
   path ending in `/**` to name a subtree explicitly. Use absolute paths,
   paths relative to the project, or `~/` paths. The closest matching ancestor
   wins, with denials breaking ties between equivalent roots in the same group.
-  A denial via any resolved symlink path blocks the requested access. A native
-  `write` checks each missing parent before creating any directories; approval
-  for the file does not authorize a parent that requires its own approval.
-  Native checks also use
+  A denial via any resolved symlink path blocks the requested access. Native
+  checks also use
   filesystem identity for aliases (including existing parents of new paths)
   and conservatively honor restrictions when an unresolved spelling may be an
   alias. Variable substitution and `..` components are not supported.
   These restrictions do not change `tools` argument globs.
-- **Unix sockets:** Blocked by default whenever the network layer is active.
-  On macOS, literal paths allow only that endpoint with a capable runtime;
-  explicit `/**` subtrees are supported by the pinned runtime. Relative paths are
-  resolved against the project, `~/` against home. Aliased paths, rich socket
-  globs, and conflicting overlapping grants and restrictions are rejected.
-  Linux and Android cannot grant Unix sockets by path. `allowRead` is not
-  supported on any platform: allowing a Unix socket does not restrict its
-  protocol to read-only operations.
-- **Unauthenticated SOCKS:** `sandbox.unauthenticatedSocksProxy` maps exact
-  destination hostnames or `*.example.com` suffixes to actions or named groups.
-  With no matching permission, or with a `deny` or `ask`, the client must
-  authenticate; there is no separate unauthenticated approval prompt. When
-  global, trusted project and session rules decide, all must permit the
-  destination. Ordinary network authorization is still required independently.
-  This setting is off by default. It affects only the built-in local SOCKS5
-  listener, not HTTP or any upstream proxy. A listener launched without the
-  feature keeps requiring authentication; enabling a session rule does not
-  rebind an already-running listener. If the runtime cannot enforce this
-  setting or exact socket grants, sandboxed launches fail closed.
+- **Unix sockets:** Blocked unless a rule permits them while the network layer
+  is active. On macOS, literal rules allow one path with a capable runtime;
+  explicit `/**` subtrees are supported by the pinned runtime. Relative paths
+  are resolved against the project, `~/` against home. Aliased paths, rich
+  socket globs, and conflicting overlapping grants and restrictions are
+  rejected. Linux and Android cannot grant Unix sockets by path. `allowRead`
+  is not supported: allowing a socket does not restrict its protocol to
+  read-only operations.
+
+  The shipped default optionally allows the exact socket named by the host
+  Pi process's `SSH_AUTH_SOCK`, explicitly listed in the shipped group's
+  `allowedEnvironmentVariables`. It must be an existing socket at an absolute,
+  unaliased path. An unset or unusable value, a policy restriction, or a
+  backend without exact socket support omits only this shipped exception.
+  The rule does not inject the variable into isolated tool environments.
+  User-configured socket rules are not silently omitted. Environment patterns
+  in user-configured socket rules are not supported.
+
+  Agent socket access lets sandboxed commands request signatures with keys in
+  the agent. Use an agent whose keys you intend to delegate to those commands.
+  The default does not grant private-key reads or direct outbound networking.
+  Git over SSH still needs a proxy-capable SSH transport and trusted host keys
+  (for example, in the permitted `known_hosts` file).
+- **Unauthenticated SOCKS:** `sandbox.unauthenticatedSocksProxy` maps local
+  SOCKS listener endpoint globs to actions or named groups. Rules match the
+  runtime-owned host listener `127.0.0.1:<assigned-port>`, never the requested
+  destination. Use a literal such as `127.0.0.1:45678` or a glob such as
+  `127.0.0.1:*` or `127.0.0.1:45[0-9]??` (`*`, `?` and simple digit classes
+  are supported). `localhost:` is normalized to `127.0.0.1:` without a DNS
+  lookup. The host and port are both required; old destination-only patterns
+  such as `*.example.com` are rejected. Move those rules to `sandbox.network`
+  and add a separate listener rule only if you intend to permit no-auth access.
+  On macOS the sandbox uses the host listener directly. On Linux the workload's
+  namespace-local SOCKS listener (port 1080) forwards through a Unix socket
+  bridge to the host listener's assigned port. Rules still match the host
+  endpoint, not port 1080 inside the namespace or the Unix socket path.
+
+  On capable macOS and Linux runtimes, the shipped policy passes the
+  managed listener with `"${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}": "pass"`. This
+  whole-pattern variable must be listed in the declaring group's
+  `allowedEnvironmentVariables`. It is resolved only from the runtime's own
+  listener, never read from or injected into a process environment. Session
+  rules use literal endpoints or globs, not variables.
+
+  If no rule permits the endpoint, if a deciding layer returns `deny` or
+  `ask`, or if the listener port is unknown, unauthenticated CONNECTs are
+  denied. Within a group, exact literals outrank the runtime variable, which
+  outranks glob rules. Globs with more literal characters outrank those with
+  fewer. Every deciding layer (global, trusted project, session) must permit
+  the endpoint. Use `127.0.0.1:*` with `deny` to require authentication on
+  every assigned port. The no-auth rule applies to any client that can reach
+  the loopback listener, not just sandboxed commands. It does not grant
+  direct network access: no-auth clients can reach only destinations
+  independently authorized by `sandbox.network`. HTTP authentication and
+  external or upstream proxies are unaffected.
+
+  Running listeners recheck policy on no-auth CONNECTs. Unsupported runtimes
+  keep authentication for the shipped exception and reject explicit no-auth
+  rules they cannot enforce. On Linux, Git over SSH uses HTTP CONNECT, not
+  this optional SOCKS authentication path. Linux does not support the macOS
+  SSH-agent socket grant described above.
 
 | Filesystem path pattern | macOS | Linux / Android |
 | --- | --- | --- |
@@ -466,14 +524,25 @@ conflicting rules. A deny below a writable project root is supported.
 ### Built-in Policy
 
 When neither the global nor trusted project configuration decides, the
-[built-in configuration](extensions/default-config.json) sets `"read": "pass"`
-and `"**": "ask"`. The sandbox allows reads and writes in the project subtree,
+[built-in configuration](extensions/default-config.json) uses `pass` for
+`read`, `grep`, `find`, `ls`, `ffgrep`, and `fffind` when the requested path
+is the project root or a descendant. Searches with no path use the project
+root. Outside paths, including escapes through symlinks, and paths whose
+scope cannot be determined do not qualify for `pass`; the fallback is `ask`
+where the call passes validation. `codemode` defaults to `allow`: the extension
+does not sandbox the `codemode` call itself. A configured `pass` for an
+unsupported route (including `codemode` and original recursive search tools)
+produces an error, not native execution. `write`, `edit`, `fff-multi-grep`,
+sandbox aliases, and other tools use `ask` by default.
+
+`pass` skips the tool approval prompt, not applicable sandbox checks. When
+the sandbox applies, it allows reads and writes in the project subtree,
 allows only reads elsewhere, and denies explicit credential paths such as
-`./.env`, `./.netrc`, and `~/.ssh`. Existing regular files named `authorized_keys`,
-`known_hosts`, or `id_{rsa,dsa,ecdsa,ed25519,ecdsa_sk,ed25519_sk}.pub` directly in
-`~/.ssh` are read-only exceptions; directories, symlinks, aliases, absent files,
-other names, and private keys are not exceptions. Project `.ssh` stays denied
-unless it is the actual home `.ssh` directory. This is not a recursive
+`./.env`, `./.netrc`, and `~/.ssh`. The shipped `allowRead` rules list the exact
+files excepted from the home SSH denial, including `authorized_keys`,
+`known_hosts`, and selected public key files. An exception applies only to an
+existing regular file at its configured path, without symlinks or hard links.
+Project `.ssh` stays denied unless it is the actual home `.ssh` directory. This is not a recursive
 credential-name filter: nested credentials and differently named files (for
 example, `./service/.env` or `./.env.production`) need explicit policy rules.
 A matching trusted project or global sandbox rule can replace a built-in
@@ -540,16 +609,18 @@ forwarded request can wait. The default is `0` (no timeout). If the parent
 disconnects or the child cancels, the request cannot grant permission. The
 relay is not a sandbox against other processes running as the same OS user.
 
-For headless runs, use tool `pass` to skip the tool prompt while keeping
-applicable path checks, use `sandbox_*` when OS confinement is required,
+For headless runs, use `pass` on supported routes to skip the tool prompt
+while keeping sandbox checks, use `sandbox_*` when OS confinement is required,
 and scope resource grants narrowly. Loading this extension only in the
 parent does not enforce policy inside a child.
 
 ## pi2.nvim Integration
 
 When pi2.nvim launches Pi in interactive RPC mode, an `ask` decision for
-`write` or `edit` opens a diff review in Neovim instead of the standard
-approval dialog. You can accept the proposed change, accept it with modifications, or reject it.
+an eligible stock `write` or `edit` opens a diff review in Neovim instead of
+the standard approval dialog. If filesystem enforcement is active, filesystem
+policy must permit the path before review. You can accept the proposed change,
+accept it with modifications, or reject it.
 The editor reviews only a disposable copy. The extension revalidates the
 actual target and base contents before applying the approval, and checks the
 policy again immediately before native file access. For a live file preview,

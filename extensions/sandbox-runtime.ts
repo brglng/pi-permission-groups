@@ -2,12 +2,12 @@ import { spawn, spawnSync } from "node:child_process";
 import { constants, accessSync, existsSync, lstatSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import type { Writable } from "node:stream";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import * as runtime from "@brglng/sandbox-runtime";
 import type { SandboxRuntimeConfig } from "@brglng/sandbox-runtime";
 import { getShellConfig, type BashOperations } from "@earendil-works/pi-coding-agent";
-import type { SandboxPolicy } from "./policy.ts";
-import { filesystemPaths, filesystemPattern, homeSshPublicFile, isWithin, nativePathMatcher, sandboxGlobBase, sandboxGlobMatcher, unaliasedRegularFile } from "./sandbox-policy.ts";
+import { socksListenerEndpoint, type SandboxPolicy } from "./policy.ts";
+import { filesystemPaths, filesystemPattern, isWithin, nativePathMatcher, sandboxGlobBase, sandboxGlobMatcher, unaliasedRegularFile } from "./sandbox-policy.ts";
 
 const { createSandboxManager, getDefaultWritePaths, NetworkConfigSchema } = runtime;
 
@@ -103,9 +103,8 @@ export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grant
   for (const [path, mode] of roots) {
     if (mode === "ask" || mode === "deny") continue;
     const restrictions = restrict.filter((root) => isWithin(path, root));
-    const verifiedSshRead = mode === "read" && restrictions.length > 0 &&
-      restrictions.every((root) => root === dirname(path)) && homeSshPublicFile(path);
-    if (restrictions.length && !verifiedSshRead) cannotCompile("grant inside an explicit ask or deny subtree", path);
+    const verifiedReadException = mode === "read" && policy.verifiedFilesystemReadException(path, restrictions);
+    if (restrictions.length && !verifiedReadException) cannotCompile("grant inside an explicit ask or deny subtree", path);
     if (mode === "write" && readOnly.some((root) => isWithin(path, root))) cannotCompile("write grant inside a read-only grant", path);
     if (mode === "read" && restrict.some((root) => isWithin(root, path))) cannotCompile("directory read grant contains a restriction", path);
     if (linux && !existsSync(path)) {
@@ -118,8 +117,8 @@ export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grant
     }
     // Seatbelt's literal-config paths are subpath filters. The singleton
     // class forces an anchored runtime regex for this exact file only.
-    if (verifiedSshRead && exactMacOS) allowReadFiles.push(path);
-    else allowRead.add(verifiedSshRead && platform === "darwin" ? `${path.slice(0, -1)}[${path.at(-1)}]` : path);
+    if (verifiedReadException && exactMacOS) allowReadFiles.push(path);
+    else allowRead.add(verifiedReadException && platform === "darwin" ? `${path.slice(0, -1)}[${path.at(-1)}]` : path);
     if (mode === "write") allowWrite.add(path);
   }
   const globs = policy.filesystemGlobRules().map((rule) => ({ ...rule, base: sandboxGlobBase(rule.pattern) }));
@@ -267,25 +266,46 @@ export function sandboxNetworkFilter(policy: SandboxPolicy, ask: (host: string, 
   };
 }
 
+type SocksListenerPolicy = {
+  port: () => number | undefined;
+  liveFilter?: (endpoint: string) => Promise<boolean>;
+};
+
 export function buildSandboxNetwork(policy: SandboxPolicy, platform = process.platform,
-  liveSocksFilter?: (host: string) => Promise<boolean>): SandboxRuntimeConfig["network"] {
-  const { subtree: allowUnixSockets, literal: allowUnixSocketPaths } = policy.unixSocketPaths();
+  socksListener?: SocksListenerPolicy): SandboxRuntimeConfig["network"] {
+  // Only the optional shipped endpoint rules depend on this capability.
+  // Explicit socket grants are still validated and rejected if unsupported.
+  const optionalEnvironment = platform === "darwin" && "allowUnixSocketPaths" in NetworkConfigSchema.shape ? process.env : undefined;
+  const { subtree: allowUnixSockets, literal: allowUnixSocketPaths } = policy.unixSocketPaths(optionalEnvironment);
   if (platform !== "darwin" && (allowUnixSockets.length || allowUnixSocketPaths.length)) throw new Error("Unix socket path grants are only supported on macOS.");
-  const filter = policy.unauthenticatedSocksFilter();
+  const supportsScopedSocks = (platform === "darwin" || platform === "linux") &&
+    "filterUnauthenticatedSocksDestination" in NetworkConfigSchema.shape;
+  const filter = supportsScopedSocks ? policy.unauthenticatedSocksEndpointFilter() : undefined;
   const network = {
     allowedDomains: [], deniedDomains: [], allowUnixSockets,
     ...(allowUnixSocketPaths.length && { allowUnixSocketPaths }),
-    ...(filter && { filterUnauthenticatedSocksDestination: liveSocksFilter ?? filter }),
   };
-  const parsed = NetworkConfigSchema.safeParse(network);
+  // The pinned runtime calls this only for no-auth CONNECTs on its own
+  // listener, before and after the independent destination authorization.
+  // The callback's arguments are the destination, not the listening endpoint.
+  const filterUnauthenticatedSocksDestination = filter && (() => {
+    const port = socksListener?.port();
+    const endpoint = socksListenerEndpoint(port);
+    if (!endpoint) return false;
+    if (!socksListener?.liveFilter) return filter(endpoint);
+    return socksListener.liveFilter(endpoint).then((allowed) => allowed && socksListener.port() === port);
+  });
+  const scopedNetwork = { ...network, filterUnauthenticatedSocksDestination };
+  const parsed = NetworkConfigSchema.safeParse(scopedNetwork);
   if (allowUnixSocketPaths.length && (!parsed.success || !("allowUnixSocketPaths" in parsed.data))) {
     throw new Error("Exact sandbox Unix socket grants require a runtime with literal socket path support; the pinned runtime only supports explicit /** subtrees.");
   }
-  if (filter) {
-    if (!parsed.success || !("filterUnauthenticatedSocksDestination" in parsed.data) ||
-        parsed.data.filterUnauthenticatedSocksDestination !== network.filterUnauthenticatedSocksDestination) {
-      throw new Error("Configured unauthenticatedSocksProxy requires a sandbox runtime that supports destination-scoped SOCKS authentication; the pinned runtime does not.");
-    }
+  if (filterUnauthenticatedSocksDestination && parsed.success && "filterUnauthenticatedSocksDestination" in parsed.data &&
+      parsed.data.filterUnauthenticatedSocksDestination === filterUnauthenticatedSocksDestination) {
+    return scopedNetwork;
+  }
+  if (policy.unauthenticatedSocksEndpointFilter(false)) {
+    throw new Error("Configured unauthenticatedSocksProxy requires a sandbox runtime with a scoped no-auth SOCKS callback; the installed runtime does not support it.");
   }
   return network;
 }
@@ -314,9 +334,9 @@ export function isolatedSandboxCommand(command: string, env: NodeJS.ProcessEnv |
 export function sandboxedBash(policy: SandboxPolicy, grants: FilesystemGrant[],
   askDomain: (host: string, signal: AbortSignal) => Promise<boolean>, sessionSignal: AbortSignal,
   shellPath?: string, platform = process.platform,
-  { filesystem: enforceFilesystem, network: enforceNetwork, beforeLaunch, liveSocksFilter, onStderr, onStdin,
+  { filesystem: enforceFilesystem, network: enforceNetwork, beforeLaunch, liveSocksEndpointFilter, onStderr, onStdin,
     onWrapperSpawn, onCleanup, isolatedCommandEnvironment, compiledFilesystem }:
-    { filesystem: boolean; network: boolean; beforeLaunch?: () => Promise<void>; liveSocksFilter?: (host: string) => Promise<boolean>;
+    { filesystem: boolean; network: boolean; beforeLaunch?: () => Promise<void>; liveSocksEndpointFilter?: SocksListenerPolicy["liveFilter"];
       onStderr?: (data: Buffer) => void; onStdin?: (stdin: Writable) => void;
       onWrapperSpawn?: () => void; onCleanup?: () => void; isolatedCommandEnvironment?: boolean;
       compiledFilesystem?: ExactMacOSFilesystem } = { filesystem: true, network: true }): BashOperations {
@@ -355,7 +375,13 @@ export function sandboxedBash(policy: SandboxPolicy, grants: FilesystemGrant[],
         }, timeout * 1000);
         // Initializing with even an empty allowedDomains list enables network isolation.
         if (enforceNetwork) {
-          await manager.initialize({ network: buildSandboxNetwork(policy, platform, liveSocksFilter), filesystem }, sandboxNetworkFilter(policy, askDomain, active));
+          let socksPort: number | undefined;
+          const network = buildSandboxNetwork(policy, platform, {
+            port: () => active.aborted ? undefined : socksPort,
+            liveFilter: liveSocksEndpointFilter,
+          });
+          await manager.initialize({ network, filesystem }, sandboxNetworkFilter(policy, askDomain, active));
+          socksPort = manager.getSocksProxyPort?.();
         }
         const wrapped = linuxFilesystemOnly && supportsFilesystemOnlyWrap(manager)
           ? await manager.wrapWithFilesystemOnly(confined.command, shell, filesystem, active)

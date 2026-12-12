@@ -9,7 +9,7 @@ export type ApprovalRequest = { cwd: string; tool: string; input: Record<string,
   route?: string[]; scope?: ApprovalScope; version?: string };
 export type ApprovalReply = "Allow" | "Allow in this session" | { denialReason: string } | undefined;
 export type ScopedApprovalReply = ApprovalReply | { commit: () => Promise<boolean> };
-export type CanonicalLeaseRequest = { type: "canonical-acquire" | "sandbox-bash-acquire" | "canonical-release"; token: string; version: string };
+export type CanonicalLeaseRequest = { type: "canonical-acquire" | "canonical-release"; token: string; version: string };
 const leaseToken = /^[0-9a-f-]{36}$/;
 const maxBytes = 1024 * 1024;
 const stateTimeoutMs = 1500;
@@ -64,6 +64,7 @@ function validApproval(value: Record<string, unknown>, aliases: string[]): value
   return typeof value.cwd === "string" && value.cwd.startsWith("/") && !value.cwd.includes("\0") &&
     typeof value.tool === "string" && Boolean(value.tool.trim()) && isRecord(value.input) && typeof value.sessionDescription === "string" &&
     (value.reviewTarget === undefined || typeof value.reviewTarget === "string") &&
+    !("unconfinedOwner" in value) &&
     (value.route === undefined || routeValid(value.route, aliases)) &&
     (value.scope === undefined ? value.version === undefined : isApprovalScope(value.scope) && typeof value.version === "string");
 }
@@ -105,7 +106,7 @@ export function serveApprovals(aliases: string[], timeoutMs: number,
           void state(value.route, controller.signal).then(finish, () => socket.destroy());
           return;
         }
-        if (value.type === "canonical-acquire" || value.type === "sandbox-bash-acquire" || value.type === "canonical-release") {
+        if (value.type === "canonical-acquire" || value.type === "canonical-release") {
           if (!canonicalLease || typeof value.token !== "string" || !leaseToken.test(value.token) || typeof value.version !== "string") {
             socket.destroy(); return;
           }

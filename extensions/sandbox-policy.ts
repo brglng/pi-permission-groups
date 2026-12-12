@@ -73,9 +73,6 @@ export function sandboxGlobMatcher(pattern: string): RegExp {
     .replace(/__GLOBSTAR_SLASH__/g, "(.*/)?").replace(/__GLOBSTAR__/g, ".*")}$`);
 }
 
-const sshPublicNames = new Set(["authorized_keys", "known_hosts", "id_rsa.pub", "id_dsa.pub", "id_ecdsa.pub",
-  "id_ed25519.pub", "id_ecdsa_sk.pub", "id_ed25519_sk.pub"]);
-
 export function unaliasedPath(path: string): boolean {
   for (let current = path; ; current = dirname(current)) {
     try {
@@ -98,14 +95,6 @@ export function unaliasedRegularFile(path: string): boolean {
   }
 }
 
-export function homeSshPublicFile(path: string): boolean {
-  const root = resolve(homedir(), ".ssh");
-  if (dirname(path) !== root || !sshPublicNames.has(basename(path))) return false;
-  const directory = lstatSync(root, { throwIfNoEntry: false });
-  if (!directory?.isDirectory() || filesystemPaths(root, root).at(-1) !== root) return false;
-  return unaliasedRegularFile(path);
-}
-
 export function ancestorDistance(path: string, root: string): number | undefined {
   const rest = relative(root, path);
   if (!rest) return 0;
@@ -125,7 +114,7 @@ export function filesystemPaths(cwd: string, input: string): string[] {
 // Pi's native path tools strip @ and normalize Unicode spaces. Reads also try
 // filename variants; check the variants conservatively rather than granting a
 // path different from the one Pi subsequently opens.
-export function nativeAbsolutePath(cwd: string, input: string): string {
+export function nativePathSpelling(input: string): string {
   if (input.includes("\0")) throw new Error("Invalid sandbox path");
   let path = input.replace(/^@/, "").replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, " ");
   if (process.platform === "win32") {
@@ -134,7 +123,11 @@ export function nativeAbsolutePath(cwd: string, input: string): string {
     path = path.replace(/^~\\/, "~/");
   }
   path = expandHome(path);
-  return resolve(cwd, /^file:\/\//.test(path) ? fileURLToPath(path) : path);
+  return /^file:\/\//.test(path) ? fileURLToPath(path) : path;
+}
+
+export function nativeAbsolutePath(cwd: string, input: string): string {
+  return resolve(cwd, nativePathSpelling(input));
 }
 
 export function nativePathVariants(cwd: string, input: string, read: boolean): string[] {

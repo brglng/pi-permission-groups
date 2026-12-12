@@ -1,10 +1,27 @@
 {
   "allowProjectOverrideGlobalDeny": false,
   "approvalTimeoutMs": 0,
+  "defaultGroup": "default",
   "groups": {
     "default": {
-      "tools": { "read": "pass", "**": "ask" },
+      "allowedEnvironmentVariables": ["SSH_AUTH_SOCK", "PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT"],
+      "tools": {
+        "read": { ".": "pass", "./**": "pass" },
+        "grep": { ".": "pass", "./**": "pass" },
+        "find": { ".": "pass", "./**": "pass" },
+        "ls": { ".": "pass", "./**": "pass" },
+        "ffgrep": { ".": "pass", "./**": "pass" },
+        "fffind": { ".": "pass", "./**": "pass" },
+        "write": "ask",
+        "edit": "ask",
+        "codemode": "allow",
+        "**": "ask"
+      },
       "sandbox": {
+        "network": { "*": "allow" },
+        "unauthenticatedSocksProxy": { "${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}": "pass" },
+        "unixSockets": { "${SSH_AUTH_SOCK}": "allow" },
+        "userShell": "pass",
         "filesystem": {
           "/**": "allowRead",
           "./**": "allow",

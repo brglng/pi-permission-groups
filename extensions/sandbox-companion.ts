@@ -22,13 +22,13 @@ function pathIdentity(path: string, directory: boolean): string {
   return (directory ? [stat.dev, stat.ino] : [stat.dev, stat.ino, stat.size, stat.ctimeNs]).join(":");
 }
 
-function pinInstallation(configured: string | undefined, kind: SearchOwner["kind"], pi2Entry = "search-tools.ts") {
+function pinInstallation(configured: string | undefined, kind: SearchOwner["kind"]) {
   if (!configured || !isAbsolute(configured)) return;
   try {
     const root = realpathSync(configured);
     const directory = kind === "fff" ? join(root, "npm", "node_modules", fffPackage) : root;
     const manifest = kind === "fff" ? join(directory, "package.json") : undefined;
-    const entry = join(directory, kind === "fff" ? "src/index.ts" : `extensions/${pi2Entry}`);
+    const entry = join(directory, kind === "fff" ? "src/index.ts" : "extensions/search-tools.ts");
     const readIdentity = () => JSON.stringify([root, pathIdentity(root, true), directory, pathIdentity(directory, true),
       entry, pathIdentity(entry, false), manifest && pathIdentity(manifest, false)]);
     const canonical = () => realpathSync(configured) === root && realpathSync(directory) === directory &&
@@ -72,22 +72,6 @@ export function captureSearchTrust() {
     } catch { return; }
   };
 }
-
-function capturePi2BashTrust() {
-  const pinned = pinInstallation(pi2Root(), "pi2", "bg-tasks.ts");
-  return (info: ToolInfo | undefined, cwd: string): string | undefined => {
-    const source = info?.sourceInfo;
-    if (!pinned || source?.scope !== "temporary" || source.source !== "cli" || !isAbsolute(source.path)) return;
-    try {
-      const { identity, entry } = pinned.owner;
-      if (pinned.unchanged(pi2Root()) && realpathSync(source.path) === entry && !isWithin(entry, realpathSync(cwd))) return identity;
-    } catch { return; }
-  };
-}
-
-const bashTrustKey = Symbol.for(`${realpathSync(fileURLToPath(import.meta.url))}:bash-trust`);
-const bashTrustProcess = globalThis as typeof globalThis & { [bashTrustKey]?: ReturnType<typeof capturePi2BashTrust> };
-export const startupPi2BashTrust = () => bashTrustProcess[bashTrustKey] ??= capturePi2BashTrust();
 
 const trustKey = Symbol.for(`${realpathSync(fileURLToPath(import.meta.url))}:search-trust`);
 const trustProcess = globalThis as typeof globalThis & { [trustKey]?: ReturnType<typeof captureSearchTrust> };

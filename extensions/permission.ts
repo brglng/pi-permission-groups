@@ -1,13 +1,13 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { closeSync, constants, createReadStream, fstatSync, mkdirSync, mkdtempSync, openSync, readSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { access, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import { isKeyRepeat, matchesKey, Text, visibleWidth } from "@earendil-works/pi-tui";
 import { Type, type TSchema } from "typebox";
-import { createBashToolDefinition, getAgentDir, SettingsManager, createEditToolDefinition, createWriteToolDefinition, createReadToolDefinition, createFindToolDefinition, createGrepToolDefinition, createLsToolDefinition, detectSupportedImageMimeTypeFromFile, formatReadLineRange, ToolExecutionComponent, type ExtensionAPI, type ExtensionContext, type MessageUpdateEvent, type ToolCallEvent, type ToolCallEventResult, type ToolDefinition, type ToolInfo, type ToolRenderers } from "@earendil-works/pi-coding-agent";
+import { createBashToolDefinition, SettingsManager, createEditToolDefinition, createWriteToolDefinition, createReadToolDefinition, createFindToolDefinition, createGrepToolDefinition, createLsToolDefinition, detectSupportedImageMimeTypeFromFile, formatReadLineRange, ToolExecutionComponent, type ExtensionAPI, type ExtensionContext, type MessageUpdateEvent, type ToolCallEvent, type ToolCallEventResult, type ToolDefinition, type ToolInfo, type ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { emptySessionRules, isRecord, loadPolicy, pathSubject, supportsPathRules, updateSessionRules, type Policy } from "./policy.ts";
 
 import { requestCanonicalLease, requestScopedApproval, requestSessionState, serveApprovals, type ApprovalRequest, type CanonicalLeaseRequest, type ScopedApprovalReply } from "./approval-relay.ts";
@@ -16,25 +16,27 @@ import { permissionCommandCompletions, sessionCommandWords, updateEnforcement, t
 import { buildSandboxFilesystem, checkSandboxBackend, matchesShellGrant, sandboxedBash, shellGrantTarget, type FilesystemGrant, type ShellGrant } from "./sandbox-runtime.ts";
 import { runSandboxSearch, validateSearchInput } from "./sandbox-search.ts";
 import { companionRequest, compileCompanionFilesystem, fffTools, isFffTool, requireCompanionBackend, startCompanionWorker,
-  startupPi2BashTrust, startupSearchTrust, validateCompanionInput,
+  startupSearchTrust, validateCompanionInput,
   type SearchOwner, type SearchTool } from "./sandbox-companion.ts";
-import { bashTaskParameters, bashTaskTools, createSandboxBashTasks, UnconfirmedSandboxCleanup, validateManagedBashInput, type ManagedBashInput } from "./sandbox-bash-tasks.ts";
 
 const canonicalTools = ["bash", "grep", "find"] as const;
 const confinedTools = [...canonicalTools, "ls", ...fffTools] as const;
+const guardedFileTools = ["read", "write", "edit"] as const;
+const sandboxOriginals = [...canonicalTools, "ls", ...guardedFileTools] as const;
+const isSandboxOriginal = (name: string) => sandboxOriginals.some((tool) => tool === name);
 type ConfinedTool = typeof confinedTools[number];
 const sandboxAlias = (tool: ConfinedTool) => `sandbox_${tool}`;
 const selfPath = realpathSync(fileURLToPath(import.meta.url));
 
-function sandboxLayerActive(tool: ConfinedTool, state: SessionState): boolean {
+function sandboxLayerActive(tool: string, state: SessionState): boolean {
   return state.enforcement.filesystem || (tool === "bash" && state.enforcement.network);
 }
 
 type GrantSubject = string | null;
 const unavailableParent = "Live parent permission state is unavailable.";
-const pendingCanonical = "Canonical bash, grep, or find calls are still pending or their completion is unknown. Retry after those calls finish or Pi confirms cancellation.";
+const pendingCanonical = "Canonical sandbox-capable tool calls are still pending or their completion is unknown. Retry after those calls finish or Pi confirms cancellation.";
 const transitionCanonical = "Canonical admission is closed for a session transition. If it did not complete, run /reload before retrying the original tool.";
-type CanonicalAuthority = { leases: Set<string>; version?: string; retired: Set<string>; managedStarts: number };
+type CanonicalAuthority = { leases: Set<string>; version?: string; retired: Set<string> };
 type CanonicalCalls = Map<string, { pending: number; releases: (() => void | Promise<void>)[] }>;
 const authorityKey = Symbol.for(`${selfPath}:canonical-authorities`);
 type CanonicalProcess = {
@@ -48,13 +50,12 @@ const processState = globalThis as typeof globalThis & { [authorityKey]?: Canoni
 const canonicalProcess: CanonicalProcess = processState[authorityKey] ??= {
   versions: new Map(), remote: new Map(), authorities: new Map(), calls: new Map(),
 };
-const newCanonicalAuthority = (): CanonicalAuthority => ({ leases: new Set(), retired: new Set(), managedStarts: 0 });
+const newCanonicalAuthority = (): CanonicalAuthority => ({ leases: new Set(), retired: new Set() });
 
 function canonicalVersion(authority: CanonicalAuthority, version?: string) {
   if (authority.version === version) return;
   if (authority.version) canonicalProcess.versions.delete(authority.version);
   authority.retired.clear();
-  authority.managedStarts = 0;
   authority.version = version;
   if (version) canonicalProcess.versions.set(version, authority);
 }
@@ -72,18 +73,10 @@ function handleCanonicalLease({ type, token, version }: CanonicalLeaseRequest): 
   }
   if (existing) return true;
   if (!current || current.retired.has(token)) return false;
-  if (type === "sandbox-bash-acquire") {
-    if (current.managedStarts >= 256) return false;
-    current.managedStarts++;
-  }
   current.leases.add(token);
   canonicalProcess.remote.set(token, { version, authority: current });
   return true;
 }
-
-const childReservationsKey = Symbol.for(`${selfPath}:child-sandbox-bash-reservations`);
-const bashReservationsProcess = globalThis as typeof globalThis & { [childReservationsKey]?: Map<string, number> };
-const childBashReservations = bashReservationsProcess[childReservationsKey] ??= new Map();
 
 function canonicalEndpoint(): string {
   if (canonicalProcess.address) return canonicalProcess.address;
@@ -738,10 +731,8 @@ async function disposablePreview(guard: NativeGuard) {
 
 export default function permission(pi: ExtensionAPI) {
   const trustedSearchOwner = startupSearchTrust();
-  const trustedBashOwner = startupPi2BashTrust();
-  const pendingBashTask = "Sandbox Bash tasks are active or awaiting cleanup. Wait for completion before changing permissions or sessions.";
   const nativeCalls = new Map<string, NativeGuard>();
-  const callVersions = new Map<string, { version: string; managed?: string }>();
+  const callVersions = new Map<string, string>();
   const previews = deferToolPreviews(pi, (id) => { nativeCalls.delete(id); bashApprovals.delete(id); callVersions.delete(id); });
   function newSession(cwd: string): SessionState {
     return { enforcement: { tool: true, filesystem: true, network: true },
@@ -763,10 +754,6 @@ export default function permission(pi: ExtensionAPI) {
   const isChild = process.env.PI_SUBAGENT_CHILD === "1";
   const parent = isChild ? process.env.PI_SUBAGENT_PARENT_SESSION : undefined;
   let aliases: string[] = [];
-  // Reload shares only counts; callbacks close over the old registry and release its reservation after cleanup.
-  const bashTasks = isChild
-    ? createSandboxBashTasks(childBashReservations, () => aliases[0] ?? `unbound:${parent ?? "child"}`)
-    : createSandboxBashTasks();
   let stopRelay: (() => void) | undefined;
   let permissionTail = Promise.resolve();
   let canonicalAuthority = newCanonicalAuthority();
@@ -779,7 +766,7 @@ export default function permission(pi: ExtensionAPI) {
     JSON.stringify([event.toolName, event.toolCallId, event.parentToolCallId]);
 
   pi.on("tool_execution_start", (event) => {
-    if (!canonicalTools.some((tool) => tool === event.toolName)) return;
+    if (!isSandboxOriginal(event.toolName)) return;
     const key = canonicalKey(event);
     const call = canonicalCalls.get(key);
     if (call) call.pending++;
@@ -796,10 +783,6 @@ export default function permission(pi: ExtensionAPI) {
   function canonicalTransition(ctx: ExtensionContext) {
     // This check and the gate close are synchronous; no relay acquisition can
     // interleave. A veto here leaves admission unchanged.
-    if (bashTasks.busy) {
-      ctx.ui.notify(pendingBashTask, "warning");
-      return { cancel: true };
-    }
     if (canonicalAuthority.leases.size || (isChild && canonicalCalls.size)) {
       ctx.ui.notify(pendingCanonical, "warning");
       return { cancel: true };
@@ -910,12 +893,11 @@ export default function permission(pi: ExtensionAPI) {
     if (!isChild && choice === sessionChoice && addGrant(state.version, candidate.grant)) return sessionChoice;
   }
 
-  function takeCallVersion(id: string, state: SessionState, managed?: string) {
+  function takeCallVersion(id: string, state: SessionState) {
     const approval = callVersions.get(id);
     callVersions.delete(id);
-    if (approval && approval.version !== state.version) throw new Error("Permission state changed before tool execution.");
-    if (approval && approval.managed !== managed) throw new Error("The approved managed Bash arguments changed before tool execution.");
-    return approval?.version;
+    if (approval && approval !== state.version) throw new Error("Permission state changed before tool execution.");
+    return approval;
   }
 
   async function takeNativeGuard(id: string, tool: string, input: Record<string, unknown>, signal?: AbortSignal) {
@@ -933,7 +915,13 @@ export default function permission(pi: ExtensionAPI) {
     throw new Error(`No current sandbox approval for ${tool}.`);
   }
 
-  pi.registerTool({ ...createReadToolDefinition(process.cwd()), async execute(id, params, signal, onUpdate, ctx) {
+  const checkedToolParameters = new Map<string, TSchema>();
+  function registerCheckedTool<T extends TSchema, Details>(definition: ToolDefinition<T, Details>) {
+    checkedToolParameters.set(definition.name, definition.parameters);
+    pi.registerTool(definition);
+  }
+
+  registerCheckedTool({ ...createReadToolDefinition(process.cwd()), async execute(id, params, signal, onUpdate, ctx) {
     const guard = await takeNativeGuard(id, "read", params, signal);
     const options = guard && { operations: {
       async access(path: string) { await guard.check(path); await access(path, constants.R_OK); },
@@ -946,16 +934,16 @@ export default function permission(pi: ExtensionAPI) {
     } };
     return createReadToolDefinition(ctx.cwd, options).execute(id, params, signal, onUpdate, ctx);
   } });
-  pi.registerTool({ ...createWriteToolDefinition(process.cwd()), async execute(id, params, signal, onUpdate, ctx) {
+  registerCheckedTool({ ...createWriteToolDefinition(process.cwd()), async execute(id, params, signal, onUpdate, ctx) {
     const guard = await takeNativeGuard(id, "write", params, signal);
     return (guard ? guardedWrite(ctx.cwd, guard) : createWriteToolDefinition(ctx.cwd)).execute(id, params, signal, onUpdate, ctx);
   } });
-  pi.registerTool({ ...createEditToolDefinition(process.cwd()), async execute(id, params, signal, onUpdate, ctx) {
+  registerCheckedTool({ ...createEditToolDefinition(process.cwd()), async execute(id, params, signal, onUpdate, ctx) {
     const guard = await takeNativeGuard(id, "edit", params, signal);
     return (guard ? guardedEdit(ctx.cwd, guard) : createEditToolDefinition(ctx.cwd)).execute(id, params, signal, onUpdate, ctx);
   } });
   const stockLs = createLsToolDefinition(process.cwd());
-  pi.registerTool({ ...stockLs, async execute(id, params, signal, onUpdate, ctx) {
+  registerCheckedTool({ ...stockLs, async execute(id, params, signal, onUpdate, ctx) {
     const guard = await takeNativeGuard(id, "ls", params, signal);
     return createLsToolDefinition(ctx.cwd, guard && { operations: {
       async exists(path) { await guard.check(path); return access(path).then(() => true, () => false); },
@@ -966,31 +954,29 @@ export default function permission(pi: ExtensionAPI) {
   const registeredAliases = new Map<string, { parameters: ToolInfo["parameters"]; owner?: string }>();
   const companionOwner = (tool: ConfinedTool, registry = pi.getAllTools()) =>
     tool !== "bash" && tool !== "ls" ? trustedSearchOwner(tool, registry.find(({ name }) => name === tool), sessionState.rules.cwd) : undefined;
-  const bashOwner = (registry = pi.getAllTools()) => trustedBashOwner(registry.find(({ name }) => name === "bash"), sessionState.rules.cwd);
-  const aliasOwner = (tool: ConfinedTool, registry = pi.getAllTools()) =>
-    tool === "bash" ? bashOwner(registry) : companionOwner(tool, registry)?.identity;
-  const taskTool = (name: string) => bashTaskTools.find((tool) => tool === name);
-  const managedSignature = (name: "bash" | typeof bashTaskTools[number], input: Record<string, unknown>) => {
-    const keys = Object.keys(name === "bash" ? managedBashParameters.properties : bashTaskParameters[name].properties);
-    if (Object.keys(input).some((key) => !keys.includes(key)) || keys.some((key) => {
-      const value = input[key];
-      return value !== undefined && !(typeof value === "boolean" || typeof value === "number" && Number.isFinite(value) ||
-        typeof value === "string" && Buffer.byteLength(value) <= (key === "command" ? 64 * 1024 : 4096));
-    })) throw new Error("Invalid managed sandbox Bash arguments.");
-    return createHash("sha256").update(JSON.stringify([name, ...keys.map((key) => input[key])])).digest("hex");
-  };
   const omittedRunAliases = new Set<string>();
   let offeredRunAliases: readonly string[] | undefined;
-  function ownsAlias(info: ToolInfo | undefined): boolean {
-    if (!info || info.parameters !== registeredAliases.get(info.name)?.parameters || !isAbsolute(info.sourceInfo?.path ?? "")) return false;
+  function ownsTool(info: ToolInfo | undefined, parameters: TSchema | undefined): boolean {
+    if (!info || !parameters || info.parameters !== parameters || !isAbsolute(info.sourceInfo?.path ?? "")) return false;
     try { return realpathSync(info.sourceInfo.path) === selfPath; } catch { return false; }
+  }
+
+  function ownsAlias(info: ToolInfo | undefined): boolean {
+    return ownsTool(info, info && registeredAliases.get(info.name)?.parameters);
+  }
+  const toolInfo = (name: string) => pi.getAllTools().find((info) => info.name === name);
+  function foreignToolOwner(info: ToolInfo | undefined): string | undefined {
+    const source = info?.sourceInfo;
+    if (!info || !source?.path || !source.source || source.source === "builtin" ||
+        ownsTool(info, checkedToolParameters.get(info.name))) return;
+    return JSON.stringify([source.path, source.source, source.scope, source.origin]);
   }
 
   function aliasAvailable(tool: ConfinedTool): boolean {
     const alias = sandboxAlias(tool);
     if (omittedRunAliases.has(alias)) return false;
     const registry = pi.getAllTools();
-    const owner = aliasOwner(tool, registry);
+    const owner = companionOwner(tool, registry)?.identity;
     return (!isFffTool(tool) || owner !== undefined) && owner === registeredAliases.get(alias)?.owner &&
       registry.some(({ name }) => name === tool) && pi.getActiveTools().includes(tool) &&
       ownsAlias(registry.find(({ name }) => name === alias));
@@ -1016,14 +1002,11 @@ export default function permission(pi: ExtensionAPI) {
       const original = registry.find((entry) => entry.name === tool)!;
       const current = registry.find((entry) => entry.name === name);
       const owner = companionOwner(tool, registry);
-      const identity = tool === "bash" ? bashOwner(registry) : owner?.identity;
+      const identity = owner?.identity;
       if (isFffTool(tool) && !owner) continue;
       if ((!current || ownsAlias(current)) && (!registeredAliases.has(name) ||
           registeredAliases.get(name)?.owner !== identity || (owner && original.parameters !== current?.parameters))) {
-        if (tool === "bash") {
-          if (identity) registerAlias(tool, managedBashDefinition, identity);
-          else registerAlias(tool, bashAliasDefinition);
-        }
+        if (tool === "bash") registerAlias(tool, bashAliasDefinition);
         else if (tool === "ls") registerAlias(tool, lsAliasDefinition);
         else if (owner) registerAlias(tool, {
           name: tool, label: tool, parameters: original.parameters,
@@ -1040,24 +1023,12 @@ export default function permission(pi: ExtensionAPI) {
       }
       if (ownsAlias(registry.find((entry) => entry.name === name))) available.add(name);
     }
-    if (available.has("sandbox_bash") && bashOwner(registry)) {
-      for (const name of bashTaskTools) {
-        const entry = registry.find((info) => info.name === name);
-        if (omittedRunAliases.has(name) || entry && !ownsAlias(entry)) continue;
-        if (!entry) registerTaskControl(name);
-        available.add(name);
-      }
-    }
-    const next = selected.filter((name) => !(taskTool(name) && ownsAlias(registry.find((info) => info.name === name)) || confinedTools.some((tool) => sandboxAlias(tool) === name)) || available.has(name));
+    const next = selected.filter((name) => !confinedTools.some((tool) => sandboxAlias(tool) === name) || available.has(name));
     for (const name of available) if (!next.includes(name)) next.push(name);
     return next;
   }
 
-  let priorBashOwner: string | undefined;
   function syncAliases() {
-    const owner = bashOwner();
-    if (priorBashOwner && owner !== priorBashOwner) bashTasks.retire();
-    priorBashOwner = owner;
     const next = reconcileAliases(pi.getActiveTools());
     const active = pi.getActiveTools();
     if (next.some((name, i) => name !== active[i]) || next.length !== active.length) pi.setActiveTools(next);
@@ -1074,7 +1045,7 @@ export default function permission(pi: ExtensionAPI) {
     // replace that snapshot: another handler may have intentionally edited it.
     omittedRunAliases.clear();
     syncAliases();
-    offeredRunAliases = pi.getActiveTools().filter((name) => taskTool(name) || confinedTools.some((tool) => sandboxAlias(tool) === name));
+    offeredRunAliases = pi.getActiveTools().filter((name) => confinedTools.some((tool) => sandboxAlias(tool) === name));
   });
   pi.on("agent_start", () => {
     // Pi has now applied the final selection, including edits made by later
@@ -1088,19 +1059,18 @@ export default function permission(pi: ExtensionAPI) {
       // reconciliation. Its missing alias is also a final run omission.
       if (selected.has(tool) && !selected.has(name)) omittedRunAliases.add(name);
     }
-    for (const name of bashTaskTools) if (!offeredRunAliases.includes(name) || !selected.has(name)) omittedRunAliases.add(name);
     offeredRunAliases = undefined;
   });
   // Tool execution can register tools before the next assistant turn.
   pi.on("turn_end", syncAliases);
 
-  function liveUnauthenticatedSocks(current: Policy, select: (state: SessionState) => ReturnType<Policy["defaultSandbox"]>,
+  function liveUnauthenticatedSocksEndpoint(current: Policy, select: (state: SessionState) => ReturnType<Policy["defaultSandbox"]>,
     permits: (state: SessionState) => boolean = () => true, signal = sandboxSession.signal) {
-    return async (host: string) => {
+    return async (endpoint: string) => {
       if (policy !== current || signal.aborted) return false;
       const latest = await liveState(signal);
       return Boolean(latest?.enforcement.network && policy === current && !signal.aborted && permits(latest) &&
-        select(latest).unauthenticatedSocksFilter()?.(host));
+        select(latest).unauthenticatedSocksEndpointFilter()?.(endpoint));
     };
   }
 
@@ -1112,8 +1082,20 @@ export default function permission(pi: ExtensionAPI) {
     if (!current) throw new Error(policyError ?? "Permission policy is unavailable.");
     const select = (latest: SessionState) => current.sandbox("bash", { command: event.command }, latest.rules);
     const rules = select(state);
-    if (!(userShell ?? rules.userShell)) return;
-    const signal = sandboxSession.signal;
+    const action = rules.userShell;
+    if (action === "deny") throw new Error("Permission policy denied the operator shell.");
+    if (action === "allow" && userShell !== true) return;
+    const signal = AbortSignal.any([sandboxSession.signal, ...(ctx.signal ? [ctx.signal] : [])]);
+    if (action === "ask") {
+      if (!ctx.hasUI) throw new Error("An interactive UI is required to approve the operator shell.");
+      const choice = await ctx.ui.select(`Run this operator shell command in the sandbox?\n${JSON.stringify(event.command)}`,
+        ["Allow", "Deny"], { signal, timeout: approvalTimeoutMs || undefined });
+      if (choice !== "Allow") throw new Error("Operator shell command was not approved.");
+    }
+    signal.throwIfAborted();
+    if ((await requireState(signal)).version !== state.version || policy !== current) {
+      throw new Error("Permission state changed before operator shell approval completed.");
+    }
     const settings = SettingsManager.create(event.cwd, undefined, { projectTrusted: ctx.isProjectTrusted?.() === true });
     const beforeLaunch = async () => {
       if ((await requireState(signal)).version !== state.version || policy !== current) {
@@ -1130,7 +1112,7 @@ export default function permission(pi: ExtensionAPI) {
       return decision === "allow" || decision === "pass" || (decision === "ask" &&
         latest.grants.some(({ kind, key }) => kind === "network" && key === canonical));
     }, signal, settings.getShellPath(), process.platform, {
-      filesystem, network, beforeLaunch, liveSocksFilter: liveUnauthenticatedSocks(current, select),
+      filesystem, network, beforeLaunch, liveSocksEndpointFilter: liveUnauthenticatedSocksEndpoint(current, select),
     }) };
   });
 
@@ -1177,178 +1159,72 @@ export default function permission(pi: ExtensionAPI) {
   };
   const requestTool = "sandbox_request_access";
   const stockBash = createBashToolDefinition(process.cwd());
-  const managedBashParameters = Type.Object({ ...stockBash.parameters.properties,
-    run_in_background: Type.Optional(Type.Boolean({ description: "Return after sandbox wrapper startup instead of staying attached. Only explicit background tasks accept stdin; do not append '&'." })),
-    deadline_ms: Type.Optional(Type.Number({ minimum: 500, maximum: 86_400_000, description: "One operator check-in for an explicit background run; does not kill the task or start a model turn." })),
-    timeout: Type.Optional(Type.Number({ description: "Attach window in seconds (default 120), not a kill timeout. Ignored for explicit background runs." })),
-  });
   const bashAliasDefinition = {
     ...stockBash,
     description: "Execute a standard Pi shell command with OS sandbox enforcement using the bash policy.",
-    execute: (id, params, signal, update, ctx) => executeSandboxBash(id, params, signal, update, ctx, false),
+    execute: (id, params, signal, update, ctx) => executeSandboxBash(id, params, signal, update, ctx),
   } satisfies typeof stockBash;
-  const managedBashDefinition: ToolDefinition<typeof managedBashParameters, unknown> = {
-    name: "bash", label: "bash", parameters: managedBashParameters,
-    description: "Run an attached command inside its own OS sandbox. Use run_in_background or let the attach window elapse to get a separate sandbox task ID. Use sandbox_wait_task, sandbox_stop_task, sandbox_task_input or sandbox_list_tasks; never pass these IDs to Pi2 host task tools.",
-    execute: (id, params, signal, _update, ctx) => executeSandboxBash(id, params, signal, undefined, ctx, true),
-  };
-
-  function taskControlAvailable(name: typeof bashTaskTools[number]) {
-    return !transitionClosed && !omittedRunAliases.has(name) && Boolean(bashOwner()) && aliasAvailable("bash") &&
-      pi.getActiveTools().includes(name) && ownsAlias(pi.getAllTools().find((info) => info.name === name));
-  }
-  function registerTaskControl(name: typeof bashTaskTools[number]) {
-    const parameters = bashTaskParameters[name];
-    registeredAliases.set(name, { parameters });
-    const descriptions = {
-      sandbox_wait_task: "Return bounded output from a sandbox Bash task. Wait for completion, literal text or timeout; cancelling the wait does not stop the task.",
-      sandbox_stop_task: "Request cancellation of a sandbox Bash task and its sandbox. Use sandbox_wait_task to check completion.",
-      sandbox_task_input: "Queue input to a sandbox Bash task explicitly started with run_in_background. The text may be executed by an interactive shell.",
-      sandbox_list_tasks: "List this session's sandbox Bash tasks; optionally include retained finished tasks.",
-    };
-    pi.registerTool({ name, label: name, parameters, description: descriptions[name], defaultActive: false,
-      async execute(id, params, signal, _update, ctx) {
-        const active = AbortSignal.any([sandboxSession.signal, ...(signal ? [signal] : []), ...(ctx.signal ? [ctx.signal] : [])]);
-        const state = await requireState(active);
-        if (!taskControlAvailable(name) || !sandboxLayerActive("bash", state) || !isRecord(params) ||
-            !takeCallVersion(id, state, managedSignature(name, params))) throw new Error("No current sandbox Bash task control approval.");
-        const result = await bashTasks.control(state.version, name, params, active);
-        if (!taskControlAvailable(name) || (await requireState(active)).version !== state.version) throw new Error("Sandbox Bash task control authorization changed.");
-        return result;
-      },
-    });
-  }
-
-  let managedAttempts: { version: string; count: number } | undefined;
-  async function managedLease(state: SessionState, signal: AbortSignal) {
-    signal.throwIfAborted();
-    if (transitionClosed) throw new Error("Sandbox Bash admission is closed for a session transition.");
-    const token = randomUUID();
-    const request = { type: "sandbox-bash-acquire" as const, token, version: state.version };
-    const unavailable = "Unable to reserve sandbox Bash policy (state changed or 256 starts in this permission version). Check permissions or start a new session after cleanup.";
-    if (!isChild) {
-      if (!handleCanonicalLease(request)) throw new Error(unavailable);
-      return async () => { handleCanonicalLease({ ...request, type: "canonical-release" }); };
+  async function executeSandboxBash(id: string, params: Parameters<typeof stockBash.execute>[1], signal: AbortSignal | undefined,
+    onUpdate: Parameters<typeof stockBash.execute>[3], ctx: Parameters<typeof stockBash.execute>[4]) {
+    const ticket = bashApprovals.get(id);
+    bashApprovals.delete(id);
+    const current = policy;
+    const state = await requireState(signal);
+    if (!takeCallVersion(id, state) || !aliasAvailable("bash") || !sandboxLayerActive("bash", state)) {
+      throw new Error("No current confined sandbox_bash approval. Use bash only if permitted to run without this sandbox.");
     }
-    const endpoint = state.canonicalAuthority;
-    if (!endpoint || state.canonicalAdmissionClosed) throw new Error(unavailable);
-    if (managedAttempts?.version !== state.version) managedAttempts = { version: state.version, count: 0 };
-    if (managedAttempts.count >= 256) throw new Error(unavailable);
-    managedAttempts.count++;
-    const release = async () => {
-      const done = { ...request, type: "canonical-release" as const };
-      // Hold the bounded local slot until the parent acknowledges release.
-      while (await requestCanonicalLease(endpoint, done) !== true) {
-        await new Promise<void>((resolve) => setTimeout(resolve, 1000).unref());
+    const { tool, filesystem, network } = state.enforcement;
+    if (!current) throw new Error(policyError ?? "Permission policy is unavailable.");
+    const action = tool ? current("bash", params, undefined, state.rules) : "pass";
+    const approved = ticket?.version === state.version && ticket.command === params.command;
+    if (action === "deny") throw new Error("Permission policy denied bash.");
+    if (action === "ask" && !approved && !state.grants.some(({ kind, key }) => kind === "tool" && key.tool === "bash" && key.subject === params.command)) {
+      throw new Error("No current approval for bash.");
+    }
+    const settings = SettingsManager.create(ctx.cwd, undefined, { projectTrusted: ctx.isProjectTrusted?.() === true });
+    const shellPath = settings.getShellPath();
+    const rules = current.sandbox("bash", params, state.rules);
+    const sessionSignal = sandboxSession.signal;
+    const beforeLaunch = async () => {
+      if ((await requireState(signal)).version !== state.version || !aliasAvailable("bash")) {
+        throw new Error("Permission state or tool availability changed before sandbox_bash launch.");
       }
     };
-    let acquired = await requestCanonicalLease(endpoint, request);
-    if (acquired === undefined && !signal.aborted) acquired = await requestCanonicalLease(endpoint, request);
-    if (acquired !== true) {
-      if (acquired === undefined) await release();
-      throw new Error(unavailable);
-    }
-    return release;
-  }
-
-  async function executeSandboxBash(id: string, params: ManagedBashInput, signal: AbortSignal | undefined,
-    onUpdate: Parameters<typeof stockBash.execute>[3], ctx: Parameters<typeof stockBash.execute>[4], managed: boolean) {
-      const ticket = bashApprovals.get(id);
-      bashApprovals.delete(id);
-      const current = policy;
-      const callSignal = managed && ctx.signal ? AbortSignal.any([ctx.signal, ...(signal ? [signal] : [])]) : signal;
-      const state = await requireState(callSignal);
-      const owner = bashOwner();
-      if (managed) validateManagedBashInput(params);
-      if (!takeCallVersion(id, state, managed ? managedSignature("bash", params) : undefined) || managed !== Boolean(owner) ||
-          !aliasAvailable("bash") || !sandboxLayerActive("bash", state)) {
-        throw new Error("No current confined sandbox_bash approval. Use bash only if permitted to run without this sandbox.");
-      }
-      const { tool, filesystem, network } = state.enforcement;
-      if (!current) throw new Error(policyError ?? "Permission policy is unavailable.");
-      const action = tool ? current("bash", params, undefined, state.rules) : "pass";
-      const approved = ticket?.version === state.version && ticket.command === params.command;
-      if (action === "deny") throw new Error("Permission policy denied bash.");
-      if (action === "ask" && !approved && !state.grants.some(({ kind, key }) => kind === "tool" && key.tool === "bash" && key.subject === params.command)) {
-        throw new Error("No current approval for bash.");
-      }
-      const settings = SettingsManager.create(ctx.cwd, undefined, { projectTrusted: ctx.isProjectTrusted?.() === true });
-      const shellPath = settings.getShellPath();
-      const rules = current.sandbox("bash", params, state.rules);
-      const sessionSignal = sandboxSession.signal;
-      const beforeLaunch = async (launchSignal = callSignal) => {
-        if ((await requireState(launchSignal)).version !== state.version || !aliasAvailable("bash") ||
-            (managed && (policy !== current || transitionClosed || bashOwner() !== owner))) {
-          throw new Error("Permission state or tool availability changed before sandbox_bash launch.");
-        }
-      };
-      const createOperations = (hooks?: Pick<Parameters<typeof sandboxedBash>[6] & {}, "onStdin" | "onWrapperSpawn" | "onCleanup">,
-        launchSignal = callSignal) => {
-        const matches = (grant: ShellGrant) => matchesShellGrant(grant, rules.selection, params.command);
-        const shared = state.grants.flatMap((grant) => grant.kind === "shell" ? [grant.key] : []);
-        const once = shellOnce.filter(({ epoch }) => epoch === state.epoch);
-        const filesystemGrants = [...shared.filter(matches), ...once.flatMap(({ grant }) => matches(grant) ? [grant] : [])];
-        if (filesystem) shellOnce = once.filter(({ grant }) => !matches(grant));
-        // Filesystem mounts are fixed at launch; the network callback can recheck each new host decision.
-        let pendingNetworkApproval = false;
-        return sandboxedBash({ ...rules, domain: () => "ask" }, filesystemGrants, async (host, active) => {
-          if (managed && pendingNetworkApproval) return false;
-          pendingNetworkApproval = true;
-          try {
-            return await queue(async () => {
-              if (active.aborted || policy !== current) return false;
-              const canonical = domainHost(host);
-              if (canonical === undefined) return false;
-              const latest = await liveState(active);
-              if (!latest || active.aborted) return false;
-              const nextAction = latest.enforcement.tool ? current("bash", params, undefined, latest.rules) : "pass";
-              if (nextAction === "deny" || (nextAction === "ask" && action !== "ask")) return false;
-              if (!latest.enforcement.network) return true;
-              const domain = current.sandbox("bash", params, latest.rules).domain(canonical);
-              if (domain === "deny") return false;
-              if (domain !== "ask" || latest.grants.some(({ kind, key }) => kind === "network" && key === canonical)) return true;
-              return (await sandboxApproval(ctx, latest, "network", canonical, { kind: "network" }, active, async () => {
-                const now = await liveState(active);
-                return now?.version === latest.version && policy === current;
-              })) !== undefined;
-            });
-          } catch { return false; }
-          finally { pendingNetworkApproval = false; }
-        }, sessionSignal, shellPath, process.platform, {
-          filesystem, network, beforeLaunch: () => beforeLaunch(launchSignal), ...hooks,
-          liveSocksFilter: liveUnauthenticatedSocks(current!, (latest) => current!.sandbox("bash", params, latest.rules), (latest) => {
-            const next = latest.enforcement.tool ? current!("bash", params, undefined, latest.rules) : "pass";
-            return next !== "deny" && (next !== "ask" || action === "ask");
-          }),
+    const matches = (grant: ShellGrant) => matchesShellGrant(grant, rules.selection, params.command);
+    const shared = state.grants.flatMap((grant) => grant.kind === "shell" ? [grant.key] : []);
+    const once = shellOnce.filter(({ epoch }) => epoch === state.epoch);
+    const filesystemGrants = [...shared.filter(matches), ...once.flatMap(({ grant }) => matches(grant) ? [grant] : [])];
+    if (filesystem) shellOnce = once.filter(({ grant }) => !matches(grant));
+    // Filesystem mounts are fixed at launch; the network callback can recheck each new host decision.
+    const operations = sandboxedBash({ ...rules, domain: () => "ask" }, filesystemGrants, async (host, active) => {
+      try {
+        return await queue(async () => {
+          if (active.aborted || policy !== current) return false;
+          const canonical = domainHost(host);
+          if (canonical === undefined) return false;
+          const latest = await liveState(active);
+          if (!latest || active.aborted) return false;
+          const nextAction = latest.enforcement.tool ? current("bash", params, undefined, latest.rules) : "pass";
+          if (nextAction === "deny" || (nextAction === "ask" && action !== "ask")) return false;
+          if (!latest.enforcement.network) return true;
+          const domain = current.sandbox("bash", params, latest.rules).domain(canonical);
+          if (domain === "deny") return false;
+          if (domain !== "ask" || latest.grants.some(({ kind, key }) => kind === "network" && key === canonical)) return true;
+          return (await sandboxApproval(ctx, latest, "network", canonical, { kind: "network" }, active, async () => {
+            const now = await liveState(active);
+            return now?.version === latest.version && policy === current;
+          })) !== undefined;
         });
-      };
-      const commandPrefix = settings.getShellCommandPrefix();
-      if (!managed) {
-        return createBashToolDefinition(ctx.cwd, { operations: createOperations(), shellPath, commandPrefix,
-          exposeSessionEnvironment: false }).execute(id, params, signal, onUpdate, ctx);
-      }
-      const env = { ...process.env };
-      const pathKey = Object.keys(env).find((key) => key.toLowerCase() === "path") ?? "PATH";
-      const bin = join(getAgentDir(), "bin");
-      if (!env[pathKey]?.split(delimiter).includes(bin)) env[pathKey] = [bin, env[pathKey]].filter(Boolean).join(delimiter);
-      for (const key of Object.keys(env)) {
-        if (/^PI_(?:(?:SUBAGENT|NVIM|PERMISSION_GROUPS|SESSION)_|PROVIDER$|MODEL$|REASONING_LEVEL$)/.test(key)) delete env[key];
-      }
-      const command = commandPrefix ? `${commandPrefix}\n${params.command}` : params.command;
-      return bashTasks.start(state.version, params, async ({ signal: taskSignal, onOutput, onStdin, onWrapperSpawn }) => {
-        const active = AbortSignal.any([taskSignal, sessionSignal]);
-        const release = await managedLease(state, active);
-        let cleanupConfirmed = true;
-        try {
-          await beforeLaunch(active);
-          const operations = createOperations({ onStdin, onWrapperSpawn, onCleanup: () => { cleanupConfirmed = true; } }, active);
-          cleanupConfirmed = false;
-          return (await operations.exec(command, ctx.cwd, { onData: onOutput, signal: active, env })).exitCode;
-        } finally {
-          if (cleanupConfirmed) await release();
-          else throw new UnconfirmedSandboxCleanup("Sandbox cleanup was not confirmed. Permission changes remain blocked for this session.");
-        }
-      }, callSignal, (message) => { if (ctx.hasUI) ctx.ui.notify(message, "info"); });
+      } catch { return false; }
+    }, sessionSignal, shellPath, process.platform, {
+      filesystem, network, beforeLaunch,
+      liveSocksEndpointFilter: liveUnauthenticatedSocksEndpoint(current!, (latest) => current!.sandbox("bash", params, latest.rules), (latest) => {
+        const next = latest.enforcement.tool ? current!("bash", params, undefined, latest.rules) : "pass";
+        return next !== "deny" && (next !== "ask" || action === "ask");
+      }),
+    });
+    return createBashToolDefinition(ctx.cwd, { operations, shellPath, commandPrefix: settings.getShellCommandPrefix(),
+      exposeSessionEnvironment: false }).execute(id, params, signal, onUpdate, ctx);
   }
 
   async function executeSearch(tool: "grep" | "find", id: string, input: Record<string, unknown>, signal: AbortSignal | undefined, ctx: ExtensionContext) {
@@ -1448,7 +1324,7 @@ export default function permission(pi: ExtensionAPI) {
     execute: (id, params, signal, _update, ctx) => executeSearch("find", id, params, signal, ctx),
   };
 
-  pi.registerTool({
+  registerCheckedTool({
     name: requestTool,
     label: "Request sandbox filesystem access",
     description: "Request a supervised read or write grant for a literal path needed by sandboxed bash. A directory grant includes its subtree; a once grant applies to the next matching sandboxed bash attempt. Denied access and writes to read-only paths cannot be approved.",
@@ -1510,10 +1386,6 @@ export default function permission(pi: ExtensionAPI) {
         ctx.ui.notify("Manage permissions from the parent session.", "warning");
         return;
       }
-      if (bashTasks.busy) {
-        ctx.ui.notify(pendingBashTask, "warning");
-        return;
-      }
       if (canonicalAuthority.leases.size) {
         ctx.ui.notify(pendingCanonical, "warning");
         return;
@@ -1522,7 +1394,6 @@ export default function permission(pi: ExtensionAPI) {
         const words = sessionCommandWords(args);
         const enforcement = updateEnforcement(sessionState.enforcement, words);
         if (enforcement) {
-          bashTasks.retire();
           sessionState = { ...sessionState, enforcement, version: randomUUID() };
           closeFffWorkers();
           syncCanonicalVersion();
@@ -1531,7 +1402,6 @@ export default function permission(pi: ExtensionAPI) {
           else ctx.ui.notify(`YOLO mode: ${scope} enforcement is off for this session.`, "warning");
         } else {
           const rules = updateSessionRules(sessionState.rules, words);
-          bashTasks.retire();
           sessionState = { ...sessionState, rules, version: randomUUID() };
           closeFffWorkers();
           syncCanonicalVersion();
@@ -1551,7 +1421,6 @@ export default function permission(pi: ExtensionAPI) {
     previews.reset(ctx);
     approvedDiffs.clear();
     sandboxSession.abort();
-    bashTasks.retire();
     closeFffWorkers();
     sandboxSession = new AbortController();
     nativeCalls.clear();
@@ -1601,17 +1470,28 @@ export default function permission(pi: ExtensionAPI) {
           const candidate = scopedGrant(request);
           if (request.scope && !candidate) return;
           const isPi2 = ctx.mode === "rpc" && Boolean(process.env.PI_NVIM_SCOPE_FILE);
-          if (isPi2 && (request.tool === "write" || request.tool === "edit")) {
-            const reply = await reviewForwardedDiff(ctx, request, signal, timeout);
-            if (version === sessionState.version) return reply;
-            return;
+          const fileReview = request.tool === "write" || request.tool === "edit";
+          if (isPi2 && fileReview) {
+            if (transitionClosed) return;
+            if (request.reviewTarget !== undefined) {
+              const previewPath = reviewPath(request.tool as DiffTool, request.input);
+              if (request.scope?.kind !== "tool" || !candidate || !previewPath || !isAbsolute(previewPath) ||
+                  nativeAbsolutePath(request.cwd, previewPath) === request.reviewTarget) return;
+              const reply = await reviewForwardedDiff(ctx, request, signal, timeout);
+              if (!transitionClosed && version === sessionState.version) return reply;
+              return;
+            }
+            // The child sends an unscoped generic request only for a replacement
+            // whose applicable sandbox is explicitly off.
+            if (enforcement.filesystem || request.scope) return;
           }
           const event: PermissionCall = { toolName: request.tool, toolCallId: `forwarded-${randomUUID()}`,
             input: request.reviewTarget === undefined ? request.input : { ...request.input, path: request.reviewTarget },
             previewInput: request.reviewTarget === undefined ? undefined : request.input };
           const description = candidate?.description ?? request.sessionDescription;
           const choice = await selectPermission(ctx, event, isPi2, description, undefined, { cwd: request.cwd, signal, timeout });
-          if (signal.aborted || version !== sessionState.version) return;
+          if (signal.aborted || version !== sessionState.version || (fileReview && transitionClosed)) return;
+          if (isPi2 && fileReview && choice === sessionChoice) return;
           if (choice === sessionChoice && candidate) {
             return { commit: async () => !signal.aborted &&
               JSON.stringify(scopedGrant(request)) === JSON.stringify(candidate) && addGrant(version, candidate.grant) };
@@ -1635,7 +1515,6 @@ export default function permission(pi: ExtensionAPI) {
     transitionClosed = true;
     if (!isChild) canonicalVersion(canonicalAuthority);
     sandboxSession.abort();
-    bashTasks.retire();
     closeFffWorkers();
     stopRelay?.();
     stopRelay = undefined;
@@ -1646,38 +1525,77 @@ export default function permission(pi: ExtensionAPI) {
 
   async function decide(event: ToolCallEvent, ctx: ExtensionContext) {
     const { toolName: calledName, toolCallId } = event;
-    const input: unknown = event.input;
     const aliasTool = confinedTools.find((name) => sandboxAlias(name) === calledName);
-    const originalTool = canonicalTools.find((name) => name === calledName);
+    const sandboxOriginal = isSandboxOriginal(calledName);
     const toolName = aliasTool ?? calledName;
     const isFileTool = toolName === "edit" || toolName === "write";
     const active = AbortSignal.any([sandboxSession.signal, ...(ctx.signal ? [ctx.signal] : [])]);
     // Fetch after queueing so subsequent decisions cannot use a stale parent approval.
-    const state = await liveState(active);
-    if (!state || active.aborted) return rejected(deferredCanonicalReset ? pendingCanonical : unavailableParent, isFileTool);
-    const admitOriginal = async () => originalTool && !await admitCanonical(event, state, active)
-      ? rejected(transitionClosed || state.canonicalAdmissionClosed ? transitionCanonical
-        : `Could not secure a current authorization for ${originalTool}. Retry after the permission state settles.`) : undefined;
+    const initialState = await liveState(active);
+    if (!initialState || active.aborted) return rejected(deferredCanonicalReset ? pendingCanonical : unavailableParent, isFileTool);
+    const state = initialState;
     const { tool, filesystem, network } = state.enforcement;
     if (aliasTool && (!aliasAvailable(aliasTool) || !sandboxLayerActive(aliasTool, state))) {
       return rejected(`${calledName} is not available with active sandbox enforcement. Use ${aliasTool} only if permitted to run without this sandbox.`);
     }
-    const control = taskTool(calledName);
-    const ownedControl = control && ownsAlias(pi.getAllTools().find((info) => info.name === control)) ? control : undefined;
-    if (ownedControl && (!taskControlAvailable(ownedControl) || !sandboxLayerActive("bash", state))) {
-      return rejected("Sandbox Bash task controls are unavailable with the current tools or permissions.");
+    const isPi2Rpc = ctx.mode === "rpc" && Boolean(process.env.PI_NVIM_SCOPE_FILE);
+    const aliasGuidance = () => {
+      const alternativeTool = confinedTools.find((name) => name === calledName);
+      const alternative = alternativeTool && aliasAvailable(alternativeTool) && sandboxLayerActive(alternativeTool, state)
+        ? ` Use ${sandboxAlias(alternativeTool)} with an applicable policy instead.`
+        : sandboxOriginal ? " No sandbox alias is available for this call." : "";
+      const bashFeatures = calledName === "bash" && isPi2Rpc
+        ? " sandbox_bash supports only built-in Pi Bash features, not Pi2 Bash features." : "";
+      return alternative + bashFeatures;
+    };
+    const guardedFile = guardedFileTools.some((name) => name === calledName);
+    // Shell and search stay blocked without dispatch provenance. File tools use
+    // live ownership under the assumption that registrations remain stable.
+    if (sandboxOriginal && !guardedFile && sandboxLayerActive(calledName, state)) {
+      return rejected(`Cannot use canonical ${calledName} with sandbox enforcement active.${aliasGuidance()}`, isFileTool);
     }
-    const isGuarded = aliasTool !== undefined || ownedControl !== undefined || toolName === requestTool || ["read", "write", "edit", "ls"].includes(toolName);
+    const original = sandboxOriginal ? toolInfo(calledName) : undefined;
+    const checked = ownsTool(original, checkedToolParameters.get(calledName));
+    if (guardedFile && filesystem && !checked) {
+      return rejected(`Cannot use canonical ${calledName} with sandbox enforcement active: the guarded file tool is not the effective registry owner.${aliasGuidance()}`, isFileTool);
+    }
+    const stock = original?.sourceInfo?.source === "builtin";
+    const replacementOwner = foreignToolOwner(original);
+    if (sandboxOriginal && !checked && !stock && replacementOwner === undefined) {
+      return rejected(`No effective owner is available for ${calledName}.`, isFileTool);
+    }
+    function originalUnchanged() {
+      if (!sandboxOriginal) return true;
+      const current = toolInfo(calledName);
+      return current?.parameters === original?.parameters && (replacementOwner !== undefined
+        ? foreignToolOwner(current) === replacementOwner
+        : checked ? ownsTool(current, checkedToolParameters.get(calledName)) : current?.sourceInfo?.source === "builtin");
+    }
+    async function admitOriginal() {
+      const changed = () => rejected(`Tool ownership changed during approval for ${calledName}.`, isFileTool);
+      if (!originalUnchanged()) return changed();
+      if (sandboxOriginal && !await admitCanonical(event, state, active)) {
+        return rejected(transitionClosed || state.canonicalAdmissionClosed ? transitionCanonical
+          : `Could not secure a current authorization for ${calledName}. Retry after the permission state settles.`);
+      }
+      if (!originalUnchanged()) return changed();
+    }
+    const supportsPass = () => aliasTool !== undefined ? aliasAvailable(aliasTool) && sandboxLayerActive(aliasTool, state)
+      : guardedFile && filesystem && checked;
+    const unavailablePass = () => rejected(`Cannot apply pass to ${calledName}: no supported sandbox route with the active enforcement layers.${aliasGuidance()} ` +
+      "Use ask for explicit approval or allow only if unsandboxed execution is intended.", isFileTool);
+    const isGuarded = aliasTool !== undefined || toolName === requestTool || checked;
     if (!tool && !filesystem && !network) {
-      if (isGuarded && typeof toolCallId === "string") callVersions.set(toolCallId, { version: state.version });
+      if (isGuarded && typeof toolCallId === "string") callVersions.set(toolCallId, state.version);
       previews.allowLiveEdit(event);
       return admitOriginal();
     }
+    const input: unknown = event.input;
     if (!isRecord(input)) return rejected(`Invalid ${toolName} input.`, isFileTool);
 
-    const isPi2Rpc = ctx.mode === "rpc" && Boolean(process.env.PI_NVIM_SCOPE_FILE);
-    const path = isFileTool ? reviewPath(toolName, input) : undefined;
-    if (isFileTool && path === undefined) return rejected(`Invalid ${toolName} input.`, true);
+    const needsFileReview = isFileTool && replacementOwner === undefined;
+    const path = needsFileReview ? reviewPath(toolName, input) : undefined;
+    if (needsFileReview && path === undefined) return rejected(`Invalid ${toolName} input.`, true);
 
     const loaded = policy;
     if (!loaded && (tool || (filesystem && supportsPathRules(toolName)) || (toolName === "bash" && (filesystem || network)))) {
@@ -1686,37 +1604,30 @@ export default function permission(pi: ExtensionAPI) {
     let guard: NativeGuard | undefined;
     const { version } = state;
     const command = input.command;
-    const managed = ownedControl ?? (aliasTool === "bash" && bashOwner() ? "bash" : undefined);
-    let signature: string | undefined;
-    try {
-      if (managed === "bash") validateManagedBashInput(input);
-      if (managed) signature = managedSignature(managed, input);
-    } catch (error) {
-      return rejected(error instanceof Error ? error.message : "Invalid managed sandbox Bash arguments.");
-    }
+    const replacementInput = replacementOwner === undefined ? undefined : JSON.stringify(input);
+    const replacementInputUnchanged = () => replacementInput === undefined || replacementInput === JSON.stringify(event.input);
     async function checkVersion() {
       if ((await requireState(active)).version !== version) throw new Error(`Permission state changed for ${toolName}.`);
     }
-    async function permit(toolApproval = false) {
+    async function permit(toolApproval = false, reviewedInput?: string) {
       if (isGuarded && typeof toolCallId === "string") {
-        if (signature && [...callVersions.values()].filter((approval) => approval.managed).length >= 32) {
-          return rejected("Too many sandbox Bash calls await execution. Retry after they complete.");
-        }
-        callVersions.set(toolCallId, { version, managed: signature });
+        callVersions.set(toolCallId, version);
         if (guard) nativeCalls.set(toolCallId, guard);
       }
-      if (toolApproval && toolName === "bash" && typeof toolCallId === "string" && typeof command === "string") {
+      if (toolApproval && aliasTool === "bash" && typeof toolCallId === "string" && typeof command === "string") {
         bashApprovals.set(toolCallId, { version, command });
       }
-      return admitOriginal();
+      const rejection = await admitOriginal();
+      return rejection ?? (!replacementInputUnchanged() || (reviewedInput !== undefined && reviewedInput !== JSON.stringify(event.input))
+        ? rejected(`Tool arguments changed during approval for ${calledName}.`, isFileTool) : undefined);
     }
     try {
       const action = tool ? loaded!(toolName, input, (message) => {
         if (ctx.hasUI) ctx.ui.notify(message, "warning");
         else process.stderr.write(`${message}\n`);
-      }, state.rules) : "pass";
+      }, state.rules, calledName) : "pass";
       if (action === "deny") return rejected(`Permission policy denied ${toolName}.`, isFileTool);
-      if (action === "allow" && !aliasTool && !ownedControl) {
+      if (action === "allow" && !aliasTool) {
         previews.allowLiveEdit(event);
         return permit();
       }
@@ -1725,12 +1636,11 @@ export default function permission(pi: ExtensionAPI) {
         requireCompanionBackend();
         validateCompanionInput(aliasTool, input);
       } else if (aliasTool === "grep" || aliasTool === "find") validateSearchInput(aliasTool, input);
-      const stockOriginal = originalTool && pi.getAllTools().some(({ name, sourceInfo }) =>
-        name === originalTool && sourceInfo?.source === "builtin");
-      const pathTool = (!originalTool || stockOriginal || companionOwner(originalTool)) && supportsPathRules(toolName);
+      const pathTool = replacementOwner === undefined && supportsPathRules(toolName);
       const pathForApproval = () => aliasTool && isFffTool(aliasTool) ? "." : nativeSubject(toolName, input, filesystem);
       const subject = pathTool ? pathForApproval() : undefined;
       if (pathTool && (subject === undefined || subject.includes("\0"))) return rejected(`Invalid or unsupported ${toolName} path.`, isFileTool);
+      if (tool && action === "pass" && !supportsPass()) return unavailablePass();
       // A tool approval still binds to its original path when filesystem rules are off.
       if (subject !== undefined && (filesystem || action === "ask")) {
         const cwd = ctx.cwd;
@@ -1761,7 +1671,7 @@ export default function permission(pi: ExtensionAPI) {
             const latest = await requireState(active);
             if (latest.version !== state.version) throw new Error(`Permission state changed for ${toolName}.`);
             if (policy !== loaded || pathForApproval() !== subject ||
-                (tool && loaded!(toolName, input, undefined, latest.rules) !== action)) {
+                (tool && loaded!(toolName, input, undefined, latest.rules, calledName) !== action)) {
               throw new Error(`Sandbox policy changed for ${toolName}.`);
             }
             const current = nativeFilesystemPaths(cwd, subject, read);
@@ -1800,6 +1710,7 @@ export default function permission(pi: ExtensionAPI) {
       }
       if (action === "pass" || action === "allow") {
         await guard?.check();
+        if (tool && action === "pass" && !supportsPass()) return unavailablePass();
         if (isFileTool && !tool) previews.allowLiveEdit(event);
         return permit();
       }
@@ -1817,7 +1728,9 @@ export default function permission(pi: ExtensionAPI) {
       try {
         if (!guard) return noApproval;
         preview = await disposablePreview(guard);
-        const title = JSON.stringify({ prompt: `${toolName}: ${path}`, toolName, toolInput: { ...input, path: preview.path } });
+        const reviewInput = JSON.stringify(input);
+        const request: Record<string, unknown> = JSON.parse(reviewInput);
+        const title = JSON.stringify({ prompt: `${toolName}: ${path}`, toolName, toolInput: { ...request, path: preview.path } });
         const choice = await ctx.ui.select(title, ["Accept", "Reject"], { signal: active });
         await checkVersion();
         if (choice === "Reject" && toolName === "edit" && Array.isArray(input.edits)) {
@@ -1848,11 +1761,13 @@ export default function permission(pi: ExtensionAPI) {
         } else {
           return noApproval;
         }
+        const admission = await admitOriginal();
+        if (admission) return admission;
         await guard.check();
+        if (!originalUnchanged() || reviewInput !== JSON.stringify(input)) return noApproval;
         const current = snapshotFile(guard.target);
         if (preview.before === undefined ? current !== undefined : !current?.equals(preview.before)) return noApproval;
         const toolContext = { ...ctx, tools: [], executeTool: async () => { throw new Error("Review cannot call tools"); } };
-        const request: Record<string, unknown> = input;
         const approvedContent = typeof content === "string" ? content : request.content;
         if ((typeof content === "string" || toolName === "write") && typeof approvedContent === "string") {
           await guardedWrite(ctx.cwd, guard).execute(toolCallId, { path, content: approvedContent }, ctx.signal, undefined, toolContext);
@@ -1870,7 +1785,9 @@ export default function permission(pi: ExtensionAPI) {
     }
 
     try {
-      const { key, description: sessionDescription } = toolGrant(toolName, input, ctx.cwd);
+      const grant = toolGrant(toolName, input, ctx.cwd);
+      const key = replacementOwner === undefined ? grant.key : undefined;
+      const sessionDescription = replacementOwner === undefined ? grant.description : "Session approval is unavailable for an overridden tool.";
       if (key && state.grants.some((grant) => grant.kind === "tool" && grant.key.tool === key.tool &&
           grant.key.subject === key.subject && grant.key.cwd === key.cwd)) {
         await guard?.check();
@@ -1878,6 +1795,7 @@ export default function permission(pi: ExtensionAPI) {
         return permit(true);
       }
       const preview = guard && (toolName === "edit" || (toolName === "write" && isChild)) ? await disposablePreview(guard) : undefined;
+      const reviewedInput = isChild && preview ? JSON.stringify(input) : undefined;
       const previewInput = preview ? { ...input, path: preview.path } : input;
       let choice: string | Exclude<ScopedApprovalReply, string>;
       try {
@@ -1885,8 +1803,11 @@ export default function permission(pi: ExtensionAPI) {
         choice = isChild
           ? await requestScopedApproval(parent!, { cwd: ctx.cwd, tool: toolName, input: previewInput, sessionDescription,
               reviewTarget: preview && guard?.target, route: route(), ...(scope ? { scope, version: state.version } : {}) }, approvalTimeoutMs, active)
-          : await selectPermission(ctx, { ...event, toolName, previewInput: preview ? previewInput : undefined }, isPi2Rpc, sessionDescription, previews.source(event),
-              { cwd: ctx.cwd, signal: active });
+          : await selectPermission(ctx, { ...event, toolName, previewInput: preview ? previewInput : undefined },
+              isPi2Rpc, sessionDescription, replacementOwner === undefined ? previews.source(event) : undefined, { cwd: ctx.cwd, signal: active });
+        if (choice === sessionChoice && replacementOwner !== undefined) {
+          return rejected(`Only a one-time approval is supported for overridden ${calledName}.`, isFileTool);
+        }
         if (choice === "Allow" || choice === sessionChoice || (typeof choice === "object" && "commit" in choice)) {
           const latest = await liveState(active);
           if (latest?.version !== state.version) return rejected(`Permission state changed for ${toolName}.`, isFileTool);
@@ -1898,12 +1819,15 @@ export default function permission(pi: ExtensionAPI) {
             }
           }
           if (active.aborted) return rejected(`Permission request cancelled for ${toolName}.`, isFileTool);
+          if (!originalUnchanged() || !replacementInputUnchanged()) {
+            return rejected(`Tool ownership or arguments changed during approval for ${calledName}.`, isFileTool);
+          }
           if (typeof choice === "object" && !await choice.commit()) return rejected(`Permission state changed for ${toolName}.`, isFileTool);
           if (choice === sessionChoice && !isChild && key && !addGrant(state.version, { kind: "tool", key })) {
             return rejected(`Permission state changed for ${toolName}.`, isFileTool);
           }
           await checkVersion();
-          return permit(true);
+          return permit(true, reviewedInput);
         }
       } finally { preview?.cleanup(); }
       if (typeof choice === "object" && "denialReason" in choice) return rejected(choice.denialReason);
@@ -1919,27 +1843,12 @@ export default function permission(pi: ExtensionAPI) {
     return rejected(`Permission not granted for ${toolName}.`);
   }
 
-  let managedApprovalsPending = 0;
   pi.on("tool_call", (event, ctx) => {
     // Hold the turn through diff review or the optional follow-up input, not just select.
-    const name = event.toolName;
-    const control = taskTool(name);
-    const managed = control && ownsAlias(pi.getAllTools().find((entry) => entry.name === control)) ? control :
-      name === "sandbox_bash" && bashOwner() ? "bash" : undefined;
-    if (managed) {
-      try {
-        if (!isRecord(event.input)) return rejected("Invalid managed sandbox Bash arguments.");
-        if (managed === "bash") validateManagedBashInput(event.input);
-        managedSignature(managed, event.input);
-      } catch { return rejected("Invalid managed sandbox Bash arguments."); }
-      if (managedApprovalsPending >= 16) return rejected("Too many sandbox Bash calls await permission. Retry after they complete.");
-      managedApprovalsPending++;
-    }
-    const decision = queue(() => {
+    return queue(() => {
       syncAliases();
       return previews.decide(event, ctx, () => decide(event, ctx));
     });
-    return managed ? decision.finally(() => { managedApprovalsPending--; }) : decision;
   });
 
   // Pi 1.7 skips tool_result for blocked calls; fix the finalized message instead.

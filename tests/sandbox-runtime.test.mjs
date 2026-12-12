@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { connect } from "node:net";
+import { connect, createServer as createSocketServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -21,7 +21,7 @@ function fixture(t, groups) {
   if (groups) {
     const config = join(process.env.PI_CODING_AGENT_DIR, "extensions", "pi-permission-groups");
     mkdirSync(config, { recursive: true });
-    writeFileSync(join(config, "config.json"), JSON.stringify({ groups }));
+    writeFileSync(join(config, "config.json"), JSON.stringify({ defaultGroup: "custom", groups }));
   }
   try { return { root, cwd, rules: loadPolicy(cwd, false).defaultSandbox() }; }
   finally {
@@ -57,13 +57,13 @@ test("buildSandboxFilesystem rejects custom macOS root read grants with read res
   // case still exercises macOS compilation on every supported test host.
   const restrictions = process.platform === "darwin" ? ["private", "private/*.txt"] : ["private"];
   for (const restriction of restrictions) {
-    const { cwd, rules } = fixture(t, { default: { sandbox: { filesystem: { "/**": "allow", [restriction]: "deny" } } } });
+    const { cwd, rules } = fixture(t, { custom: { sandbox: { filesystem: { "/**": "allow", [restriction]: "deny" } } } });
     assert.throws(() => buildSandboxFilesystem(rules, cwd, [], "darwin"), /macOS root read grant overlaps read restrictions/);
   }
 });
 
 test("buildSandboxFilesystem keeps descendant and equivalent symlink denies in compiled rules", (t) => {
-  const { cwd, rules } = fixture(t, { default: { sandbox: { filesystem: {
+  const { cwd, rules } = fixture(t, { custom: { sandbox: { filesystem: {
     "longer-spelling-of-docs": "pass", "docs/review": "deny", "docs/notes": "allow", "mirror": "deny",
   } } } });
   const docs = join(cwd, "docs");
@@ -82,9 +82,9 @@ test("buildSandboxFilesystem keeps descendant and equivalent symlink denies in c
 });
 
 test("buildSandboxFilesystem refuses unrepresentable overlaps and enforces exact scoped grants", (t) => {
-  const { root, cwd, rules } = fixture(t, { default: { sandbox: { filesystem: { "./restricted": "ask", "./restricted/child": "pass" } } } });
+  const { root, cwd, rules } = fixture(t, { custom: { sandbox: { filesystem: { "./restricted": "ask", "./restricted/child": "pass" } } } });
   assert.throws(() => buildSandboxFilesystem(rules, cwd, [], "linux"), /grant inside an explicit ask or deny subtree/);
-  const normal = fixture(t, { default: { sandbox: { filesystem: { "approved.txt": "ask" } } } });
+  const normal = fixture(t, { custom: { sandbox: { filesystem: { "approved.txt": "ask" } } } });
   const file = join(normal.cwd, "approved.txt");
   writeFileSync(file, "fixture");
   const grant = { ...shellGrantTarget(normal.cwd, file, "read"), selection: normal.rules.selection, command: "cat approved" };
@@ -109,7 +109,7 @@ test("buildSandboxFilesystem refuses unrepresentable overlaps and enforces exact
 });
 
 test("buildSandboxFilesystem rejects an approval that conflicts with a restricted path alias", (t) => {
-  const { cwd, rules } = fixture(t, { default: { sandbox: { filesystem: { "alias/review.txt": "ask" } } } });
+  const { cwd, rules } = fixture(t, { custom: { sandbox: { filesystem: { "alias/review.txt": "ask" } } } });
   const directory = join(cwd, "documents");
   const alias = join(cwd, "alias");
   mkdirSync(directory);
@@ -125,7 +125,7 @@ test("buildSandboxFilesystem rejects an approval that conflicts with a restricte
 });
 
 test("buildSandboxFilesystem requires Linux writable mount roots to exist or have writable coverage", (t) => {
-  const { root, cwd, rules } = fixture(t, { default: { sandbox: { filesystem: { "nested/output": "allow" } } } });
+  const { root, cwd, rules } = fixture(t, { custom: { sandbox: { filesystem: { "nested/output": "allow" } } } });
   const nested = join(cwd, "nested", "output");
   assert.equal(existsSync(nested), false);
   for (const platform of ["linux", "android"]) {
@@ -133,7 +133,7 @@ test("buildSandboxFilesystem requires Linux writable mount roots to exist or hav
     assert.ok(compiled.allowWrite.includes(cwd));
     assert.ok(compiled.allowWrite.includes(nested));
   }
-  const outsideFixture = fixture(t, { default: { sandbox: { filesystem: { [join(root, "new-output")]: "allow" } } } });
+  const outsideFixture = fixture(t, { custom: { sandbox: { filesystem: { [join(root, "new-output")]: "allow" } } } });
   const outside = join(root, "new-output");
   for (const platform of ["linux", "android"]) {
     assert.throws(() => buildSandboxFilesystem(outsideFixture.rules, outsideFixture.cwd, [], platform), /requires a writable root to exist/);
@@ -144,7 +144,7 @@ test("buildSandboxFilesystem requires Linux writable mount roots to exist or hav
 });
 
 test("buildSandboxFilesystem keeps a read grant read-only inside a writable tree", (t) => {
-  const { cwd, rules } = fixture(t, { default: { sandbox: { filesystem: { "./review.txt": "ask" } } } });
+  const { cwd, rules } = fixture(t, { custom: { sandbox: { filesystem: { "./review.txt": "ask" } } } });
   const path = join(cwd, "review.txt");
   writeFileSync(path, "fixture");
   for (const platform of ["linux", "darwin"]) {
@@ -157,7 +157,7 @@ test("buildSandboxFilesystem keeps a read grant read-only inside a writable tree
 });
 
 test("buildSandboxFilesystem preserves explicit allowRead and rejects incompatible custom roots", (t) => {
-  const { root, cwd, rules } = fixture(t, { default: { sandbox: { filesystem: { "docs": "allowRead" } } } });
+  const { root, cwd, rules } = fixture(t, { custom: { sandbox: { filesystem: { "docs": "allowRead" } } } });
   const docs = join(cwd, "docs");
   mkdirSync(docs);
   const outside = join(root, "outside.txt");
@@ -170,29 +170,30 @@ test("buildSandboxFilesystem preserves explicit allowRead and rejects incompatib
     assert.ok(!compiled.denyRead.includes(docs));
     assert.ok(!compiled.allowWrite.includes(docs));
     assert.ok(!compiled.allowWrite.includes(outside));
-    const childWrite = fixture(t, { default: { sandbox: { filesystem: { "docs": "allowRead", "docs/output": "allow" } } } });
+    const childWrite = fixture(t, { custom: { sandbox: { filesystem: { "docs": "allowRead", "docs/output": "allow" } } } });
     assert.throws(() => buildSandboxFilesystem(childWrite.rules, childWrite.cwd, [], platform), /write grant inside a read-only grant/);
-    const readonlyRoot = fixture(t, { default: { sandbox: { filesystem: { "/**": "allowRead" } } } });
+    const readonlyRoot = fixture(t, { custom: { sandbox: { filesystem: { "/**": "allowRead" } } } });
     assert.throws(() => buildSandboxFilesystem(readonlyRoot.rules, readonlyRoot.cwd, [], platform), /required runtime write path inside a read-only grant/);
   }
 });
 
-test("sandboxNetworkFilter grants configured matches, asks only on unknown/ask, and stops on abort", async (t) => {
-  const { rules } = fixture(t, { default: { sandbox: { network: {
-    "*.example.test": "pass", "denied.example.test": "deny", "ask.example.test": "ask", "allowed.test": "allow",
+test("sandboxNetworkFilter allows unmatched valid hosts, honors explicit ask and deny, and stops on abort", async (t) => {
+  const { rules } = fixture(t, { custom: { sandbox: { network: {
+    "*.example.test": "pass", "denied.example.test": "deny", "ask.example.test": "ask",
+    "declined.test": "ask", "late.test": "ask",
   } } } });
   const controller = new AbortController();
   const asked = [];
   const filter = sandboxNetworkFilter(rules, async (host) => {
     asked.push(host);
     if (host === "late.test") controller.abort();
-    return host !== "unknown.test";
+    return host !== "declined.test";
   }, controller.signal);
-  for (const [host, expected] of [["api.example.test", true], ["allowed.test", true], ["denied.example.test", false],
-    ["ask.example.test", true], ["unknown.test", false], ["late.test", false], ["api.example.test", false]]) {
+  for (const [host, expected] of [["api.example.test", true], ["unknown.test", true], ["denied.example.test", false],
+    ["https://example.test", false], ["ask.example.test", true], ["declined.test", false], ["late.test", false], ["api.example.test", false]]) {
     assert.equal(await filter({ host }), expected, host);
   }
-  assert.deepEqual(asked, ["ask.example.test", "unknown.test", "late.test"]);
+  assert.deepEqual(asked, ["ask.example.test", "declined.test", "late.test"]);
 });
 
 test("sandboxedBash fails closed on unsupported or degraded backends and cancelled sessions", async (t) => {
@@ -281,15 +282,19 @@ test("buildSandboxFilesystem only restores verified public SSH files under the h
   const privateKey = join(ssh, "id_ed25519");
   const directory = join(ssh, "authorized_keys");
   const alias = join(ssh, "known_hosts");
+  const hardlink = join(ssh, "id_rsa.pub");
+  const unlisted = join(ssh, "unlisted.pub");
   writeFileSync(key, "public fixture");
   writeFileSync(privateKey, "private fixture");
   mkdirSync(directory);
   symlinkSync(privateKey, alias);
+  linkSync(privateKey, hardlink);
+  writeFileSync(unlisted, "unlisted fixture");
   for (const project of [cwd, home]) {
     const rules = loadPolicy(project, false).defaultSandbox();
     assert.equal(rules.path([key], true, "read"), "allow");
     assert.equal(rules.path([key], true, "write"), "deny");
-    for (const path of [privateKey, directory, alias, join(ssh, "id_rsa.pub")]) assert.equal(rules.path([path], true, "read"), "deny");
+    for (const path of [privateKey, directory, alias, hardlink, unlisted, join(ssh, "id_dsa.pub")]) assert.equal(rules.path([path], true, "read"), "deny");
     const linux = buildSandboxFilesystem(rules, project, [], "linux");
     assert.ok(linux.denyRead.includes(ssh));
     assert.ok(linux.denyWrite.includes(key));
@@ -297,11 +302,74 @@ test("buildSandboxFilesystem only restores verified public SSH files under the h
     const mac = buildSandboxFilesystem(rules, project, [], "darwin");
     assert.ok(mac.denyRead.includes(ssh));
     assert.ok(mac.allowRead.includes(`${key.slice(0, -1)}[b]`));
+    const exact = buildSandboxFilesystem(rules, project, [], "darwin", true);
+    assert.deepEqual(exact.macOSExactFilesystem.allowReadFiles, [key]);
+  }
+  const workspaceSsh = join(cwd, ".ssh");
+  for (const [target, aliasPath] of [[ssh, join(workspaceSsh, "id_ed25519.pub")], [home, join(workspaceSsh, ".ssh", "id_ed25519.pub")]]) {
+    symlinkSync(target, workspaceSsh, "dir");
+    const aliased = loadPolicy(cwd, false).defaultSandbox();
+    assert.equal(aliased.path([key], true, "read"), "deny");
+    assert.equal(aliased.path([aliasPath, key], true, "read"), "deny");
+    if (target === ssh) {
+      const linux = buildSandboxFilesystem(aliased, cwd, [], "linux");
+      assert.ok(linux.denyRead.includes(ssh));
+      assert.ok(!linux.allowRead.includes(key));
+    } else {
+      assert.throws(() => buildSandboxFilesystem(aliased, cwd, [], "linux"), /runtime log mount inside a read restriction/);
+    }
+    assert.deepEqual(buildSandboxFilesystem(aliased, cwd, [], "darwin", true).macOSExactFilesystem.allowReadFiles, []);
+    rmSync(workspaceSsh);
   }
 });
 
+test("buildSandboxFilesystem compiles a scoped read approval for a shipped exact exception", (t) => {
+  const { root, cwd } = fixture(t);
+  const home = join(root, "home");
+  const ssh = join(home, ".ssh");
+  const key = join(ssh, "known_hosts");
+  mkdirSync(ssh, { recursive: true });
+  writeFileSync(key, "public fixture");
+  const agent = join(root, "agent");
+  const config = join(agent, "extensions", "pi-permission-groups");
+  mkdirSync(config, { recursive: true });
+  writeFileSync(join(config, "config.json"), JSON.stringify({ defaultGroup: "custom", groups: {
+    custom: { sandbox: { filesystem: { "~/.ssh/known_hosts": "ask" } } },
+  } }));
+  const prior = process.env.HOME;
+  const priorAgent = process.env.PI_CODING_AGENT_DIR;
+  process.env.HOME = home;
+  process.env.PI_CODING_AGENT_DIR = agent;
+  t.after(() => {
+    if (prior === undefined) delete process.env.HOME; else process.env.HOME = prior;
+    if (priorAgent === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = priorAgent;
+  });
+  const rules = loadPolicy(cwd, false).defaultSandbox();
+  assert.equal(rules.literalPath([key], true, "read"), "ask");
+  const grant = shellGrantTarget(cwd, key, "read");
+  assert.deepEqual(buildSandboxFilesystem(rules, cwd, [], "darwin", true).macOSExactFilesystem.allowReadFiles, []);
+  const exact = buildSandboxFilesystem(rules, cwd, [grant], "darwin", true);
+  assert.ok(exact.denyRead.includes(ssh));
+  assert.ok(exact.denyWrite.includes(key));
+  assert.deepEqual(exact.macOSExactFilesystem.allowReadFiles, [key]);
+  const linux = buildSandboxFilesystem(rules, cwd, [grant], "linux");
+  assert.ok(linux.denyRead.includes(ssh));
+  assert.ok(linux.denyWrite.includes(key));
+  assert.ok(linux.allowRead.includes(key));
+  assert.throws(() => buildSandboxFilesystem(rules, cwd, [{ ...grant, kind: "write" }], "linux"), /grant inside an explicit ask or deny subtree/);
+});
+
+test("buildSandboxFilesystem does not infer exact read exceptions from custom path names", (t) => {
+  const { cwd, rules } = fixture(t, { custom: { sandbox: { filesystem: {
+    vault: "deny", "vault/known_hosts": "allowRead",
+  } } } });
+  mkdirSync(join(cwd, "vault"));
+  writeFileSync(join(cwd, "vault", "known_hosts"), "ordinary fixture");
+  assert.throws(() => buildSandboxFilesystem(rules, cwd, [], "linux"), /grant inside an explicit ask or deny subtree/);
+});
+
 test("buildSandboxFilesystem compiles Linux read-only glob snapshots only within a durable denial", (t) => {
-  const { cwd, rules } = fixture(t, { default: { sandbox: { filesystem: {
+  const { cwd, rules } = fixture(t, { custom: { sandbox: { filesystem: {
     vault: "deny", "vault/**/*.p[ue]b": "public",
   } } }, public: { sandbox: { filesystem: { "vault/**/*.p[ue]b": "allowRead" } } } });
   const vault = join(cwd, "vault");
@@ -315,9 +383,9 @@ test("buildSandboxFilesystem compiles Linux read-only glob snapshots only within
   assert.equal(compiled.allowWrite.includes(allowed), false);
   writeFileSync(join(vault, "late.pub"), "late fixture");
   assert.equal(compiled.allowRead.includes(join(vault, "late.pub")), false);
-  const noDeny = fixture(t, { default: { sandbox: { filesystem: { "vault/*.pub": "allowRead" } } } });
+  const noDeny = fixture(t, { custom: { sandbox: { filesystem: { "vault/*.pub": "allowRead" } } } });
   assert.throws(() => buildSandboxFilesystem(noDeny.rules, noDeny.cwd, [], "linux"), /existing literal read-denied directory/);
-  const nestedDeny = fixture(t, { default: { sandbox: { filesystem: {
+  const nestedDeny = fixture(t, { custom: { sandbox: { filesystem: {
     vault: "deny", "vault/late.pub": "deny", "vault/*.pub": "allowRead",
   } } } });
   mkdirSync(join(nestedDeny.cwd, "vault"));
@@ -327,31 +395,45 @@ test("buildSandboxFilesystem compiles Linux read-only glob snapshots only within
 });
 
 test("buildSandboxFilesystem retains representable live macOS globs and rejects conflicting overlaps", { skip: process.platform !== "darwin" }, (t) => {
-  const { cwd, rules } = fixture(t, { default: { sandbox: { filesystem: { "src/**/secret?.[pt]em": "deny" } } } });
+  const { cwd, rules } = fixture(t, { custom: { sandbox: { filesystem: { "src/**/secret?.[pt]em": "deny" } } } });
   const glob = join(cwd, "src/**/secret?.[pt]em");
   const mac = buildSandboxFilesystem(rules, cwd, [], "darwin");
   assert.ok(mac.denyRead.includes(glob));
   assert.ok(mac.denyWrite.includes(glob));
   assert.throws(() => buildSandboxFilesystem(rules, cwd, [], "linux"), /only supports read-only glob snapshots/);
-  const conflict = fixture(t, { default: { sandbox: { filesystem: { "src/**/*.pem": "deny", "src/keys": "allow" } } } });
+  const conflict = fixture(t, { custom: { sandbox: { filesystem: { "src/**/*.pem": "deny", "src/keys": "allow" } } } });
   assert.throws(() => buildSandboxFilesystem(conflict.rules, conflict.cwd, [], "darwin"), /glob may overlap/);
 });
 
 test("buildSandboxNetwork detects pinned and local support for scoped SOCKS and exact Unix sockets", (t) => {
   const defaults = fixture(t).rules;
-  assert.deepEqual(buildSandboxNetwork(defaults).allowUnixSockets, []);
-  const socks = fixture(t, { default: { sandbox: { unauthenticatedSocksProxy: { "api.example.test": "allow" } } } });
+  const defaultNetwork = buildSandboxNetwork(defaults);
+  assert.deepEqual(defaultNetwork.allowedDomains, []);
+  assert.deepEqual(defaultNetwork.deniedDomains, []);
+  assert.deepEqual(defaultNetwork.allowUnixSockets, []);
+  assert.equal("filterUnauthenticatedSocksDestination" in buildSandboxNetwork(defaults, "android"), false);
+  const socks = fixture(t, { custom: { sandbox: { unauthenticatedSocksProxy: {
+    "127.0.0.1:*": "deny", "127.0.0.1:45678": "allow",
+  } } } });
   const capable = "filterUnauthenticatedSocksDestination" in NetworkConfigSchema.shape;
+  assert.equal("filterUnauthenticatedSocksDestination" in defaultNetwork, capable && ["darwin", "linux"].includes(process.platform));
   if (requireLiveSandbox) assert.ok(capable, "Release validation requires runtime scoped SOCKS authorization");
   if (capable) {
-    const network = buildSandboxNetwork(socks.rules);
-    assert.equal(network.filterUnauthenticatedSocksDestination("api.example.test", 443), true);
-    assert.equal(network.filterUnauthenticatedSocksDestination("other.example.test", 443), false);
-  } else assert.throws(() => buildSandboxNetwork(socks.rules), /requires a sandbox runtime.*pinned runtime/);
+    let port;
+    const network = buildSandboxNetwork(socks.rules, "linux", { port: () => port });
+    const request = network.filterUnauthenticatedSocksDestination;
+    assert.equal("allowUnauthenticatedSocksProxy" in network, false);
+    assert.equal(request("127.0.0.1", 45678), false);
+    for (port of [0, NaN, 1.5, 65536, 1080]) assert.equal(request("127.0.0.1", 45678), false);
+    port = 45678;
+    assert.equal(request("api.example.test", 443), true);
+    assert.equal(request("other.example.test", 22), true);
+  } else assert.throws(() => buildSandboxNetwork(socks.rules, "linux"), /requires a sandbox runtime.*installed runtime/);
+  assert.throws(() => buildSandboxNetwork(socks.rules, "android"), /requires a sandbox runtime.*installed runtime/);
   if (process.platform !== "darwin") return;
-  const subtrees = fixture(t, { default: { sandbox: { unixSockets: { "socket-dir/**": "allow" } } } });
+  const subtrees = fixture(t, { custom: { sandbox: { unixSockets: { "socket-dir/**": "allow" } } } });
   assert.deepEqual(buildSandboxNetwork(subtrees.rules).allowUnixSockets, [join(subtrees.cwd, "socket-dir")]);
-  const exact = fixture(t, { default: { sandbox: { unixSockets: { "endpoint.sock": "allow" } } } });
+  const exact = fixture(t, { custom: { sandbox: { unixSockets: { "endpoint.sock": "allow" } } } });
   const supportsExactSockets = "allowUnixSocketPaths" in NetworkConfigSchema.shape;
   if (requireLiveSandbox) assert.ok(supportsExactSockets, "Release validation requires runtime exact Unix socket grants");
   if (supportsExactSockets) {
@@ -359,12 +441,62 @@ test("buildSandboxNetwork detects pinned and local support for scoped SOCKS and 
     assert.deepEqual(network.allowUnixSockets, []);
     assert.deepEqual(network.allowUnixSocketPaths, [join(exact.cwd, "endpoint.sock")]);
   } else assert.throws(() => buildSandboxNetwork(exact.rules), /require a runtime with literal/);
-  const overlap = fixture(t, { default: { sandbox: { unixSockets: { "socket-dir/**": "allow", "socket-dir/blocked.sock": "deny" } } } });
+  const overlap = fixture(t, { custom: { sandbox: { unixSockets: { "socket-dir/**": "allow", "socket-dir/blocked.sock": "deny" } } } });
   assert.throws(() => buildSandboxNetwork(overlap.rules), /overlapping sandbox Unix socket policy/);
   symlinkSync("target", join(exact.cwd, "endpoint.sock"));
   assert.throws(() => buildSandboxNetwork(exact.rules), /unaliased path/);
 });
 
+
+test("shipped optional socket configuration requires its declaring group's environment allowlist", (t) => {
+  const { root } = fixture(t);
+  for (const file of ["policy.ts", "path-globs.ts", "sandbox-policy.ts"]) {
+    copyFileSync(new URL(`../extensions/${file}`, import.meta.url), join(root, file));
+  }
+  const shipped = JSON.parse(readFileSync(new URL("../extensions/default-config.json", import.meta.url), "utf8"));
+  assert.ok(shipped.groups.default.allowedEnvironmentVariables.includes("SSH_AUTH_SOCK"));
+  delete shipped.groups.default.allowedEnvironmentVariables;
+  writeFileSync(join(root, "default-config.json"), JSON.stringify(shipped));
+  const env = { ...process.env };
+  delete env.SSH_AUTH_SOCK;
+  const run = spawnSync(process.execPath, [join(root, "policy.ts")], { env, encoding: "utf8" });
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, /environment variable SSH_AUTH_SOCK is not allowed for optional socket rules/);
+});
+
+test("buildSandboxNetwork treats the shipped agent socket as an optional exact endpoint", async (t) => {
+  const { cwd, rules } = fixture(t);
+  const endpoint = join(cwd, "agent.sock");
+  const server = createSocketServer();
+  await new Promise((resolve, reject) => server.once("error", reject).listen(endpoint, resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const alias = join(cwd, "alias.sock");
+  symlinkSync(endpoint, alias);
+  const regular = join(cwd, "regular");
+  writeFileSync(regular, "not a socket");
+  const agent = process.env.SSH_AUTH_SOCK;
+  t.after(() => {
+    if (agent === undefined) delete process.env.SSH_AUTH_SOCK;
+    else process.env.SSH_AUTH_SOCK = agent;
+  });
+  delete process.env.SSH_AUTH_SOCK;
+  assert.equal(buildSandboxNetwork(rules, "darwin").allowUnixSocketPaths, undefined);
+  for (const path of ["", "agent.sock", `${endpoint}/**`, join(cwd, "absent"), cwd, alias, regular]) {
+    process.env.SSH_AUTH_SOCK = path;
+    assert.equal(buildSandboxNetwork(rules, "darwin").allowUnixSocketPaths, undefined, path);
+  }
+  process.env.SSH_AUTH_SOCK = endpoint;
+  const network = buildSandboxNetwork(rules, "darwin");
+  assert.deepEqual(network.allowUnixSockets, []);
+  assert.deepEqual(network.allowUnixSocketPaths, "allowUnixSocketPaths" in NetworkConfigSchema.shape ? [endpoint] : undefined);
+  assert.equal(buildSandboxNetwork(rules, "linux").allowUnixSocketPaths, undefined);
+  for (const sandbox of [{ unixSockets: { [endpoint]: "deny" } }, { unixSockets: { [`${cwd}/**`]: "ask" } },
+    { filesystem: { [endpoint]: "deny" } }]) {
+    const restricted = fixture(t, { custom: { sandbox } }).rules;
+    assert.equal(buildSandboxNetwork(restricted, "darwin").allowUnixSocketPaths, undefined);
+  }
+  assert.throws(() => fixture(t, { custom: { sandbox: { unixSockets: { "${SSH_AUTH_SOCK}": "deny" } } } }), /unsupported unixSockets pattern/);
+});
 
 test("sandboxedBash refuses pinned Linux mixed mode before a backend or process launch", async (t) => {
   if ("wrapWithFilesystemOnly" in createSandboxManager()) return;
@@ -386,19 +518,70 @@ test("linuxWorkloadEnvironment preserves workload PATH and omits inherited start
   assert.equal(inner.ENV, "fixture");
 });
 
-test("buildSandboxNetwork routes compiled no-auth decisions through a capable local SOCKS listener", {
-  skip: process.platform !== "darwin" || !("filterUnauthenticatedSocksDestination" in NetworkConfigSchema.shape),
+test("buildSandboxNetwork uses only the managed port for the shipped endpoint variable", {
+  skip: !("filterUnauthenticatedSocksDestination" in NetworkConfigSchema.shape),
+}, (t) => {
+  const { rules } = fixture(t, { custom: { sandbox: { unauthenticatedSocksProxy: { "127.0.0.1:12345": "deny" } } } });
+  const variable = "PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT";
+  const old = process.env[variable];
+  t.after(() => { if (old === undefined) delete process.env[variable]; else process.env[variable] = old; });
+  process.env[variable] = "127.0.0.1:12345";
+  for (const platform of ["darwin", "linux"]) {
+    let port;
+    const { filterUnauthenticatedSocksDestination: authorize } = buildSandboxNetwork(rules, platform, { port: () => port });
+    assert.equal(authorize("127.0.0.1", 12345), false);
+    port = 45678;
+    assert.equal(authorize("127.0.0.1", 12345), true);
+    port = 12345;
+    assert.equal(authorize("127.0.0.1", 45678), false);
+  }
+});
+
+test("buildSandboxNetwork denies a pending no-auth decision if the local listener port becomes unknown", {
+  skip: !("filterUnauthenticatedSocksDestination" in NetworkConfigSchema.shape),
 }, async (t) => {
-  const { rules } = fixture(t, { default: { sandbox: {
-    unauthenticatedSocksProxy: { "scope.example.test": "allow" },
-    network: { "scope.example.test": "deny" },
-  } } });
+  const { rules } = fixture(t, { custom: { sandbox: { unauthenticatedSocksProxy: { "127.0.0.1:*": "allow" } } } });
+  let port = 45678;
+  const decision = Promise.withResolvers();
+  const network = buildSandboxNetwork(rules, process.platform, { port: () => port, liveFilter: (endpoint) => {
+    assert.equal(endpoint, "127.0.0.1:45678");
+    return decision.promise;
+  } });
+  const pending = network.filterUnauthenticatedSocksDestination("destination.example.test", 443);
+  port = undefined;
+  decision.resolve(true);
+  assert.equal(await pending, false);
+});
+
+test("buildSandboxNetwork checks the owned SOCKS listener independently of destinations and rechecks live policy", {
+  skip: !["darwin", "linux"].includes(process.platform) || !("filterUnauthenticatedSocksDestination" in NetworkConfigSchema.shape),
+}, async (t) => {
   const manager = createSandboxManager();
   t.after(() => manager.reset());
+  const { errors } = manager.checkDependencies();
+  if (errors.length && !requireLiveSandbox) return t.skip(errors.join(", "));
+  const { rules } = fixture(t, { custom: { sandbox: {
+    network: { "denied.example.test": "deny", "prompt.example.test": "ask" },
+  } } });
+  const { rules: narrowed } = fixture(t, { custom: { sandbox: { unauthenticatedSocksProxy: { "127.0.0.1:*": "deny" } } } });
+  let port;
+  let latest = rules;
   const ordinary = [];
-  const authorize = sandboxNetworkFilter(rules, async () => assert.fail("unexpected prompt"), new AbortController().signal);
-  await manager.initialize({ network: buildSandboxNetwork(rules), filesystem: { denyWrite: [], denyRead: [], allowWrite: [] } },
-    (target) => { ordinary.push(target.host); return authorize(target); });
+  const authorize = sandboxNetworkFilter(rules, async () => {
+    latest = narrowed;
+    return true;
+  }, new AbortController().signal);
+  const network = buildSandboxNetwork(rules, process.platform, {
+    port: () => port,
+    liveFilter: async (endpoint) => {
+      assert.equal(endpoint, `127.0.0.1:${manager.getSocksProxyPort()}`);
+      return latest.unauthenticatedSocksEndpointFilter()(endpoint);
+    },
+  });
+  const filesystem = { denyWrite: [], denyRead: [], allowWrite: [] };
+  await assert.rejects(manager.initialize({ network: { ...network, socksProxyPort: 1080 }, filesystem }), /requires the built-in SOCKS listener/);
+  await assert.rejects(manager.initialize({ network: { ...network, httpProxyPort: 1080 }, filesystem }), /requires the built-in SOCKS listener/);
+  await manager.initialize({ network, filesystem }, (target) => { ordinary.push(target.host); return authorize(target); });
   const request = (host) => new Promise((resolve, reject) => {
     const name = Buffer.from(host);
     const socket = connect(manager.getSocksProxyPort(), "127.0.0.1", () => {
@@ -410,8 +593,15 @@ test("buildSandboxNetwork routes compiled no-auth decisions through a capable lo
     socket.on("close", () => resolve(Buffer.concat(chunks).subarray(0, 4)));
     socket.setTimeout(2000, () => socket.destroy(new Error("Proxy fixture timed out")));
   });
-  assert.deepEqual(await request("not-scoped.example.test"), Buffer.from([5, 0, 5, 2]));
+  const rejected = Buffer.from([5, 0, 5, 2]);
+  assert.deepEqual(await request("denied.example.test"), rejected);
   assert.deepEqual(ordinary, []);
-  assert.deepEqual(await request("scope.example.test"), Buffer.from([5, 0, 5, 2]));
-  assert.deepEqual(ordinary, ["scope.example.test"]);
+  port = manager.getSocksProxyPort();
+  assert.ok(Number.isInteger(port) && port > 0);
+  assert.deepEqual(await request("denied.example.test"), rejected);
+  assert.deepEqual(ordinary, ["denied.example.test"]);
+  assert.deepEqual(await request("prompt.example.test"), rejected);
+  assert.deepEqual(ordinary, ["denied.example.test", "prompt.example.test"]);
+  assert.deepEqual(await request("denied.example.test"), rejected);
+  assert.deepEqual(ordinary, ["denied.example.test", "prompt.example.test"]);
 });

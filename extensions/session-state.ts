@@ -92,7 +92,8 @@ function isSessionGrant(value: unknown): value is SessionGrant {
       } catch { return false; }
     }
     case "tool": return isRecord(key) && pathText(key.tool) &&
-      (key.subject === null || typeof key.subject === "string") && (key.cwd === undefined || absolutePath(key.cwd));
+      (key.subject === null || typeof key.subject === "string") && (key.cwd === undefined || absolutePath(key.cwd)) &&
+      !("unconfinedOwner" in key);
     case "shell": return isRecord(key) && absolutePath(key.path) && typeof key.directory === "boolean" &&
       (key.kind === "read" || key.kind === "write") && selectionKey(key.selection) &&
       (key.command === undefined || typeof key.command === "string");
