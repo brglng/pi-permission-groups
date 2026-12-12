@@ -3036,8 +3036,10 @@ test("sandbox_powershell runs a typed PowerShell command under the live OS sandb
   const { executeApproved } = setup({ defaultGroup: "entry", groups: { entry: { tools: { powershell: "allow" } } } },
     "rpc", true, { activeTools: ["powershell"] });
   const result = await executeApproved("sandbox_powershell", powerShellInput);
-  assert.equal(result.structuredContent.exit_code, 0);
-  assert.equal(result.structuredContent.output.trim(), "42");
+  const { exit_code: exitCode, output } = result.structuredContent ?? {};
+  const evidence = typeof output === "string" ? output : result.content.find(({ type }) => type === "text")?.text;
+  assert.equal(exitCode, 0, `Confined PowerShell output (last 2000 characters): ${JSON.stringify(evidence?.slice(-2000) ?? "")}`);
+  assert.equal(output.trim(), "42");
 });
 
 test("Pi SDK honors explicit sandbox_powershell selection without activating a disabled loadout", { skip: !powerShellAliasHost }, async (t) => {

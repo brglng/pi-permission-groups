@@ -115,6 +115,7 @@ test('compileCompanionFilesystem rechecks restrictive paths and rejects mutable 
 
 test('compileFffFilesystem replaces only an exact file ask without widening its profile', (t) => {
   const { root, cwd } = fixture(t);
+  const runtimePaths = [join(root, 'runtime-scratch')];
   const agent = join(root, 'agent');
   const config = join(agent, 'extensions', 'pi-permission-groups');
   const home = join(root, 'home');
@@ -136,14 +137,15 @@ test('compileFffFilesystem replaces only an exact file ask without widening its 
   environment(t, 'PI_CODING_AGENT_DIR', agent);
   environment(t, 'HOME', home);
   const policy = loadPolicy(cwd, false).sandbox('ffgrep', {});
-  const filesystem = compileFffFilesystem(policy, cwd, [{ kind: 'read', path: directory, directory: true }]);
+  const filesystem = compileFffFilesystem(policy, cwd, [{ kind: 'read', path: directory, directory: true }], runtimePaths);
   assert.deepEqual(filesystem.macOSExactFilesystem.allowReadFiles, [literal]);
   assert.ok(filesystem.denyRead.includes(ssh));
   assert.ok(filesystem.denyWrite.includes(literal));
   assert.ok(!filesystem.allowRead.includes(literal));
   assert.ok(filesystem.allowRead.includes(directory));
+  assert.ok(filesystem.allowWrite.includes(runtimePaths[0]));
   assert.ok(filesystem.denyRead.includes(candidate));
-  const exact = compileFffFilesystem(policy, cwd, [{ kind: 'read', path: candidate, directory: false }]);
+  const exact = compileFffFilesystem(policy, cwd, [{ kind: 'read', path: candidate, directory: false }], runtimePaths);
   assert.deepEqual(exact.macOSExactFilesystem.regularFileReadGrants, [candidate]);
   assert.deepEqual(exact.macOSExactFilesystem.allowReadFiles, [literal]);
   assert.equal(exact.denyRead.includes(candidate), false);
@@ -156,15 +158,16 @@ test('compileFffFilesystem replaces only an exact file ask without widening its 
   const inherited = join(directory, 'nested.txt');
   writeFileSync(inherited, 'fixture');
   for (const path of [inherited, readonly, join(cwd, '.env'), join(cwd, 'absent.txt')]) {
-    assert.throws(() => compileFffFilesystem(policy, cwd, [{ kind: 'read', path, directory: false }]),
+    assert.throws(() => compileFffFilesystem(policy, cwd, [{ kind: 'read', path, directory: false }], runtimePaths),
       /cannot enforce an exact file-only FFF grant/i);
   }
-  assert.throws(() => compileFffFilesystem(policy, cwd, [{ kind: 'write', path: candidate, directory: false }]),
+  assert.throws(() => compileFffFilesystem(policy, cwd, [{ kind: 'write', path: candidate, directory: false }], runtimePaths),
     /cannot enforce an exact file-only FFF grant/i);
 });
 
 test('compileFffFilesystem requires literal ask provenance across config layers and named groups', (t) => {
   const { root, cwd } = fixture(t);
+  const runtimePaths = [join(root, 'runtime-scratch')];
   const agent = join(root, 'agent');
   environment(t, 'PI_CODING_AGENT_DIR', agent);
   const relativeConfig = join('extensions', 'pi-permission-groups', 'config.json');
@@ -182,7 +185,7 @@ test('compileFffFilesystem requires literal ask provenance across config layers 
   const compile = (trusted = false, session) => {
     const policy = loadPolicy(cwd, trusted).sandbox('ffgrep', {}, session);
     if (!session) assert.equal(policy.path([candidate], true, 'read'), 'ask');
-    return compileFffFilesystem(policy, cwd, [grant]);
+    return compileFffFilesystem(policy, cwd, [grant], runtimePaths);
   };
   const refused = /cannot enforce an exact file-only FFF grant/i;
   global({ './notes.txt/**': 'ask' });
@@ -230,12 +233,13 @@ test('compileFffFilesystem requires literal ask provenance across config layers 
 
 test('compileCompanionFilesystem rejects a deny glob instead of sending it as a literal', (t) => {
   const { root, cwd } = fixture(t);
+  const runtimePaths = [join(root, 'runtime-scratch')];
   environment(t, 'PI_CODING_AGENT_DIR', join(root, 'agent'));
   const policy = loadPolicy(cwd, false).sandbox('grep', {});
   const pattern = join(cwd, '*.fixture');
   // Feed the compiler a parsed macOS rule even when the host parser is Linux.
   policy.filesystemGlobRules = () => [{ pattern, read: 'deny', write: 'deny' }];
-  assert.throws(() => compileCompanionFilesystem(policy, cwd, []),
+  assert.throws(() => compileCompanionFilesystem(policy, cwd, [], runtimePaths),
     { message: `Confined search requires a canonical literal filesystem path: ${JSON.stringify(pattern)}.` });
 });
 
