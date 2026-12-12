@@ -115,12 +115,13 @@ test('compileCompanionFilesystem rechecks restrictive paths and rejects mutable 
 
 test('compileCompanionFilesystem rejects a deny glob instead of sending it as a literal', (t) => {
   const { root, cwd } = fixture(t);
-  const agent = join(root, 'agent');
-  const config = join(agent, 'extensions', 'pi-permission-groups');
-  mkdirSync(config, { recursive: true });
-  writeFileSync(join(config, 'config.json'), JSON.stringify({ groups: { default: { sandbox: { filesystem: { './*.fixture': 'deny' } } } } }));
-  environment(t, 'PI_CODING_AGENT_DIR', agent);
-  assert.throws(() => compileCompanionFilesystem(loadPolicy(cwd, false).sandbox('grep', {}), cwd, []), /requires a canonical literal filesystem path/);
+  environment(t, 'PI_CODING_AGENT_DIR', join(root, 'agent'));
+  const policy = loadPolicy(cwd, false).sandbox('grep', {});
+  const pattern = join(cwd, '*.fixture');
+  // Feed the compiler a parsed macOS rule even when the host parser is Linux.
+  policy.filesystemGlobRules = () => [{ pattern, read: 'deny', write: 'deny' }];
+  assert.throws(() => compileCompanionFilesystem(policy, cwd, []),
+    { message: `Confined search requires a canonical literal filesystem path: ${JSON.stringify(pattern)}.` });
 });
 
 test('compiled companion policy refuses a runtime without the exact filesystem capability', {
@@ -196,6 +197,7 @@ test('companion protocol hosts only its harmless fixture, bounds output, and rej
   }
   t.after(() => { for (const child of workers) child.kill(); });
   const first = start();
+  assert.match((await first.exchange({ pattern: 'fixture', unexpected: true })).error, /Invalid arguments/);
   const page = await first.exchange({ pattern: 'fixture' });
   assert.match(page.text, /^fixture result/);
   const cursor = page.text.match(/cursor="([^"]+)"/)[1];

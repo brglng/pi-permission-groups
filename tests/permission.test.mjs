@@ -28,9 +28,15 @@ const pi2Install = realpathSync(mkdtempSync(join(tmpdir(), "pi2-search-install-"
 const pi2Search = join(pi2Install, "extensions", "search-tools.ts");
 const pi2Bash = join(pi2Install, "extensions", "bg-tasks.ts");
 mkdirSync(dirname(pi2Search));
+const pi2GrepFixtureParameters = { type: "object", properties: {
+  pattern: { type: "string" }, path: { type: "string" }, output: { type: "string" },
+}, required: ["pattern"] };
 writeFileSync(pi2Search, `export default (pi) => pi.registerTool({ name: 'grep', label: 'grep', description: 'Harmless confined fixture',
-  parameters: { type: 'object', properties: { pattern: { type: 'string' }, output: { type: 'string' } }, required: ['pattern'] },
-  async execute() { return { content: [{ type: 'text', text: 'worker fixture' }] }; },
+  parameters: ${JSON.stringify(pi2GrepFixtureParameters)},
+  async execute(_id, input, _signal, _update, ctx) {
+    if (input.path !== ctx.cwd) throw new Error('Expected the parent-approved workspace path');
+    return { content: [{ type: 'text', text: 'worker fixture' }] };
+  },
 });`);
 writeFileSync(pi2Bash, `export default (pi) => pi.registerTool({ name: 'bash', label: 'bash', description: 'Harmless Pi2 owner fixture',
   parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] },
@@ -2585,7 +2591,7 @@ test("sandbox_grep tracks a late effective trusted Pi2 owner without importing i
   const input = { pattern: "fixture" };
   const stockCall = randomUUID();
   assert.equal(await call("sandbox_grep", input, { toolCallId: stockCall }), undefined);
-  const parameters = { type: "object", properties: { pattern: { type: "string" }, output: { type: "string" } }, required: ["pattern"] };
+  const parameters = pi2GrepFixtureParameters;
   foreign.set("grep", { name: "grep", description: "Harmless confined fixture", parameters,
     sourceInfo: { path, source: "cli", scope: "temporary", origin: "top-level" } });
   emit("turn_end");
