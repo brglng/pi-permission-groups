@@ -19,16 +19,16 @@ The operator can temporarily turn enforcement off (`yolo`) or back on
 | Command arguments | Effect of `yolo` |
 | --- | --- |
 | `tool yolo\|enforce` | Skip tool rule decisions, tool approvals and pi2.nvim diff review. Sandboxed tools still use the selected sandbox; this is not a configured `pass` rule. |
-| `sandbox filesystem yolo\|enforce` | Skip sandbox path checks and filesystem prompts; `sandbox_request_access` cannot grant access. The Bash wrapper still enforces the network policy if it is active. |
-| `sandbox network yolo\|enforce` | Disable domain checks, Unix socket restrictions, and the built-in proxy for Bash. Filesystem enforcement stays active if enabled. |
-| `sandbox userShell yolo\|enforce` | Run operator `!`/`!!` outside the sandbox with `yolo`; `enforce` treats a configured `allow` as `pass`, without overriding `ask` or `deny`. Neither changes agent `bash`. |
-| `sandbox yolo\|enforce` | Toggle both sandbox resource layers together. With both off, the original `bash`, `grep`, and `find` follow ordinary tool policy; confined aliases do not run. |
+| `sandbox filesystem yolo\|enforce` | Skip sandbox path checks and filesystem prompts; inline filesystem requests cannot grant access. Confined shell calls still enforce the network policy if it is active. |
+| `sandbox network yolo\|enforce` | Disable domain checks, Unix socket restrictions, and the built-in proxy for confined shell calls. Filesystem enforcement stays active if enabled. |
+| `sandbox userShell yolo\|enforce` | Run operator `!`/`!!` outside the sandbox with `yolo`; `enforce` treats a configured `allow` as `pass`, without overriding `ask` or `deny`. Neither changes agent `bash` or `powershell`. |
+| `sandbox yolo\|enforce` | Toggle both sandbox resource layers together. With both off, the original shell and search tools follow ordinary tool policy; confined aliases do not run. |
 | `yolo\|enforce` | Toggle all three layers together. With all off, Pi's own tool validation and other extensions still apply. |
 
 Use these arguments after `/permission-groups`. `enforce` resumes the selected
 layers with their existing session rules and grants. A mixed sandbox mode still
 requires a working OS backend for the enforced layer; it does not fall back to
-an unwrapped Bash. Global and aggregate modes do not reset the separate
+an unwrapped shell. Global and aggregate modes do not reset the separate
 operator shell override. If both resource layers are off, operator shells run
 unwrapped regardless of that override. Starting or reloading the session restores
 configuration-driven `userShell` behavior.
@@ -269,11 +269,12 @@ symlinks:
 
 ### Sandbox
 
-**Use `sandbox_bash`, `sandbox_grep`, `sandbox_find`, and `sandbox_ls` for confined agent calls.**
-The extension blocks canonical `bash`, `grep`, `find`, and `ls` while their
-sandbox layer is active, even under tool `allow`, `ask`, `pass`, or tool-only
-YOLO. Explicit filesystem YOLO lifts the block for `grep`, `find`, and `ls`;
-canonical `bash` requires both filesystem and network enforcement off. Tool
+**Use `sandbox_bash`, `sandbox_powershell`, `sandbox_grep`, `sandbox_find`, and `sandbox_ls` for confined agent calls.**
+The extension blocks canonical `bash`, `powershell`, `grep`, `find`, and `ls`
+while their sandbox layer is active, even under tool `allow`, `ask`, `pass`, or
+tool-only YOLO. Explicit filesystem YOLO lifts the block for `grep`, `find`,
+and `ls`; canonical `bash` and `powershell` require both filesystem and network
+enforcement off. Tool
 policy still applies unless it is also disabled. Canonical shell and search
 calls are not confined when they run. Alias guidance is provided on rejection,
 not injected into the system prompt.
@@ -304,9 +305,10 @@ tracking does not survive a full Pi process restart.
 
 An alias follows the original name's tool policy, named sandbox, and approval
 scope. An `allow` on the original name skips the alias's tool approval but never
-its sandbox. Aliases follow the availability of the original tools, not mode or
-permission changes, and fail closed if called without active enforcement or a
-working backend. A Pi tool allowlist must include both the original and its alias;
+its sandbox. Aliases usually follow the availability of the original tools, not
+mode or permission changes, and fail closed if called without active enforcement
+or a working backend. Except for the standalone PowerShell selection below, a Pi
+tool allowlist must include both the original and its alias;
 this extension does not activate excluded originals or override a reserved alias
 already occupied by another tool. The alias implementations check ownership
 and permission state, but Pi does not expose dispatch identity for alias names
@@ -314,10 +316,21 @@ or canonical names. Do not rely on alias confinement in a session where
 another extension can take over a `sandbox_*` name. The standard `sandbox_grep`
 and `sandbox_find` use `rg` or `fd` from `PATH` inside the sandbox and accept the
 stock options.
-`sandbox_bash` always uses Pi's built-in Bash arguments, timeout behavior,
+`sandbox_bash` uses Pi's built-in Bash arguments (plus `filesystemAccess`), timeout behavior,
 and result format, with the OS sandbox as its execution backend. In Pi2 it
 still supports only built-in Pi Bash features, not Pi2 Bash features such as
 background tasks, deadlines, or task controls.
+
+`sandbox_powershell` uses Pi's stock PowerShell arguments (plus `filesystemAccess`), timeout behavior,
+and result format. On macOS and Linux it runs `pwsh` from an absolute `PATH`
+entry inside the OS sandbox. It never falls back to unconfined PowerShell if
+`pwsh` or confinement is unavailable. If canonical `powershell` is active, the
+extension offers its alias like `sandbox_bash`. Pi normally leaves canonical
+`powershell` inactive on macOS and Linux. To select the alias on its own, use
+`pi --tools read,sandbox_powershell` (a replacement list; include any other
+wanted tools). Ordinary `powershell` tool and network approvals and filesystem
+policy still apply to the alias. An inline grant approved for one shell does
+not apply to the other.
 
 When `PI_PERMISSION_GROUPS_PI2_ROOT` is set to a trusted absolute installation
 outside the workspace before launching Pi, `sandbox_grep` and `sandbox_find`
@@ -335,7 +348,9 @@ confinement is active. They protect denied file contents, but enumeration can
 still expose denied filenames or counts. Companion search currently requires
 a working macOS sandbox backend; it refuses to launch on Linux because the
 pinned backend cannot guarantee denies on new paths for the duration of a
-scan. It never substitutes an unconfined call. Companion search rechecks path
+scan. The aliases use the same `filesystemAccess` schema on all platforms and
+reject unsupported confinement before requesting access. They never substitute
+an unconfined call. Companion search rechecks path
 policy before launch or reuse and before returning results. It rejects policy
 paths that resolve through aliases and filesystem grants or restrictions that
 would require globs. The runtime renders read and write rules from the same
@@ -358,7 +373,11 @@ prompting), `ask` (request interactive approval for this command, then wrap),
 `deny` (block), `allow` (run outside the sandbox), or a visible group name.
 A reference resolves that group's `sandbox.userShell` value without importing
 its other resource rules. The global overlay and entry take precedence over
-the trusted project overlay and entry, then the shipped default. To migrate
+the trusted project overlay and entry, then the shipped default. With
+`allowProjectOverrideGlobalDeny`, a `userShell` decision defined by a trusted
+project can override a global `deny`; a reference that only inherits a global
+or built-in decision cannot. A separate global `ask` still requires approval.
+To migrate
 legacy booleans, use `pass` for `true` and `allow` for `false`.
 
 An operator command that needs approval or confinement does not fall back to
@@ -456,7 +475,10 @@ as described below.
   denied. Within a group, exact literals outrank the runtime variable, which
   outranks glob rules. Globs with more literal characters outrank those with
   fewer. Every deciding layer (global, trusted project, session) must permit
-  the endpoint. Use `127.0.0.1:*` with `deny` to require authentication on
+  the endpoint. With `allowProjectOverrideGlobalDeny`, an explicit `allow` or
+  `pass` from a trusted project group can replace a global `deny` for the
+  matched endpoint, but cannot replace a global `ask` or override other
+  deciding layers. Use `127.0.0.1:*` with `deny` to require authentication on
   every assigned port. The no-auth rule applies to any client that can reach
   the loopback listener, not just sandboxed commands. It does not grant
   direct network access: no-auth clients can reach only destinations
@@ -499,20 +521,60 @@ Shell writes require an allowed path except for runtime scratch space
 for `/tmp`. Explicit policy restrictions must still be enforced or execution
 is refused. These are shell exceptions, not grants for native path tools.
 
-OS filesystem denials do **not** synchronously open an approval dialog.
-For a shell access that needs approval, call `sandbox_request_access` with
-`kind` (`read` or `write`), a literal `path`, and a `reason`, then retry the
-command if approved. Provide the optional exact `command` to bind approval
-to that command and its sandbox selection (required for a named sandbox);
-without it, the grant applies only to the default sandbox selection. A
-one-time grant is consumed by the next matching sandboxed attempt. Session
-grants reset on session start, resume, or reload and never override a deny
-or give write access to a path restricted by `allowRead`.
-A directory grant covers its subtree; use a file when possible. Linux and
-Android require the grant target to exist. A configured writable root on
-Linux or Android must also exist, unless an existing writable directory already
-covers it. Otherwise the shell and access request report a policy error.
-The tool does not edit policy files.
+OS filesystem denials do **not** synchronously open an approval dialog. With
+filesystem enforcement active, the shell aliases can include best-effort,
+invocation-scoped macOS kernel diagnostics when the installed runtime supports
+collection. The published pinned runtime does not provide those reports; Linux
+also does not use this collection route. Missing reports do not rule out a
+sandbox denial. An observed denial does not establish why a command exited or
+whether any path is eligible for approval. Do not use command output alone to
+infer what to request. Partial side effects may already have occurred: check
+them **before** explicitly retrying, and only retry if safe. Nothing retries a
+command automatically.
+
+When you independently know the exact path and access type, and the effective
+policy permits asking, add `filesystemAccess` to the tool call. Use one or more
+objects with `path`, `kind` (`read` or `write`), and `reason`. For example:
+
+```json
+{
+  "command": "cat review.txt",
+  "filesystemAccess": [{"path": "review.txt", "kind": "read", "reason": "Read the requested review notes"}]
+}
+```
+
+Tool approval and filesystem approval are separate. `filesystemAccess` never
+changes how the tool policy matches the command, search arguments, or operation
+path, and it is not accepted on an unconfined route. On a confined shell alias,
+approvals happen before launch; do not put globs in requests. On a guarded file
+tool or a path-scoped confined search, supply at most one request, for the same
+explicit operation path and access type. It uses the tool's existing filesystem
+approval prompt. Only `ask` access prompts. Hard denies and writes to `allowRead`
+paths cannot be approved. A refused request prevents the operation from running.
+
+Confined FFF accepts exact `read` declarations within the workspace, independent
+of query path filters. FFF still checks access to the whole workspace for
+indexing. A narrow declaration does not replace that check or widen its grant.
+A file that needs approval must be an existing canonical regular file with
+one hard link and an exact literal `ask` rule. FFF requires a macOS runtime
+that verifies file-only Seatbelt enforcement before prompting. If the probe
+is unavailable or fails, FFF refuses before prompting; an already-allowed file
+can still be declared. Directory requests cover their subtrees. FFF refuses any
+combined profile that cannot preserve denied descendants. A worker with
+filesystem grants is discarded after the call; its cursors cannot be reused.
+
+**Allow** applies only to that call. **Allow in this session** applies only to
+the same tool, sandbox policy, working directory, path and access type. Shell
+and FFF calls must declare an approved request again to reuse it. FFF still
+checks access to the workspace root. Approval of an explicitly declared root
+cannot satisfy that check on a later call without the root declaration. Filesystem session grants reset when
+session policy rules change and on session start, resume, or reload. Restart
+existing parent and child sessions together to load
+the same approval protocol. Shell directory grants cover their subtrees; prefer
+file requests when possible. Linux and Android require shell grant targets to
+exist. A configured writable root on those platforms must also exist, unless an
+existing writable directory already covers it. Tool approvals do not edit policy
+files.
 
 Some combinations cannot be safely compiled by the backend: grants below
 an explicit denied or `ask` root, read-only directory grants containing an
