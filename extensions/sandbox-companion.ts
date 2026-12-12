@@ -5,7 +5,7 @@ import type { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { getAgentDir, type ToolInfo } from "@earendil-works/pi-coding-agent";
 import { isRecord, type SandboxPolicy } from "./policy.ts";
-import { filesystemPattern, isWithin, unaliasedPath } from "./sandbox-policy.ts";
+import { filesystemPattern, isWithin, unaliasedPath, unaliasedRegularFile } from "./sandbox-policy.ts";
 import { buildSandboxFilesystem, sandboxedBash, type ExactMacOSFilesystem, type FilesystemGrant } from "./sandbox-runtime.ts";
 
 export const fffTools = ["fffind", "ffgrep", "fff-multi-grep"] as const;
@@ -123,15 +123,44 @@ export function compileCompanionFilesystem(policy: SandboxPolicy, cwd: string, g
   return { ...filesystem, macOSExactFilesystem };
 }
 
+export function compileFffFilesystem(policy: SandboxPolicy, cwd: string, grants: FilesystemGrant[]): ExactMacOSFilesystem {
+  const filesystem = compileCompanionFilesystem(policy, cwd, grants.filter(({ directory }) => directory));
+  const files = grants.filter(({ directory }) => !directory);
+  if (!files.length) return filesystem;
+  const { denyRead, denyWrite, macOSExactFilesystem } = filesystem;
+  const normalized = (path: string) => path.normalize("NFD").toUpperCase();
+  const overlaps = (a: string, b: string) => isWithin(normalized(a), normalized(b)) || isWithin(normalized(b), normalized(a));
+  const regularFileReadGrants: string[] = [];
+  for (const { path, kind } of files) {
+    if (kind !== "read" || !unaliasedRegularFile(path) || !policy.hasExactLiteralReadAsk(path) ||
+        policy.path([path], true, "write") === "deny" || policy.literalPath([path], true, "write") === "deny" ||
+        !denyRead.includes(path) || !denyWrite.includes(path) ||
+        [...denyRead.filter((entry) => entry !== path), ...denyWrite.filter((entry) => entry !== path),
+          ...macOSExactFilesystem.allowReadFiles, ...regularFileReadGrants].some((entry) => overlaps(entry, path))) {
+      throw new Error(`Cannot enforce an exact file-only FFF grant for ${JSON.stringify(path)}.`);
+    }
+    regularFileReadGrants.push(path);
+  }
+  // The exact renderer reinstates both subpath restrictions, then grants only
+  // data and metadata reads at the literal path when its vnode is a regular file.
+  return { ...filesystem, denyRead: denyRead.filter((path) => !regularFileReadGrants.includes(path)),
+    denyWrite: denyWrite.filter((path) => !regularFileReadGrants.includes(path)),
+    macOSExactFilesystem: { ...macOSExactFilesystem, regularFileReadGrants } };
+}
+
+export function requireFffWorkspace(workspace: string) {
+  if (resolve(workspace, "..") === workspace || workspace === realpathSync(homedir())) {
+    throw new Error("Confined FFF refuses to index the filesystem root or the user's home. Start Pi in a workspace directory.");
+  }
+}
+
 export function startCompanionWorker(tool: SearchTool, owner: SearchOwner, cwd: string, policy: SandboxPolicy,
   grants: FilesystemGrant[], compiledFilesystem: ReturnType<typeof compileCompanionFilesystem>, network: boolean,
   session: AbortSignal, beforeLaunch: () => Promise<void>) {
   requireCompanionBackend();
   session.throwIfAborted();
   const workspace = realpathSync(cwd);
-  if (isFffTool(tool) && (resolve(workspace, "..") === workspace || workspace === realpathSync(homedir()))) {
-    throw new Error("Confined FFF refuses to index the filesystem root or the user's home. Start Pi in a workspace directory.");
-  }
+  if (isFffTool(tool)) requireFffWorkspace(workspace);
   const path = (process.env.PATH ?? "/usr/bin:/bin").split(delimiter).flatMap((directory) => {
     if (!isAbsolute(directory)) return [];
     try {

@@ -1,11 +1,9 @@
 import { isAbsolute } from "node:path";
 import { isRecord, isSessionRules, type SessionRules } from "./policy.ts";
 import { domainHost } from "./sandbox-policy.ts";
-import type { ShellGrant } from "./sandbox-runtime.ts";
 
 export type ToolGrant = { tool: string; subject: string | null; cwd?: string };
-export type SessionGrant = { kind: "tool"; key: ToolGrant } | { kind: "native" | "network"; key: string } |
-  { kind: "shell"; key: ShellGrant };
+export type SessionGrant = { kind: "tool"; key: ToolGrant } | { kind: "filesystem" | "network"; key: string };
 export type Enforcement = { tool: boolean; filesystem: boolean; network: boolean; userShell?: boolean };
 export type SessionState = { enforcement: Enforcement; epoch: string; version: string; rules: SessionRules; grants: SessionGrant[];
   canonicalAuthority?: string; canonicalAdmissionClosed?: true };
@@ -47,9 +45,19 @@ export function permissionCommandCompletions(prefix: string): { value: string; l
     .map((choice) => ({ value: scope ? `${scope} ${choice}` : choice, label: choice }));
   return matches.length ? matches : null;
 }
-export type ApprovalScope = { kind: "tool"; path?: string } |
-  { kind: "native"; tool: string; subject: string; selection: string } |
-  { kind: "network" } | { kind: "shell"; path: string; selection: string };
+export type FilesystemApprovalScope = { kind: "filesystem"; tool: string; path: string; selection: string; policy: string;
+  fffAccess?: "explicit" | "index" };
+export type ApprovalScope = { kind: "tool"; path?: string } | FilesystemApprovalScope | { kind: "network" };
+
+export function filesystemGrantKey(scope: FilesystemApprovalScope, cwd: string, kind: "read" | "write", paths: string[], directory?: boolean): string {
+  const key = [scope.tool, scope.selection, cwd, kind, paths, directory ?? null, scope.policy];
+  // Legacy FFF keys carry neither scope and cannot match a new approval.
+  return JSON.stringify(scope.fffAccess === undefined ? key : [...key, scope.fffAccess]);
+}
+
+function isFffAccess(value: unknown): value is NonNullable<FilesystemApprovalScope["fffAccess"]> {
+  return value === "explicit" || value === "index";
+}
 
 export function selectionKey(value: unknown): value is string {
   if (typeof value !== "string") return false;
@@ -67,13 +75,17 @@ function absolutePath(value: unknown): value is string {
   return pathText(value) && isAbsolute(value);
 }
 
+function policyDigest(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+}
+
 export function isApprovalScope(value: unknown): value is ApprovalScope {
   if (!isRecord(value)) return false;
   switch (value.kind) {
     case "tool": return value.path === undefined || pathText(value.path);
-    case "native": return typeof value.tool === "string" && pathText(value.subject) && selectionKey(value.selection);
+    case "filesystem": return pathText(value.tool) && pathText(value.path) && selectionKey(value.selection) && policyDigest(value.policy) &&
+      (value.fffAccess === undefined || isFffAccess(value.fffAccess));
     case "network": return true;
-    case "shell": return pathText(value.path) && selectionKey(value.selection);
     default: return false;
   }
 }
@@ -83,20 +95,18 @@ function isSessionGrant(value: unknown): value is SessionGrant {
   const { key } = value;
   switch (value.kind) {
     case "network": return typeof key === "string" && domainHost(key) === key;
-    case "native": {
+    case "filesystem": {
       if (typeof key !== "string") return false;
       try {
         const items: unknown = JSON.parse(key);
-        return Array.isArray(items) && items.length === 3 && selectionKey(items[0]) && typeof items[1] === "boolean" &&
-          Array.isArray(items[2]) && items[2].length > 0 && items[2].every(absolutePath);
+        return Array.isArray(items) && (items.length === 7 || (items.length === 8 && isFffAccess(items[7]))) && pathText(items[0]) && selectionKey(items[1]) && absolutePath(items[2]) &&
+          (items[3] === "read" || items[3] === "write") && Array.isArray(items[4]) && items[4].length > 0 && items[4].every(absolutePath) &&
+          (items[5] === null || typeof items[5] === "boolean") && policyDigest(items[6]);
       } catch { return false; }
     }
     case "tool": return isRecord(key) && pathText(key.tool) &&
       (key.subject === null || typeof key.subject === "string") && (key.cwd === undefined || absolutePath(key.cwd)) &&
       !("unconfinedOwner" in key);
-    case "shell": return isRecord(key) && absolutePath(key.path) && typeof key.directory === "boolean" &&
-      (key.kind === "read" || key.kind === "write") && selectionKey(key.selection) &&
-      (key.command === undefined || typeof key.command === "string");
     default: return false;
   }
 }

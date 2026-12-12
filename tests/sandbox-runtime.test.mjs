@@ -6,9 +6,11 @@ import { connect, createServer as createSocketServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createSandboxManager, NetworkConfigSchema } from "@brglng/sandbox-runtime";
+import { createBashToolDefinition } from "@earendil-works/pi-coding-agent";
+import * as runtime from "@brglng/sandbox-runtime";
+const { createSandboxManager, NetworkConfigSchema } = runtime;
 import { loadPolicy } from "../extensions/policy.ts";
-import { buildSandboxFilesystem, buildSandboxNetwork, checkSandboxBackend, matchesShellGrant, sandboxedBash, sandboxNetworkFilter, shellGrantTarget, linuxWorkloadEnvironment } from "../extensions/sandbox-runtime.ts";
+import { buildSandboxFilesystem, buildSandboxNetwork, checkSandboxBackend, findSandboxPowerShell, matchesShellGrant, sandboxedBash, sandboxPowerShellCommand, sandboxNetworkFilter, shellGrantTarget, linuxWorkloadEnvironment, wrapSandboxCommand, finishFilesystemDiagnostics, drainFilesystemDiagnostics } from "../extensions/sandbox-runtime.ts";
 import { hasLiveSandbox, requireLiveSandbox } from "./live-sandbox.mjs";
 
 function fixture(t, groups) {
@@ -29,6 +31,136 @@ function fixture(t, groups) {
     else process.env.PI_CODING_AGENT_DIR = old;
   }
 }
+
+test("wrapSandboxCommand keeps legacy, Linux, and non-opted-in invocations on the ordinary wrapper", async () => {
+  const signal = new AbortController().signal;
+  const calls = [];
+  const manager = {
+    wrapWithSandbox(...args) { calls.push(args); return "legacy wrapper"; },
+    get wrapWithSandboxDiagnostics() { assert.fail("Diagnostics are not enabled for this invocation"); },
+  };
+  const config = { filesystem: { denyRead: [], denyWrite: [], allowWrite: [] } };
+  for (const [collect, platform, capability] of [[true, "darwin", false], [true, "linux", true], [false, "darwin", true]]) {
+    assert.deepEqual(await wrapSandboxCommand(manager, "printf fixture", "/bin/sh", config, signal, collect, platform, capability),
+      { command: "legacy wrapper" });
+  }
+  assert.deepEqual(calls, Array.from({ length: 3 }, () => ["printf fixture", "/bin/sh", config, signal]));
+});
+
+test("wrapSandboxCommand uses the macOS public diagnostics wrapper with unchanged configuration and rejects Linux stdio", async () => {
+  const signal = new AbortController().signal;
+  const config = { filesystem: { denyRead: [], denyWrite: [], allowWrite: [] } };
+  let canceled = 0;
+  const diagnostics = { availability: "enabled", async finish() { return []; }, cancel() { canceled++; } };
+  const manager = {
+    wrapWithSandbox() { assert.fail("expected the public diagnostics wrapper"); },
+    async wrapWithSandboxDiagnostics(...args) {
+      assert.equal(this, manager);
+      assert.deepEqual(args, ["printf fixture", "/bin/sh", config, signal]);
+      return { command: "diagnostic wrapper", diagnostics };
+    },
+  };
+  const wrap = () => wrapSandboxCommand(manager, "printf fixture", "/bin/sh", config, signal, true, "darwin", true);
+  assert.deepEqual(await wrap(), { command: "diagnostic wrapper", diagnostics });
+  manager.wrapWithSandboxDiagnostics = async () => ({ command: "linux wrapper", diagnostics, linuxReport: { fd: 4 } });
+  await assert.rejects(wrap, /invalid macOS diagnostics wrapper/);
+  assert.equal(canceled, 1);
+});
+
+test("finishFilesystemDiagnostics accepts bounded macOS kernel records only and is abort-safe", async () => {
+  const controller = new AbortController();
+  const complete = (records) => ({ availability: "enabled", async finish() { return records; }, cancel() {} });
+  const record = { access: "read", path: "/tmp/fixture", quality: "kernel-denial" };
+  assert.deepEqual(await finishFilesystemDiagnostics(complete([
+    record, record, null, { ...record, access: "exec" }, { ...record, path: "relative" }, { ...record, path: "/bad\npath" },
+    { ...record, path: `/${"a".repeat(4096)}` }, { ...record, access: "write", quality: "possible-blocked-write" },
+    ...Array.from({ length: 64 }, (_, i) => ({ ...record, access: "write", path: `/tmp/file${i}` })),
+  ]), controller.signal), [{ path: record.path, access: record.access },
+    ...Array.from({ length: 7 }, (_, i) => ({ path: `/tmp/file${i}`, access: "write" }))]);
+  assert.deepEqual(await finishFilesystemDiagnostics(complete({ not: "an array" }), controller.signal), []);
+  assert.deepEqual(await finishFilesystemDiagnostics({ availability: "enabled", async finish() { throw new Error("fixture"); } }, controller.signal), []);
+  assert.deepEqual(await finishFilesystemDiagnostics({ availability: "unavailable", finish() { assert.fail(); } }, controller.signal), []);
+  const waiting = finishFilesystemDiagnostics({ availability: "enabled", finish: () => new Promise(() => {}) }, controller.signal);
+  controller.abort();
+  assert.deepEqual(await waiting, []);
+});
+
+test("drainFilesystemDiagnostics starts at process close without delaying the stock Bash result or racing cleanup", async (t) => {
+  const { cwd } = fixture(t);
+  const steps = [];
+  const signal = new AbortController().signal;
+  let resolveRecords;
+  const pending = new Promise((resolve) => { resolveRecords = resolve; });
+  const diagnostics = { availability: "enabled", finish() { steps.push("drain"); return pending; } };
+  let report;
+  const bash = createBashToolDefinition(cwd, { operations: {
+    async exec() {
+      steps.push("close");
+      report = drainFilesystemDiagnostics(diagnostics, signal, async () => { steps.push("cleanup"); });
+      return { exitCode: 9 };
+    },
+  } });
+  const result = await bash.execute("fixture", { command: "printf fixture" }, signal, undefined, { cwd, sessionManager: { getSessionId: () => "fixture", getSessionFile: () => undefined } });
+  assert.equal(result.structuredContent.exit_code, 9);
+  assert.equal(typeof result.structuredContent.wall_time_seconds, "number");
+  assert.deepEqual(steps, ["close", "drain"]);
+  const observation = { path: "/tmp/fixture", access: "read" };
+  resolveRecords([{ ...observation, quality: "kernel-denial" }]);
+  assert.deepEqual(await report, [observation]);
+  assert.deepEqual(steps, ["close", "drain", "cleanup"]);
+});
+
+test("wrapSandboxCommand follows the installed runtime's public diagnostics contract", { skip: process.platform !== "darwin" }, async () => {
+  const manager = createSandboxManager();
+  const controller = new AbortController();
+  let diagnostics;
+  try {
+    const input = "printf fixture";
+    const wrapped = await wrapSandboxCommand(manager, input, "/bin/sh", {
+      filesystem: { denyRead: [], denyWrite: [], allowWrite: [] },
+    }, controller.signal, true, process.platform);
+    diagnostics = wrapped.diagnostics;
+    assert.notEqual(wrapped.command, input);
+    if (runtime.supportsInvocationFilesystemDiagnostics === true) {
+      assert.ok(["enabled", "unavailable"].includes(diagnostics?.availability));
+      assert.equal(typeof diagnostics?.finish, "function");
+      assert.equal(typeof diagnostics?.cancel, "function");
+      assert.deepEqual(await finishFilesystemDiagnostics(diagnostics, controller.signal), []);
+    } else assert.equal(diagnostics, undefined);
+  } finally {
+    diagnostics?.cancel();
+    controller.abort();
+    await manager.reset();
+  }
+});
+
+test("sandboxPowerShellCommand quotes the absolute executable and preserves PowerShell text as UTF-16LE argv", { skip: process.platform === "win32" }, (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-pwsh-argv-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bin = join(root, "Power Shell's bin $name");
+  mkdirSync(bin);
+  const executable = join(bin, "pwsh-real");
+  writeFileSync(executable, '#!/bin/sh\nprintf "%s\\n" "$@"\n');
+  symlinkSync(executable, join(bin, "pwsh"));
+  assert.equal(findSandboxPowerShell("darwin", bin), undefined, "reject a non-executable regular file");
+  rmSync(executable);
+  writeFileSync(executable, '#!/bin/sh\nprintf "%s\\n" "$@"\n', { mode: 0o755 });
+  assert.equal(findSandboxPowerShell("darwin", bin), executable);
+  assert.equal(findSandboxPowerShell("linux", bin), executable);
+  assert.equal(findSandboxPowerShell("linux", ".:relative"), undefined);
+  assert.equal(findSandboxPowerShell("win32", bin), undefined);
+  assert.throws(() => sandboxPowerShellCommand("pwsh", "Write-Output 42"), /absolute PowerShell executable/);
+
+  const command = "[int]$n = 42\r\nWrite-Output \"Grüße $n\"; Write-Output 'single ` $(literal) 🧪'";
+  const serialized = sandboxPowerShellCommand(executable, command);
+  assert.ok(!serialized.includes(command));
+  const result = spawnSync("/bin/sh", ["-c", serialized], { encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  const args = result.stdout.trimEnd().split("\n");
+  assert.deepEqual(args.slice(0, -1), ["-NoProfile", "-NonInteractive", "-EncodedCommand"]);
+  assert.equal(Buffer.from(args.at(-1), "base64").toString("utf16le"),
+    `try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n${command}`);
+});
 
 test("buildSandboxFilesystem protects present and absent credential paths inside writable projects", (t) => {
   const { cwd, rules } = fixture(t);

@@ -1,8 +1,8 @@
 import { spawn, spawnSync } from "node:child_process";
-import { constants, accessSync, existsSync, lstatSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { constants, accessSync, existsSync, lstatSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import type { Writable } from "node:stream";
-import { join, resolve } from "node:path";
+import { delimiter, isAbsolute, join, resolve } from "node:path";
 import * as runtime from "@brglng/sandbox-runtime";
 import type { SandboxRuntimeConfig } from "@brglng/sandbox-runtime";
 import { getShellConfig, type BashOperations } from "@earendil-works/pi-coding-agent";
@@ -18,7 +18,7 @@ export function matchesShellGrant(grant: ShellGrant, selection: string, command?
   return grant.selection === selection && (grant.command === undefined || grant.command === command);
 }
 type Filesystem = SandboxRuntimeConfig["filesystem"];
-export type ExactMacOSFilesystem = Filesystem & { macOSExactFilesystem: { allowReadFiles: string[] } };
+export type ExactMacOSFilesystem = Filesystem & { macOSExactFilesystem: { allowReadFiles: string[]; regularFileReadGrants?: string[] } };
 
 export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grants: FilesystemGrant[], platform = process.platform,
   exactMacOS = false): Filesystem & Partial<Pick<ExactMacOSFilesystem, "macOSExactFilesystem">> {
@@ -316,30 +316,132 @@ function supportsFilesystemOnlyWrap(manager: ReturnType<typeof createSandboxMana
   return "wrapWithFilesystemOnly" in manager && typeof manager.wrapWithFilesystemOnly === "function";
 }
 
+const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+
+export function findSandboxPowerShell(platform = process.platform, path = process.env.PATH): string | undefined {
+  // Pi's local PowerShell resolver is Windows-only. Do not run a PATH lookup
+  // program or resolve relative entries against the workspace on the host.
+  if (platform !== "darwin" && platform !== "linux") return;
+  for (const directory of (path ?? "").split(delimiter)) {
+    if (!isAbsolute(directory)) continue;
+    try {
+      const executable = realpathSync(join(directory, "pwsh"));
+      if (!statSync(executable).isFile()) continue;
+      accessSync(executable, constants.X_OK);
+      return executable;
+    } catch { /* keep looking */ }
+  }
+}
+
+export function sandboxPowerShellCommand(executable: string, command: string): string {
+  if (!isAbsolute(executable) || executable.includes("\0")) throw new Error("Expected an absolute PowerShell executable path.");
+  const script = `try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n${command}`;
+  const encoded = Buffer.from(script, "utf16le").toString("base64");
+  return `exec ${shellQuote(executable)} -NoProfile -NonInteractive -EncodedCommand ${shellQuote(encoded)}`;
+}
+
 export function isolatedSandboxCommand(command: string, env: NodeJS.ProcessEnv | undefined, platform: NodeJS.Platform) {
-  const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
   const variables = Object.entries(env ?? {}).flatMap(([key, value]) => {
     if (value === undefined) return [];
     if (!/^[a-zA-Z_][a-zA-Z_0-9]*$/.test(key) || value.includes("\0")) throw new Error("Invalid confined command environment.");
-    return [quote(`${key}=${value}`)];
+    return [shellQuote(`${key}=${value}`)];
   });
   const shell = platform === "android" ? "/system/bin/sh" : "/bin/sh";
   const executable = platform === "android" ? "/system/bin/env" : "/usr/bin/env";
   return {
-    command: `exec ${[executable, ...variables, shell, "-c", quote(command)].join(" ")}`,
+    command: `exec ${[executable, ...variables, shell, "-c", shellQuote(command)].join(" ")}`,
     launcherEnv: { PATH: platform === "darwin" ? "/usr/bin:/bin" : process.env.PATH },
   };
+}
+
+export type SandboxFilesystemDiagnostic = Readonly<{ path: string; access: "read" | "write" }>;
+type InvocationDiagnostics = { availability: unknown; finish(): Promise<unknown>; cancel(): void };
+type SandboxWrapper = Pick<ReturnType<typeof createSandboxManager>, "wrapWithSandbox">;
+type DiagnosticWrapper = (...args: Parameters<SandboxWrapper["wrapWithSandbox"]>) => Promise<
+  { command?: unknown; diagnostics?: InvocationDiagnostics; linuxReport?: unknown } | undefined>;
+
+export async function wrapSandboxCommand(manager: SandboxWrapper,
+  command: string, shell: string, config: Partial<SandboxRuntimeConfig> | undefined, active: AbortSignal,
+  collectDiagnostics: boolean, platform: NodeJS.Platform,
+  capability: unknown = Reflect.get(runtime, "supportsInvocationFilesystemDiagnostics")) {
+  const wrap: DiagnosticWrapper | undefined = collectDiagnostics && platform === "darwin" && capability === true
+    ? Reflect.get(manager, "wrapWithSandboxDiagnostics") : undefined;
+  if (typeof wrap === "function") {
+    // Both macOS modes use the ordinary wrapper, with the same per-call config as before.
+    const invocation = await wrap.call(manager, command, shell, config, active);
+    const diagnostics = invocation?.diagnostics;
+    if (typeof invocation?.command !== "string" || !invocation.command || invocation.linuxReport !== undefined) {
+      cancelFilesystemDiagnostics(diagnostics);
+      throw new Error("OS sandbox unavailable: invalid macOS diagnostics wrapper.");
+    }
+    return { command: invocation.command, diagnostics };
+  }
+  return { command: await manager.wrapWithSandbox(command, shell, config, active) };
+}
+
+function cancelFilesystemDiagnostics(diagnostics: InvocationDiagnostics | undefined) {
+  try { diagnostics?.cancel(); } catch { /* Diagnostics must not change the command result. */ }
+}
+
+export async function finishFilesystemDiagnostics(diagnostics: InvocationDiagnostics | undefined, signal: AbortSignal): Promise<readonly SandboxFilesystemDiagnostic[]> {
+  let timer: NodeJS.Timeout | undefined;
+  let abort: (() => void) | undefined;
+  try {
+    if (signal.aborted || diagnostics?.availability !== "enabled" || typeof diagnostics.finish !== "function") return [];
+    const deadline = new Promise<undefined>((resolve) => {
+      abort = () => resolve(undefined);
+      timer = setTimeout(abort, 500);
+      signal.addEventListener("abort", abort, { once: true });
+    });
+    const records = await Promise.race([diagnostics.finish(), deadline]);
+    if (signal.aborted || !Array.isArray(records)) return [];
+    const accepted: SandboxFilesystemDiagnostic[] = [];
+    let bytes = 0;
+    for (const record of records.slice(0, 64)) {
+      if (accepted.length === 8) break;
+      if (record?.quality !== "kernel-denial" || (record.access !== "read" && record.access !== "write") ||
+          typeof record.path !== "string" || record.path.length > 4096 || !record.path.startsWith("/") ||
+          /[\u0000-\u001f\u007f-\u009f\ufffd]/u.test(record.path)) continue;
+      const size = Buffer.byteLength(record.path);
+      if (bytes + size > 4096 || accepted.some(({ path, access }) => path === record.path && access === record.access)) continue;
+      bytes += size;
+      accepted.push({ path: record.path, access: record.access });
+    }
+    return accepted;
+  } catch { return []; }
+  finally {
+    if (timer) clearTimeout(timer);
+    if (abort) signal.removeEventListener("abort", abort);
+  }
+}
+
+export function drainFilesystemDiagnostics(diagnostics: InvocationDiagnostics, signal: AbortSignal, cleanup: () => Promise<void>) {
+  return finishFilesystemDiagnostics(diagnostics, signal).finally(cleanup);
+}
+
+export function requireExactMacOSFilesystem() {
+  if (Reflect.get(runtime, "supportsMacOSExactFilesystem") !== true) {
+    throw new Error("Confined search requires a macOS sandbox runtime that preserves the exact filesystem snapshot.");
+  }
+}
+
+export async function supportsMacOSRegularFileReadGrants(): Promise<boolean> {
+  try {
+    requireExactMacOSFilesystem();
+    const probe: unknown = Reflect.get(runtime, "checkMacOSRegularFileReadGrantSupport");
+    return typeof probe === "function" && await probe() === true;
+  } catch { return false; }
 }
 
 export function sandboxedBash(policy: SandboxPolicy, grants: FilesystemGrant[],
   askDomain: (host: string, signal: AbortSignal) => Promise<boolean>, sessionSignal: AbortSignal,
   shellPath?: string, platform = process.platform,
   { filesystem: enforceFilesystem, network: enforceNetwork, beforeLaunch, liveSocksEndpointFilter, onStderr, onStdin,
-    onWrapperSpawn, onCleanup, isolatedCommandEnvironment, compiledFilesystem }:
+    onWrapperSpawn, onCleanup, isolatedCommandEnvironment, compiledFilesystem, onFilesystemDiagnostics }:
     { filesystem: boolean; network: boolean; beforeLaunch?: () => Promise<void>; liveSocksEndpointFilter?: SocksListenerPolicy["liveFilter"];
       onStderr?: (data: Buffer) => void; onStdin?: (stdin: Writable) => void;
       onWrapperSpawn?: () => void; onCleanup?: () => void; isolatedCommandEnvironment?: boolean;
-      compiledFilesystem?: ExactMacOSFilesystem } = { filesystem: true, network: true }): BashOperations {
+      compiledFilesystem?: ExactMacOSFilesystem; onFilesystemDiagnostics?: (report: Promise<readonly SandboxFilesystemDiagnostic[]>) => void } = { filesystem: true, network: true }): BashOperations {
   return {
     async exec(command, cwd, { onData, signal, timeout, env }) {
       const controller = new AbortController();
@@ -349,6 +451,20 @@ export function sandboxedBash(policy: SandboxPolicy, grants: FilesystemGrant[],
       let timer: NodeJS.Timeout | undefined;
       let timedOut = false;
       let wrappedCommand = false;
+      let diagnostics: InvocationDiagnostics | undefined;
+      let cleanupDeferred = false;
+      const cleanup = async () => {
+        cancelFilesystemDiagnostics(diagnostics);
+        controller.abort();
+        if (timer) clearTimeout(timer);
+        try {
+          linux?.takeWorkloadData()?.fill(0);
+          if (wrappedCommand) manager?.cleanupAfterCommand();
+        } finally {
+          await manager?.reset();
+        }
+        onCleanup?.();
+      };
       try {
         active.throwIfAborted();
         if (compiledFilesystem && (!enforceFilesystem || platform !== "darwin" ||
@@ -383,9 +499,12 @@ export function sandboxedBash(policy: SandboxPolicy, grants: FilesystemGrant[],
           await manager.initialize({ network, filesystem }, sandboxNetworkFilter(policy, askDomain, active));
           socksPort = manager.getSocksProxyPort?.();
         }
-        const wrapped = linuxFilesystemOnly && supportsFilesystemOnlyWrap(manager)
-          ? await manager.wrapWithFilesystemOnly(confined.command, shell, filesystem, active)
-          : await manager.wrapWithSandbox(confined.command, shell, enforceNetwork ? undefined : { filesystem }, active);
+        const invocation = linuxFilesystemOnly && supportsFilesystemOnlyWrap(manager)
+          ? { command: await manager.wrapWithFilesystemOnly(confined.command, shell, filesystem, active) }
+          : await wrapSandboxCommand(manager, confined.command, shell, enforceNetwork ? undefined : { filesystem }, active,
+              enforceFilesystem && onFilesystemDiagnostics !== undefined, platform);
+        const { command: wrapped } = invocation;
+        diagnostics = invocation.diagnostics;
         if (wrapped === confined.command) throw new Error("OS sandbox unavailable: runtime did not wrap the command.");
         wrappedCommand = true;
         await beforeLaunch?.();
@@ -394,23 +513,25 @@ export function sandboxedBash(policy: SandboxPolicy, grants: FilesystemGrant[],
         const workloadData = linux?.takeWorkloadData();
         if (linux && !Buffer.isBuffer(workloadData)) throw new Error("OS sandbox unavailable: private Linux workload environment was not prepared.");
         try {
-          return { exitCode: await runWrapped(wrapperShell, workloadData ? `exec ${wrapped}` : wrapped, cwd, launcherEnv,
-            onData, onStderr ?? onData, active, onStdin, onWrapperSpawn, workloadData) };
+          const exitCode = await runWrapped(wrapperShell, workloadData ? `exec ${wrapped}` : wrapped, cwd, launcherEnv,
+            onData, onStderr ?? onData, active, onStdin, onWrapperSpawn, workloadData);
+          if (diagnostics && onFilesystemDiagnostics) {
+            // Time spent draining logs after process exit is not command runtime.
+            if (timer) clearTimeout(timer);
+            const report = drainFilesystemDiagnostics(diagnostics, active, cleanup);
+            cleanupDeferred = true;
+            // Stock may fail to produce a result independently of diagnostics.
+            void report.catch(() => {});
+            onFilesystemDiagnostics(report);
+          }
+          return { exitCode };
         } finally { workloadData?.fill(0); }
       } catch (error) {
         if (timedOut) throw new Error(`timeout:${timeout}`);
         if (active.aborted) throw new Error("aborted");
         throw error;
       } finally {
-        controller.abort();
-        if (timer) clearTimeout(timer);
-        try {
-          linux?.takeWorkloadData()?.fill(0);
-          if (wrappedCommand) manager?.cleanupAfterCommand();
-        } finally {
-          await manager?.reset();
-        }
-        onCleanup?.();
+        if (!cleanupDeferred) await cleanup();
       }
     },
   };

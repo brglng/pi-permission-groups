@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, posix, resolve as resolvePath, sep } from "node:path";
@@ -13,7 +14,7 @@ type Rules<T> = Map<string, T>;
 type ToolRule = string | { raw: Rules<string>; paths?: Rules<string> };
 const resources = ["network", "filesystem", "unixSockets", "unauthenticatedSocksProxy"] as const;
 type Resource = typeof resources[number];
-type Group = { tools: Rules<ToolRule> | [string, ToolRule][]; sandbox: Record<Resource, Rules<string>>; userShell?: string };
+type Group = { tools: Rules<ToolRule> | [string, ToolRule][]; sandbox: Record<Resource, Rules<string>>; userShell?: string; filesystemSubtrees?: ReadonlySet<string> };
 
 function emptySandbox(): Group["sandbox"] {
   return { network: new Map(), filesystem: new Map(), unixSockets: new Map(), unauthenticatedSocksProxy: new Map() };
@@ -27,6 +28,7 @@ export type SandboxPolicy = {
   domain(host: string): Action;
   path(paths: string[], native?: boolean, access?: "read" | "write"): Action;
   literalPath(paths: string[], native?: boolean, access?: "read" | "write"): Action;
+  hasExactLiteralReadAsk(path: string): boolean;
   assertUnaliasedFilesystemRules(): void;
   filesystemRoots(): string[];
   filesystemCredentialRoots(): string[];
@@ -39,6 +41,7 @@ type Config = {
   groups: ReadonlyMap<string, Group>;
   allowProjectOverrideGlobalDeny: boolean;
   approvalTimeoutMs: number;
+  sourceDigest?: string;
 };
 type Scope = "global" | "project" | "built-in" | "session";
 type SessionAction = Exclude<Action, "ask">;
@@ -47,6 +50,7 @@ export type SessionRules = {
   cwd: string;
   tools: [pattern: string, rule: SessionAction | SessionArgument[]][];
   filesystem: [pattern: string, action: SessionAction | "allowRead"][];
+  filesystemSubtrees?: string[];
   network: [pattern: string, action: SessionAction][];
   unixSockets: [pattern: string, action: SessionAction][];
   unauthenticatedSocksProxy: [pattern: string, action: SessionAction][];
@@ -225,6 +229,10 @@ export function isSessionRules(value: unknown): value is SessionRules {
     uniqueEntries(value.filesystem, ([pattern, action, ...rest]) => !rest.length && typeof pattern === "string" &&
       sandboxFilesystemPattern(pattern) === pattern && (sessionAction(action) || action === "allowRead") &&
       !resourceActionError("filesystem", pattern, action)) &&
+    (value.filesystemSubtrees === undefined || (Array.isArray(value.filesystemSubtrees) &&
+      new Set(value.filesystemSubtrees).size === value.filesystemSubtrees.length &&
+      value.filesystemSubtrees.every((pattern) => typeof pattern === "string" && !isSandboxGlob(pattern) &&
+        (value.filesystem as SessionRules["filesystem"]).some(([key]) => key === pattern)))) &&
     (["network", "unixSockets", "unauthenticatedSocksProxy"] as const).every((kind) =>
       uniqueEntries(value[kind], ([pattern, action, ...rest]) => !rest.length && typeof pattern === "string" &&
         resourcePattern(kind, pattern) === pattern && sessionAction(action) && !resourceActionError(kind, pattern, action)));
@@ -249,14 +257,17 @@ export function updateSessionRules(current: SessionRules, [kind, second, third, 
   }
   if (kind === "sandbox" && patterns.length && selector === "filesystem" && (sessionAction(action) || action === "allowRead")) {
     const rules = new Map(current.filesystem);
+    const subtrees = new Set(current.filesystemSubtrees);
     for (const pattern of patterns) {
       const normalized = sandboxFilesystemPattern(pattern);
       if (normalized === undefined) invalid(at, `unsupported filesystem pattern ${JSON.stringify(pattern)}`);
       const error = resourceActionError("filesystem", normalized, action);
       if (error) invalid(at, error);
       rules.set(normalized, action);
+      if (pattern.endsWith("/**")) subtrees.add(normalized);
+      else subtrees.delete(normalized);
     }
-    return { ...current, filesystem: [...rules] };
+    return { ...current, filesystem: [...rules], filesystemSubtrees: [...subtrees] };
   }
   if (kind === "sandbox" && selector === "unixSockets" && action === "allowRead") {
     invalid(at, resourceActionError(selector, patterns[0], action)!);
@@ -333,6 +344,7 @@ function parseConfig(value: unknown, global: boolean, inherited?: Config["groups
       })
       : new Map(group.has("tools") ? entries(value, toolsLocation).map((rule) => parseRule(rule, toolsLocation)) : []);
     const sandbox = emptySandbox();
+    const filesystemSubtrees = new Set<string>();
     let userShell: string | undefined;
     if (group.has("sandbox")) {
       const sandboxLocation = `${location}.sandbox`;
@@ -360,10 +372,11 @@ function parseConfig(value: unknown, global: boolean, inherited?: Config["groups
           if (error) invalid(at, error);
           if (sandbox[kind].has(normalized)) invalid(at, `duplicate pattern ${JSON.stringify(pattern)}`);
           sandbox[kind].set(normalized, destination);
+          if (kind === "filesystem" && pattern.endsWith("/**")) filesystemSubtrees.add(normalized);
         }
       }
     }
-    groups.set(name, { tools, sandbox, userShell });
+    groups.set(name, { tools, sandbox, userShell, filesystemSubtrees });
   }
 
   const defaultGroup = root.has("defaultGroup") ? target(root.get("defaultGroup"), "config.defaultGroup") : undefined;
@@ -615,7 +628,7 @@ function readConfig(path: string, global: boolean, inherited: Config["groups"]):
       }
       throw error;
     }
-    return parseConfigSource(source, global, inherited);
+    return { ...parseConfigSource(source, global, inherited), sourceDigest: createHash("sha256").update(source).digest("hex") };
   } catch (error) {
     throw new Error(`${path}: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -629,52 +642,63 @@ function sandboxPolicy(cwd: string, global: Layer, project: Layer, builtin: Laye
   const sessionUnixSockets = new Map<string, string>(session?.unixSockets);
   const sessionSocks = new Map<string, string>(session?.unauthenticatedSocksProxy);
   const sessionLayer: Layer = { config: { defaultGroup: "default", allowProjectOverrideGlobalDeny: false,
-    groups: new Map([["default", { tools: new Map(), sandbox: { ...emptySandbox(), filesystem: sessionFilesystem, network: sessionNetwork, unixSockets: sessionUnixSockets, unauthenticatedSocksProxy: sessionSocks } }]]) } };
+    groups: new Map([["default", { tools: new Map(), filesystemSubtrees: new Set(session?.filesystemSubtrees), sandbox: { ...emptySandbox(), filesystem: sessionFilesystem, network: sessionNetwork, unixSockets: sessionUnixSockets, unauthenticatedSocksProxy: sessionSocks } }]]) } };
   const layers = [global, project, builtin];
-  type ResourceCandidate = { name: string; distance?: number; uncertain?: true };
-  type ResourceCandidates = (rules: Rules<string>) => ResourceCandidate[];
+  type ResourceCandidate = { name: string; distance?: number; uncertain?: true; exactLiteral?: boolean };
+  type ResourceCandidates = (rules: Rules<string>, subtrees?: ReadonlySet<string>) => ResourceCandidate[];
   type Access = "read" | "write";
-  function resolveResource(layer: Layer, name: string, kind: Resource, candidates: ResourceCandidates, access: Access): Action | undefined {
-    if (isAction(name)) return name;
-    if (name === "allowRead" && kind === "filesystem") return access === "read" ? "allow" : "deny";
+  type ResourceDecision = { action: Action; source?: string; exactLiteral?: boolean };
+  function resolveResourceDecision(layer: Layer, name: string, kind: Resource, candidates: ResourceCandidates, access: Access,
+    source?: string, exactLiteral = true): ResourceDecision | undefined {
+    if (isAction(name)) return { action: name, source, exactLiteral };
+    if (name === "allowRead" && kind === "filesystem") return { action: access === "read" ? "allow" : "deny", source };
     const group = layer.config?.groups.get(name);
     // The shipped network default is a last resort, even when an external
     // entry group or resource rule points at the built-in group.
     if (!group || (kind === "network" && group === builtinEntry && layer !== builtin)) return;
     const rules = group.sandbox[kind];
-    let selected: Action | undefined;
+    let selected: ResourceDecision | undefined;
     let selectedDistance: number | undefined;
-    for (const next of candidates(rules)) {
+    for (const next of candidates(rules, group.filesystemSubtrees)) {
       if (selected !== undefined && next.distance !== selectedDistance) break;
-      const action = resolveResource(layer, next.name, kind, candidates, access);
-      if (action === "deny") return action;
-      if (action === undefined || (next.uncertain && action !== "ask")) continue;
-      if (next.distance === undefined) return action; // Network keeps first-match ordering.
-      selected ??= action;
+      const decision = resolveResourceDecision(layer, next.name, kind, candidates, access, name, exactLiteral && next.exactLiteral === true);
+      if (decision?.action === "deny") return decision;
+      if (!decision || (next.uncertain && decision.action !== "ask")) continue;
+      if (next.distance === undefined) return decision; // Network keeps first-match ordering.
+      // A tied, nonliteral ask cannot prove the selected ask is file-only.
+      if (selected?.action === "ask" && decision.action === "ask" && !decision.exactLiteral) selected = { ...selected, exactLiteral: false };
+      selected ??= decision;
       selectedDistance = next.distance;
     }
     return selected;
   }
-  function decide(kind: Resource, candidates: ResourceCandidates, access: Access = "read"): Action | undefined {
-    const decision = (layer: Layer, group: string | undefined) => group === undefined ? undefined : resolveResource(layer, group, kind, candidates, access);
+  function resolveResource(layer: Layer, name: string, kind: Resource, candidates: ResourceCandidates, access: Access): Action | undefined {
+    return resolveResourceDecision(layer, name, kind, candidates, access)?.action;
+  }
+  function decideResource(kind: Resource, candidates: ResourceCandidates, access: Access): ResourceDecision | undefined {
+    const decision = (layer: Layer, group: string | undefined) => group === undefined ? undefined : resolveResourceDecision(layer, group, kind, candidates, access);
     const override = decision(sessionLayer, "default");
     if (override !== undefined) return override;
     const globalDefault = decision(global, global.config?.defaultGroup);
-    const globalOverlay = global.group ? decision(global, global.group) : undefined;
-    const base = globalOverlay === "deny" || globalDefault === "deny" ? "deny" : globalOverlay ?? globalDefault;
-    if (base === "deny" && !global.config?.allowProjectOverrideGlobalDeny) return base;
-    return (project.group ? decision(project, project.group) : undefined) ?? decision(project, project.config?.defaultGroup) ?? base ?? decision(builtin, "default");
+    const globalOverlay = decision(global, global.group);
+    const base = globalDefault?.action === "deny" ? globalDefault : globalOverlay ?? globalDefault;
+    if (base?.action === "deny" && !global.config?.allowProjectOverrideGlobalDeny) return base;
+    return decision(project, project.group) ?? decision(project, project.config?.defaultGroup) ?? base ?? decision(builtin, "default");
   }
-  function resourcePatterns(layer: Layer, kind: Resource) {
-    const result: [pattern: string, rules: Rules<string>][] = [];
+  function decide(kind: Resource, candidates: ResourceCandidates, access: Access = "read"): Action | undefined {
+    return decideResource(kind, candidates, access)?.action;
+  }
+  function resourcePatterns(layer: Layer, kind: Resource, follow?: (pattern: string, rules: Rules<string>) => boolean) {
+    const result: [pattern: string, rules: Rules<string>, subtree: boolean][] = [];
     const visited = new Set<string>();
     function collect(name: string) {
       if (visited.has(name)) return;
       visited.add(name);
-      const rules = layer.config?.groups.get(name)?.sandbox[kind];
+      const group = layer.config?.groups.get(name);
+      const rules = group?.sandbox[kind];
       if (rules) for (const [pattern, next] of rules) {
-        result.push([pattern, rules]);
-        collect(next);
+        result.push([pattern, rules, kind === "filesystem" && group?.filesystemSubtrees?.has(pattern) === true]);
+        if (!follow || (layer.config?.groups.has(next) && follow(pattern, rules))) collect(next);
       }
     }
     if (layer.group) collect(layer.group);
@@ -686,24 +710,33 @@ function sandboxPolicy(cwd: string, global: Layer, project: Layer, builtin: Laye
       .sort(([a], [b]) => Number(b === host) - Number(a === host) || b.length - a.length)
       .map(([, name]) => ({ name }));
   }
-  function layerDecision(layer: Layer, kind: Resource, candidates: ResourceCandidates): Action | undefined {
-    const base = layer.config?.defaultGroup === undefined ? undefined : resolveResource(layer, layer.config.defaultGroup, kind, candidates, "read");
-    const overlay = layer.group && resolveResource(layer, layer.group, kind, candidates, "read");
-    return base === "deny" || overlay === "deny" ? "deny" : overlay || base;
+  function resourceLayer(layer: Layer, kind: Resource, candidates: ResourceCandidates) {
+    const base = layer.config?.defaultGroup === undefined ? undefined : resolveResourceDecision(layer, layer.config.defaultGroup, kind, candidates, "read");
+    const overlay = layer.group ? resolveResourceDecision(layer, layer.group, kind, candidates, "read") : undefined;
+    const effective = base?.action === "deny" ? base : overlay ?? base;
+    return { effective, hasAsk: base?.action === "ask" || overlay?.action === "ask" };
   }
-  function resolveUserShell(layer: Layer, name: string | undefined): Action | undefined {
+  const isProjectGroup = (name: string | undefined) => name !== undefined && project.config?.groups.has(name) &&
+    !global.config?.groups.has(name) && !builtin.config?.groups.has(name);
+  function resolveUserShell(layer: Layer, name: string | undefined, source?: string): ResourceDecision | undefined {
     if (name === undefined) return;
-    if (isAction(name)) return name;
-    return resolveUserShell(layer, layer.config?.groups.get(name)?.userShell);
+    if (isAction(name)) return { action: name, source };
+    return resolveUserShell(layer, layer.config?.groups.get(name)?.userShell, name);
   }
-  function userShellSetting(layer: Layer) {
-    function configured(name: string | undefined) {
-      return name !== undefined && layer.config?.groups.get(name) !== builtinEntry
-        ? resolveUserShell(layer, name) : undefined;
-    }
-    return configured(layer.group) ?? configured(layer.config?.defaultGroup);
+  function userShellRules(layer: Layer) {
+    const configured = (name: string | undefined) => layer.config?.groups.get(name ?? "") === builtinEntry
+      ? undefined : resolveUserShell(layer, name);
+    return { overlay: configured(layer.group), entry: configured(layer.config?.defaultGroup) };
   }
-  const userShell = userShellSetting(global) ?? userShellSetting(project) ?? resolveUserShell(builtin, "default");
+  const globalShellRules = userShellRules(global);
+  const globalShell = globalShellRules.overlay ?? globalShellRules.entry;
+  const projectShellRules = userShellRules(project);
+  const projectShell = projectShellRules.overlay ?? projectShellRules.entry;
+  const projectOverridesShellDeny = globalShell?.action === "deny" && global.config?.allowProjectOverrideGlobalDeny &&
+    projectShell && isProjectGroup(projectShell.source);
+  const globalShellAsk = globalShellRules.overlay?.action === "ask" || globalShellRules.entry?.action === "ask";
+  const userShellOverride = projectOverridesShellDeny ? (globalShellAsk && projectShell.action !== "deny" ? "ask" : projectShell.action) : undefined;
+  const userShell = userShellOverride ?? globalShell?.action ?? projectShell?.action ?? resolveUserShell(builtin, "default")?.action;
   if (userShell === undefined) invalid("Built-in policy", "missing user shell default");
   let paths: Map<string, string[]> | undefined;
   function rulePaths(pattern: string, rules: Rules<string>): string[] {
@@ -740,14 +773,14 @@ function sandboxPolicy(cwd: string, global: Layer, project: Layer, builtin: Laye
     isWithin(path, root) && (root !== dirname(path) || resolvePath(cwd, expandHome(pattern)) !== root);
   const credentialRoots = () => [...(builtinRoots ?? [])]
     .flatMap(([pattern, action]) => action === "deny" ? rulePaths(pattern, builtinRoots!) : []);
-  function pathDecision(path: string, native: boolean, access: Access, symbolic = false, literalOnly = false): Action {
+  function filesystemCandidates(path: string, native: boolean, symbolic: boolean, literalOnly: boolean): ResourceCandidates {
     const subject = symbolic ? sandboxGlobBase(path) : path;
     const match = native ? nativePathMatcher(subject) : (root: string) => {
       const distance = ancestorDistance(subject, root);
       return distance === undefined ? undefined : { distance };
     };
     type PathCandidate = ResourceCandidate & { distance: number; rank?: ReturnType<typeof globRank> };
-    return decide("filesystem", (rules) => [...rules].flatMap<PathCandidate>(([pattern, name]) => {
+    return (rules, subtrees) => [...rules].flatMap<PathCandidate>(([pattern, name]) => {
       if (rules === builtinRoots && pattern === "/") return [{ name, distance: Infinity }];
       if (rules === builtinRoots && readException(pattern) &&
           (symbolic || path !== expandHome(pattern) || !unaliasedRegularFile(path))) return [];
@@ -771,9 +804,15 @@ function sandboxPolicy(cwd: string, global: Layer, project: Layer, builtin: Laye
           return [{ name, distance: -1 }];
         }
         const result = match(root);
-        return result ? [{ name, ...result }] : [];
+        return result ? [{ name, ...result, exactLiteral: !symbolic && root === path && !subtrees?.has(pattern) }] : [];
       });
-    }).sort((a, b) => a.distance - b.distance || (a.rank && b.rank ? compareRanks(a.rank, b.rank) : 0)), access) ?? "ask";
+    }).sort((a, b) => a.distance - b.distance || (a.rank && b.rank ? compareRanks(a.rank, b.rank) : 0));
+  }
+  function filesystemDecision(path: string, native: boolean, access: Access, symbolic: boolean, literalOnly: boolean) {
+    return decideResource("filesystem", filesystemCandidates(path, native, symbolic, literalOnly), access);
+  }
+  function pathDecision(path: string, native: boolean, access: Access, symbolic = false, literalOnly = false): Action {
+    return filesystemDecision(path, native, access, symbolic, literalOnly)?.action ?? "ask";
   }
   function subjectDecision(subjects: string[], native: boolean, access: Access, literalOnly = false): Action {
     const decisions = subjects.map((path) => pathDecision(path, native, access, false, literalOnly));
@@ -856,7 +895,13 @@ function sandboxPolicy(cwd: string, global: Layer, project: Layer, builtin: Laye
             return [{ name, rank: [Number(wildcards !== 0), literals, wildcards] as const }];
           }).sort((a, b) => compareRanks(a.rank, b.rank)).map(({ name }) => ({ name }));
         };
-        const decisions = resourceLayers.map((layer) => layerDecision(layer, socksKind, candidates)).filter((action) => action !== undefined);
+        const globalRule = resourceLayer(global, socksKind, candidates);
+        const projectRule = resourceLayer(project, socksKind, candidates).effective;
+        const projectOverridesSocksDeny = globalRule.effective?.action === "deny" && !globalRule.hasAsk &&
+          global.config?.allowProjectOverrideGlobalDeny && permits(projectRule?.action) && isProjectGroup(projectRule?.source);
+        const decisions = [projectOverridesSocksDeny ? undefined : globalRule.effective?.action, projectRule?.action,
+          resourceLayer(sessionLayer, socksKind, candidates).effective?.action, resourceLayer(builtin, socksKind, candidates).effective?.action]
+          .filter((action) => action !== undefined);
         return decisions.length > 0 && decisions.every(permits);
       };
     },
@@ -870,6 +915,35 @@ function sandboxPolicy(cwd: string, global: Layer, project: Layer, builtin: Laye
     },
     path: (subjects, native = false, access = "read") => subjectDecision(subjects, native, access),
     literalPath: (subjects, native = false, access = "read") => subjectDecision(subjects, native, access, true),
+    hasExactLiteralReadAsk(path) {
+      const exactAsk = [false, true].every((literalOnly) => {
+        const selected = filesystemDecision(path, true, "read", false, literalOnly);
+        return selected?.action === "ask" && selected.exactLiteral === true;
+      });
+      if (!exactAsk) return false;
+      // A matching subtree restriction can share the exact rule's normalized
+      // root, so it need not survive as a separate compiled restriction.
+      const candidates = filesystemCandidates(path, true, false, true);
+      const matches = nativePathMatcher(path);
+      const mayReach = (pattern: string, rules: Rules<string>) => {
+        if (isSandboxGlob(pattern)) return true;
+        // The compiled restriction covers descendants too. Only prune a named
+        // edge if every spelling is disjoint in both directions.
+        return rulePaths(pattern, rules).some((root) => {
+          if (/[^\x00-\x7f]/.test(root + path) || !unaliasedPath(root)) return true;
+          const a = root.toUpperCase();
+          const b = path.toUpperCase();
+          return isWithin(a, b) || isWithin(b, a) || Boolean(matches(root) || nativePathMatcher(root)(path));
+        });
+      };
+      return !filesystemLayers.some((layer) => resourcePatterns(layer, "filesystem", mayReach).some(([pattern, rules, subtree]) => {
+        if (!subtree || (rules === builtinRoots && pattern === "/") || !rulePaths(pattern, rules).some((root) => matches(root))) return false;
+        const destination = rules.get(pattern)!;
+        const read = resolveResource(layer, destination, "filesystem", candidates, "read");
+        const write = resolveResource(layer, destination, "filesystem", candidates, "write");
+        return read === "ask" || read === "deny" || write === "deny";
+      }));
+    },
     assertUnaliasedFilesystemRules() {
       for (const layer of filesystemLayers) {
         for (const [pattern, rules] of resourcePatterns(layer, "filesystem")) {
@@ -907,6 +981,7 @@ function sandboxPolicy(cwd: string, global: Layer, project: Layer, builtin: Laye
 
 export type Policy = ((tool: string, input: Record<string, unknown>, warn?: Warn, session?: SessionRules, shippedTool?: string) => Action) & {
   approvalTimeoutMs: number;
+  filesystemGrantPolicy: string;
   sandbox(tool: string, input: Record<string, unknown>, session?: SessionRules): SandboxPolicy;
   defaultSandbox(session?: SessionRules): SandboxPolicy;
 };
@@ -938,6 +1013,7 @@ export function loadPolicy(cwd: string, trusted: boolean): Policy & { approvalTi
     return override?.action ?? select(tool, input, warn, shippedTool).action;
   }, {
     approvalTimeoutMs: global?.approvalTimeoutMs ?? builtinConfig.approvalTimeoutMs,
+    filesystemGrantPolicy: createHash("sha256").update(JSON.stringify([defaultConfig, global?.sourceDigest, project?.sourceDigest])).digest("hex"),
     defaultSandbox: (session?: SessionRules) => sandboxPolicy(cwd, { config: global }, { config: project }, { config: builtinConfig }, session),
     sandbox(tool: string, input: Record<string, unknown>, session?: SessionRules) {
       const { base, local, builtin } = select(tool, input);

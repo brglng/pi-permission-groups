@@ -3,12 +3,12 @@ import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { captureSearchTrust, companionRequest, compileCompanionFilesystem, requireCompanionBackend, validateCompanionInput } from '../extensions/sandbox-companion.ts';
-import { loadPolicy } from '../extensions/policy.ts';
+import { captureSearchTrust, companionRequest, compileCompanionFilesystem, compileFffFilesystem, requireCompanionBackend, validateCompanionInput } from '../extensions/sandbox-companion.ts';
+import { emptySessionRules, isSessionRules, loadPolicy, updateSessionRules } from '../extensions/policy.ts';
 import * as runtime from '@brglng/sandbox-runtime';
 import { isolatedSandboxCommand, sandboxedBash } from '../extensions/sandbox-runtime.ts';
 
@@ -111,6 +111,121 @@ test('compileCompanionFilesystem rechecks restrictive paths and rejects mutable 
   symlinkSync('fixture', join(cwd, 'restricted'));
   assert.throws(() => compileCompanionFilesystem(first, cwd, []), /cannot enforce mutable filesystem rule/);
   assert.throws(() => compileCompanionFilesystem(policy.sandbox('grep', {}), cwd, []), /cannot enforce mutable filesystem rule/);
+});
+
+test('compileFffFilesystem replaces only an exact file ask without widening its profile', (t) => {
+  const { root, cwd } = fixture(t);
+  const agent = join(root, 'agent');
+  const config = join(agent, 'extensions', 'pi-permission-groups');
+  const home = join(root, 'home');
+  const ssh = join(home, '.ssh');
+  const literal = join(ssh, 'known_hosts');
+  const candidate = join(cwd, 'notes.txt');
+  const directory = join(cwd, 'review');
+  mkdirSync(config, { recursive: true });
+  mkdirSync(ssh, { recursive: true });
+  mkdirSync(directory);
+  writeFileSync(literal, 'fixture');
+  writeFileSync(candidate, 'fixture');
+  writeFileSync(join(cwd, '.env'), 'fixture');
+  const readonly = join(cwd, 'read-only.txt');
+  writeFileSync(readonly, 'fixture');
+  writeFileSync(join(config, 'config.json'), JSON.stringify({ defaultGroup: 'custom', groups: { custom: {
+    sandbox: { filesystem: { './notes.txt': 'ask', './review': 'ask', './read-only.txt': 'allowRead' } },
+  } } }));
+  environment(t, 'PI_CODING_AGENT_DIR', agent);
+  environment(t, 'HOME', home);
+  const policy = loadPolicy(cwd, false).sandbox('ffgrep', {});
+  const filesystem = compileFffFilesystem(policy, cwd, [{ kind: 'read', path: directory, directory: true }]);
+  assert.deepEqual(filesystem.macOSExactFilesystem.allowReadFiles, [literal]);
+  assert.ok(filesystem.denyRead.includes(ssh));
+  assert.ok(filesystem.denyWrite.includes(literal));
+  assert.ok(!filesystem.allowRead.includes(literal));
+  assert.ok(filesystem.allowRead.includes(directory));
+  assert.ok(filesystem.denyRead.includes(candidate));
+  const exact = compileFffFilesystem(policy, cwd, [{ kind: 'read', path: candidate, directory: false }]);
+  assert.deepEqual(exact.macOSExactFilesystem.regularFileReadGrants, [candidate]);
+  assert.deepEqual(exact.macOSExactFilesystem.allowReadFiles, [literal]);
+  assert.equal(exact.denyRead.includes(candidate), false);
+  assert.equal(exact.denyWrite.includes(candidate), false);
+  assert.ok(exact.denyRead.includes(directory));
+  assert.ok(exact.denyRead.includes(ssh));
+  assert.ok(exact.denyWrite.includes(literal));
+  assert.ok(!exact.allowRead.includes(candidate));
+  assert.ok(!exact.allowWrite.includes(candidate));
+  const inherited = join(directory, 'nested.txt');
+  writeFileSync(inherited, 'fixture');
+  for (const path of [inherited, readonly, join(cwd, '.env'), join(cwd, 'absent.txt')]) {
+    assert.throws(() => compileFffFilesystem(policy, cwd, [{ kind: 'read', path, directory: false }]),
+      /cannot enforce an exact file-only FFF grant/i);
+  }
+  assert.throws(() => compileFffFilesystem(policy, cwd, [{ kind: 'write', path: candidate, directory: false }]),
+    /cannot enforce an exact file-only FFF grant/i);
+});
+
+test('compileFffFilesystem requires literal ask provenance across config layers and named groups', (t) => {
+  const { root, cwd } = fixture(t);
+  const agent = join(root, 'agent');
+  environment(t, 'PI_CODING_AGENT_DIR', agent);
+  const relativeConfig = join('extensions', 'pi-permission-groups', 'config.json');
+  const globalFile = join(agent, relativeConfig);
+  const localFile = join(cwd, '.pi', relativeConfig);
+  const candidate = join(cwd, 'notes.txt');
+  const grant = { kind: 'read', path: candidate, directory: false };
+  mkdirSync(dirname(globalFile), { recursive: true });
+  mkdirSync(dirname(localFile), { recursive: true });
+  writeFileSync(candidate, 'fixture');
+  const config = (filesystem, detail, group = 'entry') => ({ defaultGroup: group, groups: {
+    [group]: { sandbox: { filesystem } }, ...(detail && { detail: { sandbox: { filesystem: detail } } }),
+  } });
+  const global = (filesystem, detail) => writeFileSync(globalFile, JSON.stringify(config(filesystem, detail)));
+  const compile = (trusted = false, session) => {
+    const policy = loadPolicy(cwd, trusted).sandbox('ffgrep', {}, session);
+    if (!session) assert.equal(policy.path([candidate], true, 'read'), 'ask');
+    return compileFffFilesystem(policy, cwd, [grant]);
+  };
+  const refused = /cannot enforce an exact file-only FFF grant/i;
+  global({ './notes.txt/**': 'ask' });
+  assert.throws(() => compile(), refused);
+  global({ './notes.txt': 'detail' }, { './notes.txt/**': 'ask' });
+  assert.throws(() => compile(), refused);
+  global({ './notes.txt/**': 'detail' }, { './notes.txt': 'ask' });
+  assert.throws(() => compile(), refused);
+  global({ './notes.txt': 'detail' }, { './notes.txt': 'ask' });
+  assert.deepEqual(compile().macOSExactFilesystem.regularFileReadGrants, [candidate]);
+
+  mkdirSync(join(cwd, 'sibling'));
+  const subtreeAsk = { './notes.txt/**': 'ask' };
+  global({ './notes.txt': 'ask', './sibling': 'detail' }, subtreeAsk);
+  assert.deepEqual(compile().macOSExactFilesystem.regularFileReadGrants, [candidate]);
+  global({ './notes.txt': 'ask', '.': 'detail' }, subtreeAsk);
+  assert.throws(() => compile(), refused);
+  global({ './notes.txt': 'ask', './notes.txt/child': 'detail' }, subtreeAsk);
+  assert.equal(loadPolicy(cwd, false).sandbox('ffgrep', {}).hasExactLiteralReadAsk(candidate), false);
+  assert.throws(() => compile(), /cannot enforce mutable filesystem rule/);
+  symlinkSync('notes.txt', join(cwd, 'alias.txt'));
+  global({ './notes.txt': 'ask', './alias.txt': 'detail' }, subtreeAsk);
+  assert.equal(loadPolicy(cwd, false).sandbox('ffgrep', {}).hasExactLiteralReadAsk(candidate), false);
+  assert.throws(() => compile(), /cannot enforce mutable filesystem rule/);
+
+  global({ './notes.txt': 'ask', './notes.txt/**': 'ask' });
+  assert.throws(() => loadPolicy(cwd, false), /duplicate pattern/);
+  global({ './notes.txt': 'ask', [candidate + '/**']: 'ask' });
+  assert.throws(() => compile(), refused);
+  global({ './notes.txt/**': 'ask' });
+  writeFileSync(localFile, JSON.stringify(config({ './notes.txt': 'ask' }, undefined, 'project')));
+  assert.throws(() => compile(true), refused);
+
+  global({ './notes.txt': 'ask' });
+  const session = updateSessionRules(emptySessionRules(cwd), ['sandbox', 'filesystem', 'deny', 'notes.txt/**']);
+  assert.deepEqual(session.filesystem, [['notes.txt', 'deny']]);
+  assert.deepEqual(session.filesystemSubtrees, ['notes.txt']);
+  assert.equal(isSessionRules(JSON.parse(JSON.stringify(session))), true);
+  assert.equal(isSessionRules({ ...session, filesystemSubtrees: ['unrelated'] }), false);
+  assert.throws(() => compile(false, session), refused);
+  const overwritten = updateSessionRules(session, ['sandbox', 'filesystem', 'deny', 'notes.txt']);
+  assert.deepEqual(overwritten.filesystemSubtrees, []);
+  assert.throws(() => compile(false, overwritten), refused);
 });
 
 test('compileCompanionFilesystem rejects a deny glob instead of sending it as a literal', (t) => {
