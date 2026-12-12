@@ -2,7 +2,7 @@ name: Release validation
 
 on:
   push:
-    branches: [release-validation/0.10.0-0.0.84]
+    branches: [release/file-only-grants, release-validation/0.10.0-0.0.84]
 
 permissions:
   contents: read
@@ -22,14 +22,21 @@ jobs:
           path: pi-permission-groups
           persist-credentials: false
 
-      - name: Check out the published runtime source
+      - name: Check out the pinned runtime candidate
         run: |
-          git clone --depth=1 --single-branch --no-tags \
-            --branch v0.0.84 \
-            https://github.com/brglng/sandbox-runtime.git sandbox-runtime
+          case "$GITHUB_REF_NAME" in
+            release/file-only-grants)
+              runtime_commit='d7782d1b6bf12cf37cb582afa5f8638d3a777f91' ;;
+            release-validation/0.10.0-0.0.84)
+              runtime_commit='1f61e26e3ab5ca079bd0a287326d838ece5e58f7' ;;
+            *) exit 1 ;;
+          esac
+          git init sandbox-runtime
+          git -C sandbox-runtime fetch --depth=1 --no-tags \
+            https://github.com/brglng/sandbox-runtime.git "$runtime_commit"
+          git -C sandbox-runtime checkout --detach FETCH_HEAD
           git -C sandbox-runtime log -1 --format='Runtime source: %H'
-          expected='1f61e26e3ab5ca079bd0a287326d838ece5e58f7'
-          test "$(git -C sandbox-runtime rev-parse HEAD)" = "$expected"
+          test "$(git -C sandbox-runtime rev-parse HEAD)" = "$runtime_commit"
 
       - uses: actions/setup-node@v6
         with:
@@ -73,6 +80,18 @@ jobs:
         run: |
           npm install --no-save --package-lock=false \
             "$RUNNER_TEMP"/brglng-sandbox-runtime-*.tgz
+
+      - name: Require exact-file grants from the installed runtime (macOS)
+        if: >-
+          runner.os == 'macOS' && github.ref_name == 'release/file-only-grants'
+        working-directory: pi-permission-groups
+        run: |
+          node --input-type=module <<'JS'
+          import * as runtime from '@brglng/sandbox-runtime';
+          if (runtime.checkMacOSRegularFileReadGrantSupport?.() !== true) {
+            throw new Error('Native macOS exact-file read grants are required');
+          }
+          JS
 
       - name: Test extension with required live confinement
         working-directory: pi-permission-groups
