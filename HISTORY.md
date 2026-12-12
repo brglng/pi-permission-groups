@@ -3,6 +3,26 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.10.0
+
+- Reserve `default` for the immutable built-in policy. Select a named group
+  with `defaultGroup`; project groups may fall back to global groups but
+  cannot redefine them. **Migration:** move custom `default` rules to a
+  named group and select that group explicitly.
+- Require each group to list the environment variables its path globs expand
+  in `allowedEnvironmentVariables`. Project-relative globs now match resolved
+  in-project targets, not symlinks that escape the project.
+- Use Pi’s built-in Bash interface for `sandbox_bash`, including in Pi2.
+  The alias no longer supports Pi2-specific Bash task controls. Use confined
+  aliases for Bash and search when the canonical tools are blocked by active
+  sandbox enforcement.
+- Keep configurable permissions and approval for guarded stock `read`,
+  `write`, and `edit`. Their `pass` and approved `ask` routes retain filesystem
+  checks. Overrides detected in the live registry are blocked during filesystem
+  enforcement; this assumes stable registrations, not verified dispatch identity.
+- Keep accepted Pi2 file reviews subject to session admission and use ordinary
+  approval for replacement file tools when filesystem enforcement is off.
+
 ## 0.9.0
 
 - Add `sandbox_bash`, `sandbox_grep`, `sandbox_find`, and `sandbox_ls`

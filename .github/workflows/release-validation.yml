@@ -2,7 +2,7 @@ name: Release validation
 
 on:
   push:
-    branches: [release-validation/0.9.0-0.0.84]
+    branches: [release-validation/0.10.0-0.0.84]
 
 permissions:
   contents: read
@@ -22,12 +22,12 @@ jobs:
           path: pi-permission-groups
           persist-credentials: false
 
-      - name: Check out the matching public runtime candidate
+      - name: Check out the published runtime source
         run: |
           git clone --depth=1 --single-branch --no-tags \
-            --branch release-validation/0.9.0-0.0.84 \
+            --branch v0.0.84 \
             https://github.com/brglng/sandbox-runtime.git sandbox-runtime
-          git -C sandbox-runtime log -1 --format='Runtime candidate: %H'
+          git -C sandbox-runtime log -1 --format='Runtime source: %H'
           expected='1f61e26e3ab5ca079bd0a287326d838ece5e58f7'
           test "$(git -C sandbox-runtime rev-parse HEAD)" = "$expected"
 
