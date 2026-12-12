@@ -393,7 +393,7 @@ project sandbox rule explicitly decides. Unmatched resources default to
   These restrictions do not change `tools` argument globs.
 - **Unix sockets:** Blocked by default whenever the network layer is active.
   On macOS, literal paths allow only that endpoint with a capable runtime;
-  explicit `/**` subtrees are supported with 0.0.82. Relative paths are
+  explicit `/**` subtrees are supported by the pinned runtime. Relative paths are
   resolved against the project, `~/` against home. Aliased paths, rich socket
   globs, and conflicting overlapping grants and restrictions are rejected.
   Linux and Android cannot grant Unix sockets by path. `allowRead` is not
@@ -408,9 +408,8 @@ project sandbox rule explicitly decides. Unmatched resources default to
   This setting is off by default. It affects only the built-in local SOCKS5
   listener, not HTTP or any upstream proxy. A listener launched without the
   feature keeps requiring authentication; enabling a session rule does not
-  rebind an already-running listener. The currently pinned 0.0.82 runtime
-  cannot enforce this setting or exact socket grants. If either is needed,
-  sandboxed launches fail closed until a capable runtime is installed.
+  rebind an already-running listener. If the runtime cannot enforce this
+  setting or exact socket grants, sandboxed launches fail closed.
 
 | Filesystem path pattern | macOS | Linux / Android |
 | --- | --- | --- |

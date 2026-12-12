@@ -3,6 +3,23 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.9.0
+
+- Add `sandbox_bash`, `sandbox_grep`, `sandbox_find`, and `sandbox_ls`
+  without taking ownership of the original tools. **Migration:** Original
+  tools follow ordinary permission policy and may run outside OS confinement.
+  Use the aliases where confinement is required.
+- With a configured trusted Pi2 installation, manage background Bash jobs
+  in individual sandboxes with separate task controls. Jobs use the standard
+  process-group cleanup guarantee, not a whole-job-tree guarantee.
+- Reuse trusted Pi2 and FFF search tools in confined macOS workers. Recursive
+  search may reveal denied names or counts; `sandbox_ls` filters denied
+  entries before formatting. Companion search fails closed on Linux.
+- Require runtime 0.0.84 for verified Linux and macOS bootstrap and exact
+  macOS companion rules. Confined launches fail closed where those
+  guarantees cannot be enforced, including Android/Termux configurations
+  without a trusted Linux bootstrap.
+
 ## 0.8.0
 
 - Agent `bash` and operator `!`/`!!` now use the OS sandbox by default.
