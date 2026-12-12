@@ -136,12 +136,14 @@ function setup(policy, mode = "rpc", trusted = true, { cwd = dirs.project, hasUI
       getToolsExpanded: () => expanded, setToolsExpanded: (value) => { expanded = value; },
       custom: (factory, options) => new Promise((resolve) => {
         let component;
+        const renders = new EventEmitter();
         const done = (value) => {
           component?.dispose?.();
           resolve(value);
         };
-        component = factory({ requestRender() {} }, theme, kb, done);
+        component = factory({ requestRender: () => renders.emit("render") }, theme, kb, done);
         recordDialog({ kind: "custom", options, render: (width = 100) => component.render(width).map((line) => line.trimEnd()).join("\n"),
+          nextRender: (signal) => once(renders, "render", { signal }),
           key: (data) => component.handleInput(data), resolve: done });
       }),
     },
@@ -532,11 +534,14 @@ test("forwarded TUI edit preview uses the child cwd and needs no transcript row"
   const shown = nextDialog(t.signal);
   const pending = requestApproval(alias, {
     ...relayRequest, cwd, tool: "edit", input: { path: "sample.txt", edits: [{ oldText: "child base", newText: "proposed text" }] },
-  }, 0);
+  }, 0, t.signal);
   const dialog = await shown;
   assert.deepEqual(notifications, [[`Subagent working directory: ${cwd}`, "info"]]);
-  for (let attempt = 0; attempt < 100 && !dialog.render().includes("proposed text"); attempt++) await setImmediate();
-  const preview = stripVTControlCharacters(dialog.render());
+  let preview = stripVTControlCharacters(dialog.render());
+  while (!preview.includes("proposed text")) {
+    await dialog.nextRender(t.signal);
+    preview = stripVTControlCharacters(dialog.render());
+  }
   assert.match(preview, /edit sample\.txt[\s\S]*child base[\s\S]*proposed text[\s\S]*Allow edit\?/);
   assert.doesNotMatch(preview, /parent base/);
   dialog.key("a");
@@ -3033,15 +3038,19 @@ test("sandbox_powershell runs a typed PowerShell command under the live OS sandb
   if (!findSandboxPowerShell()) return t.skip("pwsh not installed");
   if (!hasLiveSandbox(t)) return;
   mkdirSync(dirs.project);
-  // PowerShell initializes its cache at startup. Keep it inside the test's
-  // already writable workspace instead of granting writes to the runner home.
-  const cache = join(dirs.project, "powershell-cache");
-  const previousCache = process.env.XDG_CACHE_HOME;
-  process.env.XDG_CACHE_HOME = cache;
-  t.after(() => {
-    if (previousCache === undefined) delete process.env.XDG_CACHE_HOME;
-    else process.env.XDG_CACHE_HOME = previousCache;
-  });
+  // Keep PowerShell's startup directories in the fixture's writable workspace,
+  // not in the runner home, which remains read-only inside the sandbox.
+  for (const kind of ["CACHE", "CONFIG", "DATA", "STATE"]) {
+    const name = `XDG_${kind}_HOME`;
+    const previous = process.env[name];
+    const directory = join(dirs.project, `powershell-${kind.toLowerCase()}`);
+    mkdirSync(directory);
+    process.env[name] = directory;
+    t.after(() => {
+      if (previous === undefined) delete process.env[name];
+      else process.env[name] = previous;
+    });
+  }
   const { executeApproved } = setup({ defaultGroup: "entry", groups: { entry: { tools: { powershell: "allow" } } } },
     "rpc", true, { activeTools: ["powershell"] });
   const result = await executeApproved("sandbox_powershell", powerShellInput);
