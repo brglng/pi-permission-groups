@@ -7,7 +7,8 @@ export type ToolGrant = { tool: string; subject: string | null; cwd?: string };
 export type SessionGrant = { kind: "tool"; key: ToolGrant } | { kind: "native" | "network"; key: string } |
   { kind: "shell"; key: ShellGrant };
 export type Enforcement = { tool: boolean; filesystem: boolean; network: boolean; userShell?: boolean };
-export type SessionState = { enforcement: Enforcement; epoch: string; version: string; rules: SessionRules; grants: SessionGrant[] };
+export type SessionState = { enforcement: Enforcement; epoch: string; version: string; rules: SessionRules; grants: SessionGrant[];
+  canonicalAuthority?: string; canonicalAdmissionClosed?: true };
 
 const enforcementScopes = {
   "": ["tool", "filesystem", "network"],
@@ -104,6 +105,8 @@ export function isSessionState(value: unknown): value is SessionState {
     typeof value.enforcement.filesystem === "boolean" && typeof value.enforcement.network === "boolean" &&
     (value.enforcement.userShell === undefined || typeof value.enforcement.userShell === "boolean") &&
     typeof value.epoch === "string" && typeof value.version === "string" &&
+    (value.canonicalAuthority === undefined || typeof value.canonicalAuthority === "string" && Boolean(value.canonicalAuthority)) &&
+    (value.canonicalAdmissionClosed === undefined || value.canonicalAdmissionClosed === true) &&
     isSessionRules(value.rules) && Array.isArray(value.grants) && value.grants.every(isSessionGrant);
 }
 

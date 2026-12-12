@@ -1,11 +1,15 @@
 import { spawn, spawnSync } from "node:child_process";
 import { constants, accessSync, existsSync, lstatSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { createSandboxManager, getDefaultWritePaths, NetworkConfigSchema, type SandboxRuntimeConfig } from "@brglng/sandbox-runtime";
+import type { Writable } from "node:stream";
+import { dirname, join, resolve } from "node:path";
+import * as runtime from "@brglng/sandbox-runtime";
+import type { SandboxRuntimeConfig } from "@brglng/sandbox-runtime";
 import { getShellConfig, type BashOperations } from "@earendil-works/pi-coding-agent";
 import type { SandboxPolicy } from "./policy.ts";
 import { filesystemPaths, filesystemPattern, homeSshPublicFile, isWithin, nativePathMatcher, sandboxGlobBase, sandboxGlobMatcher, unaliasedRegularFile } from "./sandbox-policy.ts";
+
+const { createSandboxManager, getDefaultWritePaths, NetworkConfigSchema } = runtime;
 
 export type FilesystemGrant = { kind: "read" | "write"; path: string; directory: boolean };
 export type ShellGrant = FilesystemGrant & { selection: string; command?: string };
@@ -14,8 +18,10 @@ export function matchesShellGrant(grant: ShellGrant, selection: string, command?
   return grant.selection === selection && (grant.command === undefined || grant.command === command);
 }
 type Filesystem = SandboxRuntimeConfig["filesystem"];
+export type ExactMacOSFilesystem = Filesystem & { macOSExactFilesystem: { allowReadFiles: string[] } };
 
-export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grants: FilesystemGrant[], platform = process.platform): Filesystem {
+export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grants: FilesystemGrant[], platform = process.platform,
+  exactMacOS = false): Filesystem & Partial<Pick<ExactMacOSFilesystem, "macOSExactFilesystem">> {
   const linux = platform === "linux" || platform === "android";
   const canonical = (path: string) => filesystemPaths(cwd, path).at(-1)!;
   // The runtime injects these write allowances independently of our config.
@@ -31,7 +37,8 @@ export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grant
   const denyRead = new Set<string>();
   const denyWrite = new Set<string>();
   const allowRead = new Set<string>();
-  const allowWrite = new Set<string>();
+  const allowWrite = new Set<string>(exactMacOS ? requiredWrites : []);
+  const allowReadFiles: string[] = [];
   const permission = (path: string) => {
     const paths = filesystemPaths(cwd, path);
     const read = policy.literalPath(paths, true, "read");
@@ -78,7 +85,10 @@ export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grant
     if (linux && restrict.some((root) => isWithin(resolved, root) || isWithin(path, root))) {
       cannotCompile("runtime log mount inside a read restriction", path);
     }
-    if (permission(path) === "write") continue;
+    if (permission(path) === "write") {
+      if (exactMacOS) allowWrite.add(resolved);
+      continue;
+    }
     if (requiredWrites.some((root) => isWithin(root, resolved))) cannotCompile("runtime log aliases a required write path", path);
     if (resolved !== path && permission(resolved) === "write") cannotCompile("runtime log aliases a writable policy path", path);
     denyWrite.add(path);
@@ -108,7 +118,8 @@ export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grant
     }
     // Seatbelt's literal-config paths are subpath filters. The singleton
     // class forces an anchored runtime regex for this exact file only.
-    allowRead.add(verifiedSshRead && platform === "darwin" ? `${path.slice(0, -1)}[${path.at(-1)}]` : path);
+    if (verifiedSshRead && exactMacOS) allowReadFiles.push(path);
+    else allowRead.add(verifiedSshRead && platform === "darwin" ? `${path.slice(0, -1)}[${path.at(-1)}]` : path);
     if (mode === "write") allowWrite.add(path);
   }
   const globs = policy.filesystemGlobRules().map((rule) => ({ ...rule, base: sandboxGlobBase(rule.pattern) }));
@@ -167,7 +178,8 @@ export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grant
   if (platform === "darwin" && allowRead.has("/") && denyRead.size > 0) {
     cannotCompile("macOS root read grant overlaps read restrictions", "/");
   }
-  return { denyRead: [...denyRead], denyWrite: [...denyWrite], allowRead: [...allowRead], allowWrite: [...allowWrite] };
+  return { denyRead: [...denyRead], denyWrite: [...denyWrite], allowRead: [...allowRead], allowWrite: [...allowWrite],
+    ...(exactMacOS && { macOSExactFilesystem: { allowReadFiles } }) };
 }
 
 let macSandboxVerified = false;
@@ -205,8 +217,41 @@ function outerShell(platform: NodeJS.Platform): string {
   throw new Error(`OS sandbox unavailable on ${platform}.`);
 }
 
-export function checkSandboxBackend(platform = process.platform, manager = createSandboxManager()): string {
-  const shell = outerShell(platform);
+type LinuxBackend = { manager: ReturnType<typeof createSandboxManager>; shell: string; env: NodeJS.ProcessEnv;
+  assertUnchanged(): void; takeWorkloadData(): Buffer | undefined };
+function trustedLinuxBackend(platform: NodeJS.Platform, workloadEnv?: NodeJS.ProcessEnv): LinuxBackend | undefined {
+  if (platform === "android") throw new Error("OS sandbox unavailable: trusted Linux bootstrap is not supported on Android/Termux.");
+  if (platform !== "linux") return;
+  const factory: unknown = Reflect.get(runtime, "createTrustedLinuxSandboxManager");
+  if (Reflect.get(runtime, "supportsTrustedLinuxBootstrap") !== true ||
+      Reflect.get(runtime, "supportsPrivateLinuxWorkloadEnvironment") !== true || typeof factory !== "function") {
+    throw new Error("OS sandbox unavailable: runtime does not support trusted Linux bootstrap with a private workload environment.");
+  }
+  try { return factory(workloadEnv); }
+  catch (error) { throw new Error(`OS sandbox unavailable: ${error instanceof Error ? error.message : String(error)}`); }
+}
+
+export function checkSandboxBackend(platform = process.platform, fixtureManager?: Pick<ReturnType<typeof createSandboxManager>, "checkDependencies">): string {
+  const linux = !fixtureManager ? trustedLinuxBackend(platform) : undefined;
+  return checkSandboxDependencies(platform, fixtureManager ?? linux?.manager ?? createSandboxManager(), linux?.shell);
+}
+
+function linuxCommandShell(configured: string | undefined, path: string | undefined, fallback: string): string {
+  for (const candidate of configured ? [resolve(configured)] : ["/bin/bash", ...((path ?? "").split(":"))
+    .map((directory) => resolve(directory, "bash")), fallback]) {
+    try {
+      accessSync(candidate, constants.X_OK);
+      if (statSync(candidate).isFile()) return candidate;
+    } catch { /* Only resolve paths; do not run a host-side PATH lookup. */ }
+  }
+  throw new Error("No executable shell found for the confined Linux command.");
+}
+
+function checkSandboxDependencies(platform: NodeJS.Platform, manager: Pick<ReturnType<typeof createSandboxManager>, "checkDependencies">, trustedShell?: string): string {
+  const shell = trustedShell ?? outerShell(platform);
+  if (platform === "darwin" && Reflect.get(runtime, "supportsTrustedMacOSBootstrap") !== true) {
+    throw new Error("OS sandbox unavailable: runtime does not support trusted macOS bootstrap.");
+  }
   const { errors, warnings } = manager.checkDependencies();
   const failures = [...errors, ...warnings];
   if (failures.length) throw new Error(`OS sandbox unavailable: ${failures.join(", ")}`);
@@ -251,28 +296,58 @@ function supportsFilesystemOnlyWrap(manager: ReturnType<typeof createSandboxMana
   return "wrapWithFilesystemOnly" in manager && typeof manager.wrapWithFilesystemOnly === "function";
 }
 
+export function isolatedSandboxCommand(command: string, env: NodeJS.ProcessEnv | undefined, platform: NodeJS.Platform) {
+  const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+  const variables = Object.entries(env ?? {}).flatMap(([key, value]) => {
+    if (value === undefined) return [];
+    if (!/^[a-zA-Z_][a-zA-Z_0-9]*$/.test(key) || value.includes("\0")) throw new Error("Invalid confined command environment.");
+    return [quote(`${key}=${value}`)];
+  });
+  const shell = platform === "android" ? "/system/bin/sh" : "/bin/sh";
+  const executable = platform === "android" ? "/system/bin/env" : "/usr/bin/env";
+  return {
+    command: `exec ${[executable, ...variables, shell, "-c", quote(command)].join(" ")}`,
+    launcherEnv: { PATH: platform === "darwin" ? "/usr/bin:/bin" : process.env.PATH },
+  };
+}
+
 export function sandboxedBash(policy: SandboxPolicy, grants: FilesystemGrant[],
   askDomain: (host: string, signal: AbortSignal) => Promise<boolean>, sessionSignal: AbortSignal,
   shellPath?: string, platform = process.platform,
-  { filesystem: enforceFilesystem, network: enforceNetwork, beforeLaunch, liveSocksFilter }:
-    { filesystem: boolean; network: boolean; beforeLaunch?: () => Promise<void>; liveSocksFilter?: (host: string) => Promise<boolean> } = { filesystem: true, network: true }): BashOperations {
+  { filesystem: enforceFilesystem, network: enforceNetwork, beforeLaunch, liveSocksFilter, onStderr, onStdin,
+    onWrapperSpawn, onCleanup, isolatedCommandEnvironment, compiledFilesystem }:
+    { filesystem: boolean; network: boolean; beforeLaunch?: () => Promise<void>; liveSocksFilter?: (host: string) => Promise<boolean>;
+      onStderr?: (data: Buffer) => void; onStdin?: (stdin: Writable) => void;
+      onWrapperSpawn?: () => void; onCleanup?: () => void; isolatedCommandEnvironment?: boolean;
+      compiledFilesystem?: ExactMacOSFilesystem } = { filesystem: true, network: true }): BashOperations {
   return {
     async exec(command, cwd, { onData, signal, timeout, env }) {
       const controller = new AbortController();
       const active = AbortSignal.any([sessionSignal, controller.signal, ...(signal ? [signal] : [])]);
-      const manager = createSandboxManager();
+      let manager: ReturnType<typeof createSandboxManager> | undefined;
+      let linux: LinuxBackend | undefined;
       let timer: NodeJS.Timeout | undefined;
       let timedOut = false;
       let wrappedCommand = false;
       try {
         active.throwIfAborted();
+        if (compiledFilesystem && (!enforceFilesystem || platform !== "darwin" ||
+            Reflect.get(runtime, "supportsMacOSExactFilesystem") !== true)) {
+          throw new Error("Confined search requires a macOS sandbox runtime that preserves the exact filesystem snapshot.");
+        }
+        const commandEnv = env ?? process.env;
+        linux = trustedLinuxBackend(platform, linuxWorkloadEnvironment(isolatedCommandEnvironment ? env ?? {} : commandEnv));
+        manager = linux?.manager ?? createSandboxManager();
         const linuxFilesystemOnly = !enforceNetwork && (platform === "linux" || platform === "android");
         if (linuxFilesystemOnly && !supportsFilesystemOnlyWrap(manager)) {
           throw new Error("Linux filesystem enforcement with network YOLO requires a sandbox runtime with filesystem-only wrapping; the pinned runtime cannot disable its Unix socket filter independently.");
         }
-        const wrapperShell = checkSandboxBackend(platform, manager);
-        const { shell } = getShellConfig(shellPath);
-        const filesystem: Filesystem = enforceFilesystem ? buildSandboxFilesystem(policy, cwd, grants, platform)
+        const wrapperShell = checkSandboxDependencies(platform, manager, linux?.shell);
+        const confined = isolatedCommandEnvironment && !linux ? isolatedSandboxCommand(command, env, platform) : { command, launcherEnv: env };
+        const launcherEnv = linux?.env ?? confined.launcherEnv;
+        const shell = linux ? (isolatedCommandEnvironment ? linux.shell : linuxCommandShell(shellPath, commandEnv.PATH, linux.shell))
+          : getShellConfig(shellPath).shell;
+        const filesystem: Filesystem = enforceFilesystem ? compiledFilesystem ?? buildSandboxFilesystem(policy, cwd, grants, platform)
           : { disabled: true, denyRead: [], denyWrite: [], allowWrite: [] };
         if (timeout && timeout > 0) timer = setTimeout(() => {
           timedOut = true;
@@ -283,13 +358,19 @@ export function sandboxedBash(policy: SandboxPolicy, grants: FilesystemGrant[],
           await manager.initialize({ network: buildSandboxNetwork(policy, platform, liveSocksFilter), filesystem }, sandboxNetworkFilter(policy, askDomain, active));
         }
         const wrapped = linuxFilesystemOnly && supportsFilesystemOnlyWrap(manager)
-          ? await manager.wrapWithFilesystemOnly(command, shell, filesystem, active)
-          : await manager.wrapWithSandbox(command, shell, enforceNetwork ? undefined : { filesystem }, active);
-        if (wrapped === command) throw new Error("OS sandbox unavailable: runtime did not wrap the command.");
+          ? await manager.wrapWithFilesystemOnly(confined.command, shell, filesystem, active)
+          : await manager.wrapWithSandbox(confined.command, shell, enforceNetwork ? undefined : { filesystem }, active);
+        if (wrapped === confined.command) throw new Error("OS sandbox unavailable: runtime did not wrap the command.");
         wrappedCommand = true;
         await beforeLaunch?.();
         active.throwIfAborted();
-        return { exitCode: await runWrapped(wrapperShell, wrapped, cwd, env, onData, active) };
+        linux?.assertUnchanged();
+        const workloadData = linux?.takeWorkloadData();
+        if (linux && !Buffer.isBuffer(workloadData)) throw new Error("OS sandbox unavailable: private Linux workload environment was not prepared.");
+        try {
+          return { exitCode: await runWrapped(wrapperShell, workloadData ? `exec ${wrapped}` : wrapped, cwd, launcherEnv,
+            onData, onStderr ?? onData, active, onStdin, onWrapperSpawn, workloadData) };
+        } finally { workloadData?.fill(0); }
       } catch (error) {
         if (timedOut) throw new Error(`timeout:${timeout}`);
         if (active.aborted) throw new Error("aborted");
@@ -298,41 +379,70 @@ export function sandboxedBash(policy: SandboxPolicy, grants: FilesystemGrant[],
         controller.abort();
         if (timer) clearTimeout(timer);
         try {
-          if (wrappedCommand) manager.cleanupAfterCommand();
+          linux?.takeWorkloadData()?.fill(0);
+          if (wrappedCommand) manager?.cleanupAfterCommand();
         } finally {
-          await manager.reset();
+          await manager?.reset();
         }
+        onCleanup?.();
       }
     },
   };
 }
 
+export function linuxWorkloadEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const workload = { ...env };
+  for (const key of Object.keys(workload)) {
+    if (/^(?:LD_|DYLD_|BASH_FUNC_)|^(?:ENV|BASH_ENV|BASHOPTS|SHELLOPTS|PS4|GCONV_PATH|GLIBC_TUNABLES)$/.test(key)) delete workload[key];
+  }
+  return workload;
+}
+
 function runWrapped(shell: string, command: string, cwd: string, env: NodeJS.ProcessEnv | undefined,
-  onData: (data: Buffer) => void, signal: AbortSignal): Promise<number | null> {
+  onData: (data: Buffer) => void, onStderr: (data: Buffer) => void, signal: AbortSignal,
+  onStdin?: (stdin: Writable) => void, onWrapperSpawn?: () => void, workloadData?: Buffer): Promise<number | null> {
   return new Promise((resolve, reject) => {
     // The host shell only parses the runtime's quoted wrapper. Do not load
     // shell startup code from user/configured shell environment on this side.
     const shellEnv = { ...(env ?? process.env) };
     delete shellEnv.ENV;
     delete shellEnv.BASH_ENV;
-    const child = spawn(shell, ["-c", command], { cwd, env: shellEnv, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(shell, ["-c", command], { cwd, env: shellEnv, detached: true,
+      stdio: [onStdin ? "pipe" : "ignore", "pipe", "pipe", ...(workloadData ? ["pipe" as const] : [])] });
     const kill = () => {
       if (child.pid) {
         try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
       }
     };
     const done = () => signal.removeEventListener("abort", kill);
-    child.stdout.on("data", onData);
-    child.stderr.on("data", onData);
+    child.stdout?.on("data", onData);
+    child.stderr?.on("data", onStderr);
     signal.addEventListener("abort", kill, { once: true });
     if (signal.aborted) kill();
     child.once("error", (error) => { done(); reject(error); });
+    let workloadTransferFailed = false;
     child.once("exit", kill);
+    if (workloadData) {
+      // FD 3 is consumed by bubblewrap; ending this pipe sends EOF without using workload stdin.
+      const channel = child.stdio[3];
+      if (channel && "end" in channel) {
+        channel.on("error", () => { workloadTransferFailed = true; kill(); });
+        channel.end(workloadData);
+      } else { workloadTransferFailed = true; kill(); }
+    }
     child.once("close", (code) => {
       done();
       if (signal.aborted) reject(new Error("aborted"));
+      else if (workloadTransferFailed) reject(new Error("OS sandbox unavailable: private Linux workload transfer failed."));
       else resolve(code);
     });
+    if (child.stdin && onStdin) {
+      // Managed tasks report pipe closure to the input caller; closing stdin
+      // is not itself a reason to terminate the shell.
+      child.stdin.on("error", onWrapperSpawn ? () => {} : kill);
+      try { onStdin(child.stdin); } catch (error) { kill(); reject(error); }
+    }
+    if (onWrapperSpawn) child.once("spawn", onWrapperSpawn);
   });
 }
 

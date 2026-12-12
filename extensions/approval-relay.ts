@@ -9,6 +9,8 @@ export type ApprovalRequest = { cwd: string; tool: string; input: Record<string,
   route?: string[]; scope?: ApprovalScope; version?: string };
 export type ApprovalReply = "Allow" | "Allow in this session" | { denialReason: string } | undefined;
 export type ScopedApprovalReply = ApprovalReply | { commit: () => Promise<boolean> };
+export type CanonicalLeaseRequest = { type: "canonical-acquire" | "sandbox-bash-acquire" | "canonical-release"; token: string; version: string };
+const leaseToken = /^[0-9a-f-]{36}$/;
 const maxBytes = 1024 * 1024;
 const stateTimeoutMs = 1500;
 const commitTimeoutMs = 5000;
@@ -68,7 +70,8 @@ function validApproval(value: Record<string, unknown>, aliases: string[]): value
 
 export function serveApprovals(aliases: string[], timeoutMs: number,
   approve: (request: ApprovalRequest, signal: AbortSignal) => Promise<ScopedApprovalReply>,
-  state?: (route: string[], signal: AbortSignal) => Promise<SessionState | undefined>) {
+  state?: (route: string[], signal: AbortSignal) => Promise<SessionState | undefined>,
+  canonicalLease?: (request: CanonicalLeaseRequest) => boolean) {
   const listeners = [...new Set(aliases)].flatMap((alias) => {
     const path = address(alias);
     if (!path) return [];
@@ -100,6 +103,13 @@ export function serveApprovals(aliases: string[], timeoutMs: number,
         if (value.type === "state") {
           if (!state || !routeValid(value.route, aliases)) { socket.destroy(); return; }
           void state(value.route, controller.signal).then(finish, () => socket.destroy());
+          return;
+        }
+        if (value.type === "canonical-acquire" || value.type === "sandbox-bash-acquire" || value.type === "canonical-release") {
+          if (!canonicalLease || typeof value.token !== "string" || !leaseToken.test(value.token) || typeof value.version !== "string") {
+            socket.destroy(); return;
+          }
+          finish(canonicalLease({ type: value.type, token: value.token, version: value.version }));
           return;
         }
         if (!validApproval(value, aliases)) { socket.destroy(); return; }
@@ -155,6 +165,19 @@ export function requestSessionState(parent: string, route: string[], signal?: Ab
     socket.once("close", () => resolve(undefined));
     frames(socket, (value) => {
       resolve(!signal?.aborted && isSessionState(value) ? value : undefined);
+      socket.destroy();
+    });
+  });
+}
+
+export function requestCanonicalLease(authority: string, request: CanonicalLeaseRequest): Promise<boolean | undefined> {
+  const connection = connect(authority, request, stateTimeoutMs);
+  if (!connection) return Promise.resolve(undefined);
+  const { socket } = connection;
+  return new Promise((resolve) => {
+    socket.once("close", () => resolve(undefined));
+    frames(socket, (value) => {
+      resolve(typeof value === "boolean" ? value : undefined);
       socket.destroy();
     });
   });

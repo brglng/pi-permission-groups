@@ -27,7 +27,11 @@
     "extensions/path-globs.ts",
     "extensions/default-config.json",
     "extensions/sandbox-policy.ts",
-    "extensions/sandbox-runtime.ts"
+    "extensions/sandbox-runtime.ts",
+    "extensions/sandbox-bash-tasks.ts",
+    "extensions/sandbox-search.ts",
+    "extensions/sandbox-companion.ts",
+    "extensions/sandbox-companion-worker.mjs"
   ],
   "scripts": {
     "test": "node --test tests/*.test.mjs"

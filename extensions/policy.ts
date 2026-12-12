@@ -28,6 +28,7 @@ export type SandboxPolicy = {
   domain(host: string): Action;
   path(paths: string[], native?: boolean, access?: "read" | "write"): Action;
   literalPath(paths: string[], native?: boolean, access?: "read" | "write"): Action;
+  assertUnaliasedFilesystemRules(): void;
   filesystemRoots(): string[];
   filesystemCredentialRoots(): string[];
   filesystemGlobRules(): { pattern: string; read: Action; write: Action }[];
@@ -47,7 +48,7 @@ export type SessionRules = {
 type Warn = (message: string) => void;
 
 const fileTools = new Set(["read", "write", "edit"]);
-const searchTools = new Set(["grep", "find", "fffind", "ffgrep", "ls"]);
+const searchTools = new Set(["grep", "find", "fffind", "ffgrep", "fff-multi-grep", "ls"]);
 const commandTools = new Set(["bash", "powershell"]);
 const configPath = ["extensions", "pi-permission-groups", "config.json"];
 
@@ -445,6 +446,7 @@ export function supportsPathRules(tool: string): boolean {
 
 export function pathSubject(tool: string, input: Record<string, unknown>): string | undefined {
   const { path } = input;
+  if (tool === "fff-multi-grep") return ".";
   if (searchTools.has(tool) && (path === undefined || (tool === "ls" && path === ""))) return ".";
   return typeof path === "string" ? path : undefined;
 }
@@ -670,6 +672,19 @@ function sandboxPolicy(cwd: string, global: Layer, project: Layer, builtin: Laye
     },
     path: (subjects, native = false, access = "read") => subjectDecision(subjects, native, access),
     literalPath: (subjects, native = false, access = "read") => subjectDecision(subjects, native, access, true),
+    assertUnaliasedFilesystemRules() {
+      for (const layer of filesystemLayers) {
+        for (const [pattern, rules] of resourcePatterns(layer, "filesystem")) {
+          if (rules === builtinRoots && pattern.startsWith("~/.ssh/") && !homeSshPublicFile(expandHome(pattern))) continue;
+          const base = rules === sessionFilesystem ? session!.cwd : cwd;
+          const absolute = resolvePath(base, expandHome(pattern));
+          const root = isSandboxGlob(pattern) ? sandboxGlobBase(absolute) : absolute;
+          if (!unaliasedPath(root)) {
+            invalid("Confined search", `cannot enforce mutable filesystem rule ${JSON.stringify(pattern)}; use an unaliased path`);
+          }
+        }
+      }
+    },
     filesystemRoots: literalRoots,
     filesystemCredentialRoots: credentialRoots,
     filesystemGlobRules() {
