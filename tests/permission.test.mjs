@@ -595,7 +595,7 @@ test("permission-groups completions offer only the current standalone and scoped
 
 test("sandbox resource YOLO modes retain tool policy, file validation, and saved rules", { timeout: 2000 }, async (t) => {
   process.env[scopeKey] = "/mock/pi2-scope.json";
-  const { call, command, execute, nextDialog, workspace } = setup({ defaultGroup: "globalEntry", groups: { globalEntry: {
+  const { call, command, nextDialog, workspace } = setup({ defaultGroup: "globalEntry", groups: { globalEntry: {
     tools: { read: "pass", write: "ask", widget: "deny" },
     sandbox: { filesystem: { "notes.txt": "deny" } },
   } } });
@@ -1608,7 +1608,7 @@ test("sandbox policy uses literal subtrees without traversing the workspace", ()
 
 test("shipped rooted search passes while outside search and sandbox aliases ask", { timeout: 2000 }, async (t) => {
   mkdirSync(dirs.project);
-  const { call, execute, nextDialog, dialogs } = setup(undefined, "tui", true, { installed: ["ls"] });
+  const { call, nextDialog, dialogs } = setup(undefined, "tui", true, { installed: ["ls"] });
   assert.match((await call("read", { path: ".env" })).reason, /Sandbox policy denied/);
   const fff = { pattern: "config", limit: 12 };
   assert.match((await call("fffind", fff, {}, { hasUI: false })).reason, /Cannot apply pass to fffind/);
@@ -3033,12 +3033,26 @@ test("sandbox_powershell runs a typed PowerShell command under the live OS sandb
   if (!findSandboxPowerShell()) return t.skip("pwsh not installed");
   if (!hasLiveSandbox(t)) return;
   mkdirSync(dirs.project);
+  // PowerShell initializes its cache at startup. Keep it inside the test's
+  // already writable workspace instead of granting writes to the runner home.
+  const cache = join(dirs.project, "powershell-cache");
+  const previousCache = process.env.XDG_CACHE_HOME;
+  process.env.XDG_CACHE_HOME = cache;
+  t.after(() => {
+    if (previousCache === undefined) delete process.env.XDG_CACHE_HOME;
+    else process.env.XDG_CACHE_HOME = previousCache;
+  });
   const { executeApproved } = setup({ defaultGroup: "entry", groups: { entry: { tools: { powershell: "allow" } } } },
     "rpc", true, { activeTools: ["powershell"] });
   const result = await executeApproved("sandbox_powershell", powerShellInput);
   const { exit_code: exitCode, output } = result.structuredContent ?? {};
-  const evidence = typeof output === "string" ? output : result.content.find(({ type }) => type === "text")?.text;
-  assert.equal(exitCode, 0, `Confined PowerShell output (last 2000 characters): ${JSON.stringify(evidence?.slice(-2000) ?? "")}`);
+  if (exitCode !== 0) {
+    const evidence = typeof output === "string" ? output : result.content.find(({ type }) => type === "text")?.text;
+    for (const line of (evidence ?? "").slice(0, 2000).split("\n")) {
+      t.diagnostic(`Confined PowerShell: ${JSON.stringify(line.slice(0, 220))}`);
+    }
+  }
+  assert.equal(exitCode, 0);
   assert.equal(output.trim(), "42");
 });
 
