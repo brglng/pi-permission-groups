@@ -21,13 +21,12 @@ type Filesystem = SandboxRuntimeConfig["filesystem"];
 export type ExactMacOSFilesystem = Filesystem & { macOSExactFilesystem: { allowReadFiles: string[]; regularFileReadGrants?: string[] } };
 
 export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grants: FilesystemGrant[], platform = process.platform,
-  exactMacOS = false): Filesystem & Partial<Pick<ExactMacOSFilesystem, "macOSExactFilesystem">> {
+  exactMacOS = false, runtimePaths: readonly string[] = getDefaultWritePaths()): Filesystem & Partial<Pick<ExactMacOSFilesystem, "macOSExactFilesystem">> {
   const linux = platform === "linux" || platform === "android";
   const canonical = (path: string) => filesystemPaths(cwd, path).at(-1)!;
   // The runtime injects these write allowances independently of our config.
   // Keep its scratch and device access, but suppress optional home log writes.
   const optionalLogs = new Set([join(homedir(), ".npm/_logs"), join(homedir(), ".claude/debug")]);
-  const runtimePaths = getDefaultWritePaths();
   const optionalWrites = runtimePaths.filter((path) => optionalLogs.has(path));
   // The host's /dev fd aliases can be procfs magic links even when compiling
   // for a different backend. Keep these runtime-owned paths literal on Linux.

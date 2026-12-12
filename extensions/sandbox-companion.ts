@@ -109,9 +109,10 @@ export function requireCompanionBackend(platform = process.platform): void {
   }
 }
 
-export function compileCompanionFilesystem(policy: SandboxPolicy, cwd: string, grants: FilesystemGrant[]): ExactMacOSFilesystem {
+export function compileCompanionFilesystem(policy: SandboxPolicy, cwd: string, grants: FilesystemGrant[],
+  runtimePaths?: readonly string[]): ExactMacOSFilesystem {
   policy.assertUnaliasedFilesystemRules();
-  const filesystem = buildSandboxFilesystem(policy, cwd, grants, "darwin", true);
+  const filesystem = buildSandboxFilesystem(policy, cwd, grants, "darwin", true, runtimePaths);
   const macOSExactFilesystem = filesystem.macOSExactFilesystem;
   if (!macOSExactFilesystem) throw new Error("Confined search filesystem snapshot is unavailable.");
   for (const path of [...filesystem.denyRead, ...filesystem.denyWrite, ...(filesystem.allowRead ?? []),
@@ -123,8 +124,9 @@ export function compileCompanionFilesystem(policy: SandboxPolicy, cwd: string, g
   return { ...filesystem, macOSExactFilesystem };
 }
 
-export function compileFffFilesystem(policy: SandboxPolicy, cwd: string, grants: FilesystemGrant[]): ExactMacOSFilesystem {
-  const filesystem = compileCompanionFilesystem(policy, cwd, grants.filter(({ directory }) => directory));
+export function compileFffFilesystem(policy: SandboxPolicy, cwd: string, grants: FilesystemGrant[],
+  runtimePaths?: readonly string[]): ExactMacOSFilesystem {
+  const filesystem = compileCompanionFilesystem(policy, cwd, grants.filter(({ directory }) => directory), runtimePaths);
   const files = grants.filter(({ directory }) => !directory);
   if (!files.length) return filesystem;
   const { denyRead, denyWrite, macOSExactFilesystem } = filesystem;
