@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { constants, accessSync, existsSync, lstatSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import type { Writable } from "node:stream";
+import type { Readable, Writable } from "node:stream";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
 import * as runtime from "@brglng/sandbox-runtime";
 import type { SandboxRuntimeConfig } from "@brglng/sandbox-runtime";
@@ -309,7 +309,7 @@ export function buildSandboxNetwork(policy: SandboxPolicy, platform = process.pl
   return network;
 }
 
-function supportsFilesystemOnlyWrap(manager: ReturnType<typeof createSandboxManager>): manager is ReturnType<typeof createSandboxManager> & {
+function supportsFilesystemOnlyWrap(manager: SandboxWrapper): manager is SandboxWrapper & {
   wrapWithFilesystemOnly(command: string, shell: string, filesystem: Filesystem, signal: AbortSignal): Promise<string>;
 } {
   return "wrapWithFilesystemOnly" in manager && typeof manager.wrapWithFilesystemOnly === "function";
@@ -353,36 +353,61 @@ export function isolatedSandboxCommand(command: string, env: NodeJS.ProcessEnv |
   };
 }
 
-export type SandboxFilesystemDiagnostic = Readonly<{ path: string; access: "read" | "write" }>;
-type InvocationDiagnostics = { availability: unknown; finish(): Promise<unknown>; cancel(): void };
+export type SandboxFilesystemDiagnostic = Readonly<{ path: string } & (
+  { quality: "kernel-denial"; access: "read" | "write" } |
+  { quality: "possible-blocked-write"; access: "write" })>;
+type InvocationDiagnostics = { availability: "enabled" | "unavailable"; finish(): Promise<unknown>; cancel(): void };
+type LinuxReport = { fd: 4; helperFd: 5; attach(stream: Readable): void; writeHelper(stream: Writable): void };
+type SandboxInvocation = { command: string; diagnostics?: InvocationDiagnostics; linuxReport?: LinuxReport };
 type SandboxWrapper = Pick<ReturnType<typeof createSandboxManager>, "wrapWithSandbox">;
-type DiagnosticWrapper = (...args: Parameters<SandboxWrapper["wrapWithSandbox"]>) => Promise<
-  { command?: unknown; diagnostics?: InvocationDiagnostics; linuxReport?: unknown } | undefined>;
+
+function isLinuxReport(report: unknown): report is LinuxReport {
+  return typeof report === "object" && report !== null &&
+    "fd" in report && report.fd === 4 && "helperFd" in report && report.helperFd === 5 &&
+    "attach" in report && typeof report.attach === "function" && "writeHelper" in report && typeof report.writeHelper === "function";
+}
 
 export async function wrapSandboxCommand(manager: SandboxWrapper,
   command: string, shell: string, config: Partial<SandboxRuntimeConfig> | undefined, active: AbortSignal,
-  collectDiagnostics: boolean, platform: NodeJS.Platform,
-  capability: unknown = Reflect.get(runtime, "supportsInvocationFilesystemDiagnostics")) {
-  const wrap: DiagnosticWrapper | undefined = collectDiagnostics && platform === "darwin" && capability === true
-    ? Reflect.get(manager, "wrapWithSandboxDiagnostics") : undefined;
+  { collectDiagnostics, platform, linuxFilesystemOnly, capability = Reflect.get(runtime, "supportsInvocationFilesystemDiagnostics") }:
+    { collectDiagnostics: boolean; platform: NodeJS.Platform; linuxFilesystemOnly?: Filesystem; capability?: unknown }): Promise<SandboxInvocation> {
+  const wrap: unknown = collectDiagnostics && (platform === "darwin" || platform === "linux") && capability === true
+    ? Reflect.get(manager, linuxFilesystemOnly ? "wrapWithFilesystemOnlyDiagnostics" : "wrapWithSandboxDiagnostics") : undefined;
   if (typeof wrap === "function") {
-    // Both macOS modes use the ordinary wrapper, with the same per-call config as before.
-    const invocation = await wrap.call(manager, command, shell, config, active);
+    const invocation: { command?: unknown; diagnostics?: Partial<InvocationDiagnostics>; linuxReport?: unknown } | undefined =
+      await wrap.call(manager, command, shell, linuxFilesystemOnly ?? config, active);
     const diagnostics = invocation?.diagnostics;
-    if (typeof invocation?.command !== "string" || !invocation.command || invocation.linuxReport !== undefined) {
+    const report = invocation?.linuxReport;
+    const linux = platform === "linux";
+    const linuxReport = linux && isLinuxReport(report) ? report : undefined;
+    if (typeof invocation?.command !== "string" || !invocation.command || invocation.command === command ||
+        !isInvocationDiagnostics(diagnostics) ||
+        (linux && diagnostics.availability === "enabled" ? !linuxReport : report !== undefined)) {
       cancelFilesystemDiagnostics(diagnostics);
-      throw new Error("OS sandbox unavailable: invalid macOS diagnostics wrapper.");
+      throw new Error(`OS sandbox unavailable: invalid ${linux ? "Linux" : "macOS"} diagnostics wrapper.`);
     }
-    return { command: invocation.command, diagnostics };
+    return { command: invocation.command, diagnostics, ...(linuxReport ? { linuxReport } : {}) };
+  }
+  if (linuxFilesystemOnly) {
+    if (!supportsFilesystemOnlyWrap(manager)) {
+      throw new Error("Linux filesystem enforcement with network YOLO requires a sandbox runtime with filesystem-only wrapping; the pinned runtime cannot disable its Unix socket filter independently.");
+    }
+    return { command: await manager.wrapWithFilesystemOnly(command, shell, linuxFilesystemOnly, active) };
   }
   return { command: await manager.wrapWithSandbox(command, shell, config, active) };
 }
 
-function cancelFilesystemDiagnostics(diagnostics: InvocationDiagnostics | undefined) {
-  try { diagnostics?.cancel(); } catch { /* Diagnostics must not change the command result. */ }
+function isInvocationDiagnostics(diagnostics: Partial<InvocationDiagnostics> | undefined): diagnostics is InvocationDiagnostics {
+  return (diagnostics?.availability === "enabled" || diagnostics?.availability === "unavailable") &&
+    typeof diagnostics.finish === "function" && typeof diagnostics.cancel === "function";
 }
 
-export async function finishFilesystemDiagnostics(diagnostics: InvocationDiagnostics | undefined, signal: AbortSignal): Promise<readonly SandboxFilesystemDiagnostic[]> {
+function cancelFilesystemDiagnostics(diagnostics: Partial<InvocationDiagnostics> | undefined) {
+  try { diagnostics?.cancel?.(); } catch { /* Diagnostics must not change the command result. */ }
+}
+
+export async function finishFilesystemDiagnostics(diagnostics: InvocationDiagnostics | undefined, signal: AbortSignal,
+  quality: SandboxFilesystemDiagnostic["quality"], reportComplete?: () => boolean): Promise<readonly SandboxFilesystemDiagnostic[]> {
   let timer: NodeJS.Timeout | undefined;
   let abort: (() => void) | undefined;
   try {
@@ -393,18 +418,19 @@ export async function finishFilesystemDiagnostics(diagnostics: InvocationDiagnos
       signal.addEventListener("abort", abort, { once: true });
     });
     const records = await Promise.race([diagnostics.finish(), deadline]);
-    if (signal.aborted || !Array.isArray(records)) return [];
+    if (signal.aborted || !Array.isArray(records) || (reportComplete && !reportComplete())) return [];
     const accepted: SandboxFilesystemDiagnostic[] = [];
     let bytes = 0;
     for (const record of records.slice(0, 64)) {
       if (accepted.length === 8) break;
-      if (record?.quality !== "kernel-denial" || (record.access !== "read" && record.access !== "write") ||
+      if (record?.quality !== quality || (record.access !== "write" && (quality !== "kernel-denial" || record.access !== "read")) ||
           typeof record.path !== "string" || record.path.length > 4096 || !record.path.startsWith("/") ||
           /[\u0000-\u001f\u007f-\u009f\ufffd]/u.test(record.path)) continue;
       const size = Buffer.byteLength(record.path);
       if (bytes + size > 4096 || accepted.some(({ path, access }) => path === record.path && access === record.access)) continue;
       bytes += size;
-      accepted.push({ path: record.path, access: record.access });
+      if (quality === "possible-blocked-write") accepted.push({ path: record.path, access: "write", quality });
+      else accepted.push({ path: record.path, access: record.access, quality });
     }
     return accepted;
   } catch { return []; }
@@ -414,8 +440,9 @@ export async function finishFilesystemDiagnostics(diagnostics: InvocationDiagnos
   }
 }
 
-export function drainFilesystemDiagnostics(diagnostics: InvocationDiagnostics, signal: AbortSignal, cleanup: () => Promise<void>) {
-  return finishFilesystemDiagnostics(diagnostics, signal).finally(cleanup);
+export function drainFilesystemDiagnostics(diagnostics: InvocationDiagnostics | undefined, signal: AbortSignal, cleanup: () => Promise<void>,
+  quality: SandboxFilesystemDiagnostic["quality"], reportComplete?: () => boolean) {
+  return finishFilesystemDiagnostics(diagnostics, signal, quality, reportComplete).finally(cleanup);
 }
 
 export function requireExactMacOSFilesystem() {
@@ -452,8 +479,10 @@ export function sandboxedBash(policy: SandboxPolicy, grants: FilesystemGrant[],
       let wrappedCommand = false;
       let diagnostics: InvocationDiagnostics | undefined;
       let cleanupDeferred = false;
+      let closeDiagnosticPipes: (() => void) | undefined;
       const cleanup = async () => {
         cancelFilesystemDiagnostics(diagnostics);
+        closeDiagnosticPipes?.();
         controller.abort();
         if (timer) clearTimeout(timer);
         try {
@@ -498,12 +527,12 @@ export function sandboxedBash(policy: SandboxPolicy, grants: FilesystemGrant[],
           await manager.initialize({ network, filesystem }, sandboxNetworkFilter(policy, askDomain, active));
           socksPort = manager.getSocksProxyPort?.();
         }
-        const invocation = linuxFilesystemOnly && supportsFilesystemOnlyWrap(manager)
-          ? { command: await manager.wrapWithFilesystemOnly(confined.command, shell, filesystem, active) }
-          : await wrapSandboxCommand(manager, confined.command, shell, enforceNetwork ? undefined : { filesystem }, active,
-              enforceFilesystem && onFilesystemDiagnostics !== undefined, platform);
-        const { command: wrapped } = invocation;
-        diagnostics = invocation.diagnostics;
+        const { command: wrapped, diagnostics: collected, linuxReport } = await wrapSandboxCommand(
+          manager, confined.command, shell, enforceNetwork ? undefined : { filesystem }, active, {
+            collectDiagnostics: enforceFilesystem && onFilesystemDiagnostics !== undefined, platform,
+            linuxFilesystemOnly: linuxFilesystemOnly ? filesystem : undefined,
+          });
+        diagnostics = collected;
         if (wrapped === confined.command) throw new Error("OS sandbox unavailable: runtime did not wrap the command.");
         wrappedCommand = true;
         await beforeLaunch?.();
@@ -512,12 +541,15 @@ export function sandboxedBash(policy: SandboxPolicy, grants: FilesystemGrant[],
         const workloadData = linux?.takeWorkloadData();
         if (linux && !Buffer.isBuffer(workloadData)) throw new Error("OS sandbox unavailable: private Linux workload environment was not prepared.");
         try {
-          const exitCode = await runWrapped(wrapperShell, workloadData ? `exec ${wrapped}` : wrapped, cwd, launcherEnv,
-            onData, onStderr ?? onData, active, onStdin, onWrapperSpawn, workloadData);
+          const { exitCode, diagnosticPipes } = await runWrapped(wrapperShell, workloadData ? `exec ${wrapped}` : wrapped, cwd, launcherEnv,
+            onData, onStderr ?? onData, active, onStdin, onWrapperSpawn, workloadData,
+            linuxReport && { report: linuxReport, discard: () => cancelFilesystemDiagnostics(diagnostics) });
+          closeDiagnosticPipes = diagnosticPipes?.close;
           if (diagnostics && onFilesystemDiagnostics) {
             // Time spent draining logs after process exit is not command runtime.
             if (timer) clearTimeout(timer);
-            const report = drainFilesystemDiagnostics(diagnostics, active, cleanup);
+            const report = drainFilesystemDiagnostics(linux && !diagnosticPipes ? undefined : diagnostics, active, cleanup,
+              linux ? "possible-blocked-write" : "kernel-denial", diagnosticPipes?.complete);
             cleanupDeferred = true;
             // Stock may fail to produce a result independently of diagnostics.
             void report.catch(() => {});
@@ -544,49 +576,110 @@ export function linuxWorkloadEnvironment(env: NodeJS.ProcessEnv): NodeJS.Process
   return workload;
 }
 
-function runWrapped(shell: string, command: string, cwd: string, env: NodeJS.ProcessEnv | undefined,
+export function runWrapped(shell: string, command: string, cwd: string, env: NodeJS.ProcessEnv | undefined,
   onData: (data: Buffer) => void, onStderr: (data: Buffer) => void, signal: AbortSignal,
-  onStdin?: (stdin: Writable) => void, onWrapperSpawn?: () => void, workloadData?: Buffer): Promise<number | null> {
+  onStdin?: (stdin: Writable) => void, onWrapperSpawn?: () => void, workloadData?: Buffer,
+  linuxDiagnostics?: { report: LinuxReport; discard(): void }): Promise<{
+    exitCode: number | null; diagnosticPipes?: { close(): void; complete(): boolean };
+  }> {
   return new Promise((resolve, reject) => {
+    if (linuxDiagnostics && !workloadData) throw new Error("OS sandbox unavailable: Linux diagnostics require a private workload pipe.");
     // The host shell only parses the runtime's quoted wrapper. Do not load
     // shell startup code from user/configured shell environment on this side.
     const shellEnv = { ...(env ?? process.env) };
     delete shellEnv.ENV;
     delete shellEnv.BASH_ENV;
     const child = spawn(shell, ["-c", command], { cwd, env: shellEnv, detached: true,
-      stdio: [onStdin ? "pipe" : "ignore", "pipe", "pipe", ...(workloadData ? ["pipe" as const] : [])] });
+      stdio: [onStdin ? "pipe" : "ignore", "pipe", "pipe", ...(workloadData ? ["pipe" as const] : []),
+        ...(linuxDiagnostics ? ["pipe", "pipe"] as const : [])] });
     const kill = () => {
       if (child.pid) {
         try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
       }
     };
-    const done = () => signal.removeEventListener("abort", kill);
+    // Node's stdio typings only declare fixed indices 0-4.
+    const report = linuxDiagnostics && child.stdio.at(4);
+    const helper = linuxDiagnostics && child.stdio.at(5);
+    const closeDiagnosticPipes = () => { report?.destroy(); helper?.destroy(); };
+    let reportFailed = false;
+    const discardReport = () => {
+      if (!linuxDiagnostics || reportFailed) return;
+      reportFailed = true;
+      linuxDiagnostics.discard();
+      closeDiagnosticPipes();
+    };
+    const workloadChannel = workloadData ? child.stdio[3] : undefined;
+    let workloadTransfer: "pending" | "complete" | "failed" = workloadData ? "pending" : "complete";
+    let reportSetupFailed = false;
+    let exitCode: number | null | undefined;
+    const output = [child.stdout, child.stderr].filter((stream) => stream !== null);
+    let openOutput = linuxDiagnostics ? output.length : 0;
+    const abort = () => { discardReport(); workloadChannel?.destroy(); kill(); complete(); };
+    const done = () => signal.removeEventListener("abort", abort);
+    const fail = (error: unknown) => { discardReport(); workloadChannel?.destroy(); done(); reject(error); };
+    const complete = () => {
+      if (exitCode === undefined || openOutput !== 0) return;
+      if (signal.aborted) return fail(new Error("aborted"));
+      if (reportSetupFailed) return fail(new Error("OS sandbox unavailable: private Linux diagnostics setup failed."));
+      if (workloadTransfer === "failed") return fail(new Error("OS sandbox unavailable: private Linux workload transfer failed."));
+      if (workloadTransfer === "pending") return;
+      done();
+      resolve({ exitCode, diagnosticPipes: linuxDiagnostics && {
+        close: closeDiagnosticPipes,
+        complete: () => !reportFailed && !!report && "readableEnded" in report && report.readableEnded,
+      } });
+    };
     child.stdout?.on("data", onData);
     child.stderr?.on("data", onStderr);
-    signal.addEventListener("abort", kill, { once: true });
-    if (signal.aborted) kill();
-    child.once("error", (error) => { done(); reject(error); });
-    let workloadTransferFailed = false;
-    child.once("exit", kill);
-    if (workloadData) {
-      // FD 3 is consumed by bubblewrap; ending this pipe sends EOF without using workload stdin.
-      const channel = child.stdio[3];
-      if (channel && "end" in channel) {
-        channel.on("error", () => { workloadTransferFailed = true; kill(); });
-        channel.end(workloadData);
-      } else { workloadTransferFailed = true; kill(); }
+    child.once("error", fail);
+    signal.addEventListener("abort", abort, { once: true });
+    if (linuxDiagnostics) {
+      // Child "close" also waits for diagnostic FDs 4/5. Stock completion must not.
+      for (const stream of output) stream.once("close", () => { openOutput--; complete(); });
+      child.once("exit", (code) => { kill(); exitCode = code; complete(); });
+      report?.on("error", discardReport);
+      helper?.on("error", discardReport);
+      if (signal.aborted) { abort(); return; }
+      try {
+        if (!report || !("readable" in report) || !helper || !("writable" in helper)) throw new Error("Missing diagnostics pipes.");
+        report.once("close", () => { if (!report.readableEnded) discardReport(); });
+        linuxDiagnostics.report.attach(report);
+        linuxDiagnostics.report.writeHelper(helper);
+      } catch {
+        reportSetupFailed = true;
+        discardReport();
+        kill();
+        return;
+      }
+    } else {
+      child.once("exit", kill);
+      child.once("close", (code) => { exitCode = code; complete(); });
+      if (signal.aborted) abort();
     }
-    child.once("close", (code) => {
-      done();
-      if (signal.aborted) reject(new Error("aborted"));
-      else if (workloadTransferFailed) reject(new Error("OS sandbox unavailable: private Linux workload transfer failed."));
-      else resolve(code);
-    });
+    if (workloadData) {
+      // FD 3 is required bootstrap data. Wait for its local write, not for diagnostic EOF.
+      const transferFailed = () => {
+        if (workloadTransfer !== "pending") return;
+        workloadTransfer = "failed";
+        kill();
+        complete();
+      };
+      if (workloadChannel && "end" in workloadChannel) {
+        workloadChannel.on("error", transferFailed);
+        workloadChannel.once("close", transferFailed);
+        workloadChannel.once("finish", () => {
+          if (workloadTransfer !== "pending") return;
+          workloadTransfer = "complete";
+          complete();
+        });
+        workloadChannel.end(workloadData);
+      } else transferFailed();
+    }
     if (child.stdin && onStdin) {
       // Managed tasks report pipe closure to the input caller; closing stdin
       // is not itself a reason to terminate the shell.
       child.stdin.on("error", onWrapperSpawn ? () => {} : kill);
-      try { onStdin(child.stdin); } catch (error) { kill(); reject(error); }
+      try { onStdin(child.stdin); } catch (error) { kill(); fail(error); }
     }
     if (onWrapperSpawn) child.once("spawn", onWrapperSpawn);
   });

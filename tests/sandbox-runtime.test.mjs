@@ -6,11 +6,12 @@ import { connect, createServer as createSocketServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { createBashToolDefinition } from "@earendil-works/pi-coding-agent";
 import * as runtime from "@brglng/sandbox-runtime";
 const { createSandboxManager, NetworkConfigSchema } = runtime;
 import { loadPolicy } from "../extensions/policy.ts";
-import { buildSandboxFilesystem, buildSandboxNetwork, checkSandboxBackend, findSandboxPowerShell, matchesShellGrant, sandboxedBash, sandboxPowerShellCommand, sandboxNetworkFilter, shellGrantTarget, linuxWorkloadEnvironment, wrapSandboxCommand, finishFilesystemDiagnostics, drainFilesystemDiagnostics } from "../extensions/sandbox-runtime.ts";
+import { buildSandboxFilesystem, buildSandboxNetwork, checkSandboxBackend, findSandboxPowerShell, matchesShellGrant, sandboxedBash, sandboxPowerShellCommand, sandboxNetworkFilter, shellGrantTarget, linuxWorkloadEnvironment, wrapSandboxCommand, finishFilesystemDiagnostics, drainFilesystemDiagnostics, runWrapped } from "../extensions/sandbox-runtime.ts";
 import { hasLiveSandbox, requireLiveSandbox } from "./live-sandbox.mjs";
 
 function fixture(t, groups) {
@@ -32,7 +33,7 @@ function fixture(t, groups) {
   }
 }
 
-test("wrapSandboxCommand keeps legacy, Linux, and non-opted-in invocations on the ordinary wrapper", async () => {
+test("wrapSandboxCommand keeps legacy, unsupported, and non-opted-in invocations on the ordinary wrapper", async () => {
   const signal = new AbortController().signal;
   const calls = [];
   const manager = {
@@ -40,11 +41,11 @@ test("wrapSandboxCommand keeps legacy, Linux, and non-opted-in invocations on th
     get wrapWithSandboxDiagnostics() { assert.fail("Diagnostics are not enabled for this invocation"); },
   };
   const config = { filesystem: { denyRead: [], denyWrite: [], allowWrite: [] } };
-  for (const [collect, platform, capability] of [[true, "darwin", false], [true, "linux", true], [false, "darwin", true]]) {
-    assert.deepEqual(await wrapSandboxCommand(manager, "printf fixture", "/bin/sh", config, signal, collect, platform, capability),
+  for (const [collect, platform, capability] of [[true, "darwin", false], [true, "linux", false], [true, "android", true], [false, "linux", true]]) {
+    assert.deepEqual(await wrapSandboxCommand(manager, "printf fixture", "/bin/sh", config, signal, { collectDiagnostics: collect, platform, capability }),
       { command: "legacy wrapper" });
   }
-  assert.deepEqual(calls, Array.from({ length: 3 }, () => ["printf fixture", "/bin/sh", config, signal]));
+  assert.deepEqual(calls, Array.from({ length: 4 }, () => ["printf fixture", "/bin/sh", config, signal]));
 });
 
 test("wrapSandboxCommand uses the macOS public diagnostics wrapper with unchanged configuration and rejects Linux stdio", async () => {
@@ -60,12 +61,57 @@ test("wrapSandboxCommand uses the macOS public diagnostics wrapper with unchange
       return { command: "diagnostic wrapper", diagnostics };
     },
   };
-  const wrap = () => wrapSandboxCommand(manager, "printf fixture", "/bin/sh", config, signal, true, "darwin", true);
+  const wrap = () => wrapSandboxCommand(manager, "printf fixture", "/bin/sh", config, signal, { collectDiagnostics: true, platform: "darwin", capability: true });
   assert.deepEqual(await wrap(), { command: "diagnostic wrapper", diagnostics });
   manager.wrapWithSandboxDiagnostics = async () => ({ command: "linux wrapper", diagnostics, linuxReport: { fd: 4 } });
   await assert.rejects(wrap, /invalid macOS diagnostics wrapper/);
   assert.equal(canceled, 1);
 });
+
+for (const filesystemOnly of [false, true]) {
+  test(`wrapSandboxCommand validates the trusted Linux diagnostics contract (filesystem-only=${filesystemOnly})`, async () => {
+    const filesystem = { denyRead: [], denyWrite: [], allowWrite: [] };
+    const signal = new AbortController().signal;
+    const input = "printf fixture";
+    const args = [input, "/bin/sh", filesystemOnly ? filesystem : undefined, signal];
+    let canceled = 0;
+    const diagnostics = { availability: "enabled", async finish() { return []; }, cancel() { canceled++; } };
+    const report = { fd: 4, helperFd: 5, attach() {}, writeHelper() {} };
+    const plain = filesystemOnly ? "wrapWithFilesystemOnly" : "wrapWithSandbox";
+    const withDiagnostics = `${plain}Diagnostics`;
+    let response = { command: "sandbox wrapper", diagnostics, linuxReport: report };
+    const manager = {
+      [plain](...given) { assert.deepEqual(given, args); return "ordinary sandbox wrapper"; },
+      async [withDiagnostics](...given) { assert.equal(this, manager); assert.deepEqual(given, args); return response; },
+    };
+    const wrap = (capability = true) => wrapSandboxCommand(manager, input, "/bin/sh", undefined, signal, {
+      collectDiagnostics: true, platform: "linux", capability, linuxFilesystemOnly: filesystemOnly ? filesystem : undefined,
+    });
+    assert.deepEqual(await wrap(), response);
+    const unavailable = { ...diagnostics, availability: "unavailable" };
+    response = { command: "sandbox without reporting", diagnostics: unavailable };
+    assert.deepEqual(await wrap(), response);
+    manager[plain] = () => assert.fail("Malformed diagnostics must not retry through another wrapper");
+    for (const bad of [
+      { command: input, diagnostics, linuxReport: report },
+      { command: "wrapper", diagnostics, linuxReport: undefined },
+      { command: "wrapper", diagnostics, linuxReport: { ...report, fd: 3 } },
+      { command: "wrapper", diagnostics, linuxReport: { ...report, helperFd: 4 } },
+      { command: "wrapper", diagnostics, linuxReport: { ...report, attach: false } },
+      { command: "wrapper", diagnostics, linuxReport: { ...report, writeHelper: false } },
+      { command: "wrapper", diagnostics: unavailable, linuxReport: report },
+      { command: "wrapper", diagnostics: { ...diagnostics, finish: null }, linuxReport: report },
+    ]) {
+      response = bad;
+      await assert.rejects(wrap(), /invalid Linux diagnostics wrapper/);
+    }
+    assert.equal(canceled, 8);
+    manager[plain] = (...given) => { assert.deepEqual(given, args); return "ordinary sandbox wrapper"; };
+    assert.deepEqual(await wrap(false), { command: "ordinary sandbox wrapper" });
+    delete manager[withDiagnostics];
+    assert.deepEqual(await wrap(), { command: "ordinary sandbox wrapper" });
+  });
+}
 
 test("finishFilesystemDiagnostics accepts bounded macOS kernel records only and is abort-safe", async () => {
   const controller = new AbortController();
@@ -75,14 +121,24 @@ test("finishFilesystemDiagnostics accepts bounded macOS kernel records only and 
     record, record, null, { ...record, access: "exec" }, { ...record, path: "relative" }, { ...record, path: "/bad\npath" },
     { ...record, path: `/${"a".repeat(4096)}` }, { ...record, access: "write", quality: "possible-blocked-write" },
     ...Array.from({ length: 64 }, (_, i) => ({ ...record, access: "write", path: `/tmp/file${i}` })),
-  ]), controller.signal), [{ path: record.path, access: record.access },
-    ...Array.from({ length: 7 }, (_, i) => ({ path: `/tmp/file${i}`, access: "write" }))]);
-  assert.deepEqual(await finishFilesystemDiagnostics(complete({ not: "an array" }), controller.signal), []);
-  assert.deepEqual(await finishFilesystemDiagnostics({ availability: "enabled", async finish() { throw new Error("fixture"); } }, controller.signal), []);
-  assert.deepEqual(await finishFilesystemDiagnostics({ availability: "unavailable", finish() { assert.fail(); } }, controller.signal), []);
-  const waiting = finishFilesystemDiagnostics({ availability: "enabled", finish: () => new Promise(() => {}) }, controller.signal);
+  ]), controller.signal, "kernel-denial"), [record,
+    ...Array.from({ length: 7 }, (_, i) => ({ path: `/tmp/file${i}`, access: "write", quality: "kernel-denial" }))]);
+  assert.deepEqual(await finishFilesystemDiagnostics(complete({ not: "an array" }), controller.signal, "kernel-denial"), []);
+  assert.deepEqual(await finishFilesystemDiagnostics({ availability: "enabled", async finish() { throw new Error("fixture"); } }, controller.signal, "kernel-denial"), []);
+  assert.deepEqual(await finishFilesystemDiagnostics({ availability: "unavailable", finish() { assert.fail(); } }, controller.signal, "kernel-denial"), []);
+  const waiting = finishFilesystemDiagnostics({ availability: "enabled", finish: () => new Promise(() => {}) }, controller.signal, "kernel-denial");
   controller.abort();
   assert.deepEqual(await waiting, []);
+});
+
+test("finishFilesystemDiagnostics accepts only bounded Linux possible blocked writes", async () => {
+  const signal = new AbortController().signal;
+  const record = { path: "/tmp/hint", access: "write", quality: "possible-blocked-write" };
+  const diagnostics = { availability: "enabled", async finish() {
+    return [record, record, { ...record, quality: "kernel-denial" }, { ...record, access: "read" },
+      { ...record, path: "relative" }, { ...record, path: "/bad\u001bpath" }, { ...record, path: `/${"é".repeat(2048)}` }];
+  }, cancel() {} };
+  assert.deepEqual(await finishFilesystemDiagnostics(diagnostics, signal, "possible-blocked-write"), [record]);
 });
 
 test("drainFilesystemDiagnostics starts at process close without delaying the stock Bash result or racing cleanup", async (t) => {
@@ -96,7 +152,7 @@ test("drainFilesystemDiagnostics starts at process close without delaying the st
   const bash = createBashToolDefinition(cwd, { operations: {
     async exec() {
       steps.push("close");
-      report = drainFilesystemDiagnostics(diagnostics, signal, async () => { steps.push("cleanup"); });
+      report = drainFilesystemDiagnostics(diagnostics, signal, async () => { steps.push("cleanup"); }, "kernel-denial");
       return { exitCode: 9 };
     },
   } });
@@ -104,10 +160,108 @@ test("drainFilesystemDiagnostics starts at process close without delaying the st
   assert.equal(result.structuredContent.exit_code, 9);
   assert.equal(typeof result.structuredContent.wall_time_seconds, "number");
   assert.deepEqual(steps, ["close", "drain"]);
-  const observation = { path: "/tmp/fixture", access: "read" };
-  resolveRecords([{ ...observation, quality: "kernel-denial" }]);
+  const observation = { path: "/tmp/fixture", access: "read", quality: "kernel-denial" };
+  resolveRecords([observation]);
   assert.deepEqual(await report, [observation]);
   assert.deepEqual(steps, ["close", "drain", "cleanup"]);
+});
+
+test("runWrapped completes stdout and stderr before retained diagnostic pipes are drained", {
+  skip: process.platform === "win32", timeout: 3000,
+}, async (t) => {
+  const { cwd } = fixture(t);
+  const script = join(cwd, "hold-report.cjs");
+  writeFileSync(script, `
+    const { readFileSync, writeSync } = require('node:fs');
+    const { spawn } = require('node:child_process');
+    readFileSync(3);
+    // A benign helper keeps both extra descriptors open after the workload exits.
+    const helper = spawn(process.execPath, ['-e', 'process.stdin.resume(); process.stdin.on("end", () => process.exit()); setTimeout(() => process.exit(), 5000)'], {
+      detached: true, stdio: [4, 'ignore', 5],
+    });
+    helper.unref();
+    writeSync(4, 'partial');
+    process.stdout.write('stdout');
+    process.stderr.write('stderr');
+    process.exitCode = 9;
+  `);
+  const command = [process.execPath, script].map((arg) => `'${arg.replaceAll("'", "'\\''")}'`).join(" ");
+  const output = { stdout: "", stderr: "" };
+  let reportStream, helperStream, pendingRecords, resolvePartial;
+  const partialReceived = new Promise((resolve) => { resolvePartial = resolve; });
+  let partial = "";
+  t.after(() => { reportStream?.destroy(); helperStream?.destroy(); });
+  const result = await runWrapped("/bin/sh", `exec ${command}`, cwd, undefined,
+    (data) => { output.stdout += data; }, (data) => { output.stderr += data; }, t.signal,
+    undefined, undefined, Buffer.from("environment"), {
+      report: { fd: 4, helperFd: 5, attach(stream) {
+        reportStream = stream;
+        stream.on("data", (data) => {
+          partial += data;
+          if (partial.length >= "partial".length) resolvePartial(partial);
+        });
+        pendingRecords = new Promise((resolve) => stream.once("end", () => resolve([])));
+      }, writeHelper(stream) { helperStream = stream; stream.end("helper"); } },
+      discard() {},
+    });
+  assert.equal(result.exitCode, 9);
+  assert.deepEqual(output, { stdout: "stdout", stderr: "stderr" });
+  assert.equal(reportStream.readableEnded, false);
+  assert.equal(result.diagnosticPipes.complete(), false);
+  assert.equal(await partialReceived, "partial");
+  const diagnostic = { availability: "enabled", finish: () => pendingRecords, cancel() {} };
+  const partialReport = { ...diagnostic, finish: async () => [
+    { path: "/partial", access: "write", quality: "possible-blocked-write" },
+  ] };
+  assert.deepEqual(await finishFilesystemDiagnostics(partialReport, t.signal, "possible-blocked-write", result.diagnosticPipes.complete), []);
+  const records = await drainFilesystemDiagnostics(diagnostic, t.signal, async () => {
+    result.diagnosticPipes.close();
+  }, "possible-blocked-write", result.diagnosticPipes.complete);
+  assert.deepEqual(records, []);
+  assert.equal(reportStream.destroyed, true);
+  assert.equal(helperStream.destroyed, true);
+});
+
+test("runWrapped rejects an interrupted FD 3 transfer after the child has exited", {
+  skip: process.platform === "win32", timeout: 3000,
+}, async (t) => {
+  const { cwd } = fixture(t);
+  const script = join(cwd, "hold-workload.cjs");
+  writeFileSync(script, `
+    const { spawn } = require('node:child_process');
+    // Keep the local pipe open without reading, so a large write cannot finish.
+    const holder = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 5000)'], {
+      detached: true, stdio: [3, 'ignore', 'ignore'],
+    });
+    holder.unref();
+    process.stdout.write(String(holder.pid));
+    process.stderr.write('exiting');
+  `);
+  const command = [process.execPath, script].map((arg) => `'${arg.replaceAll("'", "'\\''")}'`).join(" ");
+  let stdout = "", stderr = "", endReport;
+  const reportEnded = new Promise((resolve) => { endReport = resolve; });
+  let discarded = false;
+  let holderPid;
+  t.after(() => { if (holderPid) process.kill(holderPid); });
+  const result = runWrapped("/bin/sh", `exec ${command}`, cwd, undefined,
+    (data) => { stdout += data; }, (data) => { stderr += data; }, t.signal,
+    undefined, undefined, Buffer.alloc(4 * 1024 * 1024), {
+      report: { fd: 4, helperFd: 5, attach(stream) { stream.once("end", endReport); stream.resume(); },
+        writeHelper(stream) { stream.end(); } },
+      discard() { discarded = true; },
+    });
+  const settled = result.then(() => "settled", () => "settled");
+  // Only the primary child holds FD 4, so its EOF precedes the deliberate interruption of FD 3.
+  await reportEnded;
+  const state = await Promise.race([settled, delay(50, "pending")]);
+  holderPid = Number(stdout);
+  assert.ok(holderPid > 0);
+  assert.equal(stderr, "exiting");
+  assert.equal(state, "pending");
+  process.kill(holderPid);
+  holderPid = undefined;
+  await assert.rejects(result, /private Linux workload transfer failed/);
+  assert.equal(discarded, true);
 });
 
 test("wrapSandboxCommand follows the installed runtime's public diagnostics contract", { skip: process.platform !== "darwin" }, async () => {
@@ -118,14 +272,14 @@ test("wrapSandboxCommand follows the installed runtime's public diagnostics cont
     const input = "printf fixture";
     const wrapped = await wrapSandboxCommand(manager, input, "/bin/sh", {
       filesystem: { denyRead: [], denyWrite: [], allowWrite: [] },
-    }, controller.signal, true, process.platform);
+    }, controller.signal, { collectDiagnostics: true, platform: process.platform });
     diagnostics = wrapped.diagnostics;
     assert.notEqual(wrapped.command, input);
     if (runtime.supportsInvocationFilesystemDiagnostics === true) {
       assert.ok(["enabled", "unavailable"].includes(diagnostics?.availability));
       assert.equal(typeof diagnostics?.finish, "function");
       assert.equal(typeof diagnostics?.cancel, "function");
-      assert.deepEqual(await finishFilesystemDiagnostics(diagnostics, controller.signal), []);
+      assert.deepEqual(await finishFilesystemDiagnostics(diagnostics, controller.signal, "kernel-denial"), []);
     } else assert.equal(diagnostics, undefined);
   } finally {
     diagnostics?.cancel();

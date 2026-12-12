@@ -523,12 +523,13 @@ is refused. These are shell exceptions, not grants for native path tools.
 
 OS filesystem denials do **not** synchronously open an approval dialog. With
 filesystem enforcement active, the shell aliases can include best-effort,
-invocation-scoped macOS kernel diagnostics when the installed runtime supports
-collection. The published pinned runtime does not provide those reports; Linux
-also does not use this collection route. Missing reports do not rule out a
-sandbox denial. An observed denial does not establish why a command exited or
-whether any path is eligible for approval. Do not use command output alone to
-infer what to request. Partial side effects may already have occurred: check
+invocation-scoped filesystem diagnostics when the installed runtime and host
+support collection. macOS reports kernel denials; Linux reports possible blocked
+writes. A Linux hint is not a denial or permission decision: the write may have
+been allowed. Missing reports do not rule out a sandbox denial, and neither kind
+of report establishes why a command exited or whether access is eligible for
+approval. Do not use command output or diagnostics alone to infer what to
+request. Partial side effects may already have occurred: check
 them **before** explicitly retrying, and only retry if safe. Nothing retries a
 command automatically.
 

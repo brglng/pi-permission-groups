@@ -2297,9 +2297,9 @@ test("only explicit sandbox-off admits canonical bash; aliases stay confined for
   await assertConfined(id);
 });
 
-test("sandbox_bash reports an unknown filesystem diagnosis without trusting output or retrying", { timeout: 10000 }, async (t) => {
+test("sandbox_bash reports an unknown filesystem diagnosis for a write-free command without trusting output", { timeout: 10000 }, async (t) => {
   if (!hasLiveSandbox(t)) return;
-  const command = "printf 'run\\n' >> attempts.txt; printf 'Permission denied: unverified.txt\\n' >&2; exit 9";
+  const command = "printf 'Permission denied: unverified.txt\\n' >&2; exit 9";
   const { workspace, executeApproved, command: setPermissions, dialogs } = setup({ defaultGroup: "globalEntry",
     groups: { globalEntry: { tools: { bash: "pass" } } } });
   mkdirSync(workspace);
@@ -2315,11 +2315,23 @@ test("sandbox_bash reports an unknown filesystem diagnosis without trusting outp
   assert.match(text, /explicit retry of sandbox_bash/);
   assert.match(text, /Partial side effects may already have occurred\. Check for them before retrying/);
   assert.doesNotMatch(text, /unverified\.txt/);
-  assert.equal(readFileSync(join(workspace, "attempts.txt"), "utf8"), "run\n");
   assert.equal(dialogs.length, 0);
 
   await setPermissions("sandbox filesystem yolo");
   assert.equal((await run()).content.length, 1);
+});
+
+test("sandbox_bash runs a failed command only once regardless of diagnostics", { timeout: 10000 }, async (t) => {
+  if (!hasLiveSandbox(t)) return;
+  const { workspace, executeApproved, dialogs } = setup({ defaultGroup: "globalEntry",
+    groups: { globalEntry: { tools: { bash: "pass" } } } });
+  mkdirSync(workspace);
+  const result = await executeApproved("sandbox_bash", { command: "printf 'run\\n' >> attempts.txt; exit 9" });
+  assert.equal(result.isError, true);
+  assert.equal(result.structuredContent.exit_code, 9);
+  assert.match(result.content.at(-1).text, /This call is never retried automatically/);
+  assert.equal(readFileSync(join(workspace, "attempts.txt"), "utf8"), "run\n");
+  assert.equal(dialogs.length, 0);
 });
 
 test("sandbox_bash in a child omits request guidance when the parent changes filesystem policy mid-call", { ...relayTestOptions, timeout: 10000 }, async (t) => {
@@ -2340,7 +2352,6 @@ test("sandbox_bash in a child omits request guidance when the parent changes fil
     const result = await pending;
     assert.equal(result.structuredContent.exit_code, 9);
     const text = result.content.at(-1).text;
-    assert.match(text, /cause, path, and access type are unverified/);
     assert.match(text, /Check for them before retrying/);
     assert.doesNotMatch(text, /filesystemAccess/);
     assert.equal(root.dialogs.length, 0);
@@ -3034,16 +3045,12 @@ test("sandbox_powershell never launches when sandbox confinement is unavailable"
   assert.ok(!existsSync(`${executable}.calls`));
 });
 
-test("sandbox_powershell runs a typed PowerShell command under the live OS sandbox", { skip: !powerShellAliasHost, timeout: 10_000 }, async (t) => {
-  if (!findSandboxPowerShell()) return t.skip("pwsh not installed");
-  if (!hasLiveSandbox(t)) return;
-  mkdirSync(dirs.project);
-  // Keep PowerShell's startup directories in the fixture's writable workspace,
-  // not in the runner home, which remains read-only inside the sandbox.
+function configurePowerShellScratch(t, cwd) {
+  // Keep PowerShell's startup directories in the writable fixture workspace.
   for (const kind of ["CACHE", "CONFIG", "DATA", "STATE"]) {
     const name = `XDG_${kind}_HOME`;
     const previous = process.env[name];
-    const directory = join(dirs.project, `powershell-${kind.toLowerCase()}`);
+    const directory = join(cwd, `powershell-${kind.toLowerCase()}`);
     mkdirSync(directory);
     process.env[name] = directory;
     t.after(() => {
@@ -3051,6 +3058,62 @@ test("sandbox_powershell runs a typed PowerShell command under the live OS sandb
       else process.env[name] = previous;
     });
   }
+}
+
+for (const network of [true, false]) {
+  test(`sandbox_bash and sandbox_powershell report advisory Linux writes (network=${network})`, {
+    skip: process.platform !== "linux", timeout: 20_000,
+  }, async (t) => {
+    const supported = sandboxRuntime.supportsInvocationFilesystemDiagnostics === true;
+    const required = process.env.PI_PERMISSION_GROUPS_REQUIRE_LINUX_DIAGNOSTICS === "1";
+    const pwsh = findSandboxPowerShell();
+    if (required) {
+      assert.ok(supported, "Release validation requires Linux invocation filesystem diagnostics from the runtime candidate");
+      assert.ok(pwsh, "Release validation requires a real PowerShell executable");
+    } else if (!supported) return t.skip("runtime does not advertise invocation filesystem diagnostics");
+    if (!hasLiveSandbox(t)) return;
+    const { workspace, command, executeApproved, dialogs } = setup({ defaultGroup: "entry", groups: {
+      entry: { tools: { bash: "pass", powershell: "pass" }, sandbox: { filesystem: { "read-only": "allowRead" } } },
+    } }, "rpc", true, { activeTools: ["bash", "powershell"] });
+    mkdirSync(join(workspace, "read-only"), { recursive: true });
+    const cases = [["sandbox_bash", "bash-blocked.txt", {
+      command: "( : > read-only/bash-blocked.txt ) 2>/dev/null && exit 47; printf fixture; exit 9",
+    }, 9]];
+    if (pwsh) {
+      configurePowerShellScratch(t, workspace);
+      cases.push(["sandbox_powershell", "pwsh-blocked.txt", { command: `
+        $target = [IO.Path]::Combine((Get-Location).Path, 'read-only', 'pwsh-blocked.txt')
+        try { [IO.File]::WriteAllText($target, 'fixture') } catch { Write-Output 'fixture'; exit 0 }
+        exit 47
+      ` }, 0]);
+    } else t.diagnostic("pwsh not installed; only Bash is tested");
+    if (!network) await command("sandbox network yolo");
+    for (const [tool, name, input, exitCode] of cases) {
+      const path = join(workspace, "read-only", name);
+      const result = await executeApproved(tool, input);
+      assert.equal(result.structuredContent.exit_code, exitCode, JSON.stringify(result));
+      assert.equal(Boolean(result.isError), exitCode !== 0);
+      assert.equal(result.structuredContent.output.trim(), "fixture");
+      assert.equal(typeof result.structuredContent.wall_time_seconds, "number");
+      const text = result.content.at(-1).text;
+      assert.match(text, /Linux possible blocked writes for this invocation/);
+      assert.ok(text.includes(`- write ${JSON.stringify(path)}`), text);
+      assert.match(text, /a reported write may have been allowed.*not denials or permission decisions/);
+      assert.doesNotMatch(text, /kernel-reported denials/);
+      assert.equal(existsSync(path), false);
+      assert.deepEqual(dialogs, []);
+    }
+    const next = await executeApproved("sandbox_bash", { command: "printf clean" });
+    assert.equal(next.structuredContent.exit_code, 0);
+    assert.doesNotMatch(next.content.map(({ text }) => text).join("\n"), /blocked\.txt/);
+  });
+}
+
+test("sandbox_powershell runs a typed PowerShell command under the live OS sandbox", { skip: !powerShellAliasHost, timeout: 10_000 }, async (t) => {
+  if (!findSandboxPowerShell()) return t.skip("pwsh not installed");
+  if (!hasLiveSandbox(t)) return;
+  mkdirSync(dirs.project);
+  configurePowerShellScratch(t, dirs.project);
   const { executeApproved } = setup({ defaultGroup: "entry", groups: { entry: { tools: { powershell: "allow" } } } },
     "rpc", true, { activeTools: ["powershell"] });
   const result = await executeApproved("sandbox_powershell", powerShellInput);
