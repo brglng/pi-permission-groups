@@ -406,6 +406,13 @@ test("buildSandboxFilesystem retains representable live macOS globs and rejects 
 });
 
 test("buildSandboxNetwork detects pinned and local support for scoped SOCKS and exact Unix sockets", (t) => {
+  // The optional agent socket is covered separately with a test-owned socket.
+  const agent = process.env.SSH_AUTH_SOCK;
+  t.after(() => {
+    if (agent === undefined) delete process.env.SSH_AUTH_SOCK;
+    else process.env.SSH_AUTH_SOCK = agent;
+  });
+  delete process.env.SSH_AUTH_SOCK;
   const defaults = fixture(t).rules;
   const defaultNetwork = buildSandboxNetwork(defaults);
   assert.deepEqual(defaultNetwork.allowedDomains, []);
