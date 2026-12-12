@@ -1,7 +1,7 @@
 # @brglng/pi-permission-groups
 
 A [Pi](https://pi.dev) extension for tool-call policies, interactive
-approval, and OS confinement for agent `bash` and operator `!`/`!!`. It integrates with [pi2.nvim](#pi2nvim-integration) to review file
+approval, and OS confinement for agent shell and search tools and operator `!`/`!!`. It integrates with [pi2.nvim](#pi2nvim-integration) to review file
 changes as diffs in Neovim. Requires Node.js 22.19 or newer and a compatible Pi
 installation.
 
@@ -18,11 +18,11 @@ The operator can temporarily turn enforcement off (`yolo`) or back on
 
 | Command arguments | Effect of `yolo` |
 | --- | --- |
-| `tool yolo\|enforce` | Skip tool rule decisions, tool approvals and pi2.nvim diff review. Tool calls are treated as `pass` and still use the selected sandbox; a tool rule set to `allow` no longer bypasses it. |
+| `tool yolo\|enforce` | Skip tool rule decisions, tool approvals and pi2.nvim diff review. Tool calls are treated as `pass`; sandboxed tools still use the selected sandbox. |
 | `sandbox filesystem yolo\|enforce` | Skip sandbox path checks and filesystem prompts; `sandbox_request_access` cannot grant access. The Bash wrapper still enforces the network policy if it is active. |
 | `sandbox network yolo\|enforce` | Disable domain checks, Unix socket restrictions, and the built-in proxy for Bash. Filesystem enforcement stays active if enabled. |
 | `sandbox userShell yolo\|enforce` | Run operator `!`/`!!` outside the sandbox with `yolo`; `enforce` opts back into the active layers even if configuration opts out. Neither changes agent `bash`. |
-| `sandbox yolo\|enforce` | Toggle both sandbox resource layers together. With both off, Bash is not wrapped; tool denials and approvals still apply. |
+| `sandbox yolo\|enforce` | Toggle both sandbox resource layers together. With both off, the original `bash`, `grep`, and `find` follow ordinary tool policy; confined aliases do not run. |
 | `yolo\|enforce` | Toggle all three layers together. With all off, Pi's own tool validation and other extensions still apply. |
 
 Use these arguments after `/permission-groups`. `enforce` resumes the selected
@@ -63,8 +63,9 @@ form. An identical tool or resource key is updated in place; otherwise config
 specificity and stable tie ordering apply.
 
 Session rules win over configured rules, **including protected global denies**.
-While tool enforcement is active, tool `allow` still bypasses the sandbox.
-Sandbox rules affect only their resource and never skip a tool prompt. Relative
+While tool enforcement is active, tool `allow` bypasses native path checks on
+original tools, but never the sandbox on a `sandbox_*` alias. Sandbox rules
+affect only their resource and never skip a tool prompt. Relative
 path rules remain anchored to the session that issued them. Toggles affect
 subsequent decisions and do not change the OS restrictions of already-running
 processes. Session settings are not saved. Starting, resuming, or reloading
@@ -110,9 +111,10 @@ Only when neither scope decides does the built-in policy apply.
 Each file starts at `groups.default`. A matching rule sends the same call to its
 named group in that file. `pass`, `allow`, `deny`, and `ask` are built-in terminal
 results. Missing references and cycles are configuration errors. Tool-level
-`allow` is an explicit sandbox bypass. Tool-level `pass` skips the tool prompt
-but still applies the sandbox; an approved tool-level `ask` also applies the
-sandbox. `deny` blocks before execution.
+`allow` skips the tool prompt and any native path check on an original tool.
+`pass` skips the tool prompt; `ask` requires approval. Both retain applicable
+path checks. None of these actions disables enforcement on a `sandbox_*`
+alias. `deny` blocks before execution.
 
 ### Parameter Matching
 
@@ -127,7 +129,8 @@ require the exact same tool name, plus any parameter match shown in the table.
 | `grep`, `find`, `ffgrep`, `fffind`, `ls` | `path` scope matched against path globs; search patterns are ignored | Exact `path` scope; search patterns are ignored |
 | `bash`, `powershell` | Raw `command` matched against globs, without shell parsing | Exact full `command`, including whitespace |
 | `codemode` | Exact full `code`, including whitespace and newlines; source keys are literal, not globs | Exact full `code`, including whitespace and newlines |
-| All other tools, including `fff-multi-grep` | Argument maps are not supported; use a string-valued rule | Tool name only; arguments are ignored |
+| `fff-multi-grep` | Current workspace (`.`) matched against path globs | Current workspace; patterns and constraints are ignored |
+| All other tools | Argument maps are not supported; use a string-valued rule | Tool name only; arguments are ignored |
 
 For search tools and `ls`, an omitted `path` is treated as `.`; an empty `ls`
 path is also treated as `.`. Policy rules check the scope, not individual
@@ -243,8 +246,105 @@ symlinks:
 
 ### Sandbox
 
-**Agent `bash` and Pi's operator `!` and `!!` use the OS sandbox by default.**
-Operator commands use the active sandbox layers and any sandbox group selected
+**Use `sandbox_bash`, `sandbox_grep`, `sandbox_find`, and `sandbox_ls` for confined agent calls.**
+The extension leaves the canonical `bash`, `grep`, and `find` registrations to
+Pi or the extension that owns them. This also applies to stock Pi tools:
+registering a canonical wrapper would compete with late-loading extensions.
+Original tools follow ordinary tool decisions and applicable path checks.
+Permission to call an original `bash`, `grep`, `find`, or FFF tool does not
+mean it runs under OS confinement. Use the corresponding `sandbox_*` tool
+when OS confinement is required; permission-groups does not inject extra
+alias guidance into the system prompt or require choosing an alias.
+
+Pi can approve a batch before starting any of its tools. While any original
+`bash`, `grep`, or `find` call is authorized but not confirmed finished, the
+parent rejects permission changes and session switches or forks. Retry after Pi
+reports completion or cancellation. Once a switch or fork starts, original-tool
+admission closes. If another extension cancels the transition or it otherwise
+fails, run `/reload` to reopen admission; Pi does not report unsuccessful
+transitions to this extension. Confined aliases remain available when the
+sandbox can enforce their policy.
+
+Reload does not clear outstanding authorizations. A child retries reporting
+completion until the parent acknowledges it. If Pi never confirms completion
+(for example, after a crash), the parent keeps the authorization unresolved for
+its process lifetime; it does not assume a disconnect stopped the call. This
+tracking does not survive a full Pi process restart.
+
+An alias follows the original name's tool policy, named sandbox, and approval
+scope. An `allow` on the original name skips the alias's tool approval but never
+its sandbox. Aliases follow the availability of the original tools, not mode or
+permission changes, and fail closed if called without active enforcement or a
+working backend. A Pi tool allowlist must include both the original and its alias;
+this extension does not activate excluded originals or override a reserved alias
+already occupied by another tool. The standard `sandbox_grep` and `sandbox_find`
+use `rg` or `fd` from `PATH` inside the sandbox and accept the stock options.
+`sandbox_bash` uses standard Pi command and timeout behavior unless the
+same trusted Pi2 installation described below also owns the effective `bash`
+through `extensions/bg-tasks.ts`. In that case it supports `run_in_background`
+and `deadline_ms` without loading Pi2's background extension. Each command
+runs attached to its own sandbox wrapper; the call returns after wrapper
+startup for an explicit background run, or detaches after an attached call
+exceeds its `timeout` (seconds, default 120, clamped to 1–600). Wrapper startup
+is not command readiness. `deadline_ms` is one operator-only check-in for
+an explicit background run, not a kill timer. Do not append `&` to detach.
+
+The separate `sbx-…` IDs work only with `sandbox_wait_task`, `sandbox_stop_task`,
+`sandbox_task_input`, and `sandbox_list_tasks`. Include these tools in any
+explicit allowlist if needed. Each follows its own ordinary tool policy
+(including catch-all `ask`); granting input lets text reach a running command
+or interactive shell. Only explicit background tasks have an input pipe.
+`until` in a wait matches literal text in the retained output tail. Stop is
+asynchronous; use wait to check that cleanup finished. The extension retains
+up to 8 active/cleaning tasks and 32 finished records with up to 32 KiB of
+combined output per task. Notifications contain only an ID and status; no
+output log, host task adoption, Pi2 panel integration, or new model turn.
+
+The authorization lease lasts through confirmed sandbox cleanup. Permission
+changes and session switches/forks can be blocked until cleanup completes;
+there is a budget of 256 managed starts per permission version. Cancelling an
+attached call requests cleanup, but cancelling a wait or ending a turn after
+detach leaves the task running. Session shutdown/reload requests process-group
+cleanup. Child reload retains the cleanup reservation but not task IDs or
+output. This uses the existing process-group guarantee: a job that leaves the
+group or an abrupt Pi process crash can outlive that cleanup; the task tools
+cannot adopt surviving processes. Task IDs and output do not survive session
+rebind or permission version changes.
+
+When `PI_PERMISSION_GROUPS_PI2_ROOT` is set to a trusted absolute installation
+outside the workspace before launching Pi, `sandbox_grep` and `sandbox_find`
+reuse Pi2's options and implementation if the corresponding effective tool
+comes from that installation's `extensions/search-tools.ts`. An unrecognized
+owner does not contribute code or options to these aliases. If the effective
+`fffind`, `ffgrep`, or `fff-multi-grep` comes from `@ff-labs/pi-fff` installed
+by Pi in its global npm directory, the corresponding `sandbox_` alias uses
+that implementation. Project installations and lookalike files do not qualify.
+The installation identities are pinned when the extension first starts in a
+Pi process. Restart Pi after moving or updating a trusted installation.
+
+The Pi2 and FFF companion workers load only the verified extension after OS
+confinement is active. They protect denied file contents, but enumeration can
+still expose denied filenames or counts. Companion search currently requires
+a working macOS sandbox backend; it refuses to launch on Linux because the
+pinned backend cannot guarantee denies on new paths for the duration of a
+scan. It never substitutes an unconfined call. Companion search rechecks path
+policy before launch or reuse and before returning results. It rejects policy
+paths that resolve through aliases and filesystem grants or restrictions that
+would require globs. The runtime renders read and write rules from the same
+validated path snapshot without resolving them again. Denies take precedence
+and protect paths and their ancestors from moves; verified public SSH files
+remain exact-file read exceptions. FFF indexes the whole current
+workspace with a private worker and does not use ambient databases. Start Pi
+in a workspace other than the user's home or the filesystem root; only
+workspace-relative path constraints are supported. Reuse a cursor with the
+same tool and arguments. Cursors expire on worker exit, owner, workspace, or
+effective permission changes, and after idle timeout.
+`sandbox_ls` uses Pi's stock directory listing schema and formatting. It hides
+entries blocked by filesystem policy, including entries awaiting approval,
+before sorting or applying output limits. The canonical `ls` behavior is unchanged.
+
+Pi's operator `!` and `!!` use the OS sandbox by default. Operator commands
+use the active sandbox layers and any sandbox group selected
 by the command, but do not request agent tool approval. An unmatched network
 request from an operator shell is denied unless an existing session host grant
 covers it; it does not open a prompt. Set `groups.<group>.sandbox.userShell`
@@ -252,10 +352,10 @@ to `false` to opt out, or use the session command above. `!!` still excludes
 the output from agent context.
 
 The extension checks the path argument of `read`, `write`, and `edit`, and
-only the **starting scope** of `grep`, `find`, `ffgrep`, `fffind`, and `ls`.
-These checks do not isolate in-process tools or prevent recursive searches
-from visiting protected files. Other tools, including `powershell`, `codemode`,
-and arbitrary extension tools, are not OS-confined by this extension.
+only the **starting scope** of `ffgrep`, `fffind`, and `ls`. These checks do
+not isolate in-process tools or prevent recursive searches from visiting
+protected files. Other tools, including `powershell`, `codemode`, and arbitrary
+extension tools, are not OS-confined by this extension.
 
 The `sandbox.network`, `sandbox.filesystem`, `sandbox.unixSockets`, and
 `sandbox.unauthenticatedSocksProxy` sections in `groups.<name>`
@@ -322,15 +422,20 @@ On both platforms, restrictions that conflict with required runtime paths fail
 closed. A filesystem policy that cannot be represented does not silently
 fall back to weaker permissions.
 
-`bash` confinement uses `@brglng/sandbox-runtime`: macOS requires a functioning
-`sandbox-exec`; Linux and Android require the runtime's supported
-Bubblewrap, networking, and seccomp backends. The pinned runtime's Linux
-dependency check requires `socat` even in filesystem-only mode (`sandbox
-network yolo`). On Linux and Android, filesystem enforcement with network
-YOLO also requires an updated runtime capable of turning off Unix socket
-blocking without dropping filesystem enforcement. Version 0.0.82 refuses
-that mixed mode. If the backend is unavailable or cannot enforce the policy,
-`bash` fails rather than running unsandboxed.
+OS confinement uses `@brglng/sandbox-runtime`: macOS requires a functioning
+`sandbox-exec` and a runtime with trusted absolute bootstrap executables;
+Linux requires a runtime that verifies and uses the same system `bwrap` for
+its namespace probe and launch, absolute system helpers from `/usr/bin` or
+`/bin`, and its bundled seccomp helper. With network enforcement, Linux
+starts the bridges with a fixed shell and environment. The workload shell
+and its environment (including PATH) are introduced only after the socket
+filter is installed. Confined launches on Android/Termux
+are unavailable without that trusted Linux bootstrap; no alternate Termux
+trust configuration is supported. The Linux check requires `socat` even in
+filesystem-only mode (`sandbox network yolo`), which also requires runtime
+support for turning off Unix socket blocking without dropping filesystem
+confinement. If the backend cannot enforce the policy, confined calls fail
+rather than running unsandboxed.
 The shell can generally read ordinary paths, including outside the project.
 Shell writes require an allowed path except for runtime scratch space
 (such as `/tmp/agents`) and required devices. There is no general write grant
@@ -437,9 +542,9 @@ disconnects or the child cancels, the request cannot grant permission. The
 relay is not a sandbox against other processes running as the same OS user.
 
 For headless runs, use tool `pass` to skip the tool prompt while keeping
-sandbox checks, and scope resource grants narrowly. Use tool `allow` only
-for intentional sandbox bypasses. Loading this extension only in the parent does not
-enforce policy inside a child.
+applicable path checks, use `sandbox_*` when OS confinement is required,
+and scope resource grants narrowly. Loading this extension only in the
+parent does not enforce policy inside a child.
 
 ## pi2.nvim Integration
 
