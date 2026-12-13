@@ -387,30 +387,45 @@ test("forwarded sandbox approval rechecks authority after a successful acknowled
 });
 
 test("a child shell filesystemAccess session grant requires a repeated declaration", { ...relayTestOptions, timeout: 8000 }, async (t) => {
-  if (!hasLiveSandbox(t)) return;
   const command = 'test "$(cat review.txt)" = fixture';
   const root = setup({ defaultGroup: "globalEntry", groups: { globalEntry: { tools: { bash: { [command]: "review" } } },
-    review: { sandbox: { filesystem: { "review.txt": "ask" } } } } });
+    review: { tools: { bash: "ask" }, sandbox: { filesystem: { "review.txt": "ask" } } } } });
   const alias = root.startRelay(t);
   mkdirSync(dirs.project);
   writeFileSync(join(dirs.project, "review.txt"), "fixture");
   const child = localChild(alias);
   const request = { command, filesystemAccess: [{ kind: "read", path: "review.txt", reason: "Review fixture" }] };
-  const shown = root.nextDialog(t.signal);
-  const pending = child.executeApproved("sandbox_bash", request);
-  assert.match((await shown).title, /Review fixture/);
-  root.dialogs.at(-1).resolve(sessionChoice);
+  const policy = loadPolicy(dirs.project, true);
+  const selection = JSON.stringify(["review", "default", "globalEntry"]);
+  assert.equal(policy.sandbox("bash", { command }).selection, selection);
+  assert.equal(policy.sandbox("bash", { command: "printf other" }).selection, JSON.stringify(["default", "globalEntry"]));
+
+  const id = randomUUID();
+  const toolShown = root.nextDialog(t.signal);
+  const admission = child.call("sandbox_bash", request, { toolCallId: id });
+  const toolDialog = await toolShown;
+  assert.match(toolDialog.title, /^Allow bash\?/);
+  assert.doesNotMatch(toolDialog.title, /filesystemAccess|Review fixture/);
+  toolDialog.resolve(sessionChoice);
+  assert.equal(await admission, undefined);
+  const toolGrant = { kind: "tool", key: { tool: "bash", subject: command } };
+  assert.deepEqual((await requestSessionState(alias, [], t.signal)).grants, [toolGrant]);
+  if (!hasLiveSandbox(t)) return;
+
+  const filesystemShown = root.nextDialog(t.signal);
+  const pending = child.execute("sandbox_bash", request, t.signal, id);
+  const filesystemDialog = await filesystemShown;
+  assert.match(filesystemDialog.title, /Review fixture/);
+  filesystemDialog.resolve(sessionChoice);
   assert.equal((await pending).structuredContent.exit_code, 0);
   const sibling = localChild(alias);
   assertBashFailure(await sibling.executeApproved("sandbox_bash", { command }));
   assert.equal((await sibling.executeApproved("sandbox_bash", request)).structuredContent.exit_code, 0);
-  assert.equal(root.dialogs.length, 1);
+  assert.equal(root.dialogs.length, 2);
   const { grants } = await requestSessionState(alias, [], t.signal);
-  assert.equal(grants.length, 1);
-  assert.equal(grants[0].kind, "filesystem");
-  const [tool, selection, cwd, kind, paths] = JSON.parse(grants[0].key);
-  assert.deepEqual([tool, selection, cwd, kind, paths], ["sandbox_bash", JSON.stringify(["review", "default", "default"]),
-    realpathSync(dirs.project), "read", [join(dirs.project, "review.txt")]]);
+  assert.deepEqual(grants, [toolGrant, { kind: "filesystem", key: JSON.stringify([
+    "sandbox_bash", selection, realpathSync(dirs.project), "read", [join(dirs.project, "review.txt")], false, policy.filesystemGrantPolicy,
+  ]) }]);
 });
 
 test("scoped relay grants require a live acknowledgment and reject stale or invalid scope", relayTestOptions, async (t) => {
@@ -2497,7 +2512,8 @@ function assertBashFailure(result) {
 }
 
 test("only explicit sandbox-off admits canonical bash; aliases stay confined for allow, pass and ask", { skip: process.platform !== "darwin", timeout: 6000 }, async (t) => {
-  const fixture = setup({ defaultGroup: "globalEntry", groups: { globalEntry: { tools: { bash: "pass" } } } });
+  const bashPolicy = (action) => ({ defaultGroup: "globalEntry", groups: { globalEntry: { tools: { bash: action } } } });
+  const fixture = setup(bashPolicy("pass"));
   mkdirSync(fixture.workspace);
   writeFileSync(join(fixture.workspace, ".env"), "synthetic fixture");
   const escapePath = { command: "cat .env" };
@@ -2516,7 +2532,7 @@ test("only explicit sandbox-off admits canonical bash; aliases stay confined for
   await fixture.command("yolo");
   assert.match((await fixture.execute("bash", escapePath)).content[0].text, /synthetic fixture/);
   await fixture.command("enforce");
-  config("global", { defaultGroup: "globalEntry", groups: { globalEntry: { tools: { bash: "allow" } } } });
+  config("global", withShippedDefaults(bashPolicy("allow")));
   fixture.sessionStart();
   assert.match((await fixture.call("bash", escapePath)).reason, /Cannot use canonical bash/);
   await fixture.command("sandbox yolo");
@@ -2525,7 +2541,7 @@ test("only explicit sandbox-off admits canonical bash; aliases stay confined for
   await assertConfined();
   await fixture.command("tool yolo");
   await assertConfined();
-  config("global", { defaultGroup: "globalEntry", groups: { globalEntry: { tools: { bash: "ask" } } } });
+  config("global", withShippedDefaults(bashPolicy("ask")));
   fixture.sessionStart();
   const shown = fixture.nextDialog();
   const id = randomUUID();
