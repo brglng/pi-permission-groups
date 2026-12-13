@@ -15,17 +15,17 @@ import { domainHost, filesystemPattern, filesystemPaths, isWithin, nativeAbsolut
 import { filesystemGrantKey, permissionCommandCompletions, sessionCommandWords, updateEnforcement, type ApprovalScope, type FilesystemApprovalScope, type SessionGrant, type SessionState, type ToolGrant } from "./session-state.ts";
 import { buildSandboxFilesystem, checkSandboxBackend, findSandboxPowerShell, requireExactMacOSFilesystem, sandboxedBash, sandboxPowerShellCommand, shellGrantTarget, supportsMacOSRegularFileReadGrants, type FilesystemGrant, type SandboxFilesystemDiagnostic } from "./sandbox-runtime.ts";
 import { runSandboxSearch, validateSearchInput } from "./sandbox-search.ts";
-import { companionRequest, compileCompanionFilesystem, compileFffFilesystem, fffTools, isFffTool, requireCompanionBackend, requireFffWorkspace, startCompanionWorker,
+import { companionRequest, compileCompanionFilesystem, compileFffFilesystem, fffTools, isFffTool, requireCompanionBackend, requireFffWorkspace, startCompanionWorker, supportsCompanionBackend,
   startupSearchTrust, validateCompanionInput,
   type SearchOwner, type SearchTool } from "./sandbox-companion.ts";
 
 type ShellTool = "bash" | "powershell";
 const isShellTool = (tool: string): tool is ShellTool => tool === "bash" || tool === "powershell";
-const canonicalTools = ["bash", "powershell", "grep", "find"] as const;
-const confinedTools = [...canonicalTools, "ls", ...fffTools] as const;
+const confinedTools = ["bash", "powershell", "grep", "find", "ls", ...fffTools] as const;
 const guardedFileTools = ["read", "write", "edit"] as const;
-const sandboxOriginals = [...canonicalTools, "ls", ...guardedFileTools] as const;
-const isSandboxOriginal = (name: string) => sandboxOriginals.some((tool) => tool === name);
+// FFF originals retain ordinary extension-tool admission with filesystem enforcement off.
+const isLeasedOriginal = (name: string) => !isFffTool(name) &&
+  (confinedTools.some((tool) => tool === name) || guardedFileTools.some((tool) => tool === name));
 type ConfinedTool = typeof confinedTools[number];
 const sandboxAlias = (tool: ConfinedTool) => `sandbox_${tool}`;
 const selfPath = realpathSync(fileURLToPath(import.meta.url));
@@ -839,7 +839,7 @@ export default function permission(pi: ExtensionAPI) {
     JSON.stringify([event.toolName, event.toolCallId, event.parentToolCallId]);
 
   pi.on("tool_execution_start", (event) => {
-    if (!isSandboxOriginal(event.toolName)) return;
+    if (!isLeasedOriginal(event.toolName)) return;
     const key = canonicalKey(event);
     const call = canonicalCalls.get(key);
     if (call) call.pending++;
@@ -1654,7 +1654,9 @@ export default function permission(pi: ExtensionAPI) {
   async function decide(event: ToolCallEvent, ctx: ExtensionContext) {
     const { toolName: calledName, toolCallId } = event;
     const aliasTool = confinedTools.find((name) => sandboxAlias(name) === calledName);
-    const sandboxOriginal = isSandboxOriginal(calledName);
+    const confinedOriginal = confinedTools.find((name) => name === calledName);
+    const leasedOriginal = isLeasedOriginal(calledName);
+    const guardedFile = guardedFileTools.some((name) => name === calledName);
     const toolName = aliasTool ?? calledName;
     const isFileTool = toolName === "edit" || toolName === "write";
     const active = AbortSignal.any([sandboxSession.signal, ...(ctx.signal ? [ctx.signal] : [])]);
@@ -1668,32 +1670,32 @@ export default function permission(pi: ExtensionAPI) {
     }
     const isPi2Rpc = ctx.mode === "rpc" && Boolean(process.env.PI_NVIM_SCOPE_FILE);
     const aliasGuidance = () => {
-      const alternativeTool = confinedTools.find((name) => name === calledName);
-      const alternative = alternativeTool && aliasAvailable(alternativeTool) && sandboxLayerActive(alternativeTool, state)
-        ? ` Use ${sandboxAlias(alternativeTool)} with an applicable policy instead.`
-        : sandboxOriginal ? " No sandbox alias is available for this call." : "";
+      const alternative = confinedOriginal && aliasAvailable(confinedOriginal) && sandboxLayerActive(confinedOriginal, state)
+        ? ` Use ${sandboxAlias(confinedOriginal)} with an applicable policy instead.`
+        : confinedOriginal || guardedFile ? " No sandbox alias is available for this call." : "";
       const bashFeatures = calledName === "bash" && isPi2Rpc
         ? " sandbox_bash supports only built-in Pi Bash features, not Pi2 Bash features." : "";
       return alternative + bashFeatures;
     };
-    const guardedFile = guardedFileTools.some((name) => name === calledName);
     // Shell and search stay blocked without dispatch provenance. File tools use
     // live ownership under the assumption that registrations remain stable.
-    if (sandboxOriginal && !guardedFile && sandboxLayerActive(calledName, state)) {
-      return rejected(`Cannot use canonical ${calledName} with sandbox enforcement active.${aliasGuidance()}`, isFileTool);
+    if (confinedOriginal && sandboxLayerActive(confinedOriginal, state)) {
+      const guidance = isFffTool(confinedOriginal) && !supportsCompanionBackend()
+        ? " No supported confined route is available on this backend." : aliasGuidance();
+      return rejected(`Cannot use canonical ${calledName} with sandbox enforcement active.${guidance}`, isFileTool);
     }
-    const original = sandboxOriginal ? toolInfo(calledName) : undefined;
+    const original = leasedOriginal ? toolInfo(calledName) : undefined;
     const checked = ownsTool(original, checkedToolParameters.get(calledName));
     if (guardedFile && filesystem && !checked) {
       return rejected(`Cannot use canonical ${calledName} with sandbox enforcement active: the guarded file tool is not the effective registry owner.${aliasGuidance()}`, isFileTool);
     }
     const stock = original?.sourceInfo?.source === "builtin";
     const replacementOwner = foreignToolOwner(original);
-    if (sandboxOriginal && !checked && !stock && replacementOwner === undefined) {
+    if (leasedOriginal && !checked && !stock && replacementOwner === undefined) {
       return rejected(`No effective owner is available for ${calledName}.`, isFileTool);
     }
     function originalUnchanged() {
-      if (!sandboxOriginal) return true;
+      if (!leasedOriginal) return true;
       const current = toolInfo(calledName);
       return current?.parameters === original?.parameters && (replacementOwner !== undefined
         ? foreignToolOwner(current) === replacementOwner
@@ -1702,7 +1704,7 @@ export default function permission(pi: ExtensionAPI) {
     async function admitOriginal() {
       const changed = () => rejected(`Tool ownership changed during approval for ${calledName}.`, isFileTool);
       if (!originalUnchanged()) return changed();
-      if (sandboxOriginal && !await admitCanonical(event, state, active)) {
+      if (leasedOriginal && !await admitCanonical(event, state, active)) {
         return rejected(transitionClosed || state.canonicalAdmissionClosed ? transitionCanonical
           : `Could not secure a current authorization for ${calledName}. Retry after the permission state settles.`);
       }
@@ -1754,7 +1756,7 @@ export default function permission(pi: ExtensionAPI) {
         ? rejected(`Tool arguments changed during approval for ${calledName}.`, isFileTool) : undefined);
     }
     try {
-      const action = tool ? loaded!(toolName, stockInput, state.rules, calledName) : "pass";
+      const action = tool ? loaded!(toolName, stockInput, state.rules) : "pass";
       if (action === "deny") return rejected(`Permission policy denied ${toolName}.`, isFileTool);
       const requests = declared ? filesystemAccessRequests(input) : [];
       if (action === "allow" && !aliasTool) {
@@ -1892,7 +1894,7 @@ export default function permission(pi: ExtensionAPI) {
             if (latest.version !== state.version) throw new Error(`Permission state changed for ${toolName}.`);
             if (policy !== loaded || canonicalCwd(cwd) !== canonical || !originalUnchanged() || (aliasTool && !aliasAvailable(aliasTool)) ||
                 ((declared || sandbox === "ask") && JSON.stringify(event.input) !== inputSnapshot) || pathForApproval() !== subject ||
-                (tool && loaded!(toolName, stockInput, latest.rules, calledName) !== action)) {
+                (tool && loaded!(toolName, stockInput, latest.rules) !== action)) {
               throw new Error(`Sandbox policy changed for ${toolName}.`);
             }
             const current = nativeFilesystemPaths(cwd, subject, read);

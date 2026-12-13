@@ -14,7 +14,7 @@ import { loadPolicy } from "../extensions/policy.ts";
 import { buildSandboxFilesystem, buildSandboxNetwork, checkSandboxBackend, findSandboxPowerShell, matchesShellGrant, sandboxedBash, sandboxPowerShellCommand, sandboxNetworkFilter, shellGrantTarget, linuxWorkloadEnvironment, wrapSandboxCommand, finishFilesystemDiagnostics, drainFilesystemDiagnostics, runWrapped } from "../extensions/sandbox-runtime.ts";
 import { hasLiveSandbox, requireLiveSandbox } from "./live-sandbox.mjs";
 
-function fixture(t, groups) {
+function fixture(t, groups, delegateDefaults = true) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-permission-sandbox-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const cwd = join(root, "work");
@@ -22,6 +22,14 @@ function fixture(t, groups) {
   const old = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = join(root, "agent");
   if (groups) {
+    if (delegateDefaults) {
+      const custom = groups.custom;
+      const sandbox = custom.sandbox ?? {};
+      groups = { ...groups, custom: { ...custom, sandbox: {
+        ...sandbox, filesystem: { "**": "default", ...sandbox.filesystem }, network: { "*": "default", ...sandbox.network },
+        unixSockets: { "**": "default", ...sandbox.unixSockets }, unauthenticatedSocksProxy: { "*": "default", ...sandbox.unauthenticatedSocksProxy },
+      } } };
+    }
     const config = join(process.env.PI_CODING_AGENT_DIR, "extensions", "pi-permission-groups");
     mkdirSync(config, { recursive: true });
     writeFileSync(join(config, "config.json"), JSON.stringify({ defaultGroup: "custom", groups }));
@@ -621,6 +629,21 @@ test("buildSandboxFilesystem only restores verified public SSH files under the h
   }
 });
 
+test("buildSandboxFilesystem rejects an unrepresentable root miss without explicit delegation", (t) => {
+  const { cwd, rules } = fixture(t, { custom: { sandbox: { filesystem: { ".": "allow" } } } }, false);
+  assert.equal(rules.path(["/outside-fixture"], true), "ask");
+  assert.equal(rules.hasExactLiteralReadAsk(join(cwd, "missing")), false);
+  for (const platform of ["darwin", "linux"]) {
+    assert.throws(() => buildSandboxFilesystem(rules, cwd, [], platform), /cannot restrict reads at the filesystem root.*"\*\*": "default"/);
+  }
+  const explicit = fixture(t, { custom: { sandbox: { filesystem: { ".": "allow", "**": "default" } } } }, false);
+  for (const platform of ["darwin", "linux"]) {
+    const compiled = buildSandboxFilesystem(explicit.rules, explicit.cwd, [], platform);
+    assert.ok(compiled.allowWrite.includes(explicit.cwd));
+    assert.ok(compiled.denyRead.includes(join(explicit.cwd, ".env")));
+  }
+});
+
 test("buildSandboxFilesystem compiles a scoped read approval for a shipped exact exception", (t) => {
   const { root, cwd } = fixture(t);
   const home = join(root, "home");
@@ -632,7 +655,7 @@ test("buildSandboxFilesystem compiles a scoped read approval for a shipped exact
   const config = join(agent, "extensions", "pi-permission-groups");
   mkdirSync(config, { recursive: true });
   writeFileSync(join(config, "config.json"), JSON.stringify({ defaultGroup: "custom", groups: {
-    custom: { sandbox: { filesystem: { "~/.ssh/known_hosts": "ask" } } },
+    custom: { sandbox: { filesystem: { "**": "default", "~/.ssh/known_hosts": "ask" } } },
   } }));
   const prior = process.env.HOME;
   const priorAgent = process.env.PI_CODING_AGENT_DIR;
@@ -654,7 +677,10 @@ test("buildSandboxFilesystem compiles a scoped read approval for a shipped exact
   assert.ok(linux.denyRead.includes(ssh));
   assert.ok(linux.denyWrite.includes(key));
   assert.ok(linux.allowRead.includes(key));
-  assert.throws(() => buildSandboxFilesystem(rules, cwd, [{ ...grant, kind: "write" }], "linux"), /grant inside an explicit ask or deny subtree/);
+  const ungranted = buildSandboxFilesystem(rules, cwd, [{ ...grant, kind: "write" }], "linux");
+  assert.ok(ungranted.denyWrite.includes(key));
+  assert.ok(!ungranted.allowWrite.includes(key));
+  assert.ok(!ungranted.allowRead.includes(key));
 });
 
 test("buildSandboxFilesystem does not infer exact read exceptions from custom path names", (t) => {
@@ -692,6 +718,20 @@ test("buildSandboxFilesystem compiles Linux read-only glob snapshots only within
   assert.throws(() => buildSandboxFilesystem(rules, cwd, [], "linux"), /regular file/);
 });
 
+test("buildSandboxFilesystem compiles named glob intersections only when representable", { skip: process.platform !== "darwin" }, (t) => {
+  const enclosed = fixture(t, { custom: { sandbox: { filesystem: { src: "details" } } }, details: { sandbox: {
+    filesystem: { "src/**/blocked?.txt": "deny", "other/*.txt": "deny" },
+  } } });
+  const compiled = buildSandboxFilesystem(enclosed.rules, enclosed.cwd, [], "darwin");
+  assert.ok(compiled.denyRead.includes(join(enclosed.cwd, "src/**/blocked?.txt")));
+  assert.ok(!compiled.denyRead.includes(join(enclosed.cwd, "other/*.txt")));
+  const ambiguous = fixture(t, { custom: { sandbox: { filesystem: { "src/**/blocked?.txt": "details" } } }, details: { sandbox: {
+    filesystem: { "src/nested": "deny" },
+  } } });
+  assert.throws(() => buildSandboxFilesystem(ambiguous.rules, ambiguous.cwd, [], "darwin"),
+    /cannot compile overlapping named rule patterns .*blocked.*nested/);
+});
+
 test("buildSandboxFilesystem retains representable live macOS globs and rejects conflicting overlaps", { skip: process.platform !== "darwin" }, (t) => {
   const { cwd, rules } = fixture(t, { custom: { sandbox: { filesystem: { "src/**/secret?.[pt]em": "deny" } } } });
   const glob = join(cwd, "src/**/secret?.[pt]em");
@@ -718,7 +758,7 @@ test("buildSandboxNetwork detects pinned and local support for scoped SOCKS and 
   assert.deepEqual(defaultNetwork.allowUnixSockets, []);
   assert.equal("filterUnauthenticatedSocksDestination" in buildSandboxNetwork(defaults, "android"), false);
   const socks = fixture(t, { custom: { sandbox: { unauthenticatedSocksProxy: {
-    "127.0.0.1:*": "deny", "127.0.0.1:45678": "allow",
+    "127.0.0.1:*": "deny", "127.0.0.1:45678": "allow", "127.0.0.1:1080": "deny",
   } } } });
   const capable = "filterUnauthenticatedSocksDestination" in NetworkConfigSchema.shape;
   assert.equal("filterUnauthenticatedSocksDestination" in defaultNetwork, capable && ["darwin", "linux"].includes(process.platform));
@@ -795,8 +835,18 @@ test("buildSandboxNetwork treats the shipped agent socket as an optional exact e
   assert.deepEqual(network.allowUnixSockets, []);
   assert.deepEqual(network.allowUnixSocketPaths, "allowUnixSocketPaths" in NetworkConfigSchema.shape ? [endpoint] : undefined);
   assert.equal(buildSandboxNetwork(rules, "linux").allowUnixSocketPaths, undefined);
-  for (const sandbox of [{ unixSockets: { [endpoint]: "deny" } }, { unixSockets: { [`${cwd}/**`]: "ask" } },
-    { filesystem: { [endpoint]: "deny" } }]) {
+  const noDelegation = fixture(t, { custom: { sandbox: { filesystem: { "**": "default" } } } }, false).rules;
+  assert.deepEqual(noDelegation.unixSocketPaths(process.env).literal, []);
+  assert.equal(noDelegation.unauthenticatedSocksEndpointFilter(), undefined);
+  const delegates = fixture(t, { custom: { sandbox: {
+    filesystem: { "**": "default" }, unixSockets: { "**": "default" }, unauthenticatedSocksProxy: { "*": "default" },
+  } } }, false).rules;
+  assert.deepEqual(delegates.unixSocketPaths(process.env).literal, [endpoint]);
+  assert.equal(delegates.unauthenticatedSocksEndpointFilter()("127.0.0.1:45678"), true);
+  assert.equal(delegates.unauthenticatedSocksEndpointFilter(false), undefined);
+  const broadRestriction = fixture(t, { custom: { sandbox: { unixSockets: { [`${cwd}/**`]: "ask" } } } }).rules;
+  assert.deepEqual(buildSandboxNetwork(broadRestriction, "darwin").allowUnixSocketPaths, network.allowUnixSocketPaths);
+  for (const sandbox of [{ unixSockets: { [endpoint]: "deny" } }, { filesystem: { [endpoint]: "deny" } }]) {
     const restricted = fixture(t, { custom: { sandbox } }).rules;
     assert.equal(buildSandboxNetwork(restricted, "darwin").allowUnixSocketPaths, undefined);
   }
@@ -868,12 +918,11 @@ test("buildSandboxNetwork checks the owned SOCKS listener independently of desti
   const { rules } = fixture(t, { custom: { sandbox: {
     network: { "denied.example.test": "deny", "prompt.example.test": "ask" },
   } } });
-  const { rules: narrowed } = fixture(t, { custom: { sandbox: { unauthenticatedSocksProxy: { "127.0.0.1:*": "deny" } } } });
   let port;
   let latest = rules;
   const ordinary = [];
   const authorize = sandboxNetworkFilter(rules, async () => {
-    latest = narrowed;
+    latest = fixture(t, { custom: { sandbox: { unauthenticatedSocksProxy: { [`127.0.0.1:${port}`]: "deny" } } } }).rules;
     return true;
   }, new AbortController().signal);
   const network = buildSandboxNetwork(rules, process.platform, {

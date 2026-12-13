@@ -22,6 +22,11 @@ export type ExactMacOSFilesystem = Filesystem & { macOSExactFilesystem: { allowR
 
 export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grants: FilesystemGrant[], platform = process.platform,
   exactMacOS = false, runtimePaths: readonly string[] = getDefaultWritePaths()): Filesystem & Partial<Pick<ExactMacOSFilesystem, "macOSExactFilesystem">> {
+  const rootRead = policy.literalPath(["/"], true, "read");
+  if (rootRead === "ask" || rootRead === "deny") {
+    throw new Error("Cannot enforce sandbox filesystem policy: the backend cannot restrict reads at the filesystem root. " +
+      'Explicitly delegate the filesystem baseline (for example, "**": "default") or configure a representable root policy.');
+  }
   const linux = platform === "linux" || platform === "android";
   const canonical = (path: string) => filesystemPaths(cwd, path).at(-1)!;
   // The runtime injects these write allowances independently of our config.

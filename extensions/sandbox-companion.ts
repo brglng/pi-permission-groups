@@ -101,10 +101,12 @@ export function companionRequest(input: Record<string, unknown>, signal?: AbortS
 
 const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
 
+// Linux's pinned bind-mount backend omits nonexistent deny paths. An index
+// can outlive their creation; an existence check before launch is not proof.
+export const supportsCompanionBackend = (platform = process.platform) => platform === "darwin";
+
 export function requireCompanionBackend(platform = process.platform): void {
-  // Linux's pinned bind-mount backend omits nonexistent deny paths. An index
-  // can outlive their creation; an existence check before launch is not proof.
-  if (platform !== "darwin") {
+  if (!supportsCompanionBackend(platform)) {
     throw new Error("Confined companion search is unavailable on this backend: it cannot guarantee denied-content confinement throughout the scan. No unconfined search was run.");
   }
 }

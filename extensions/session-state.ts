@@ -63,7 +63,7 @@ export function selectionKey(value: unknown): value is string {
   if (typeof value !== "string") return false;
   try {
     const groups: unknown = JSON.parse(value);
-    return Array.isArray(groups) && groups.length === 3 && groups.every((group) => typeof group === "string" && group.trim());
+    return Array.isArray(groups) && groups.length > 0 && groups.every((group) => typeof group === "string" && group.trim());
   } catch { return false; }
 }
 

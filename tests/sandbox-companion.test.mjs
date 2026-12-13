@@ -97,7 +97,7 @@ test('compileCompanionFilesystem rechecks restrictive paths and rejects mutable 
   const agent = join(root, 'agent');
   const config = join(agent, 'extensions', 'pi-permission-groups');
   mkdirSync(config, { recursive: true });
-  writeFileSync(join(config, 'config.json'), JSON.stringify({ defaultGroup: 'custom', groups: { custom: { sandbox: { filesystem: { './restricted': 'deny' } } } } }));
+  writeFileSync(join(config, 'config.json'), JSON.stringify({ defaultGroup: 'custom', groups: { custom: { sandbox: { filesystem: { '**': 'default', './restricted': 'deny' } } } } }));
   environment(t, 'PI_CODING_AGENT_DIR', agent);
   const policy = loadPolicy(cwd, false);
   const first = policy.sandbox('grep', {});
@@ -132,7 +132,7 @@ test('compileFffFilesystem replaces only an exact file ask without widening its 
   const readonly = join(cwd, 'read-only.txt');
   writeFileSync(readonly, 'fixture');
   writeFileSync(join(config, 'config.json'), JSON.stringify({ defaultGroup: 'custom', groups: { custom: {
-    sandbox: { filesystem: { './notes.txt': 'ask', './review': 'ask', './read-only.txt': 'allowRead' } },
+    sandbox: { filesystem: { '**': 'default', './notes.txt': 'ask', './review': 'ask', './read-only.txt': 'allowRead' } },
   } } }));
   environment(t, 'PI_CODING_AGENT_DIR', agent);
   environment(t, 'HOME', home);
@@ -179,7 +179,7 @@ test('compileFffFilesystem requires literal ask provenance across config layers 
   mkdirSync(dirname(localFile), { recursive: true });
   writeFileSync(candidate, 'fixture');
   const config = (filesystem, detail, group = 'entry') => ({ defaultGroup: group, groups: {
-    [group]: { sandbox: { filesystem } }, ...(detail && { detail: { sandbox: { filesystem: detail } } }),
+    [group]: { sandbox: { filesystem: { "**": "default", ...filesystem } } }, ...(detail && { detail: { sandbox: { filesystem: detail } } }),
   } });
   const global = (filesystem, detail) => writeFileSync(globalFile, JSON.stringify(config(filesystem, detail)));
   const compile = (trusted = false, session) => {
@@ -217,9 +217,12 @@ test('compileFffFilesystem requires literal ask provenance across config layers 
   assert.throws(() => compile(), refused);
   global({ './notes.txt/**': 'ask' });
   writeFileSync(localFile, JSON.stringify(config({ './notes.txt': 'ask' }, undefined, 'project')));
+  assert.deepEqual(compile(true).macOSExactFilesystem.regularFileReadGrants, [candidate]);
+  writeFileSync(localFile, JSON.stringify(config({ '**': 'entry' }, undefined, 'project')));
   assert.throws(() => compile(true), refused);
-
   global({ './notes.txt': 'ask' });
+  assert.throws(() => compile(true), refused); // A universal nonliteral gate is not exact provenance.
+
   const session = updateSessionRules(emptySessionRules(cwd), ['sandbox', 'filesystem', 'deny', 'notes.txt/**']);
   assert.deepEqual(session.filesystem, [['notes.txt', 'deny']]);
   assert.deepEqual(session.filesystemSubtrees, ['notes.txt']);

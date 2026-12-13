@@ -111,14 +111,22 @@ They have these limits:
 Files are read on session start and `/reload`. Missing files are fine. An
 invalid or unreadable policy blocks calls and reports the configuration error.
 
-Each file can select its entry group with `defaultGroup`. To combine decisions:
+A matching session rule overrides configuration. Otherwise start at the trusted
+project's `defaultGroup`, or the global file's `defaultGroup` if the project
+selects none, or the built-in `default` if neither selects one. Compare terminal
+rules across all matching branches reachable from that entry. The more specific
+rule wins, even over a broader `deny`. If no terminal rule decides, the result
+is `ask`; other entry groups are not tried implicitly.
 
-1. A global `deny` wins unless the **global** file sets
-   `"allowProjectOverrideGlobalDeny": true` at its root and the trusted project
-   explicitly decides.
-2. Otherwise, prefer an explicit project decision. If there is none, use the
-   global decision.
-3. If neither scope decides, use the [built-in policy](#built-in-policy).
+At equal specificity, the action order is `deny` > `ask` > `pass` > `allow`,
+then project > global > built-in. The **global** file can set
+`"allowProjectPolicyLooserThanGlobal": true` (default `false`) to prefer a
+project terminal rule over a non-project terminal rule in a tie, even when the
+project rule is less strict. For example, a tied project `allow` can beat a
+global `ask` or `deny`. The option does not change global vs. built-in ties.
+A rule's layer is where the deciding rule is defined, not where its group is
+referenced. Otherwise equal candidates retain stable traversal order. The
+option changes only rule ranking, not independent safety or confinement checks.
 
 ```json
 {
@@ -136,7 +144,7 @@ Each file can select its entry group with `defaultGroup`. To combine decisions:
       "sandbox": {
         "network": { "*.example.com": "pass", "private.example.com": "deny" },
         "userShell": "pass",
-        "filesystem": { "./**": "pass", "./.env": "deny" }
+        "filesystem": { "**": "default", "./**": "pass", "./.env": "deny" }
       }
     }
   }
@@ -145,10 +153,9 @@ Each file can select its entry group with `defaultGroup`. To combine decisions:
 
 ### Group Selection
 
-- Omitting `defaultGroup` leaves the built-in group as the fallback, without
-  overriding decisions from the other file. An explicit `defaultGroup` may
-  select `default` or another visible group. Omit `groups` when you only need
-  to select an already-defined group.
+- Omitting `defaultGroup` leaves entry selection to the next layer. An explicit
+  `defaultGroup` may select `default` or another visible group. Omit `groups`
+  when you only need to select an already-defined group.
 - Trusted project files can reference global groups in `defaultGroup` and in
   rules, but cannot redefine them. Global files cannot reference project groups.
 - Duplicate definitions, missing references, and cycles are configuration errors.
@@ -174,10 +181,13 @@ None of these actions disables enforcement on a `sandbox_*` alias.
 
 ### Parameter Matching
 
-Configured rules first match the tool name (literally or by glob). A
-string-valued rule matches the whole tool without checking arguments. An
-object-valued rule checks the parameter listed below. Session grants always
-require the exact same tool name, plus any parameter match shown in the table.
+Configure confined aliases by their original tool name: for example, use
+`grep`, not `sandbox_grep`. Built-in, global, project, and session tool rules
+all match that original name (literally or by glob). A rule keyed to the alias
+name does not decide calls to that alias. A string-valued rule matches the
+whole tool without checking arguments. An object-valued rule checks the
+parameter listed below. Session grants always require the exact same original
+tool name, plus any parameter match shown in the table.
 
 | Tools | Configuration (object-valued rule) | Allow in this session |
 | --- | --- | --- |
@@ -192,17 +202,15 @@ For search tools and `ls`, an omitted `path` is treated as `.`; an empty `ls`
 path is also treated as `.`. Policy rules check the scope, not individual
 files visited or returned by the tool.
 
-For example, to allow one `codemode` snippet and ask for the rest:
+For example, to allow one `codemode` snippet in a trusted project and ask for
+others, use this project config:
 
 ```json
 {
   "defaultGroup": "workspace",
   "groups": {
     "workspace": {
-      "tools": [
-        { "codemode": { "text(1);\ntext(2);": "allow" } },
-        { "codemode": "ask" }
-      ]
+      "tools": { "codemode": { "text(1);\ntext(2);": "allow" } }
     }
   }
 }
@@ -213,21 +221,18 @@ matching any other tool.
 
 #### Ordering and Globs
 
-- **`tools` array:** Each entry contains exactly one tool name or glob and its
-  rule. A tool may appear more than once. Put exceptions first: entries are
-  tried in order.
-- **`tools` object:** Tool keys are ranked by specificity.
+- **`tools` object:** Rules are keyed by tool name or glob. Arrays are not supported.
 - **Whole-tool examples:** `"read": "allow"`, `"write": "deny"`, and
   `"ffgrep": "ask"` apply regardless of path. Use `sandbox.filesystem` for
   shared sandbox path rules and `tools` for tool-specific globs.
 
-Within argument maps and `tools` objects, an exact key wins. Otherwise, rank
-matching globs by these criteria, in order:
+Rank the terminal rule's tool selector first: exact name, then glob. Within
+the same selector rank, an exact argument wins over an argument glob, which
+wins over a whole-tool rule. Matching globs are ranked by:
 
 1. Fewer `**` segments.
 2. Fewer other wildcard operators.
 3. More literal characters.
-4. Earlier declaration in the configuration.
 
 For example, `src/private/*.txt` beats `src/**/secret.txt` for
 `src/private/secret.txt`. Globs use Node's POSIX matching, even for raw command
@@ -261,37 +266,38 @@ rules use separate matching and enforcement.
   `c -> d`. A project link escaping the workspace cannot confer a match even
   under its original spelling. An explicit path outside the workspace can
   still match without symlink traversal.
-- Within a scope, a conflicting `deny` reached through a valid link takes
+- A conflicting `deny` reached through a valid link takes
   precedence. Invalid traversal fails closed if a path rule for the tool could
   reach `deny` or `ask`; otherwise, the path rules do not match. Symlink loops
   in the requested path fail closed.
 
 ### Group Fallback
 
-Each policy layer starts at its selected `defaultGroup`:
+A matching selector can decide directly or lead to another group for the
+same call. A reference controls reachability, not rank. A branch with no
+explicit deciding rule contributes nothing, even if it has sandbox rules.
+Only a miss across the entire applicable tree yields `ask`. The symlink and
+invalid-path protections above still apply.
 
-1. Try tool rules in declaration order for a `tools` array, or specificity
-   order for a `tools` object. The first rule that reaches a decision wins,
-   subject to the symlink `deny` protection below. In either format, try
-   matching argument rules within a map in specificity order before moving to
-   the next tool rule. A map with no matching argument is skipped.
-2. A candidate can decide directly (`pass`, `allow`, `deny`, or `ask`) or send
-   the same call to a named group:
-   - A named `tools` object tries only its best matching tool rule; a named
-     `tools` array tries entries in order until one decides. Both try only the
-     best matching argument rule per map, subject to symlink `deny` protection.
-   - The built-in `default` uses its full tool rules, including the wildcard,
-     even when referenced as a named group.
-   - If the group has sandbox rules but does not decide the tool, enter its
-     sandbox with `pass`. Otherwise, if it has no decision, Pi silently
-     resumes with the next entry-group candidate.
-3. If no candidate decides, that file has no opinion. Global and trusted
-   project decisions are combined as described above; the built-in policy
-   applies only if neither decides. `ask` is a decision, not a fallback.
+To delegate regardless of the selector, use these keys **with a group name as
+the value**:
 
-This is the ordinary ranking order; the symlink `deny` precedence described
-above still applies. Missing group references and cycles fail configuration
-validation rather than triggering fallback.
+| Scope | Named fallback key |
+| --- | --- |
+| `tools` (tool name, including names containing `/`) | `"*"` |
+| `bash` and `powershell` command arguments | `"*"` |
+| Path tool arguments, `sandbox.filesystem`, `sandbox.unixSockets` | `"**"` |
+| `sandbox.network`, `sandbox.unauthenticatedSocksProxy` | `"*"` |
+
+`"*"` and `"**"` are not group names. A fallback is always reachable in its
+scope and its terminal rules compete with matching local rules; it is not
+tried only after a miss. For example, `"filesystem": {"**": "default"}`
+retains the built-in filesystem baseline and credential protections. To
+reuse a global policy, name its group explicitly. Terminal wildcard rules
+keep their normal meaning; a path `*` matches only one component where
+supported. `codemode` source keys are always literal (even `"*"`); delegate
+at the tool-name level instead. For `sandbox.userShell`, use the group name
+directly, for example `"userShell": "default"`.
 
 For example, put this in the global file and assume no project policy and no
 symlinks:
@@ -301,16 +307,17 @@ symlinks:
   "defaultGroup": "workspace",
   "groups": {
     "workspace": {
-      "tools": [
-        { "write": { "docs/index.md": "generated", "docs/generated/**": "generated" } },
-        { "write": { "docs/*.md": "ask" } },
-        { "write": { "docs/**": "deny" } }
-      ]
+      "tools": {
+        "write": {
+          "docs/index.md": "generated",
+          "docs/generated/**": "generated",
+          "docs/*.md": "ask",
+          "docs/**": "deny"
+        }
+      }
     },
     "generated": {
-      "tools": [
-        { "write": { "docs/generated/**": "allow" } }
-      ]
+      "tools": { "write": { "docs/generated/**": "allow" } }
     }
   }
 }
@@ -318,10 +325,10 @@ symlinks:
 
 | `write` path | Decision | Why |
 | --- | --- | --- |
-| `docs/generated/index.md` | `allow` | `generated` decides before the later `docs/**` denial. |
-| `docs/index.md` | `ask` | `generated` has no match, so Pi falls through to `docs/*.md` in `workspace`. |
+| `docs/generated/index.md` | `allow` | The terminal `docs/generated/**` rule is more specific than `docs/**`. |
+| `docs/index.md` | `ask` | `generated` has no match, and `docs/*.md` is more specific than `docs/**`. |
 | `docs/archive/index.md` | `deny` | Only `docs/**` matches. |
-| `notes.txt` | Built-in `ask` | No entry matches. The guarded tool checks filesystem policy before prompting. |
+| `notes.txt` | `ask` | No reachable terminal matches. The guarded tool checks filesystem policy before prompting. |
 
 ### Sandbox
 
@@ -333,11 +340,13 @@ Use the aliases for confined shell and search calls:
 | --- | --- | --- |
 | `bash`, `powershell` | `sandbox_bash`, `sandbox_powershell` | Filesystem and network enforcement both off |
 | `grep`, `find`, `ls` | `sandbox_grep`, `sandbox_find`, `sandbox_ls` | Explicit filesystem YOLO |
+| `fffind`, `ffgrep`, `fff-multi-grep` | `sandbox_fffind`, `sandbox_ffgrep`, `sandbox_fff-multi-grep` | Explicit filesystem YOLO |
 
 - While the relevant sandbox layer is active, tool `allow`, `ask`, `pass`,
   and tool-only YOLO do not unblock these canonical routes. When the original
   tools can run, they are not confined and tool policy still applies unless
-  disabled. Alias guidance appears on rejection, not in the system prompt.
+  disabled. Alias guidance appears on rejection, not in the system prompt. An
+  unavailable alias does not fall back to the original tool.
 - With filesystem enforcement active, `read`, `write`, and `edit` are eligible
   only if the live registry identifies this extension's guarded stock
   implementation as the effective owner. Unknown owners and ordinary overrides
@@ -453,11 +462,9 @@ approval. `!!` still excludes output from agent context.
 | `allow` | Run outside the sandbox. |
 | Visible group name | Resolve its `sandbox.userShell` without importing other resource rules. |
 
-- **Precedence:** The global overlay and entry come first, then the trusted
-  project overlay and entry, then the shipped default. With
-  `allowProjectOverrideGlobalDeny`, only a decision defined by a trusted project
-  can override global `deny`; a reference that merely inherits a global or
-  built-in decision cannot. A separate global `ask` still requires approval.
+- **Precedence:** Treat every applicable `userShell` rule as equally specific
+  and use the same action and layer tie-breaks. The shipped `pass` participates
+  only when reached. Session operator-shell toggles keep their priority.
 - **Unavailable approval or confinement:** The command does not fall back to
   unwrapped execution. Network access requiring a separate approval is denied
   unless an existing session host grant covers it; there is no second prompt.
@@ -472,13 +479,10 @@ In `groups.<name>`, the resource maps below accept `pass`, `allow`, `deny`,
   For filesystem rules, both permit reads and writes. `allowRead` permits reads
   and denies writes without a grant prompt. It is not a tool action, network
   action, or valid group name.
-- **Group overlays:** A group reached from `tools` overlays the entry group's
-  sandbox for that layer. If the named group has no resource decision, that
-  layer still uses its entry group's sandbox.
-- **Global restrictions:** A global `deny` (including `allowRead` for writes)
-  from the selected group or global default stays in force unless the global
-  file sets `allowProjectOverrideGlobalDeny` and a trusted project sandbox rule
-  explicitly decides.
+- **Group overlays:** All sandbox-bearing groups reached by matching tool
+  branches participate alongside the selected entry, even if a branch did not
+  win the tool decision. Resource references are gates; the deciding resource
+  pattern determines specificity. Tool and sandbox approvals remain separate.
 
 ##### Network (`sandbox.network`)
 
@@ -487,7 +491,7 @@ In `groups.<name>`, the resource maps below accept `pass`, `allow`, `deny`,
   come first, then longer suffixes, then `*`.
 - **Syntax:** Use ASCII hostnames (punycode for internationalized names).
   Ports, URL schemes and paths, and other wildcard syntax are not supported.
-- **Default:** The shipped `*` rule allows otherwise-unmatched valid
+- **Built-in:** The shipped `*` rule allows otherwise-unmatched valid
   destinations through the runtime's proxies, not direct outbound connections.
 - **Approval:** Configured `ask` rules still require approval. An unavailable
   approval route means denial. A session grant covers only the exact host.
@@ -498,9 +502,10 @@ In `groups.<name>`, the resource maps below accept `pass`, `allow`, `deny`,
   to name a subtree explicitly. Paths can be absolute, project-relative, or
   start with `~/`. Variable substitution and `..` are not supported. These
   restrictions do not change `tools` argument globs.
-- **Precedence:** The closest matching ancestor wins. Denials break ties
-  between equivalent roots in the same group. A denial via any resolved
-  symlink path blocks access.
+- **Precedence:** For literal rules the closest matching ancestor wins, and the
+  built-in root catch-all ranks last. Supported rich globs outrank literal
+  ancestors and are ranked by glob specificity. A denial on any resolved
+  path spelling blocks access.
 - **Native checks:** Native tools also check filesystem identity for aliases,
   including existing parents of new paths, and conservatively honor
   restrictions when an unresolved spelling may be an alias.
@@ -516,7 +521,9 @@ access.
 - **macOS:** With a capable runtime, a literal allows one socket path; the
   pinned runtime also supports explicit `/**` subtrees. Relative paths are
   resolved against the project, `~/` against home. Aliased paths, rich socket
-  globs, and conflicting overlapping grants and restrictions are rejected.
+  globs, and subtree grants with denied descendants that the backend cannot
+  represent are rejected. Literal sockets outrank subtrees; narrower matching
+  subtrees outrank broader ones.
 - **Linux and Android:** Unix sockets cannot be granted by path.
 - **Rules:** `allowRead` is not supported; allowing a socket does not make its
   protocol read-only. User-configured rules do not support environment patterns
@@ -558,18 +565,16 @@ not the requested destination.
   never from or into a process environment. Session rules use literal endpoints
   or globs, not variables.
 
-To decide a no-auth CONNECT:
+For a verified no-auth CONNECT listener, choose one ranked endpoint decision.
+Exact literals outrank the runtime variable, which outranks globs. Among globs,
+more literal characters win, then fewer wildcards. The same session override
+and tie-breaks apply. A missing decision, `deny`, `ask`, or an unknown listener
+means no unauthenticated access.
 
-1. Within each group, exact literals outrank the runtime variable, which
-   outranks globs. Among globs, more literal characters win.
-2. Every deciding layer (global, trusted project, session) must permit the
-   endpoint. With `allowProjectOverrideGlobalDeny`, a trusted project group's
-   explicit `allow` or `pass` can replace a global `deny` for that endpoint,
-   but cannot replace a global `ask` or override other deciding layers.
-3. Deny if no rule permits the endpoint, a deciding layer returns `deny` or
-   `ask`, or the listener port is unknown.
-
-Use `127.0.0.1:*` with `deny` to require authentication on every assigned port.
+To require authentication on every managed port, explicitly allowlist
+`PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT` in the declaring group and use
+its whole-pattern selector with `deny`. A configured endpoint glob does not
+outweigh the shipped runtime selector; an exact endpoint rule still outranks it.
 No-auth applies to any client that can reach the loopback listener, not just
 sandboxed commands. It does not grant direct network access: destinations must
 still be independently authorized by `sandbox.network`. HTTP authentication and
@@ -597,7 +602,10 @@ SOCKS authentication path. Linux cannot use the macOS SSH-agent socket grant.
   denials that may overlap the glob, rich write rules, and rich read denials.
   Verified SSH files and supported snapshots are mounted read-only without
   exposing the rest of the directory.
-- **Both:** An allow inside a literal denied subtree is rejected where
+- **Both:** A named rule involving a rich glob must have a representable
+  intersection with its gates. An identical glob or an enclosing literal gate
+  is supported; ambiguous overlaps are rejected at compilation. An allow
+  inside a literal denied subtree is rejected where
   precedence cannot be preserved, except for the verified built-in exact public
   SSH files and supported Linux/Android snapshots above. Restrictions that
   conflict with required runtime paths fail closed. Unrepresentable policy does
@@ -606,7 +614,10 @@ SOCKS authentication path. Linux cannot use the macOS SSH-agent socket grant.
 #### OS Backend Requirements
 
 OS confinement uses `@brglng/sandbox-runtime`. If the backend cannot enforce
-policy, confined calls fail rather than running unsandboxed.
+policy, confined calls fail rather than running unsandboxed. A named filesystem
+branch combining a rich glob with another path pattern must have a provably
+representable intersection; for example, a literal ancestor can gate a glob,
+but a partially overlapping gate that needs a new pattern is rejected.
 
 - **macOS:** Requires a functioning `sandbox-exec` and a runtime with trusted
   absolute bootstrap executables.
@@ -621,6 +632,10 @@ policy, confined calls fail rather than running unsandboxed.
   confinement.
 - **Android / Termux:** Confined launches require the trusted Linux bootstrap;
   there is no alternate Termux trust configuration.
+
+When using this repository’s project policy on Linux, both writable checkout
+roots must exist: `~/github/brglng/pi-permission-groups` and
+`~/github/brglng/sandbox-runtime`.
 
 #### Shell Access and Diagnostics
 
@@ -701,6 +716,10 @@ root must also exist unless an existing writable directory already covers it.
 
 Some combinations cannot be safely compiled:
 
+- An effective filesystem-root read `ask` (including a miss) or `deny`.
+  Use explicit delegation to a baseline the backend can enforce, such as
+  `"filesystem": { "**": "default" }`. A wildcard delegation does not
+  supply exact-file approval provenance for confined FFF.
 - Grants below an explicit denied or `ask` root.
 - Read-only directory grants containing an explicit restriction or write grant.
 - Restrictions covering required runtime write paths.
@@ -711,14 +730,18 @@ conflicting rules. A deny below a writable project root is supported.
 
 ### Built-in Policy
 
-The [built-in configuration](extensions/default-config.json) applies when
-neither global nor trusted project configuration decides.
+The immutable [built-in configuration](extensions/default-config.json) is
+selected when neither configuration selects an entry, or is reached via
+explicit delegation. Its optional verified Unix socket and managed SOCKS
+listener rules are not implicit grants for other entry groups.
 
 | Tools | Default decision |
 | --- | --- |
 | `read`, `grep`, `find`, `ls`, `ffgrep`, `fffind` | `pass` for the project root or a descendant; otherwise `ask` where the call passes validation. |
 | `codemode` | `allow`; the extension does not sandbox the call itself. |
-| `write`, `edit`, `fff-multi-grep`, sandbox aliases, and other tools | `ask`. |
+| `write`, `edit`, `fff-multi-grep`, and other original tools | `ask`. |
+
+Sandbox aliases inherit the corresponding original tool’s policy.
 
 Searches with no path use the project root. Outside paths, including symlink
 escapes, and indeterminate scopes do not qualify for `pass`. Configuring
@@ -739,9 +762,10 @@ applies, the shipped filesystem policy:
 
 This is not a recursive credential-name filter. Nested credentials and
 otherwise named files (for example, `./service/.env` or `./.env.production`)
-need explicit rules. A matching trusted project or global sandbox rule can
-replace a built-in decision, so a broad custom grant can shadow credential
-protection. Use specific rules and repeat the denials you intend to retain.
+need explicit rules. A broad custom grant does not replace a more specific
+shipped credential denial. An equally specific project rule can win only when
+`allowProjectPolicyLooserThanGlobal` is enabled; independent confinement checks
+still apply.
 
 ## Approval
 
