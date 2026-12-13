@@ -1354,7 +1354,7 @@ test("a path miss can use a less specific tool rule", async () => {
   assert.deepEqual(notifications, []);
 });
 
-test("failed named branches resume ranked default candidates without replay", async () => {
+test("unresolved named branches silently resume ranked default candidates in the UI", async () => {
   const path = "docs/private.md";
   const { command, call, notifications, dialogs } = setup({ defaultGroup: "globalEntry", groups: {
     globalEntry: {
@@ -1374,8 +1374,7 @@ test("failed named branches resume ranked default candidates without replay", as
   await command("sandbox filesystem yolo");
   notifications.length = 0;
   assert.equal(await call("read", { path }), undefined);
-  assert.deepEqual(notifications, ["chain", "specificArg", "broadArg", "specificTool", "broadTool"]
-    .map((group) => [`Permission policy (global): group "${group}" could not resolve.`, "warning"]));
+  assert.deepEqual(notifications, []);
   assert.deepEqual(dialogs, []);
 });
 
@@ -1387,7 +1386,7 @@ test("named group miss returns control to the default group", () => {
   assert.equal(loadPolicy(dirs.project, true)("read", { path: "docs/a.md" }), "allow");
 });
 
-test("headless warnings use stderr and omit raw arguments", async (t) => {
+test("unresolved named branches fall through without writing to stderr in headless mode", async (t) => {
   config("project", { defaultGroup: "projectEntry", groups: {
     projectEntry: { tools: { bash: "unresolved", "ba*": "allow" } }, unresolved: {},
   } });
@@ -1396,9 +1395,7 @@ test("headless warnings use stderr and omit raw arguments", async (t) => {
   await command("sandbox yolo");
   notifications.length = 0;
   assert.equal(await call("bash", { command: "sensitive argument" }, {}, { hasUI: false, mode: "json" }), undefined);
-  assert.deepEqual(stderr.mock.calls.map(({ arguments: [message] }) => message), [
-    'Permission policy (project): group "unresolved" could not resolve.\n',
-  ]);
+  assert.equal(stderr.mock.callCount(), 0);
   assert.deepEqual(notifications, []);
 });
 
@@ -1502,8 +1499,7 @@ test("invalid configuration fails closed", async () => {
     ["{", /Expected|Unexpected/],
     [{ defaultGroup: "projectEntry", groups: { projectEntry: { tools: { read: { "*": "missing" } } } } }, /unknown group/],
     [{ defaultGroup: "projectEntry", groups: { projectEntry: { tools: { read: { "**": "loop" } } }, loop: { tools: { read: "projectEntry" } } } }, /cycle/],
-    [{ defaultGroup: "projectEntry", groups: { projectEntry: { filesystem: {} } } }, /unknown key "filesystem"/],
-    [{ defaultGroup: "projectEntry", groups: { projectEntry: { fallback: "ask" } } }, /unknown key "fallback"/],
+    [{ defaultGroup: "projectEntry", groups: { projectEntry: { toolz: {} } } }, /groups\.projectEntry: unknown key "toolz"/],
     [{ defaultGroup: "projectEntry", groups: { projectEntry: { tools: { write: { "**": false } } } } }, /expected a group name/],
     [{ defaultGroup: "projectEntry", groups: { projectEntry: {}, allow: { tools: { read: "deny" } } } }, /terminal/],
     [{ groups: {}, allowProjectOverrideGlobalDeny: true }, /unknown key/],
@@ -1590,7 +1586,7 @@ test("shipped tool defaults pass only the supported in-project scopes", () => {
       "sandbox_ls", "sandbox_fffind", "other/tool"]) {
       assert.equal(policy(tool, { path: "." }), "ask", tool);
     }
-    assert.equal(policy("ls", { path: "." }, undefined, undefined, "sandbox_ls"), "ask");
+    assert.equal(policy("ls", { path: "." }, undefined, "sandbox_ls"), "ask");
     assert.equal(policy("read", { path: "@docs/leaf" }), "pass");
     assert.equal(policy("read", { path: "@../outside.txt" }), "ask");
     assert.equal(policy("read", { path: "~/outside.txt" }), "ask");
@@ -1599,7 +1595,7 @@ test("shipped tool defaults pass only the supported in-project scopes", () => {
     assert.equal(policy("read", { path: "Capture d'écran.txt" }), "ask");
   }
   config("project", { defaultGroup: "entry", groups: { entry: { tools: { ls: { ".": "pass" } } } } });
-  assert.equal(loadPolicy(dirs.project, true)("ls", { path: "." }, undefined, undefined, "sandbox_ls"), "pass");
+  assert.equal(loadPolicy(dirs.project, true)("ls", { path: "." }, undefined, "sandbox_ls"), "pass");
 });
 
 test("sandbox policy uses literal subtrees without traversing the workspace", () => {
@@ -1897,7 +1893,7 @@ test("invalid tool path traversal fails closed for reachable path restrictions",
   assert.equal(policy("bash", { command: "printf fixture" }), "allow");
   assert.equal(policy("write", { path: "normal/leaf" }), "allow");
   const overlay = updateSessionRules(emptySessionRules(project), ["tool", "pass", "read"]);
-  assert.equal(policy("read", { path: "linked/leaf" }, undefined, overlay), "pass");
+  assert.equal(policy("read", { path: "linked/leaf" }, overlay), "pass");
 });
 
 test("path globs expand environment variables and home in both scopes", (t) => {

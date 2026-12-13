@@ -43,7 +43,6 @@ type Config = {
   approvalTimeoutMs: number;
   sourceDigest?: string;
 };
-type Scope = "global" | "project" | "built-in" | "session";
 type SessionAction = Exclude<Action, "ask">;
 type SessionArgument = [pattern: string, action: SessionAction, pathPattern?: string];
 export type SessionRules = {
@@ -55,7 +54,6 @@ export type SessionRules = {
   unixSockets: [pattern: string, action: SessionAction][];
   unauthenticatedSocksProxy: [pattern: string, action: SessionAction][];
 };
-type Warn = (message: string) => void;
 
 const fileTools = new Set(["read", "write", "edit"]);
 const searchTools = new Set(["grep", "find", "fffind", "ffgrep", "fff-multi-grep", "ls"]);
@@ -466,8 +464,8 @@ function shippedPathMatcher(cwd: string, tool: string, input: Record<string, unk
   } };
 }
 
-function resolve(config: Pick<Config, "groups" | "defaultGroup"> | undefined, scope: Scope, tool: string, input: Record<string, unknown>,
-  pathMatch: (() => ReturnType<typeof pathGlobMatcher>) | undefined, warn?: Warn, ruleCwd?: string,
+function resolve(config: Pick<Config, "groups" | "defaultGroup"> | undefined, tool: string, input: Record<string, unknown>,
+  pathMatch: (() => ReturnType<typeof pathGlobMatcher>) | undefined, ruleCwd?: string,
   subjectCwd?: string, shippedTool = tool): ToolDecision | undefined {
   const entry = config?.defaultGroup === undefined ? undefined : config.groups.get(config.defaultGroup);
   if (!entry) return;
@@ -556,7 +554,6 @@ function resolve(config: Pick<Config, "groups" | "defaultGroup"> | undefined, sc
     for (const { name } of retry ? candidates : first ? [first] : []) {
       const action = resolveCandidate(name);
       if (action !== undefined) return action;
-      if (retry) warn?.(`Permission policy (${scope}): group ${JSON.stringify(name)} could not resolve.`);
     }
   }
 
@@ -979,7 +976,7 @@ function sandboxPolicy(cwd: string, global: Layer, project: Layer, builtin: Laye
   };
 }
 
-export type Policy = ((tool: string, input: Record<string, unknown>, warn?: Warn, session?: SessionRules, shippedTool?: string) => Action) & {
+export type Policy = ((tool: string, input: Record<string, unknown>, session?: SessionRules, shippedTool?: string) => Action) & {
   approvalTimeoutMs: number;
   filesystemGrantPolicy: string;
   sandbox(tool: string, input: Record<string, unknown>, session?: SessionRules): SandboxPolicy;
@@ -993,24 +990,24 @@ export function loadPolicy(cwd: string, trusted: boolean): Policy & { approvalTi
   else if (envDir?.startsWith("~/")) agentDir = join(homedir(), envDir.slice(2));
   const global = readConfig(join(agentDir, ...configPath), true, builtinConfig.groups);
   const project = trusted ? readConfig(join(cwd, ".pi", ...configPath), false, global?.groups ?? builtinConfig.groups) : undefined;
-  function select(tool: string, input: Record<string, unknown>, warn?: Warn, shippedTool = tool) {
+  function select(tool: string, input: Record<string, unknown>, shippedTool = tool) {
     const subject = pathSubject(tool, input);
     let matcher: ReturnType<typeof pathGlobMatcher> | undefined;
     const pathMatch = typeof subject === "string" ? () => matcher ??= pathGlobMatcher(cwd, subject) : undefined;
-    const base = resolve(global, "global", tool, input, pathMatch, warn, undefined, cwd, shippedTool);
+    const base = resolve(global, tool, input, pathMatch, undefined, cwd, shippedTool);
     const local = base?.action === "deny" && (base.invalidPath || !global?.allowProjectOverrideGlobalDeny)
-      ? undefined : resolve(project, "project", tool, input, pathMatch, warn, undefined, cwd, shippedTool);
-    const builtin = local || base ? undefined : resolve(builtinConfig, "built-in", tool, input, pathMatch, warn, undefined, cwd, shippedTool);
+      ? undefined : resolve(project, tool, input, pathMatch, undefined, cwd, shippedTool);
+    const builtin = local || base ? undefined : resolve(builtinConfig, tool, input, pathMatch, undefined, cwd, shippedTool);
     const decision = local ?? base ?? builtin;
     if (!decision) invalid("Built-in policy", "tool fallback did not resolve");
     return { action: decision.action, base, local, builtin } as const;
   }
-  return Object.assign((tool: string, input: Record<string, unknown>, warn?: Warn, session?: SessionRules, shippedTool?: string) => {
+  return Object.assign((tool: string, input: Record<string, unknown>, session?: SessionRules, shippedTool?: string) => {
     const subject = pathSubject(tool, input);
     let matcher: ReturnType<typeof pathGlobMatcher> | undefined;
-    const override = session?.tools.length ? resolve(sessionToolConfig(session), "session", tool, input,
-      typeof subject === "string" ? () => matcher ??= pathGlobMatcher(cwd, subject) : undefined, warn, session.cwd, cwd) : undefined;
-    return override?.action ?? select(tool, input, warn, shippedTool).action;
+    const override = session?.tools.length ? resolve(sessionToolConfig(session), tool, input,
+      typeof subject === "string" ? () => matcher ??= pathGlobMatcher(cwd, subject) : undefined, session.cwd, cwd) : undefined;
+    return override?.action ?? select(tool, input, shippedTool).action;
   }, {
     approvalTimeoutMs: global?.approvalTimeoutMs ?? builtinConfig.approvalTimeoutMs,
     filesystemGrantPolicy: createHash("sha256").update(JSON.stringify([defaultConfig, global?.sourceDigest, project?.sourceDigest])).digest("hex"),

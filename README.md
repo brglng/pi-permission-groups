@@ -216,9 +216,8 @@ matching any other tool.
   tried in order.
 - **`tools` object:** Tool keys are ranked by specificity.
 - **Whole-tool examples:** `"read": "allow"`, `"write": "deny"`, and
-  `"ffgrep": "ask"` apply regardless of path. The legacy `filesystem` and
-  `fallback` keys are invalid. Use `sandbox.filesystem` for shared sandbox
-  path rules and `tools` for tool-specific globs.
+  `"ffgrep": "ask"` apply regardless of path. Use `sandbox.filesystem` for
+  shared sandbox path rules and `tools` for tool-specific globs.
 
 Within argument maps and `tools` objects, an exact key wins. Otherwise, rank
 matching globs by these criteria, in order:
@@ -273,8 +272,7 @@ Each policy layer starts at its selected `defaultGroup`:
    order for a `tools` object. The first rule that reaches a decision wins,
    subject to the symlink `deny` protection below. In either format, try
    matching argument rules within a map in specificity order before moving to
-   the next tool rule. A map with no matching argument is skipped without a
-   warning.
+   the next tool rule. A map with no matching argument is skipped.
 2. A candidate can decide directly (`pass`, `allow`, `deny`, or `ask`) or send
    the same call to a named group:
    - A named `tools` object tries only its best matching tool rule; a named
@@ -283,8 +281,8 @@ Each policy layer starts at its selected `defaultGroup`:
    - The built-in `default` uses its full tool rules, including the wildcard,
      even when referenced as a named group.
    - If the group has sandbox rules but does not decide the tool, enter its
-     sandbox with `pass`. Otherwise, if it has no decision, Pi warns in its UI
-     (or stderr without a UI) and resumes with the next entry-group candidate.
+     sandbox with `pass`. Otherwise, if it has no decision, Pi silently
+     resumes with the next entry-group candidate.
 3. If no candidate decides, that file has no opinion. Global and trusted
    project decisions are combined as described above; the built-in policy
    applies only if neither decides. `ask` is a decision, not a fallback.
@@ -319,8 +317,8 @@ symlinks:
 | `write` path | Decision | Why |
 | --- | --- | --- |
 | `docs/generated/index.md` | `allow` | `generated` decides before the later `docs/**` denial. |
-| `docs/index.md` | `ask` | `generated` has no match, so Pi warns and falls through to `docs/*.md` in `workspace`. |
-| `docs/archive/index.md` | `deny` | Only `docs/**` matches; no warning. |
+| `docs/index.md` | `ask` | `generated` has no match, so Pi falls through to `docs/*.md` in `workspace`. |
+| `docs/archive/index.md` | `deny` | Only `docs/**` matches. |
 | `notes.txt` | Built-in `ask` | No entry matches. The guarded tool checks filesystem policy before prompting. |
 
 ### Sandbox

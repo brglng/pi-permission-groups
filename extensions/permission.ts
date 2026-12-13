@@ -986,7 +986,7 @@ export default function permission(pi: ExtensionAPI) {
       return grant;
     }
     if (input.filesystemAccess !== undefined) throw new Error(`No current filesystemAccess approval for ${tool}.`);
-    const action = state.enforcement.tool ? policy?.(tool, withoutFilesystemAccess(input), undefined, state.rules) : "pass";
+    const action = state.enforcement.tool ? policy?.(tool, withoutFilesystemAccess(input), state.rules) : "pass";
     if (action === "allow" || (!state.enforcement.filesystem && (action === "pass" || (action === "ask" && version)))) return;
     throw new Error(`No current sandbox approval for ${tool}.`);
   }
@@ -1286,7 +1286,7 @@ export default function permission(pi: ExtensionAPI) {
     const { tool, filesystem, network } = state.enforcement;
     if (!current) throw new Error(policyError ?? "Permission policy is unavailable.");
     const stockInput = withoutFilesystemAccess(params);
-    const action = tool ? current(shellTool, stockInput, undefined, state.rules) : "pass";
+    const action = tool ? current(shellTool, stockInput, state.rules) : "pass";
     const approved = ticket.approved;
     if (action === "deny") throw new Error(`Permission policy denied ${shellTool}.`);
     if (action === "ask" && !approved && !state.grants.some(({ kind, key }) => kind === "tool" && key.tool === shellTool && key.subject === params.command)) {
@@ -1353,7 +1353,7 @@ export default function permission(pi: ExtensionAPI) {
           if (canonical === undefined) return false;
           const latest = await liveState(active);
           if (!latest || active.aborted) return false;
-          const nextAction = latest.enforcement.tool ? current(shellTool, stockInput, undefined, latest.rules) : "pass";
+          const nextAction = latest.enforcement.tool ? current(shellTool, stockInput, latest.rules) : "pass";
           if (nextAction === "deny" || (nextAction === "ask" && action !== "ask")) return false;
           if (!latest.enforcement.network) return true;
           const domain = current.sandbox(shellTool, stockInput, latest.rules).domain(canonical);
@@ -1369,7 +1369,7 @@ export default function permission(pi: ExtensionAPI) {
       filesystem, network, beforeLaunch,
       onFilesystemDiagnostics: (report) => { diagnosticsReport = report; },
       liveSocksEndpointFilter: liveUnauthenticatedSocksEndpoint(current, (latest) => current.sandbox(shellTool, stockInput, latest.rules), (latest) => {
-        const next = latest.enforcement.tool ? current(shellTool, stockInput, undefined, latest.rules) : "pass";
+        const next = latest.enforcement.tool ? current(shellTool, stockInput, latest.rules) : "pass";
         return next !== "deny" && (next !== "ask" || action === "ask");
       }),
     });
@@ -1754,10 +1754,7 @@ export default function permission(pi: ExtensionAPI) {
         ? rejected(`Tool arguments changed during approval for ${calledName}.`, isFileTool) : undefined);
     }
     try {
-      const action = tool ? loaded!(toolName, stockInput, (message) => {
-        if (ctx.hasUI) ctx.ui.notify(message, "warning");
-        else process.stderr.write(`${message}\n`);
-      }, state.rules, calledName) : "pass";
+      const action = tool ? loaded!(toolName, stockInput, state.rules, calledName) : "pass";
       if (action === "deny") return rejected(`Permission policy denied ${toolName}.`, isFileTool);
       const requests = declared ? filesystemAccessRequests(input) : [];
       if (action === "allow" && !aliasTool) {
@@ -1895,7 +1892,7 @@ export default function permission(pi: ExtensionAPI) {
             if (latest.version !== state.version) throw new Error(`Permission state changed for ${toolName}.`);
             if (policy !== loaded || canonicalCwd(cwd) !== canonical || !originalUnchanged() || (aliasTool && !aliasAvailable(aliasTool)) ||
                 ((declared || sandbox === "ask") && JSON.stringify(event.input) !== inputSnapshot) || pathForApproval() !== subject ||
-                (tool && loaded!(toolName, stockInput, undefined, latest.rules, calledName) !== action)) {
+                (tool && loaded!(toolName, stockInput, latest.rules, calledName) !== action)) {
               throw new Error(`Sandbox policy changed for ${toolName}.`);
             }
             const current = nativeFilesystemPaths(cwd, subject, read);
