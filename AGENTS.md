@@ -1,5 +1,9 @@
 # Repository guidelines
 
+## Backward compatibility
+
+Backward compatibility is not a goal of this project. Do not consider backward compatibility unless the user explicitly asks for it.
+
 ## Permission policies
 
 - Never hardcode permission policies in implementation code. Define all built-in policies in the `default` group of `extensions/default-config.json`. If the schema cannot express an intended policy, stop and ask the user how to proceed.
