@@ -1,5 +1,7 @@
 # @brglng/pi-permission-groups
 
+**English** | [简体中文](README.zh-CN.md)
+
 A [Pi](https://pi.dev) extension that controls which tool calls run, which need
 approval, and which are blocked. It provides OS confinement for agent shell
 and search tools and operator `!`/`!!`, and integrates with
