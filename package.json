@@ -1,6 +1,6 @@
 {
   "name": "@brglng/pi-permission-groups",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Tool-call permission rules and approvals for Pi, with Pi2.nvim diff review",
   "type": "module",
   "license": "MPL-2.0",
@@ -20,6 +20,7 @@
     "typebox": "*"
   },
   "files": [
+    "README.zh-CN.md",
     "extensions/permission.ts",
     "extensions/approval-relay.ts",
     "extensions/session-state.ts",
