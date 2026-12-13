@@ -13,7 +13,7 @@ Backward compatibility is not a goal of this project. Do not consider backward c
 
 When preparing a release of either this extension or the sandbox runtime, first create and push a branch named `release/v<version_number>`. Do all release preparation and make all release-related changes on that branch:
 
-- Verify compatibility with the latest `pi2.nvim` API. If the extension is incompatible, update this extension without waiting for further approval and repeat verification until compatibility is confirmed.
+- For extension releases only, verify compatibility with the latest `pi2.nvim` API. If the extension is incompatible, update it without waiting for further approval and repeat verification until compatibility is confirmed.
 - Never modify `pi2.nvim` itself unless the user explicitly asks you to do so.
 - Check whether the sandbox runtime's upstream has changed since our last sandbox runtime release. If it has, integrate the upstream changes while preserving our additions and intentional behavior changes. Verify that the upstream functionality and our customizations still work together.
 
