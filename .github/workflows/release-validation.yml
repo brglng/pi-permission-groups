@@ -2,7 +2,10 @@ name: Release validation
 
 on:
   push:
-    branches: [release/file-only-grants, release-validation/0.10.0-0.0.84]
+    branches:
+      - release/file-only-grants
+      - release-validation/0.10.0-0.0.84
+      - 'release/v[0-9]+.[0-9]+.[0-9]+'
 
 permissions:
   contents: read
@@ -23,6 +26,7 @@ jobs:
           persist-credentials: false
 
       - name: Check out the pinned runtime candidate
+        if: ${{ !startsWith(github.ref_name, 'release/v') }}
         run: |
           case "$GITHUB_REF_NAME" in
             release/file-only-grants)
@@ -55,7 +59,9 @@ jobs:
 
       - name: Verify PowerShell for Linux diagnostic tests
         if: >-
-          runner.os == 'Linux' && github.ref_name == 'release/file-only-grants'
+          runner.os == 'Linux' &&
+          (startsWith(github.ref_name, 'release/v') ||
+          github.ref_name == 'release/file-only-grants')
         run: |
           if ! command -v pwsh >/dev/null; then
             source=https://packages.microsoft.com/config/ubuntu/24.04
@@ -69,33 +75,51 @@ jobs:
           pwsh -NoProfile -NonInteractive -Command 'Get-Host | Select Version'
 
       - uses: oven-sh/setup-bun@v2
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && !startsWith(github.ref_name, 'release/v')
         with:
           bun-version: '1.3.14'
 
       - name: Install runtime build dependencies
+        if: ${{ !startsWith(github.ref_name, 'release/v') }}
         working-directory: sandbox-runtime
         env:
           HUSKY: '0'
         run: npm ci
 
       - name: Build Linux seccomp helper
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && !startsWith(github.ref_name, 'release/v')
         working-directory: sandbox-runtime
         run: npm run build:seccomp
 
       - name: Build and pack runtime from source
+        if: ${{ !startsWith(github.ref_name, 'release/v') }}
         working-directory: sandbox-runtime
         run: |
           npm run build
           npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
 
       - name: Install extension dependencies with the local runtime tarball
-        id: install-extension
+        if: ${{ !startsWith(github.ref_name, 'release/v') }}
+        id: install-extension-candidate
         working-directory: pi-permission-groups
         run: |
           npm install --no-save --package-lock=false \
             "$RUNNER_TEMP"/brglng-sandbox-runtime-*.tgz
+
+      - name: Install extension dependencies with the published runtime
+        if: startsWith(github.ref_name, 'release/v')
+        id: install-extension-published
+        working-directory: pi-permission-groups
+        run: |
+          npm install --package-lock=false
+          node --input-type=commonjs <<'JS'
+          const runtime = '@brglng/sandbox-runtime';
+          const expected = require('./package.json').dependencies[runtime];
+          const installed = require(`./node_modules/${runtime}/package.json`);
+          if (expected !== installed.version) {
+            throw new Error(`Expected ${expected}, got ${installed.version}`);
+          }
+          JS
 
       - name: Test extension with required live confinement
         working-directory: pi-permission-groups
@@ -103,14 +127,16 @@ jobs:
           PI_PERMISSION_GROUPS_REQUIRE_LIVE_SANDBOX: '1'
           PI_PERMISSION_GROUPS_REQUIRE_LINUX_DIAGNOSTICS: >-
             ${{ runner.os == 'Linux' &&
-            github.ref_name == 'release/file-only-grants' && '1' || '0' }}
+            (startsWith(github.ref_name, 'release/v') ||
+            github.ref_name == 'release/file-only-grants') && '1' || '0' }}
         run: npm test
 
       - name: Require exact-file grants from the installed runtime (macOS)
         if: >-
-          ${{ !cancelled() && steps.install-extension.outcome == 'success' &&
-          runner.os == 'macOS' &&
-          github.ref_name == 'release/file-only-grants' }}
+          ${{ !cancelled() && runner.os == 'macOS' &&
+          (steps.install-extension-published.outcome == 'success' ||
+          (github.ref_name == 'release/file-only-grants' &&
+          steps.install-extension-candidate.outcome == 'success')) }}
         working-directory: pi-permission-groups
         run: |
           node --input-type=module <<'JS'
