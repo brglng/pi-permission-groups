@@ -19,9 +19,9 @@ and search tools and operator `!`/`!!`, and integrates with
      or add that path to `packages` in `~/.pi/agent/settings.json`.
 2. Start with the [built-in policy](#built-in-policy). To customize it, add a
    [global or trusted project policy](#configuration).
-3. Use the [sandbox aliases](#sandbox) for confined agent shell and search
-   calls. Use [`/permission-groups`](#slash-command) for temporary session
-   changes.
+3. Use the [guarded stock tools or sandbox aliases](#sandbox) for confined
+   agent shell and search calls. Use [`/permission-groups`](#slash-command)
+   for temporary session changes.
 
 ## Slash Command
 
@@ -175,9 +175,10 @@ These actions are terminal results, not names you can declare under `groups`.
 
 On guarded `read`, `write`, and `edit`, `allow` also bypasses filesystem policy
 for that call. It cannot open a blocked canonical route or bypass checks on an
-alias. `pass` requires a supported sandbox route under the active layers;
-without one it rejects the call with an error, never running it unconfined.
-None of these actions disables enforcement on a `sandbox_*` alias.
+alias. On guarded shell and search tools, `allow` skips the tool prompt
+but keeps active sandbox checks, just as on an alias. `pass` requires a
+supported sandbox route under the active layers; without one it rejects the
+call with an error, never running it unconfined.
 
 ### Parameter Matching
 
@@ -334,31 +335,37 @@ symlinks:
 
 #### Agent Tool Routes
 
-Use the aliases for confined shell and search calls:
-
-| Canonical tools | Confined aliases | When the canonical tools can run |
+| Canonical tools | Confined aliases | Layers checked by guarded stock tools |
 | --- | --- | --- |
-| `bash`, `powershell` | `sandbox_bash`, `sandbox_powershell` | Filesystem and network enforcement both off |
-| `grep`, `find`, `ls` | `sandbox_grep`, `sandbox_find`, `sandbox_ls` | Explicit filesystem YOLO |
-| `fffind`, `ffgrep`, `fff-multi-grep` | `sandbox_fffind`, `sandbox_ffgrep`, `sandbox_fff-multi-grep` | Explicit filesystem YOLO |
+| `bash`, `powershell` | `sandbox_bash`, `sandbox_powershell` | Filesystem and network, independently |
+| `grep`, `find`, `ls` | `sandbox_grep`, `sandbox_find`, `sandbox_ls` | Filesystem |
+| `read`, `write`, `edit` | None | Filesystem (native path checks; `allow` bypasses those checks) |
+| `fffind`, `ffgrep`, `fff-multi-grep` | `sandbox_fffind`, `sandbox_ffgrep`, `sandbox_fff-multi-grep` | No guarded canonical route; use an alias with filesystem enforcement active |
 
-- While the relevant sandbox layer is active, tool `allow`, `ask`, `pass`,
-  and tool-only YOLO do not unblock these canonical routes. When the original
-  tools can run, they are not confined and tool policy still applies unless
-  disabled. Alias guidance appears on rejection, not in the system prompt. An
-  unavailable alias does not fall back to the original tool.
-- With filesystem enforcement active, `read`, `write`, and `edit` are eligible
-  only if the live registry identifies this extension's guarded stock
-  implementation as the effective owner. Unknown owners and ordinary overrides
-  are blocked even with tool `allow`. There are no file-tool aliases.
-- Guarded file tools use native path checks, not OS process isolation. `pass`
-  retains the checks without a tool prompt; `ask` retains them and requests
-  scoped tool approval; `deny` blocks. Ownership checks assume stable tool
-  registrations: live metadata does not verify the executable Pi retained for
-  dispatch.
+- After startup or reload, the extension wraps tools that Pi reports as built-in
+  in the first `before_agent_start`, after all `session_start` and
+  `resources_discover` handlers have finished and before Pi selects the tool
+  loadout for that request. It leaves identifiable foreign owners in place.
+  While a relevant sandbox layer is active, canonical calls without a recognized
+  guarded owner are blocked regardless of tool policy, including before wrappers
+  are installed. With the relevant layers off, known owners follow ordinary tool
+  policy. Alias guidance appears on rejection. Neither route falls back to
+  unconfined execution when required confinement is unavailable.
+- Guarded shell and search tools use the same checks as their stock aliases;
+  both routes use the original tool's policy. `ls` and the file tools use
+  native path checks rather than OS process isolation. These checks are not
+  atomic protection against concurrent filesystem changes.
+- **Pi 1.8.0 ownership limitation:** The SDK can label custom tools supplied
+  through `baseToolsOverride` as `builtin`. This extension cannot distinguish
+  them from stock tools and may replace them. Registry ownership checks are
+  best-effort: the public API does not attest which implementation Pi retained
+  for dispatch. Model runs must wait for startup binding or reload to finish;
+  starting a run from discovery or before awaiting bind/reload is unsupported.
+  The supported contract assumes peers finish registering guarded canonical and
+  `sandbox_*` names by the end of discovery. Peer registrations for these names
+  after discovery, including in a later `before_agent_start` handler, are unsupported.
 - `pass` does not provide a confined route to FFF's original tool names,
-  `codemode`, or arbitrary extension tools. Starting-path checks on original
-  search tools do not restrict recursive access to denied descendants.
+  `codemode`, or arbitrary extension tools.
 
 #### Outstanding Calls and Session Changes
 
@@ -379,17 +386,15 @@ Pi can approve an entire batch before any tools start.
 
 #### Alias Availability and Options
 
-- An alias follows the original tool name's policy, named sandbox, and approval
-  scope. An `allow` on the original skips the alias's tool prompt, not its
+- An alias follows the original tool name's policy and named sandbox. A
+  filesystem approval for an alias does not authorize the canonical route, or
+  vice versa. An `allow` on the original skips the alias's tool prompt, not its
   sandbox.
 - Aliases usually follow the availability of the original tools, not mode or
   permission changes. They fail closed without active enforcement or a working
   backend. Except for standalone PowerShell, a Pi tool allowlist must include
   both the original and its alias. The extension does not activate excluded
   originals or override an alias already occupied by another tool.
-- Aliases check ownership and permission state, but Pi does not expose dispatch
-  identity for alias or canonical names. Do not rely on alias confinement if
-  another extension can take over a `sandbox_*` name.
 
 | Alias | Options and behavior |
 | --- | --- |
@@ -397,10 +402,24 @@ Pi can approve an entire batch before any tools start.
 | `sandbox_grep`, `sandbox_find` | Stock options; the standard implementations use `rg` or `fd` from `PATH` inside the sandbox. |
 | `sandbox_ls` | Stock schema and formatting; requires filesystem enforcement. |
 
-`sandbox_ls` hides entries blocked by filesystem policy, including those
-awaiting approval, before sorting or applying output limits. In Pi2,
-`sandbox_bash` supports built-in Pi Bash features only, not Pi2 background
+In Pi2, `sandbox_bash` supports built-in Pi Bash features only, not Pi2 background
 tasks, deadlines, or task controls.
+
+Confined Bash and PowerShell calls (canonical tools and aliases) retain the
+stock combined output, truncation/file notices, and structured result fields.
+They also report the exact exit or process error code when available and append
+separate UTF-8 `stdout` and `stderr` inline, including output captured before a
+timeout, cancellation, or runtime error. These separate streams have no
+extension-side truncation; Pi, the provider, or the model context may still
+limit what is delivered. Shell redirections still apply, so output redirected
+to a file is not part of the captured streams. Calls are not rerun to recover
+output.
+
+Confined native `grep` and `find` report the process status when available but
+keep their normal filtered and limited search output. Raw `rg`/`fd` records and
+stderr can contain paths or results the search would otherwise hide, so those
+streams are not shown. Tools that do not launch a process retain their native
+errors without synthetic exit codes or streams.
 
 ##### PowerShell Selection
 
@@ -424,6 +443,11 @@ owner does not contribute code or options to these aliases. If the effective
 `fffind`, `ffgrep`, or `fff-multi-grep` comes from `@ff-labs/pi-fff` installed
 by Pi in its global npm directory, the corresponding `sandbox_` alias uses
 that implementation. Project installations and lookalike files do not qualify.
+Companion searches return only their per-call framed result or error. Worker
+stdout carries the protocol, stderr can contain private or unrelated runtime
+output, and a retained worker's exit status is not a per-call exit code. Those
+process streams and worker exit statuses are not shown.
+
 The installation identities are pinned when the extension first starts in a
 Pi process. Restart Pi after moving or updating a trusted installation.
 
@@ -568,8 +592,19 @@ not the requested destination.
 For a verified no-auth CONNECT listener, choose one ranked endpoint decision.
 Exact literals outrank the runtime variable, which outranks globs. Among globs,
 more literal characters win, then fewer wildcards. The same session override
-and tie-breaks apply. A missing decision, `deny`, `ask`, or an unknown listener
-means no unauthenticated access.
+and tie-breaks apply. A missing SOCKS decision, SOCKS `deny` or `ask`, or an
+unknown listener does not permit unauthenticated access. A SOCKS `allow` or
+`pass` permits the listener unless an equally or more specific configured
+`sandbox.network` rule for its host applies. An exact network host ties an
+exact SOCKS endpoint; the network `*` is less specific than an endpoint rule.
+The winning network `deny` blocks the no-auth CONNECT, `allow` or `pass`
+permits the listener, and `ask` prompts for listener approval.
+
+“Allow” applies to one CONNECT. “Allow in this session” applies only to the
+same SOCKS selector, winning network ask rule, and tool policy scope. That
+can include a new verified managed port if the same selector still matches;
+an exact port never authorizes another port. Neither choice approves the
+requested destination. A live denial takes precedence over earlier approval.
 
 To require authentication on every managed port, explicitly allowlist
 `PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT` in the declaring group and use
@@ -578,12 +613,13 @@ outweigh the shipped runtime selector; an exact endpoint rule still outranks it.
 No-auth applies to any client that can reach the loopback listener, not just
 sandboxed commands. It does not grant direct network access: destinations must
 still be independently authorized by `sandbox.network`. HTTP authentication and
-external or upstream proxies are unaffected.
+external or upstream proxies are unaffected. Authenticated SOCKS connections
+still use ordinary destination authorization, not this listener gate.
 
-Running listeners recheck policy on no-auth CONNECTs. Unsupported runtimes
-keep authentication for the shipped exception and reject explicit no-auth rules
-they cannot enforce. Linux Git over SSH uses HTTP CONNECT, not this optional
-SOCKS authentication path. Linux cannot use the macOS SSH-agent socket grant.
+Running listeners recheck policy after independent destination authorization,
+without opening another listener prompt. This gate requires sandbox runtime
+0.0.86. Linux Git over SSH uses HTTP CONNECT, not this optional SOCKS
+authentication path. Linux cannot use the macOS SSH-agent socket grant.
 
 #### Filesystem Support by Platform
 
@@ -646,9 +682,10 @@ roots must exist: `~/github/brglng/pi-permission-groups` and
   grant for `/tmp`. Explicit restrictions must still be enforced or execution
   is refused. These exceptions are for shell calls, not native path tools.
 - **Diagnostics:** With filesystem enforcement active and host/runtime support,
-  shell aliases can report best-effort diagnostics for that invocation. macOS
-  reports kernel denials; Linux reports possible blocked writes. A Linux hint
-  is not a denial or permission decision: the write may have been allowed.
+  guarded shell tools and shell aliases can report best-effort diagnostics for
+  that invocation. macOS reports kernel denials; Linux reports possible blocked
+  writes. A Linux hint is not a denial or permission decision: the write may
+  have been allowed.
 
 OS filesystem denials do **not** synchronously open an approval dialog.
 Missing diagnostics do not rule out a denial. Neither kind of report establishes
@@ -673,9 +710,10 @@ Tool approval and filesystem approval are separate. `filesystemAccess` does
 not change how tool policy matches the command, search arguments, or operation
 path, and is not accepted on unconfined routes.
 
-- **Confined shell aliases:** Approval happens before launch. Do not use globs
-  in requests. Shell directory grants cover their subtrees; prefer file
-  requests where possible.
+- **Confined shell calls:** Approval happens before launch. Do not use globs
+  in requests. Each distinct `ask` request needs its own approval; `allow`
+  paths do not prompt. Shell directory grants cover their subtrees; prefer
+  file requests where possible.
 - **Guarded file tools and path-scoped confined searches:** Supply at most one
   request, for the same explicit operation path and access type. It uses the
   tool's existing filesystem approval prompt.
@@ -745,8 +783,8 @@ Sandbox aliases inherit the corresponding original tool’s policy.
 
 Searches with no path use the project root. Outside paths, including symlink
 escapes, and indeterminate scopes do not qualify for `pass`. Configuring
-`pass` for an unsupported route (including `codemode` and original recursive
-search tools) produces an error, not native execution.
+`pass` for an unsupported route (including `codemode` and search tools with
+no guarded implementation) produces an error, not native execution.
 
 `pass` skips tool approval, not applicable sandbox checks. When the sandbox
 applies, the shipped filesystem policy:
@@ -852,7 +890,7 @@ or a child cancellation prevents the request from granting permission. The
 relay is not a sandbox against other processes running as the same OS user.
 
 For headless runs, use `pass` on supported routes to skip the tool prompt
-while keeping sandbox checks, use `sandbox_*` where OS confinement is required,
+while keeping sandbox checks, use guarded tools or their `sandbox_*` aliases,
 and scope resource grants narrowly.
 
 ## pi2.nvim Integration
