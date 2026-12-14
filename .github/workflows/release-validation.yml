@@ -19,6 +19,15 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04, macos-15]
+    env:
+      # Remove the v0.13.0 source clause after runtime 0.0.86 is published.
+      RUNTIME_SOURCE_COMMIT: >-
+        ${{ (github.ref_name == 'release/v0.13.0' &&
+        'cb572374ba767fdb44c20f62acbf3c2330166699') ||
+        (github.ref_name == 'release/file-only-grants' &&
+        'a75911b0a8cb41d8c412c43eacc6b7afd595ab00') ||
+        (github.ref_name == 'release-validation/0.10.0-0.0.84' &&
+        '1f61e26e3ab5ca079bd0a287326d838ece5e58f7') || '' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -26,21 +35,16 @@ jobs:
           persist-credentials: false
 
       - name: Check out the pinned runtime candidate
-        if: ${{ !startsWith(github.ref_name, 'release/v') }}
+        if: env.RUNTIME_SOURCE_COMMIT != ''
         run: |
-          case "$GITHUB_REF_NAME" in
-            release/file-only-grants)
-              runtime_commit='a75911b0a8cb41d8c412c43eacc6b7afd595ab00' ;;
-            release-validation/0.10.0-0.0.84)
-              runtime_commit='1f61e26e3ab5ca079bd0a287326d838ece5e58f7' ;;
-            *) exit 1 ;;
-          esac
           git init sandbox-runtime
+          runtime_repo=https://github.com/brglng/sandbox-runtime.git
           git -C sandbox-runtime fetch --depth=1 --no-tags \
-            https://github.com/brglng/sandbox-runtime.git "$runtime_commit"
+            "$runtime_repo" "$RUNTIME_SOURCE_COMMIT"
           git -C sandbox-runtime checkout --detach FETCH_HEAD
           git -C sandbox-runtime log -1 --format='Runtime source: %H'
-          test "$(git -C sandbox-runtime rev-parse HEAD)" = "$runtime_commit"
+          installed_commit=$(git -C sandbox-runtime rev-parse HEAD)
+          test "$installed_commit" = "$RUNTIME_SOURCE_COMMIT"
 
       - uses: actions/setup-node@v6
         with:
@@ -75,31 +79,31 @@ jobs:
           pwsh -NoProfile -NonInteractive -Command 'Get-Host | Select Version'
 
       - uses: oven-sh/setup-bun@v2
-        if: runner.os == 'Linux' && !startsWith(github.ref_name, 'release/v')
+        if: runner.os == 'Linux' && env.RUNTIME_SOURCE_COMMIT != ''
         with:
           bun-version: '1.3.14'
 
       - name: Install runtime build dependencies
-        if: ${{ !startsWith(github.ref_name, 'release/v') }}
+        if: env.RUNTIME_SOURCE_COMMIT != ''
         working-directory: sandbox-runtime
         env:
           HUSKY: '0'
         run: npm ci
 
       - name: Build Linux seccomp helper
-        if: runner.os == 'Linux' && !startsWith(github.ref_name, 'release/v')
+        if: runner.os == 'Linux' && env.RUNTIME_SOURCE_COMMIT != ''
         working-directory: sandbox-runtime
         run: npm run build:seccomp
 
       - name: Build and pack runtime from source
-        if: ${{ !startsWith(github.ref_name, 'release/v') }}
+        if: env.RUNTIME_SOURCE_COMMIT != ''
         working-directory: sandbox-runtime
         run: |
           npm run build
           npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
 
       - name: Install extension dependencies with the local runtime tarball
-        if: ${{ !startsWith(github.ref_name, 'release/v') }}
+        if: env.RUNTIME_SOURCE_COMMIT != ''
         id: install-extension-candidate
         working-directory: pi-permission-groups
         run: |
@@ -107,11 +111,15 @@ jobs:
             "$RUNNER_TEMP"/brglng-sandbox-runtime-*.tgz
 
       - name: Install extension dependencies with the published runtime
-        if: startsWith(github.ref_name, 'release/v')
+        if: env.RUNTIME_SOURCE_COMMIT == ''
         id: install-extension-published
         working-directory: pi-permission-groups
+        run: npm install --package-lock=false
+
+      - name: Verify the installed runtime matches the release pin
+        if: startsWith(github.ref_name, 'release/v')
+        working-directory: pi-permission-groups
         run: |
-          npm install --package-lock=false
           node --input-type=commonjs <<'JS'
           const runtime = '@brglng/sandbox-runtime';
           const expected = require('./package.json').dependencies[runtime];
@@ -135,7 +143,8 @@ jobs:
         if: >-
           ${{ !cancelled() && runner.os == 'macOS' &&
           (steps.install-extension-published.outcome == 'success' ||
-          (github.ref_name == 'release/file-only-grants' &&
+          ((startsWith(github.ref_name, 'release/v') ||
+          github.ref_name == 'release/file-only-grants') &&
           steps.install-extension-candidate.outcome == 'success')) }}
         working-directory: pi-permission-groups
         run: |

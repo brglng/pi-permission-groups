@@ -3,6 +3,24 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.13.0
+
+- Confine stock Bash, PowerShell, and search tools under their canonical names
+  as well as aliases. Wrap only tools Pi reports as built-in after discovery;
+  leave identifiable Pi2 and other overrides in place and require the alias
+  when the active sandbox cannot enforce the canonical route.
+- Keep canonical and alias filesystem approvals separate. For a shell call
+  that requests several paths, approve each distinct path that requires
+  consent without prompting for already allowed paths.
+- Preserve stock `ls` entries and output limits after authorizing the requested
+  directory. Report confined shell exit status and separate output streams
+  without rerunning commands; native search reports status without exposing
+  raw search streams.
+- Require sandbox runtime 0.0.86. For the managed unauthenticated SOCKS
+  listener, apply equally or more specific network rules to listener access,
+  scope approvals to the matching rules, and authorize the requested
+  destination separately.
+
 ## 0.10.0
 
 - Reserve `default` for the immutable built-in policy. Select a named group
