@@ -197,6 +197,7 @@ export function startCompanionWorker(tool: SearchTool, owner: SearchOwner, cwd: 
     pending?.receive(new Error("Invalid or oversized response from confined search."));
     stopWorker();
   };
+  // Only framed replies belong to an individual call. Worker stderr and exit status may span calls.
   const operations = sandboxedBash(policy, grants, async () => false, signal, "/bin/sh", process.platform, {
     filesystem: true, network, beforeLaunch, compiledFilesystem, isolatedCommandEnvironment: true, onStderr: () => {},
     onStdin(stream) { stdin = stream; if (pending) stdin.write(pending.frame); },

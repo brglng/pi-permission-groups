@@ -1,9 +1,10 @@
+import { createHash } from "node:crypto";
 import { isAbsolute } from "node:path";
-import { isRecord, isSessionRules, type SessionRules } from "./policy.ts";
+import { isRecord, isSessionRules, isSocksListenerEndpoint, type SessionRules } from "./policy.ts";
 import { domainHost } from "./sandbox-policy.ts";
 
 export type ToolGrant = { tool: string; subject: string | null; cwd?: string };
-export type SessionGrant = { kind: "tool"; key: ToolGrant } | { kind: "filesystem" | "network"; key: string };
+export type SessionGrant = { kind: "tool"; key: ToolGrant } | { kind: "filesystem" | "network" | "socksListener"; key: string };
 export type Enforcement = { tool: boolean; filesystem: boolean; network: boolean; userShell?: boolean };
 export type SessionState = { enforcement: Enforcement; epoch: string; version: string; rules: SessionRules; grants: SessionGrant[];
   canonicalAuthority?: string; canonicalAdmissionClosed?: true };
@@ -47,7 +48,14 @@ export function permissionCommandCompletions(prefix: string): { value: string; l
 }
 export type FilesystemApprovalScope = { kind: "filesystem"; tool: string; path: string; selection: string; policy: string;
   fffAccess?: "explicit" | "index" };
-export type ApprovalScope = { kind: "tool"; path?: string } | FilesystemApprovalScope | { kind: "network" };
+export type SocksListenerApprovalScope = { kind: "socksListener"; endpoint: string; tool: string; policy: string; selection: string; rules: string };
+export type ApprovalScope = { kind: "tool"; path?: string } | FilesystemApprovalScope | { kind: "network" } | SocksListenerApprovalScope;
+
+export function socksListenerGrantKey(scope: SocksListenerApprovalScope, cwd: string): string {
+  // The selected rule chain includes any exact port constraints. Runtime port
+  // numbers are not part of the key when the selected rules are port-agnostic.
+  return createHash("sha256").update(JSON.stringify([scope.policy, cwd, scope.tool, scope.selection, scope.rules])).digest("hex");
+}
 
 export function filesystemGrantKey(scope: FilesystemApprovalScope, cwd: string, kind: "read" | "write", paths: string[], directory?: boolean): string {
   const key = [scope.tool, scope.selection, cwd, kind, paths, directory ?? null, scope.policy];
@@ -86,6 +94,8 @@ export function isApprovalScope(value: unknown): value is ApprovalScope {
     case "filesystem": return pathText(value.tool) && pathText(value.path) && selectionKey(value.selection) && policyDigest(value.policy) &&
       (value.fffAccess === undefined || isFffAccess(value.fffAccess));
     case "network": return true;
+    case "socksListener": return isSocksListenerEndpoint(value.endpoint) && pathText(value.tool) && policyDigest(value.policy) &&
+      selectionKey(value.selection) && pathText(value.rules);
     default: return false;
   }
 }
@@ -95,6 +105,7 @@ function isSessionGrant(value: unknown): value is SessionGrant {
   const { key } = value;
   switch (value.kind) {
     case "network": return typeof key === "string" && domainHost(key) === key;
+    case "socksListener": return policyDigest(key);
     case "filesystem": {
       if (typeof key !== "string") return false;
       try {

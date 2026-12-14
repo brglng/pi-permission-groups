@@ -7,12 +7,14 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { createBashToolDefinition } from "@earendil-works/pi-coding-agent";
+import { createBashToolDefinition, createPowerShellToolDefinition } from "@earendil-works/pi-coding-agent";
 import * as runtime from "@brglng/sandbox-runtime";
 const { createSandboxManager, NetworkConfigSchema } = runtime;
-import { loadPolicy } from "../extensions/policy.ts";
-import { buildSandboxFilesystem, buildSandboxNetwork, checkSandboxBackend, findSandboxPowerShell, matchesShellGrant, sandboxedBash, sandboxPowerShellCommand, sandboxNetworkFilter, shellGrantTarget, linuxWorkloadEnvironment, wrapSandboxCommand, finishFilesystemDiagnostics, drainFilesystemDiagnostics, runWrapped } from "../extensions/sandbox-runtime.ts";
+import { emptySessionRules, loadPolicy, updateSessionRules } from "../extensions/policy.ts";
+import { authorizeSocksListener } from "../extensions/permission.ts";
+import { buildSandboxFilesystem, buildSandboxNetwork, captureSandboxShellOutput, checkSandboxBackend, findSandboxPowerShell, matchesShellGrant, sandboxedBash, sandboxPowerShellCommand, sandboxNetworkFilter, shellGrantTarget, linuxWorkloadEnvironment, wrapSandboxCommand, finishFilesystemDiagnostics, drainFilesystemDiagnostics, runWrapped } from "../extensions/sandbox-runtime.ts";
 import { hasLiveSandbox, requireLiveSandbox } from "./live-sandbox.mjs";
+import { runSandboxSearch } from "../extensions/sandbox-search.ts";
 
 function fixture(t, groups, delegateDefaults = true) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-permission-sandbox-")));
@@ -34,7 +36,10 @@ function fixture(t, groups, delegateDefaults = true) {
     mkdirSync(config, { recursive: true });
     writeFileSync(join(config, "config.json"), JSON.stringify({ defaultGroup: "custom", groups }));
   }
-  try { return { root, cwd, rules: loadPolicy(cwd, false).defaultSandbox() }; }
+  try {
+    const policy = loadPolicy(cwd, false);
+    return { root, cwd, policy, rules: policy.defaultSandbox() };
+  }
   finally {
     if (old === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = old;
@@ -186,6 +191,185 @@ test("drainFilesystemDiagnostics starts at process close without delaying the st
   assert.deepEqual(steps, ["close", "drain", "cleanup"]);
 });
 
+function assertShellStream(blocks, name, expected) {
+  assert.ok(blocks.length > 0);
+  const pieces = blocks.map((text, index) => {
+    const label = `${name}${index ? " (continued)" : ""}:\n`;
+    assert.ok(text.startsWith(label));
+    const payload = text.slice(label.length);
+    assert.ok(payload.length <= 16 * 1024);
+    assert.doesNotMatch(payload, /[\uD800-\uDBFF]$|^[\uDC00-\uDFFF]/);
+    return payload;
+  });
+  assert.equal(pieces.join(""), expected);
+}
+
+test("captureSandboxShellOutput keeps the stock Bash and PowerShell result and adds full separate UTF-8 streams", async (t) => {
+  for (const [createDefinition, exitCode] of [[createBashToolDefinition, 47], [createPowerShellToolDefinition, 0]]) {
+    const cwd = process.cwd();
+    const capture = captureSandboxShellOutput();
+    const stdout = ` \n☃\r\n${"x".repeat(16 * 1024 - 8)}🙂${"x".repeat(1024 * 1024 + 1)}\n  `;
+    const stderr = "\t 🙂 error\r\n\n";
+    const out = Buffer.from(stdout), err = Buffer.from(stderr);
+    let calls = 0;
+    const stock = createDefinition(cwd, { exposeSessionEnvironment: false, operations: { async exec(_command, _cwd, { onData }) {
+      calls++;
+      for (const [stream, chunk] of [["stdout", out.subarray(0, 3)], ["stderr", err.subarray(0, 4)],
+        ["stdout", out.subarray(3)], ["stderr", err.subarray(4)]]) {
+        capture.processDiagnostics.onOutput(stream, chunk);
+        onData(chunk);
+      }
+      Object.assign(capture.processDiagnostics, { spawned: true, exitCode, signal: null });
+      return { exitCode };
+    } } });
+    const result = await capture.execute(() => stock.execute("fixture", { command: "fixture" }, undefined, undefined, { cwd }));
+    const outputPath = result.details?.fullOutputPath;
+    if (outputPath) t.after(() => rmSync(outputPath, { force: true }));
+    assert.equal(calls, 1);
+    assert.ok(outputPath);
+    assert.match(result.content[0].text, /Full output:/);
+    assert.equal(result.isError, exitCode ? true : undefined);
+    if (exitCode) assert.match(result.content[0].text, /Command exited with code 47/);
+    assert.equal(result.structuredContent.exit_code, exitCode);
+    assert.equal(result.structuredContent.truncated, true);
+    assert.equal(result.structuredContent.full_output_path, outputPath);
+    assert.equal(typeof result.structuredContent.wall_time_seconds, "number");
+    const [status, ...streams] = result.content.slice(1).map(({ text }) => text);
+    assert.equal(status, `Exit code: ${exitCode}\nSignal: none`);
+    assert.ok(streams.length > 2);
+    assertShellStream(streams.slice(0, -1), "stdout", stdout);
+    assertShellStream(streams.slice(-1), "stderr", stderr);
+  }
+});
+
+test("captureSandboxShellOutput preserves stock error and cancellation behavior with partial streams", async () => {
+  const cwd = process.cwd();
+  for (const [error, message] of [[new Error("aborted"), /Command aborted/], [new Error("timeout:2"), /Command timed out after 2 seconds/],
+    [Object.assign(new Error("spawn failed"), { code: "ENOENT" }), /^spawn failed$/],
+    [undefined, /Command terminated without an exit code/]]) {
+    const capture = captureSandboxShellOutput();
+    const stdout = `  partial stdout\n ${"x".repeat(32 * 1024)}🙂 \n`;
+    const stock = createBashToolDefinition(cwd, { exposeSessionEnvironment: false, operations: { async exec(_command, _cwd, { onData }) {
+      const output = Buffer.from(stdout);
+      capture.processDiagnostics.onOutput("stdout", output);
+      onData(output);
+      if (error) throw error;
+      return { exitCode: null };
+    } } });
+    const result = await capture.execute(() => stock.execute("fixture", { command: "fixture" }, undefined, undefined, { cwd }));
+    assert.equal(result.isError, true);
+    const [stockMessage, ...diagnostics] = result.content.map(({ text }) => text);
+    assert.match(stockMessage, message);
+    if (error?.code) assert.equal(diagnostics.shift(), "Error code: ENOENT");
+    assert.equal(diagnostics.shift(), "Exit code: unavailable\nSignal: unavailable");
+    assert.ok(diagnostics.length > 2);
+    assertShellStream(diagnostics.slice(0, -1), "stdout", stdout);
+    assertShellStream(diagnostics.slice(-1), "stderr", "");
+  }
+  const native = new Error("No current approval for bash.");
+  await assert.rejects(captureSandboxShellOutput().execute(async () => { throw native; }), (error) => error === native && error.message === "No current approval for bash.");
+});
+
+test("captureSandboxShellOutput leaves the stock outcome and process status intact on diagnostic failure", async () => {
+  const stock = {
+    content: [{ type: "text", text: "Stock output with its full output file notice" }],
+    details: { fullOutputPath: "/fixture/stock-output" },
+    structuredContent: { exit_code: 9, truncated: true, full_output_path: "/fixture/stock-output" },
+    isError: true,
+  };
+  const stockError = new Error("Original stock failure");
+  const diagnosticInput = Buffer.from("shell output");
+  diagnosticInput.subarray = () => { throw new Error("injected capture failure"); };
+  for (const throws of [false, true]) {
+    const capture = captureSandboxShellOutput();
+    let calls = 0;
+    const result = await capture.execute(async () => {
+      calls++;
+      Object.assign(capture.processDiagnostics, { spawned: true, exitCode: 9, signal: null });
+      capture.processDiagnostics.onOutput("stdout", diagnosticInput);
+      if (throws) throw stockError;
+      return stock;
+    });
+    assert.equal(calls, 1);
+    assert.equal(result.isError, true);
+    assert.deepEqual(result.content.slice(1).map(({ text }) => text), [
+      "Exit code: 9\nSignal: none", "Sandbox shell output diagnostics unavailable.",
+    ]);
+    if (throws) assert.equal(result.content[0].text, stockError.message);
+    else {
+      assert.equal(result.content[0], stock.content[0]);
+      assert.equal(result.details, stock.details);
+      assert.equal(result.structuredContent, stock.structuredContent);
+    }
+  }
+});
+
+test("runWrapped captures redirections, silent process status, and partial output before abort", { skip: process.platform === "win32", timeout: 5000 }, async (t) => {
+  const { cwd } = fixture(t);
+  const run = async (command, signal, onOutput) => {
+    const capture = captureSandboxShellOutput();
+    const stock = createBashToolDefinition(cwd, { exposeSessionEnvironment: false, operations: { exec(command, cwd, { onData, signal }) {
+      return runWrapped("/bin/sh", command, cwd, undefined, (data) => { onData(data); onOutput?.(); }, onData, signal,
+        undefined, undefined, undefined, undefined, capture.processDiagnostics);
+    } } });
+    return capture.execute(() => stock.execute("fixture", { command }, signal, undefined, { cwd }));
+  };
+  const redirected = await run("printf 'in file\\n' > redirected.txt; printf '  merged  \\n' 1>&2; printf 'out\\n'", t.signal);
+  assert.equal(readFileSync(join(cwd, "redirected.txt"), "utf8"), "in file\n");
+  assert.deepEqual(redirected.content.slice(1).map(({ text }) => text), ["Exit code: 0\nSignal: none", "stdout:\nout\n", "stderr:\n  merged  \n"]);
+  assert.doesNotMatch(redirected.content[0].text, /in file/);
+
+  const silent = await run(":", t.signal);
+  assert.deepEqual(silent.content.slice(1).map(({ text }) => text), ["Exit code: 0\nSignal: none", "stdout:\n", "stderr:\n"]);
+
+  const signaled = await run('kill -TERM "$$"', t.signal);
+  assert.equal(signaled.isError, true);
+  assert.match(signaled.content[0].text, /Command terminated without an exit code/);
+  assert.deepEqual(signaled.content.slice(1).map(({ text }) => text), ["Exit code: none\nSignal: SIGTERM", "stdout:\n", "stderr:\n"]);
+
+  const controller = new AbortController();
+  const aborted = await run("printf 'partial\n'; sleep 60", AbortSignal.any([t.signal, controller.signal]),
+    () => controller.abort());
+  assert.equal(aborted.isError, true);
+  assert.match(aborted.content[0].text, /Command aborted/);
+  assert.deepEqual(aborted.content.slice(1).map(({ text }) => text), ["Exit code: none\nSignal: SIGKILL", "stdout:\npartial\n", "stderr:\n"]);
+});
+
+test("runSandboxSearch reports safe status without exposing raw records or stderr", { skip: process.platform === "win32" }, async (t) => {
+  const { cwd } = fixture(t);
+  const rgRecord = (path, text) => JSON.stringify({ type: "match", data: { path: { text: path }, line_number: 1, lines: { text } } });
+  for (const [tool, stdout, code, expected] of [
+    ["grep", `${rgRecord("private.txt", "filtered secret")}\n${rgRecord("public.txt", "first")}\n${rgRecord("more.txt", "unreturned")}\n`, 2, "public.txt:1: first"],
+    ["find", "private.txt\0public.txt\0more.txt\0", 0, "public.txt"],
+    ["grep", "", 1, "No matches found"],
+    ["find", "private.txt\0", 3, undefined],
+    ["find", "private.txt\0", null, undefined],
+  ]) {
+    const processDiagnostics = {};
+    const script = `const { writeSync } = require('node:fs'); writeSync(1, ${JSON.stringify(stdout)}); writeSync(2, 'private stderr path\\n'); ${code === null ? "process.kill(process.pid, 'SIGTERM')" : `process.exitCode = ${code}`};`;
+    const command = [process.execPath, "-e", script].map((arg) => `'${arg.replaceAll("'", "'\\''")}'`).join(" ");
+    const stderr = [];
+    const operations = { exec(_command, cwd, { onData }) {
+      return runWrapped("/bin/sh", `exec ${command}`, cwd, undefined, onData, (data) => stderr.push(data), t.signal,
+        undefined, undefined, undefined, undefined, processDiagnostics);
+    } };
+    const result = runSandboxSearch(tool, { pattern: "fixture", limit: 1 }, cwd, cwd, operations, t.signal,
+      (path) => !path.endsWith("/private.txt"), processDiagnostics);
+    if (expected === undefined) {
+      const status = code === null ? "no exit code, signal SIGTERM" : "exit 3";
+      await assert.rejects(result, { message: `Confined find failed (${status}). Check that fd is installed and the search path is accessible.` });
+    } else {
+      assert.deepEqual((await result).content.map(({ text }) => text), [
+        `${expected}${code === 1 ? "" : "\n\n[Result limit reached (1).]"}`, `Exit code: ${code}`,
+      ]);
+    }
+    assert.equal(Buffer.concat(stderr).toString(), "private stderr path\n");
+  }
+  const spawnError = Object.assign(new Error("spawn failed"), { code: "EACCES" });
+  await assert.rejects(runSandboxSearch("grep", { pattern: "fixture" }, cwd, cwd, { async exec() { throw spawnError; } },
+    t.signal, () => true, {}), { message: "spawn failed\n\nError code: EACCES" });
+});
+
 test("runWrapped completes stdout and stderr before retained diagnostic pipes are drained", {
   skip: process.platform === "win32", timeout: 3000,
 }, async (t) => {
@@ -210,6 +394,7 @@ test("runWrapped completes stdout and stderr before retained diagnostic pipes ar
   let reportStream, helperStream, pendingRecords, resolvePartial;
   const partialReceived = new Promise((resolve) => { resolvePartial = resolve; });
   let partial = "";
+  const capture = captureSandboxShellOutput();
   t.after(() => { reportStream?.destroy(); helperStream?.destroy(); });
   const result = await runWrapped("/bin/sh", `exec ${command}`, cwd, undefined,
     (data) => { output.stdout += data; }, (data) => { output.stderr += data; }, t.signal,
@@ -223,9 +408,11 @@ test("runWrapped completes stdout and stderr before retained diagnostic pipes ar
         pendingRecords = new Promise((resolve) => stream.once("end", () => resolve([])));
       }, writeHelper(stream) { helperStream = stream; stream.end("helper"); } },
       discard() {},
-    });
+    }, capture.processDiagnostics);
   assert.equal(result.exitCode, 9);
   assert.deepEqual(output, { stdout: "stdout", stderr: "stderr" });
+  assert.deepEqual((await capture.execute(async () => ({ content: [] }))).content.map(({ text }) => text),
+    ["Exit code: 9\nSignal: none", "stdout:\nstdout", "stderr:\nstderr"]);
   assert.equal(reportStream.readableEnded, false);
   assert.equal(result.diagnosticPipes.complete(), false);
   assert.equal(await partialReceived, "partial");
@@ -743,7 +930,7 @@ test("buildSandboxFilesystem retains representable live macOS globs and rejects 
   assert.throws(() => buildSandboxFilesystem(conflict.rules, conflict.cwd, [], "darwin"), /glob may overlap/);
 });
 
-test("buildSandboxNetwork detects pinned and local support for scoped SOCKS and exact Unix sockets", (t) => {
+test("buildSandboxNetwork detects pinned and local support for scoped SOCKS and exact Unix sockets", async (t) => {
   // The optional agent socket is covered separately with a test-owned socket.
   const agent = process.env.SSH_AUTH_SOCK;
   t.after(() => {
@@ -756,23 +943,23 @@ test("buildSandboxNetwork detects pinned and local support for scoped SOCKS and 
   assert.deepEqual(defaultNetwork.allowedDomains, []);
   assert.deepEqual(defaultNetwork.deniedDomains, []);
   assert.deepEqual(defaultNetwork.allowUnixSockets, []);
-  assert.equal("filterUnauthenticatedSocksDestination" in buildSandboxNetwork(defaults, "android"), false);
+  assert.equal("authorizeUnauthenticatedSocksRequest" in buildSandboxNetwork(defaults, "android"), false);
   const socks = fixture(t, { custom: { sandbox: { unauthenticatedSocksProxy: {
     "127.0.0.1:*": "deny", "127.0.0.1:45678": "allow", "127.0.0.1:1080": "deny",
   } } } });
-  const capable = "filterUnauthenticatedSocksDestination" in NetworkConfigSchema.shape;
-  assert.equal("filterUnauthenticatedSocksDestination" in defaultNetwork, capable && ["darwin", "linux"].includes(process.platform));
+  const capable = "authorizeUnauthenticatedSocksRequest" in NetworkConfigSchema.shape;
+  assert.equal("authorizeUnauthenticatedSocksRequest" in defaultNetwork, capable && ["darwin", "linux"].includes(process.platform));
   if (requireLiveSandbox) assert.ok(capable, "Release validation requires runtime scoped SOCKS authorization");
   if (capable) {
     let port;
     const network = buildSandboxNetwork(socks.rules, "linux", { port: () => port });
-    const request = network.filterUnauthenticatedSocksDestination;
+    const request = network.authorizeUnauthenticatedSocksRequest;
     assert.equal("allowUnauthenticatedSocksProxy" in network, false);
-    assert.equal(request("127.0.0.1", 45678), false);
-    for (port of [0, NaN, 1.5, 65536, 1080]) assert.equal(request("127.0.0.1", 45678), false);
+    assert.equal(await request(t.signal), undefined);
+    for (port of [0, NaN, 1.5, 65536, 1080]) assert.equal(await request(t.signal), undefined);
     port = 45678;
-    assert.equal(request("api.example.test", 443), true);
-    assert.equal(request("other.example.test", 22), true);
+    assert.equal(await (await request(t.signal))(), true);
+    assert.equal(await (await request(t.signal))(), true);
   } else assert.throws(() => buildSandboxNetwork(socks.rules, "linux"), /requires a sandbox runtime.*installed runtime/);
   assert.throws(() => buildSandboxNetwork(socks.rules, "android"), /requires a sandbox runtime.*installed runtime/);
   if (process.platform !== "darwin") return;
@@ -837,13 +1024,13 @@ test("buildSandboxNetwork treats the shipped agent socket as an optional exact e
   assert.equal(buildSandboxNetwork(rules, "linux").allowUnixSocketPaths, undefined);
   const noDelegation = fixture(t, { custom: { sandbox: { filesystem: { "**": "default" } } } }, false).rules;
   assert.deepEqual(noDelegation.unixSocketPaths(process.env).literal, []);
-  assert.equal(noDelegation.unauthenticatedSocksEndpointFilter(), undefined);
+  assert.equal(noDelegation.unauthenticatedSocksEndpointDecision(), undefined);
   const delegates = fixture(t, { custom: { sandbox: {
     filesystem: { "**": "default" }, unixSockets: { "**": "default" }, unauthenticatedSocksProxy: { "*": "default" },
   } } }, false).rules;
   assert.deepEqual(delegates.unixSocketPaths(process.env).literal, [endpoint]);
-  assert.equal(delegates.unauthenticatedSocksEndpointFilter()("127.0.0.1:45678"), true);
-  assert.equal(delegates.unauthenticatedSocksEndpointFilter(false), undefined);
+  assert.equal(delegates.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, "pass");
+  assert.equal(delegates.unauthenticatedSocksEndpointDecision(false), undefined);
   const broadRestriction = fixture(t, { custom: { sandbox: { unixSockets: { [`${cwd}/**`]: "ask" } } } }).rules;
   assert.deepEqual(buildSandboxNetwork(broadRestriction, "darwin").allowUnixSocketPaths, network.allowUnixSocketPaths);
   for (const sandbox of [{ unixSockets: { [endpoint]: "deny" } }, { filesystem: { [endpoint]: "deny" } }]) {
@@ -874,8 +1061,8 @@ test("linuxWorkloadEnvironment preserves workload PATH and omits inherited start
 });
 
 test("buildSandboxNetwork uses only the managed port for the shipped endpoint variable", {
-  skip: !("filterUnauthenticatedSocksDestination" in NetworkConfigSchema.shape),
-}, (t) => {
+  skip: !("authorizeUnauthenticatedSocksRequest" in NetworkConfigSchema.shape),
+}, async (t) => {
   const { rules } = fixture(t, { custom: { sandbox: { unauthenticatedSocksProxy: { "127.0.0.1:12345": "deny" } } } });
   const variable = "PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT";
   const old = process.env[variable];
@@ -883,59 +1070,101 @@ test("buildSandboxNetwork uses only the managed port for the shipped endpoint va
   process.env[variable] = "127.0.0.1:12345";
   for (const platform of ["darwin", "linux"]) {
     let port;
-    const { filterUnauthenticatedSocksDestination: authorize } = buildSandboxNetwork(rules, platform, { port: () => port });
-    assert.equal(authorize("127.0.0.1", 12345), false);
+    const { authorizeUnauthenticatedSocksRequest: authorize } = buildSandboxNetwork(rules, platform, { port: () => port });
+    assert.equal(await authorize(t.signal), undefined);
     port = 45678;
-    assert.equal(authorize("127.0.0.1", 12345), true);
+    assert.equal(await (await authorize(t.signal))(), true);
     port = 12345;
-    assert.equal(authorize("127.0.0.1", 45678), false);
+    assert.equal(await authorize(t.signal), undefined);
   }
 });
 
 test("buildSandboxNetwork denies a pending no-auth decision if the local listener port becomes unknown", {
-  skip: !("filterUnauthenticatedSocksDestination" in NetworkConfigSchema.shape),
+  skip: !("authorizeUnauthenticatedSocksRequest" in NetworkConfigSchema.shape),
 }, async (t) => {
   const { rules } = fixture(t, { custom: { sandbox: { unauthenticatedSocksProxy: { "127.0.0.1:*": "allow" } } } });
   let port = 45678;
   const decision = Promise.withResolvers();
-  const network = buildSandboxNetwork(rules, process.platform, { port: () => port, liveFilter: (endpoint) => {
+  const network = buildSandboxNetwork(rules, process.platform, { port: () => port, authorize: (endpoint) => {
     assert.equal(endpoint, "127.0.0.1:45678");
     return decision.promise;
   } });
-  const pending = network.filterUnauthenticatedSocksDestination("destination.example.test", 443);
+  const pending = network.authorizeUnauthenticatedSocksRequest(t.signal);
   port = undefined;
-  decision.resolve(true);
-  assert.equal(await pending, false);
+  decision.resolve(() => true);
+  assert.equal(await pending, undefined);
+});
+
+test("buildSandboxNetwork and sandboxNetworkFilter reject decisions completed after a CONNECT is cancelled", {
+  skip: !["darwin", "linux"].includes(process.platform) || !("authorizeUnauthenticatedSocksRequest" in NetworkConfigSchema.shape),
+}, async (t) => {
+  const host = "prompt.example.test";
+  const { rules } = fixture(t, { custom: { sandbox: {
+    network: { [host]: "ask" }, unauthenticatedSocksProxy: { "127.0.0.1:*": "ask" },
+  } } });
+  const connect = new AbortController();
+  const listenerDecision = Promise.withResolvers();
+  const destinationDecision = Promise.withResolvers();
+  let destinationSignal;
+  const { authorizeUnauthenticatedSocksRequest: authorize } = buildSandboxNetwork(rules, process.platform, {
+    port: () => 45678,
+    authorize: async (_endpoint, signal) => {
+      assert.equal(signal, connect.signal);
+      return () => listenerDecision.promise;
+    },
+  });
+  const filter = sandboxNetworkFilter(rules, (_host, signal) => {
+    destinationSignal = signal;
+    return destinationDecision.promise;
+  }, t.signal);
+  const recheck = await authorize(connect.signal);
+  assert.equal(typeof recheck, "function");
+  const pendingListener = recheck();
+  const pendingDestination = filter({ host, signal: connect.signal });
+  connect.abort();
+  assert.equal(destinationSignal.aborted, true);
+  listenerDecision.resolve(true);
+  destinationDecision.resolve(true);
+  assert.equal(await pendingListener, false);
+  assert.equal(await pendingDestination, false);
+  assert.equal(await authorize(connect.signal), undefined);
 });
 
 test("buildSandboxNetwork checks the owned SOCKS listener independently of destinations and rechecks live policy", {
-  skip: !["darwin", "linux"].includes(process.platform) || !("filterUnauthenticatedSocksDestination" in NetworkConfigSchema.shape),
+  skip: !["darwin", "linux"].includes(process.platform) || !("authorizeUnauthenticatedSocksRequest" in NetworkConfigSchema.shape),
 }, async (t) => {
   const manager = createSandboxManager();
   t.after(() => manager.reset());
   const { errors } = manager.checkDependencies();
   if (errors.length && !requireLiveSandbox) return t.skip(errors.join(", "));
-  const { rules } = fixture(t, { custom: { sandbox: {
-    network: { "denied.example.test": "deny", "prompt.example.test": "ask" },
+  const { cwd, policy, rules } = fixture(t, { custom: { sandbox: {
+    network: { "127.0.0.1": "ask", "denied.example.test": "deny", "prompt.example.test": "ask" },
   } } });
   let port;
-  let latest = rules;
+  const state = { version: "before", rules: emptySessionRules(cwd), grants: [] };
   const ordinary = [];
-  const authorize = sandboxNetworkFilter(rules, async () => {
-    latest = fixture(t, { custom: { sandbox: { unauthenticatedSocksProxy: { [`127.0.0.1:${port}`]: "deny" } } } }).rules;
+  const prompts = [];
+  const authorize = sandboxNetworkFilter(rules, async (host) => {
+    assert.equal(host, "prompt.example.test");
+    state.rules = updateSessionRules(state.rules, ["sandbox", "network", "deny", host]);
+    state.version = "after";
     return true;
   }, new AbortController().signal);
   const network = buildSandboxNetwork(rules, process.platform, {
     port: () => port,
-    liveFilter: async (endpoint) => {
+    authorize: (endpoint) => {
       assert.equal(endpoint, `127.0.0.1:${manager.getSocksProxyPort()}`);
-      return latest.unauthenticatedSocksEndpointFilter()(endpoint);
+      return authorizeSocksListener(endpoint, "sandbox_bash", cwd, policy,
+        (latest) => policy.defaultSandbox(latest.rules), async () => state, async (scope) => {
+          prompts.push(scope.endpoint);
+          return "Allow";
+        });
     },
   });
   const filesystem = { denyWrite: [], denyRead: [], allowWrite: [] };
   await assert.rejects(manager.initialize({ network: { ...network, socksProxyPort: 1080 }, filesystem }), /requires the built-in SOCKS listener/);
   await assert.rejects(manager.initialize({ network: { ...network, httpProxyPort: 1080 }, filesystem }), /requires the built-in SOCKS listener/);
-  await manager.initialize({ network, filesystem }, (target) => { ordinary.push(target.host); return authorize(target); });
+  await manager.initialize({ network, filesystem }, (target) => { assert.ok(target.signal instanceof AbortSignal); ordinary.push(target.host); return authorize(target); });
   const request = (host) => new Promise((resolve, reject) => {
     const name = Buffer.from(host);
     const socket = connect(manager.getSocksProxyPort(), "127.0.0.1", () => {
@@ -957,5 +1186,6 @@ test("buildSandboxNetwork checks the owned SOCKS listener independently of desti
   assert.deepEqual(await request("prompt.example.test"), rejected);
   assert.deepEqual(ordinary, ["denied.example.test", "prompt.example.test"]);
   assert.deepEqual(await request("denied.example.test"), rejected);
-  assert.deepEqual(ordinary, ["denied.example.test", "prompt.example.test"]);
+  assert.deepEqual(ordinary, ["denied.example.test", "prompt.example.test", "denied.example.test"]);
+  assert.deepEqual(prompts, Array(3).fill(`127.0.0.1:${port}`));
 });

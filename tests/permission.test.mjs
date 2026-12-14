@@ -2,21 +2,23 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { connect, createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import { setImmediate, setTimeout } from "node:timers/promises";
 import test, { after, beforeEach } from "node:test";
 import { stripVTControlCharacters } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { createAgentSession, createBashToolDefinition, createPowerShellToolDefinition, createEditToolDefinition, createWriteToolDefinition, DefaultResourceLoader, initTheme, SessionManager } from "@earendil-works/pi-coding-agent";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall, getCurrentTools } from "@earendil-works/pi-ai";
+import { createAgentSession, createBashToolDefinition, createPowerShellToolDefinition, createEditToolDefinition, createWriteToolDefinition, DefaultResourceLoader, initTheme, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { requestApproval, requestCanonicalLease, requestScopedApproval, requestSessionState, serveApprovals } from "../extensions/approval-relay.ts";
-import permission, { formatSandboxFilesystemDiagnostics } from "../extensions/permission.ts";
+import permission, { authorizeSocksListener, formatSandboxFilesystemDiagnostics } from "../extensions/permission.ts";
 import { buildSandboxFilesystem, findSandboxPowerShell } from "../extensions/sandbox-runtime.ts";
 import { compileFffFilesystem } from "../extensions/sandbox-companion.ts";
 import { nativeFilesystemPaths } from "../extensions/sandbox-policy.ts";
 import { emptySessionRules, isSessionRules, loadPolicy, updateSessionRules } from "../extensions/policy.ts";
-import { filesystemGrantKey, isApprovalScope, isSessionState } from "../extensions/session-state.ts";
+import { filesystemGrantKey, isApprovalScope, isSessionState, socksListenerGrantKey } from "../extensions/session-state.ts";
 import { hasLiveSandbox } from "./live-sandbox.mjs";
 import * as sandboxRuntime from "@brglng/sandbox-runtime";
 
@@ -36,6 +38,7 @@ writeFileSync(pi2Search, `export default (pi) => pi.registerTool({ name: 'grep',
   parameters: ${JSON.stringify(pi2GrepFixtureParameters)},
   async execute(_id, input, _signal, _update, ctx) {
     if (input.path !== ctx.cwd) throw new Error('Expected the parent-approved workspace path');
+    process.stderr.write('private worker fixture log\\n');
     return { content: [{ type: 'text', text: 'worker fixture' }] };
   },
 });`);
@@ -104,7 +107,7 @@ function setup(policy, mode = "rpc", trusted = true, { cwd = dirs.project, hasUI
   const handlers = new Map();
   const commands = new Map();
   const canonical = new Set(["bash", "powershell", "grep", "find", "ls", "read", "write", "edit"]);
-  const stock = new Map(installed.map((name) => [name, name === "bash" ? createBashToolDefinition(cwd)
+  const stock = new Map([...new Set([...installed, "read", "write", "edit"])].map((name) => [name, name === "bash" ? createBashToolDefinition(cwd)
     : name === "powershell" ? createPowerShellToolDefinition(cwd) : { name }]));
   const tools = new Map();
   const foreign = new Map(foreignTools.map((definition) => [definition.name, definition]));
@@ -121,6 +124,7 @@ function setup(policy, mode = "rpc", trusted = true, { cwd = dirs.project, hasUI
     registerTool: (tool) => tools.set(tool.name, tool),
     getAllTools: () => [...toolRegistry()].map(([name, definition]) => ({ ...definition,
       sourceInfo: definition.sourceInfo ?? (foreign.has(name) ? sources.foreign : tools.has(name) ? sources.own : sources.stock) })),
+    getSettings: () => ({}),
     getActiveTools: () => active.slice(),
     setActiveTools: (names) => { active = names.filter((name) => toolRegistry().has(name)); },
     registerCommand: (name, command) => commands.set(name, command),
@@ -170,7 +174,10 @@ function setup(policy, mode = "rpc", trusted = true, { cwd = dirs.project, hasUI
     if (complete) await handlers.get("tool_execution_end")(detail, callContext);
     return result;
   };
-  const sessionStart = () => handlers.get("session_start")({}, ctx);
+  const sessionStart = () => {
+    handlers.get("session_start")({ reason: "startup" }, ctx);
+    handlers.get("before_agent_start")();
+  };
   sessionStart();
   const execute = (name, input, signal, id = randomUUID()) => toolRegistry().get(name).execute(id, input, signal, undefined, {
       ...ctx, sessionManager: ctx.sessionManager ?? { getSessionId: () => "test", getSessionFile: () => undefined },
@@ -198,6 +205,96 @@ function setup(policy, mode = "rpc", trusted = true, { cwd = dirs.project, hasUI
     emit: (event, data) => handlers.get(event)?.(data, ctx),
     resolveRenderer: (toolName, renderer) => resolveRenderer(toolName, () => renderer) };
 }
+
+test("guarded canonical tools use original policy and still enforce active layers", async () => {
+  config("global", { defaultGroup: "route", groups: { route: {
+    tools: { bash: "deny", powershell: "deny", grep: "allow", find: "pass", ls: "allow", sandbox_ls: "deny" },
+    sandbox: { filesystem: { "./**": "allowRead", "./private.txt": "deny" } },
+  } } });
+  const { call, executeApproved, command, pi, workspace } = setup();
+  for (const name of ["read", "write", "edit", "ls", "grep", "find", "bash", "powershell"]) {
+    assert.notEqual(pi.getAllTools().find((tool) => tool.name === name).sourceInfo.source, "builtin");
+  }
+  assert(!pi.getActiveTools().includes("powershell"));
+  for (const name of ["bash", "powershell"]) {
+    assert.match((await call(name, { command: "echo fixture" })).reason, /Permission policy denied/);
+  }
+  for (const [name, input] of [["grep", { pattern: "fixture" }], ["find", { pattern: "*.txt" }], ["ls", {}]]) {
+    assert.match((await call(name, { ...input, path: "private.txt" })).reason, /Sandbox policy denied/);
+  }
+  mkdirSync(workspace, { recursive: true });
+  writeFileSync(join(workspace, "public.txt"), "fixture");
+  writeFileSync(join(workspace, "private.txt"), "fixture");
+  for (const name of ["ls", "sandbox_ls"]) {
+    const { content } = await executeApproved(name, { path: "." });
+    assert.equal(content[0].text, "private.txt\npublic.txt");
+  }
+  await command("sandbox filesystem yolo");
+  const { content } = await executeApproved("ls", { path: "." });
+  assert.match(content[0].text, /private\.txt/);
+  assert.match((await call("find", { pattern: "*.txt" })).reason, /no supported sandbox route/);
+});
+
+test("canonical ls rechecks its approved path with filesystem enforcement off", { timeout: 2000 }, async (t) => {
+  const first = join(dirs.project, "first");
+  const second = join(dirs.project, "second");
+  const link = join(dirs.project, "listing");
+  mkdirSync(first, { recursive: true });
+  mkdirSync(second);
+  writeFileSync(join(first, "first.txt"), "fixture");
+  writeFileSync(join(second, "second.txt"), "fixture");
+  symlinkSync(first, link, "dir");
+  config("global", { defaultGroup: "entry", groups: { entry: { tools: { ls: "ask" } } } });
+  const { call, command, emit, execute, nextDialog } = setup(undefined, "rpc", true, { installed: ["ls"] });
+  await command("sandbox filesystem yolo");
+  const input = { path: "listing" };
+  async function approved() {
+    const id = randomUUID();
+    const shown = nextDialog(t.signal);
+    const pending = call("ls", input, { toolCallId: id });
+    const dialog = await Promise.race([shown, pending.then((result) => assert.fail(JSON.stringify(result)))]);
+    dialog.resolve("Allow");
+    assert.equal(await pending, undefined);
+    return id;
+  }
+  const id = await approved();
+  unlinkSync(link);
+  symlinkSync(second, link, "dir");
+  await assert.rejects(execute("ls", input, undefined, id), /Sandbox path changed during approval for ls/);
+  await emit("tool_execution_end", { toolName: "ls", toolCallId: id });
+  const freshId = await approved();
+  const result = await execute("ls", input, undefined, freshId);
+  assert.equal(result.content[0].text, "second.txt");
+  await emit("tool_execution_end", { toolName: "ls", toolCallId: freshId });
+});
+
+test("foreign canonical tools retain ownership and ordinary policy with relevant layers off", async () => {
+  const foreignTools = ["bash", "grep", "ls", "read", "write", "edit"].map((name) => ({
+    name, parameters: { type: "object" },
+    async execute() { return { content: [{ type: "text", text: `foreign ${name}` }] }; },
+  }));
+  config("global", { defaultGroup: "route", groups: { route: {
+    tools: Object.fromEntries(foreignTools.map(({ name }) => [name, "allow"])),
+  } } });
+  const { call, executeApproved, command, foreign, pi } = setup(undefined, "rpc", true, { foreignTools });
+  foreign.set("find", { name: "find", sourceInfo: { path: "<unknown:fixture>" } });
+  const input = { command: "echo fixture", pattern: "fixture", path: "." };
+  for (const { name, parameters } of foreignTools) {
+    assert.equal(pi.getAllTools().find((tool) => tool.name === name).parameters, parameters);
+    assert.match((await call(name, input)).reason, /Cannot use canonical/);
+  }
+  assert.match((await call("find", input)).reason, /Cannot use canonical/);
+  await command("sandbox filesystem yolo");
+  assert.match((await call("find", input)).reason, /No effective owner/);
+  assert.match((await call("bash", input)).reason, /Cannot use canonical/);
+  for (const { name } of foreignTools.filter(({ name }) => name !== "bash")) {
+    assert.equal((await executeApproved(name, input)).content[0].text, `foreign ${name}`);
+  }
+  await command("sandbox network yolo");
+  assert.equal((await executeApproved("bash", input)).content[0].text, "foreign bash");
+  await command("tool deny bash");
+  assert.match((await call("bash", input)).reason, /Permission policy denied/);
+});
 
 test("approval timeout is global, defaults to zero, and rejects invalid values", () => {
   assert.equal(loadPolicy(dirs.project, true).approvalTimeoutMs, 0);
@@ -362,6 +459,60 @@ test("scoped network relay shares only the exact approved host", relayTestOption
   assert.deepEqual((await requestSessionState(alias, [])).grants, [{ kind: "network", key: "api.example.test" }]);
 });
 
+test("authorizeSocksListener relays both choices and observes only the scoped session grant", relayTestOptions, async (t) => {
+  mkdirSync(dirs.project, { recursive: true });
+  config("global", { defaultGroup: "entry", groups: { entry: { sandbox: {
+    network: { "127.0.0.1": "ask" }, unauthenticatedSocksProxy: { "127.0.0.1:45*": "allow" },
+  } } } });
+  const root = setup();
+  const alias = root.startRelay(t);
+  const policy = loadPolicy(dirs.project, true);
+  const read = () => requestSessionState(alias, [], t.signal);
+  const authorize = (port, tool = "sandbox_bash") => authorizeSocksListener(`127.0.0.1:${port}`, tool, canonical, policy,
+    (state) => policy.defaultSandbox(state.rules), read, (scope, version) => requestScopedApproval(alias, {
+      ...relayRequest, cwd: dirs.project, tool: "sandbox SOCKS listener", input: {}, scope, version,
+    }, 0, t.signal));
+  const canonical = realpathSync(dirs.project);
+  const reply = async (port, choice, tool) => {
+    const shown = root.nextDialog(t.signal);
+    const pending = authorize(port, tool);
+    const dialog = await Promise.race([shown, pending.then(() => assert.fail("Expected listener prompt"))]);
+    assert.match(dialog.title, new RegExp(`127\\.0\\.0\\.1:${port}`));
+    assert.deepEqual(dialog.options, ["Allow", "Deny", sessionChoice]);
+    dialog.resolve(choice);
+    return pending;
+  };
+  assert.equal(await (await reply(4500, "Allow"))(), true);
+  assert.deepEqual((await read()).grants, []);
+  assert.equal(await reply(4500, "Deny"), undefined);
+  const approved = await reply(4500, sessionChoice);
+  assert.equal(await approved(), true);
+  assert.equal(await (await authorize(4501))(), true);
+  assert.equal(await authorize(4601), undefined);
+  assert.equal(await reply(4501, "Deny", "operator shell"), undefined);
+  assert.deepEqual((await read()).grants.map(({ kind }) => kind), ["socksListener"]);
+  assert.equal(policy.defaultSandbox().domain("127.0.0.1"), "ask");
+  const target = "destination.example.test";
+  const before = await read();
+  const shown = root.nextDialog(t.signal);
+  const destination = requestScopedApproval(alias, { ...relayRequest, cwd: dirs.project, tool: "sandbox network",
+    input: { target }, scope: { kind: "network" }, version: before.version }, 0, t.signal);
+  (await shown).resolve(sessionChoice);
+  assert.equal(await (await destination).commit(), true);
+  const granted = await read();
+  assert.equal(granted.version, before.version);
+  assert.ok(granted.grants.some(({ kind, key }) => kind === "network" && key === target));
+  assert.equal(await approved(), true);
+  await root.command(`sandbox network deny ${target}`);
+  const revised = await read();
+  assert.notEqual(revised.version, before.version);
+  assert.equal(policy.defaultSandbox(revised.rules).unauthenticatedSocksEndpointDecision()("127.0.0.1:4500").action, "ask");
+  assert.equal(await approved(), false);
+  await root.command("sandbox network deny 127.0.0.1");
+  assert.equal(await approved(), false);
+  assert.equal(await authorize(4501), undefined);
+});
+
 test("forwarded sandbox approval rechecks authority after a successful acknowledgment", relayTestOptions, async (t) => {
   // Native and network approvals use the same acknowledgment path. A native
   // fixture exercises it without launching an OS sandbox or opening a connection.
@@ -424,7 +575,7 @@ test("a child shell filesystemAccess session grant requires a repeated declarati
   assert.equal(root.dialogs.length, 2);
   const { grants } = await requestSessionState(alias, [], t.signal);
   assert.deepEqual(grants, [toolGrant, { kind: "filesystem", key: JSON.stringify([
-    "sandbox_bash", selection, realpathSync(dirs.project), "read", [join(dirs.project, "review.txt")], false, policy.filesystemGrantPolicy,
+    "sandbox_bash", selection, realpathSync(dirs.project), "read", [join(dirs.project, "review.txt")], false, policy.grantPolicy,
   ]) }]);
 });
 
@@ -577,10 +728,10 @@ test("forwarded TUI edit preview uses the child cwd and needs no transcript row"
   assert.equal(readFileSync(join(cwd, "sample.txt"), "utf8"), "child base\n");
 });
 
-test("bare YOLO bypasses both extension layers and enforce restores Pi2 reviews", { timeout: 2000 }, async () => {
+test("bare YOLO bypasses tool and sandbox enforcement, and enforce restores Pi2 reviews", { timeout: 2000 }, async () => {
   process.env[scopeKey] = "/mock/pi2-scope.json";
   const { call, command, dialogs, notifications, sessionStart } = setup({
-    defaultGroup: "globalEntry", groups: { globalEntry: { tools: { read: { "notes.txt": "deny" }, write: "ask" } } },
+    defaultGroup: "globalEntry", groups: { globalEntry: { tools: { read: { "notes.txt": "deny" }, write: "ask", bash: "deny" } } },
   });
   const read = () => call("read", { path: "notes.txt" });
   const write = () => call("write", { path: "notes.txt", content: "hello" });
@@ -604,7 +755,7 @@ test("bare YOLO bypasses both extension layers and enforce restores Pi2 reviews"
   assert.deepEqual(dialogs[0].options, ["Accept", "Reject"]);
   dialogs[0].resolve(JSON.stringify({ result: "Rejected" }));
   assert.equal((await pending).block, true);
-  assert.match((await bash()).reason, /Cannot use canonical bash/);
+  assert.match((await bash()).reason, /Permission policy denied bash/);
 
   await command("yolo");
   sessionStart();
@@ -2271,8 +2422,8 @@ test("sandbox network catch-all is weakest and shipped resource defaults retain 
   assert.equal(sandbox.domain("public.example.com"), "deny");
   assert.equal(sandbox.domain("exact.example.com"), "allow");
   assert.equal(sandbox.domain("https://example.com"), "deny");
-  assert.equal(sandbox.unauthenticatedSocksEndpointFilter()("127.0.0.1:45678"), true);
-  assert.equal(sandbox.unauthenticatedSocksEndpointFilter(false), undefined);
+  assert.equal(sandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, "pass");
+  assert.equal(sandbox.unauthenticatedSocksEndpointDecision(false), undefined);
 
   config("global", { defaultGroup: "default" });
   config("project", { defaultGroup: "projectEntry", groups: { projectEntry: { sandbox: { userShell: "allow" } } } });
@@ -2372,7 +2523,7 @@ test("sandbox ranks terminal rules from every matching tool overlay and resource
     if (process.platform === "darwin") assert.deepEqual(sandbox.unixSocketPaths(), {
       literal: [join(dirs.project, "run/fixture.sock")], subtree: [join(dirs.project, "run/local")],
     });
-    assert.equal(sandbox.unauthenticatedSocksEndpointFilter()("127.0.0.1:40123"), allowProjectPolicyLooserThanGlobal);
+    assert.equal(sandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:40123").action, allowProjectPolicyLooserThanGlobal ? "allow" : "deny");
   };
   check(false);
   check(true);
@@ -2511,15 +2662,15 @@ function assertBashFailure(result) {
   assert.equal(result.isError, true);
 }
 
-test("only explicit sandbox-off admits canonical bash; aliases stay confined for allow, pass and ask", { skip: process.platform !== "darwin", timeout: 6000 }, async (t) => {
+test("guarded Bash and its alias stay confined for allow, pass and ask", { skip: process.platform !== "darwin", timeout: 10000 }, async (t) => {
   const bashPolicy = (action) => ({ defaultGroup: "globalEntry", groups: { globalEntry: { tools: { bash: action } } } });
   const fixture = setup(bashPolicy("pass"));
   mkdirSync(fixture.workspace);
   writeFileSync(join(fixture.workspace, ".env"), "synthetic fixture");
   const escapePath = { command: "cat .env" };
   const available = hasLiveSandbox(t, { skip: false });
-  const assertConfined = async (id) => {
-    const execution = id ? fixture.execute("sandbox_bash", escapePath, undefined, id) : fixture.executeApproved("sandbox_bash", escapePath);
+  const assertConfined = async (name, id) => {
+    const execution = id ? fixture.execute(name, escapePath, undefined, id) : fixture.executeApproved(name, escapePath);
     if (!available) {
       await assert.rejects(execution, /OS sandbox unavailable/);
       return;
@@ -2527,28 +2678,34 @@ test("only explicit sandbox-off admits canonical bash; aliases stay confined for
     const result = await execution;
     assertBashFailure(result);
     assert.match(result.content[0].text, /not permitted|denied/i);
+    assert.equal(result.content[1].text, `Exit code: ${result.structuredContent.exit_code}\nSignal: none`);
+    assert.equal(result.content[2].text, "stdout:\n");
+    assert.match(result.content[3].text, /^stderr:\n.*(?:not permitted|denied)/is);
   };
-  await assertConfined();
+  for (const name of ["bash", "sandbox_bash"]) await assertConfined(name);
   await fixture.command("yolo");
-  assert.match((await fixture.execute("bash", escapePath)).content[0].text, /synthetic fixture/);
+  assert.match((await fixture.executeApproved("bash", escapePath)).content[0].text, /synthetic fixture/);
   await fixture.command("enforce");
   config("global", withShippedDefaults(bashPolicy("allow")));
   fixture.sessionStart();
-  assert.match((await fixture.call("bash", escapePath)).reason, /Cannot use canonical bash/);
+  await fixture.command("sandbox network yolo");
+  for (const name of ["bash", "sandbox_bash"]) await assertConfined(name);
   await fixture.command("sandbox yolo");
   assert.match((await fixture.executeApproved("bash", escapePath)).content[0].text, /synthetic fixture/);
   await fixture.command("sandbox enforce");
-  await assertConfined();
   await fixture.command("tool yolo");
-  await assertConfined();
+  for (const name of ["bash", "sandbox_bash"]) await assertConfined(name);
   config("global", withShippedDefaults(bashPolicy("ask")));
   fixture.sessionStart();
-  const shown = fixture.nextDialog();
-  const id = randomUUID();
-  const approved = fixture.call("sandbox_bash", escapePath, { toolCallId: id });
-  (await shown).resolve("Allow");
-  assert.equal(await approved, undefined);
-  await assertConfined(id);
+  for (const name of ["bash", "sandbox_bash"]) {
+    const shown = fixture.nextDialog();
+    const id = randomUUID();
+    const approved = fixture.call(name, escapePath, { toolCallId: id });
+    (await shown).resolve("Allow");
+    assert.equal(await approved, undefined);
+    try { await assertConfined(name, id); }
+    finally { if (name === "bash") await fixture.emit("tool_execution_end", { toolName: name, toolCallId: id }); }
+  }
 });
 
 test("formatSandboxFilesystemDiagnostics leaves cause, path and access unverified without observations", () => {
@@ -2583,7 +2740,10 @@ test("sandbox_bash never trusts command output or retries a failed invocation, w
   assert.equal(dialogs.length, 0);
 
   await setPermissions("sandbox filesystem yolo");
-  assert.equal((await run()).content.length, 1);
+  const networkOnly = (await run()).content.slice(1).map(({ text }) => text);
+  assert.equal(networkOnly.length, 3);
+  assert.deepEqual(networkOnly.slice(0, 2), ["Exit code: 9\nSignal: none", "stdout:\n"]);
+  assert.match(networkOnly[2], /^stderr:\n.*Permission denied: unverified\.txt\n$/s);
 });
 
 test("sandbox_bash runs a failed command only once regardless of diagnostics", { timeout: 10000 }, async (t) => {
@@ -2680,7 +2840,7 @@ test("inline native requests bind to the actual path, kind, and exact approved c
     assert.match((await shown).title, /Inline fixture/);
     dialogs.at(-1).resolve("Allow");
     assert.equal(await allowed, undefined);
-    if (changeInput) await assert.rejects(execute("read", { path: input.path }, t.signal, id), /Sandbox path changed/);
+    if (changeInput) await assert.rejects(execute("read", { path: input.path }, t.signal, id), /Tool arguments changed/);
     else assert.match((await execute("read", input, t.signal, id)).content[0].text, /fixture/);
     await assert.rejects(execute("read", input, t.signal, id), /No current filesystemAccess approval/);
   }
@@ -2689,11 +2849,14 @@ test("inline native requests bind to the actual path, kind, and exact approved c
 
 test("tool and filesystem approvals are separate for a checked read", { timeout: 4000 }, async (t) => {
   const { call, executeApproved, dialogs, nextDialog, workspace } = setup({ defaultGroup: "entry", groups: { entry: {
-    tools: { read: { "review.txt": "ask", "blocked.txt": "deny" } },
-    sandbox: { filesystem: { "review.txt": "ask", "blocked.txt": "ask" } },
+    tools: { read: { "review.txt": "ask", "blocked.txt": "deny", "allowed.txt": "pass" } },
+    sandbox: { filesystem: { "review.txt": "ask", "blocked.txt": "ask", "allowed.txt": "allow" } },
   } } });
   mkdirSync(workspace);
   writeFileSync(join(workspace, "review.txt"), "fixture");
+  writeFileSync(join(workspace, "allowed.txt"), "allowed fixture");
+  const allowed = { path: "allowed.txt", filesystemAccess: [{ path: "allowed.txt", kind: "read", reason: "Already allowed" }] };
+  assert.match((await executeApproved("read", allowed)).content[0].text, /allowed fixture/);
   const input = { path: "review.txt", filesystemAccess: [{ path: "review.txt", kind: "read", reason: "Inline fixture" }] };
   const denied = await call("read", { ...input, path: "blocked.txt" });
   assert.match(denied.reason, /Permission policy denied read/);
@@ -2726,27 +2889,37 @@ test("inline Bash declarations cannot be changed between admission and execution
   assert.equal(dialogs.length, 0);
 });
 
-test("inline Bash one-call approval runs only the approved attempt and is not reused", { timeout: 10000 }, async (t) => {
+test("inline Bash approves each distinct asked path, skips allowed paths, and never reuses one-call grants", { timeout: 10000 }, async (t) => {
   if (!hasLiveSandbox(t)) return;
   const { workspace, executeApproved, nextDialog, dialogs } = setup({ defaultGroup: "globalEntry", groups: { globalEntry: {
-    tools: { bash: "pass" }, sandbox: { filesystem: { "review.txt": "ask" } },
+    tools: { bash: "pass" }, sandbox: { filesystem: { "review.txt": "ask", "second.txt": "ask", "allowed.txt": "allow" } },
   } } });
   mkdirSync(workspace);
-  writeFileSync(join(workspace, "review.txt"), "granted");
-  const command = 'printf "run\\n" >> attempts.txt; test "$(cat review.txt)" = granted';
-  const input = { command, filesystemAccess: [{ kind: "read", path: "review.txt", reason: "Exact approval fixture" }] };
-  const shown = nextDialog(t.signal);
-  const pending = executeApproved("sandbox_bash", input);
-  assert.match((await shown).title, /Exact approval fixture/);
-  assert.equal(existsSync(join(workspace, "attempts.txt")), false);
-  dialogs.at(-1).resolve("Allow");
-  assert.equal((await pending).structuredContent.exit_code, 0);
+  for (const file of ["review.txt", "second.txt", "allowed.txt"]) writeFileSync(join(workspace, file), "granted");
+  const command = 'printf "run\n" >> attempts.txt; for file in allowed.txt review.txt second.txt; do test "$(cat "$file")" = granted || exit 1; done';
+  const input = { command, filesystemAccess: [
+    { kind: "read", path: "allowed.txt", reason: "Already allowed fixture" },
+    { kind: "read", path: "review.txt", reason: "First exact approval fixture" },
+    { kind: "read", path: "second.txt", reason: "Second exact approval fixture" },
+  ] };
+  async function run(choices) {
+    let shown = nextDialog(t.signal);
+    const pending = executeApproved("sandbox_bash", input);
+    for (const [i, choice] of choices.entries()) {
+      const dialog = await Promise.race([shown, pending.then(() => assert.fail("Shell launched before filesystem approval"))]);
+      assert.match(dialog.title, i === 0 ? /First exact approval fixture/ : /Second exact approval fixture/);
+      assert.doesNotMatch(dialog.title, /Already allowed fixture/);
+      assert.equal(existsSync(join(workspace, "attempts.txt")), dialogs.length > 2);
+      if (i + 1 < choices.length) shown = nextDialog(t.signal);
+      dialog.resolve(choice);
+    }
+    return pending;
+  }
+  assert.equal((await run(["Allow", "Allow"])).structuredContent.exit_code, 0);
   assert.equal(readFileSync(join(workspace, "attempts.txt"), "utf8"), "run\n");
-  const askedAgain = nextDialog(t.signal);
-  const denied = executeApproved("sandbox_bash", input);
-  (await askedAgain).resolve("Deny");
-  await assert.rejects(denied, /Sandbox read access not granted/);
+  await assert.rejects(run(["Allow", "Deny"]), /Sandbox read access not granted.*second\.txt/);
   assert.equal(readFileSync(join(workspace, "attempts.txt"), "utf8"), "run\n");
+  assert.equal(dialogs.length, 4);
 });
 
 test("native sandbox approval refuses a path retargeted while the prompt is open", { timeout: 2000 }, async () => {
@@ -2974,7 +3147,7 @@ test("user_bash asks once then returns only confined operations for the approved
   const dialog = await shown;
   await fixture.command("sandbox network yolo");
   dialog.resolve("Allow");
-  await assert.rejects(pending, /Permission state changed/);
+  await assert.rejects(pending, /Permission state or working directory changed/);
   const headless = setup(shellPolicy("ask"), "rpc", true, { hasUI: false });
   await assert.rejects(headless.emit("user_bash", event), /interactive UI/);
 
@@ -2986,10 +3159,122 @@ test("user_bash asks once then returns only confined operations for the approved
   assert.equal(await run(), undefined);
 });
 
-test("canonical Bash and searches reject policy allow, deny, ask and pass independently of ownership", async () => {
+test("user_bash and sandbox_bash reject a cwd alias retargeted after approval starts", { timeout: 2000 }, async (t) => {
+  mkdirSync(dirs.project);
+  const other = join(dirname(dirs.project), "other");
+  const workspace = join(dirname(dirs.project), "workspace-link");
+  mkdirSync(other);
+  symlinkSync(dirs.project, workspace);
+  const fixture = setup({ defaultGroup: "entry", groups: { entry: {
+    tools: { bash: "allow" }, sandbox: { userShell: "ask" },
+  } } }, "rpc", true, { cwd: workspace });
+  const input = { command: "printf fixture" };
+  const toolCallId = randomUUID();
+  assert.equal(await fixture.call("sandbox_bash", input, { toolCallId }), undefined);
+  const shown = fixture.nextDialog(t.signal);
+  const operator = fixture.emit("user_bash", { ...input, cwd: workspace, excludeFromContext: false });
+  const dialog = await shown;
+  unlinkSync(workspace);
+  symlinkSync(other, workspace);
+  dialog.resolve("Allow");
+  await assert.rejects(operator, /working directory changed/);
+  await assert.rejects(fixture.execute("sandbox_bash", input, t.signal, toolCallId), /No current confined sandbox_bash approval/);
+});
+
+for (const [name, change] of [["operator shell", "cwd"], ["sandbox_bash", "cwd"], ["sandbox_bash", "disconnect"]]) {
+  test(`${name} rejects the pending SOCKS session grant after ${change === "cwd" ? "cwd drift" : "disconnect"}`, {
+    skip: !("authorizeUnauthenticatedSocksRequest" in sandboxRuntime.NetworkConfigSchema.shape), timeout: 6000,
+  }, async (t) => {
+    if (!hasLiveSandbox(t)) return;
+    mkdirSync(dirs.project);
+    const other = join(dirname(dirs.project), "other");
+    const workspace = join(dirname(dirs.project), "workspace-link");
+    mkdirSync(other);
+    symlinkSync(dirs.project, workspace);
+    const fixture = setup({ defaultGroup: "entry", groups: { entry: {
+      tools: { bash: "allow" }, sandbox: { network: { "127.0.0.1": "ask" } },
+    } } }, "rpc", true, { cwd: workspace });
+    const alias = fixture.startRelay(t);
+    await fixture.command("sandbox filesystem yolo");
+    const command = 'printf "%s\\n" "${FTP_PROXY##*:}" > proxy-port; exec sleep 20';
+    const stop = new AbortController();
+    let run;
+    if (name === "operator shell") {
+      const { operations } = await fixture.emit("user_bash", { command, cwd: workspace, excludeFromContext: false });
+      run = operations.exec(command, workspace, { signal: stop.signal, onData() {} });
+    } else {
+      const toolCallId = randomUUID();
+      assert.equal(await fixture.call(name, { command }, { toolCallId }), undefined);
+      run = fixture.execute(name, { command }, stop.signal, toolCallId);
+    }
+    const stopped = run.then(() => ({ done: true }), (error) => ({ done: true, error }));
+    const portPath = join(dirs.project, "proxy-port");
+    let dialed = false;
+    const upstream = createServer((socket) => { dialed = true; socket.end(); });
+    upstream.listen(0, "127.0.0.1");
+    t.after(() => new Promise((resolve) => upstream.close(resolve)));
+    const request = (port, targetPort) => {
+      const socket = connect(port, "127.0.0.1");
+      socket.write(Buffer.from([5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1, targetPort >> 8, targetPort & 255]));
+      const chunks = [];
+      socket.on("data", (chunk) => chunks.push(chunk));
+      socket.setTimeout(2000, () => socket.destroy(new Error("SOCKS fixture timed out")));
+      return { socket, reply: once(socket, "close").then(() => Buffer.concat(chunks).subarray(0, 4)) };
+    };
+    try {
+      await once(upstream, "listening", { signal: t.signal });
+      const targetPort = upstream.address().port;
+      let port;
+      while (!port) {
+        if (existsSync(portPath)) port = Number(readFileSync(portPath, "utf8"));
+        if (!port) {
+          const result = await Promise.race([stopped, setTimeout(20, undefined, { signal: t.signal })]);
+          assert.equal(result, undefined, `Shell completed before initializing the proxy fixture: ${result?.error}`);
+        }
+      }
+      const shown = fixture.nextDialog(t.signal);
+      const pending = request(port, targetPort);
+      const dialog = await Promise.race([shown, pending.reply.then(() => assert.fail("Expected SOCKS listener prompt"))]);
+      assert.match(dialog.title, /Allow an unauthenticated SOCKS CONNECT/);
+      if (change === "cwd") {
+        unlinkSync(workspace);
+        symlinkSync(other, workspace);
+      } else {
+        const { signal } = dialog.uiOptions;
+        const aborted = once(signal, "abort", { signal: t.signal });
+        pending.socket.destroy();
+        await aborted;
+      }
+      dialog.resolve(sessionChoice);
+      const rejected = Buffer.from([5, 0, 5, 2]);
+      if (change === "cwd") {
+        assert.deepEqual(await pending.reply, rejected);
+        assert.deepEqual(await request(port, targetPort).reply, rejected);
+        assert.equal(fixture.dialogs.length, 1);
+      } else {
+        await pending.reply;
+        // A fresh CONNECT waits behind the cancelled prompt and still needs approval.
+        const nextShown = fixture.nextDialog(t.signal);
+        const next = request(port, targetPort);
+        const nextDialog = await Promise.race([nextShown, next.reply.then(() => assert.fail("Expected a fresh listener prompt"))]);
+        assert.match(nextDialog.title, /Allow an unauthenticated SOCKS CONNECT/);
+        nextDialog.resolve("Deny");
+        assert.deepEqual(await next.reply, rejected);
+      }
+      assert.deepEqual((await requestSessionState(alias, [], t.signal)).grants, []);
+      assert.equal(dialed, false);
+    } finally {
+      stop.abort();
+      await stopped;
+    }
+  });
+}
+
+test("foreign canonical Bash and searches reject policy allow, deny, ask and pass without inspecting input", async () => {
+  const names = ["bash", "grep", "find", "ls"];
   const fixture = setup({ defaultGroup: "entry", groups: { entry: { tools: { codemode: "pass", widget: "pass" } } } },
-    "rpc", true, { installed: ["bash", "grep", "find", "ls"], hasUI: false });
-  for (const name of ["bash", "grep", "find", "ls"]) {
+    "rpc", true, { installed: names, foreignTools: names.map((name) => ({ name })), hasUI: false });
+  for (const name of names) {
     for (const action of ["allow", "deny", "ask", "pass"]) {
       await fixture.command(`tool ${action} ${name}`);
       const call = fixture.emit("tool_call", { toolName: name, toolCallId: randomUUID(), parentToolCallId: "parent",
@@ -3020,24 +3305,24 @@ test("unauthenticatedSocksProxy ranks listener selectors independently from dest
   } } } } });
   const untrusted = loadPolicy(dirs.project, false);
   const trusted = loadPolicy(dirs.project, true);
-  const matches = untrusted.defaultSandbox().unauthenticatedSocksEndpointFilter(false);
-  assert.equal(matches("127.0.0.1:4500"), true);
-  assert.equal(matches("127.0.0.1:4503"), true);
+  const matches = untrusted.defaultSandbox().unauthenticatedSocksEndpointDecision(false);
+  assert.equal(matches("127.0.0.1:4500").action, "allow");
+  assert.equal(matches("127.0.0.1:4503").action, "allow");
   for (const endpoint of ["127.0.0.1:4501", "127.0.0.1:4502", "127.0.0.1:5500", "127.0.0.2:4500", "127.0.0.1", "destination.example.com"]) {
-    assert.equal(matches(endpoint), false, endpoint);
+    assert.equal(matches(endpoint).action, "deny", endpoint);
   }
   assert.equal(untrusted.defaultSandbox().domain("destination.example.com"), "ask");
-  const projectMatches = trusted.defaultSandbox().unauthenticatedSocksEndpointFilter();
-  assert.equal(projectMatches("127.0.0.1:4500"), false);
-  assert.equal(projectMatches("127.0.0.1:4501"), true);
+  const projectMatches = trusted.defaultSandbox().unauthenticatedSocksEndpointDecision();
+  assert.equal(projectMatches("127.0.0.1:4500").action, "deny");
+  assert.equal(projectMatches("127.0.0.1:4501").action, "allow");
   assert.equal(trusted.defaultSandbox().domain("destination.example.com"), "ask");
-  assert.equal(projectMatches("127.0.0.1:4503"), true);
+  assert.equal(projectMatches("127.0.0.1:4503").action, "allow");
   const session = updateSessionRules(emptySessionRules(dirs.project), ["sandbox", "unauthenticatedSocksProxy", "allow", "localhost:4500"]);
   assert.deepEqual(session.unauthenticatedSocksProxy, [["127.0.0.1:4500", "allow"]]);
   assert.equal(isSessionRules(session), true);
-  assert.equal(trusted.defaultSandbox(session).unauthenticatedSocksEndpointFilter()("127.0.0.1:4500"), true);
+  assert.equal(trusted.defaultSandbox(session).unauthenticatedSocksEndpointDecision()("127.0.0.1:4500").action, "allow");
   const narrowed = updateSessionRules(session, ["sandbox", "unauthenticatedSocksProxy", "deny", "127.0.0.1:4503"]);
-  assert.equal(trusted.defaultSandbox(narrowed).unauthenticatedSocksEndpointFilter()("127.0.0.1:4503"), false);
+  assert.equal(trusted.defaultSandbox(narrowed).unauthenticatedSocksEndpointDecision()("127.0.0.1:4503").action, "deny");
 });
 
 test("unauthenticatedSocksProxy ranks one decision with session override and opted-in project ties", () => {
@@ -3052,22 +3337,80 @@ test("unauthenticatedSocksProxy ranks one decision with session override and opt
     ...(delegation === "globalEntry" && { tools: { "*": "globalEntry" } }),
     allowedEnvironmentVariables: ["PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT"], sandbox: { unauthenticatedSocksProxy: { "*": delegation, ...sandbox(action, pattern).unauthenticatedSocksProxy } },
   } } });
-  const permits = (session) => loadPolicy(dirs.project, true).sandbox("bash", {}, session).unauthenticatedSocksEndpointFilter()(endpoint);
+  const action = (session) => loadPolicy(dirs.project, true).sandbox("bash", {}, session).unauthenticatedSocksEndpointDecision()(endpoint).action;
   config("project", project("pass"));
   config("global", global(false, "ask", "allow"));
-  assert.equal(permits(), false);
+  assert.equal(action(), "deny");
   config("global", global(true, "ask", "allow"));
-  assert.equal(permits(), true);
+  assert.equal(action(), "pass");
   config("global", global(false, "ask", "deny"));
-  assert.equal(permits(), false);
+  assert.equal(action(), "deny");
   config("global", global(true, "ask", "deny"));
-  assert.equal(permits(), true);
-  assert.equal(permits(updateSessionRules(emptySessionRules(dirs.project), ["sandbox", "unauthenticatedSocksProxy", "deny", "127.0.0.1:*"])), false);
+  assert.equal(action(), "pass");
+  assert.equal(action(updateSessionRules(emptySessionRules(dirs.project), ["sandbox", "unauthenticatedSocksProxy", "deny", "127.0.0.1:*"])), "deny");
   rmSync(configPath("global"));
   config("project", project("deny", "127.0.0.1:*", "default"));
-  assert.equal(permits(), true); // The shipped runtime-owned selector is more specific.
+  assert.equal(action(), "pass"); // The shipped runtime-owned selector is more specific.
   config("project", project("deny", variable, "default"));
-  assert.equal(permits(), false);
+  assert.equal(action(), "deny");
+});
+
+test("unauthenticatedSocksProxy compares configured network specificity only for the listener", () => {
+  const endpoint = "127.0.0.1:45678";
+  const listener = (rules, target = endpoint) => rules.unauthenticatedSocksEndpointDecision()(target);
+  for (const selector of [endpoint, "127.0.0.1:*", "${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}"]) {
+    for (const action of ["ask", "deny", "allow", "pass"]) {
+      config("global", { defaultGroup: "entry", groups: { entry: { sandbox: {
+        network: { "*": "deny", "127.0.0.1": "local", "remote.example": "deny" },
+        unauthenticatedSocksProxy: { [selector]: "pass" },
+      }, allowedEnvironmentVariables: ["PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT"] }, local: {
+        sandbox: { network: { "127.0.0.1": action } },
+      } } });
+      const rules = loadPolicy(dirs.project, false).defaultSandbox();
+      assert.equal(listener(rules).action, action);
+      assert.equal(rules.domain("remote.example"), "deny");
+      assert.equal(listener(rules, "127.0.0.2:45678").action, "deny");
+      if (action === "ask" && selector !== endpoint) assert.deepEqual(listener(rules), listener(rules, "127.0.0.1:45679"));
+    }
+  }
+  config("global", { defaultGroup: "entry", groups: { entry: { sandbox: {
+    network: { "*": "deny" }, unauthenticatedSocksProxy: { "127.0.0.1:*": "allow" },
+  } } } });
+  const policy = loadPolicy(dirs.project, false);
+  assert.equal(listener(policy.defaultSandbox()).action, "allow");
+  const broad = updateSessionRules(emptySessionRules(dirs.project), ["sandbox", "network", "deny", "*"]);
+  assert.equal(listener(policy.defaultSandbox(broad)).action, "allow");
+  const exact = updateSessionRules(broad, ["sandbox", "network", "deny", "127.0.0.1"]);
+  assert.equal(listener(policy.defaultSandbox(exact)).action, "deny");
+});
+
+test("authorizeSocksListener does not generalize an exact selector or a changed winning rule", async () => {
+  mkdirSync(dirs.project, { recursive: true });
+  config("global", { defaultGroup: "entry", groups: { entry: { tools: { bash: "named" }, sandbox: {
+    network: { "127.0.0.1": "ask" }, unauthenticatedSocksProxy: { "127.0.0.1:4500": "allow", "127.0.0.1:45*": "allow" },
+  } }, named: { sandbox: { network: { "127.0.0.1": "ask" } } } } });
+  const cwd = realpathSync(dirs.project);
+  const policy = loadPolicy(dirs.project, false);
+  const state = { version: "initial", rules: emptySessionRules(cwd), grants: [] };
+  let live = policy;
+  const select = (state) => live.defaultSandbox(state.rules);
+  const authorize = (port, choose, selected = select) => authorizeSocksListener(`127.0.0.1:${port}`, "sandbox_bash", cwd,
+    policy, selected, async () => state, choose);
+  const approved = await authorize(4500, async (scope) => ({ commit: async () => {
+    state.grants.push({ kind: "socksListener", key: socksListenerGrantKey(scope, cwd) });
+    return true;
+  } }));
+  assert.equal(await approved(), true);
+  const deny = async () => "Deny";
+  assert.equal(await authorize(4501, deny), undefined);
+  assert.equal(await authorize(4500, deny, (state) => policy.sandbox("bash", {}, state.rules)), undefined);
+  config("global", { defaultGroup: "entry", groups: { entry: { sandbox: {
+    network: { "127.0.0.1": "other" }, unauthenticatedSocksProxy: { "127.0.0.1:4500": "allow" },
+  } }, other: { sandbox: { network: { "127.0.0.1": "ask" } } } } });
+  live = loadPolicy(dirs.project, false);
+  assert.equal(select(state).selection, policy.defaultSandbox().selection);
+  assert.equal(await approved(), false);
+  assert.equal(await authorize(4500, deny), undefined);
 });
 
 test("unauthenticatedSocksProxy rejects old destination rules in files, session commands and persisted session rules", async () => {
@@ -3106,9 +3449,9 @@ test("unauthenticatedSocksProxy accepts only an explicitly allowlisted runtime e
     allowedEnvironmentVariables: ["PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT"],
     sandbox: { unauthenticatedSocksProxy: { [runtimeVariable]: "deny", "localhost:45678": "allow" } },
   } } });
-  const filter = loadPolicy(dirs.project, false).defaultSandbox().unauthenticatedSocksEndpointFilter();
-  assert.equal(filter("127.0.0.1:45678"), true);
-  assert.equal(filter("127.0.0.1:45679"), false);
+  const filter = loadPolicy(dirs.project, false).defaultSandbox().unauthenticatedSocksEndpointDecision();
+  assert.equal(filter("127.0.0.1:45678").action, "allow");
+  assert.equal(filter("127.0.0.1:45679").action, "deny");
   const session = emptySessionRules(dirs.project);
   assert.throws(() => updateSessionRules(session, ["sandbox", "unauthenticatedSocksProxy", "allow", runtimeVariable]), /require an allowlisted config group/);
   assert.equal(isSessionRules({ ...session, unauthenticatedSocksProxy: [[runtimeVariable, "allow"]] }), false);
@@ -3159,11 +3502,11 @@ test("Linux rejects socket path grants and unsafe rich filesystem actions on con
 const aliasPolicy = { defaultGroup: "globalEntry", groups: { globalEntry: { tools: { bash: "ask", grep: "pass", find: "pass" },
   sandbox: { filesystem: { "./**": "allow", "./private": "deny" } } } } };
 
-test("canonical Bash requires both sandbox layers off while canonical searches require filesystem off", async () => {
+test("foreign canonical Bash and grep require their relevant layers off", async () => {
   const bash = { command: "printf fixture" };
   const search = { pattern: "fixture" };
   const { call, command, executeApproved } = setup(aliasPolicy, "rpc", true, {
-    hasUI: false, foreignTools: [{ name: "bash", execute: () => "foreign fixture" }],
+    hasUI: false, foreignTools: [{ name: "bash", execute: () => "foreign fixture" }, { name: "grep" }],
   });
   await command("tool allow bash");
   await command("tool allow grep");
@@ -3229,7 +3572,9 @@ test("canonical powershell requires both sandbox layers off before ordinary poli
 
 test("sandbox_powershell uses stock arguments, checks alias ownership, and does not outlive automatic selection", { skip: !powerShellAliasHost }, async (t) => {
   installPowerShellFixture(t);
-  const { call, execute, foreign, pi, tools, emit } = setup(reviewPolicy, "rpc", true, { activeTools: ["powershell"] });
+  const { call, execute, foreign, pi, tools, emit } = setup(reviewPolicy, "rpc", true, {
+    activeTools: ["powershell"], foreignTools: [{ name: "powershell" }],
+  });
   const alias = "sandbox_powershell";
   const stock = tools.get(alias);
   assert.ok(pi.getActiveTools().includes(alias));
@@ -3294,14 +3639,16 @@ test("sandbox_powershell validates stock timeouts before trying to launch pwsh",
   }
 });
 
-test("sandbox_powershell never launches when sandbox confinement is unavailable", { skip: !powerShellAliasHost }, async (t) => {
+test("guarded PowerShell and its alias never launch without a required sandbox backend", { skip: !powerShellAliasHost }, async (t) => {
   const executable = installPowerShellFixture(t);
   if (hasLiveSandbox(t, { skip: false })) return t.skip("host sandbox backend is available");
   mkdirSync(dirs.project);
   const { executeApproved } = setup({ defaultGroup: "entry", groups: { entry: { tools: { powershell: "allow" } } } },
     "rpc", true, { activeTools: ["powershell"] });
-  await assert.rejects(executeApproved("sandbox_powershell", powerShellInput), /OS sandbox unavailable/);
-  assert.ok(!existsSync(`${executable}.calls`));
+  for (const name of ["powershell", "sandbox_powershell"]) {
+    await assert.rejects(executeApproved(name, powerShellInput), /OS sandbox unavailable/);
+    assert.ok(!existsSync(`${executable}.calls`));
+  }
 });
 
 function configurePowerShellScratch(t, cwd) {
@@ -3449,6 +3796,7 @@ test("Pi SDK reload preserves automatic versus explicit sandbox_powershell selec
       await prepare();
       assert.equal(session.getActiveToolNames().includes(alias), selection !== "excluded", selection);
       await session.reload();
+      await prepare();
       assert.equal(session.getActiveToolNames().includes(alias), selection !== "excluded", selection);
       assert.equal(session.getActiveToolNames().includes("powershell"), selection !== "explicit", selection);
       session.setActiveToolsByName(["read", alias]);
@@ -3478,7 +3826,7 @@ test("permission changes wait for pending canonical calls and confirmed batch ca
   assert.match(fixture.notifications.at(-1)[0], /still pending/);
   await fixture.emit("tool_execution_end", { toolName: "find", toolCallId: "running", isError: false });
   await fixture.command("enforce");
-  assert.match((await fixture.call("find", { pattern: "*.txt" })).reason, /Cannot use canonical find/);
+  assert.equal(await fixture.call("find", { pattern: "*.txt" }), undefined);
   assert.equal(fixture.emit("session_before_switch"), undefined);
 });
 
@@ -3657,11 +4005,13 @@ test("search aliases share the original policy, reject unsupported options, and 
   mkdirSync(root);
   mkdirSync(join(dirs.project, "private"));
   const input = { pattern: "fixture", path: "root" };
-  const id = randomUUID();
-  assert.equal(await call("sandbox_grep", input, { toolCallId: id }), undefined);
+  const calls = ["grep", "sandbox_grep"].map((name) => ({ name, toolCallId: randomUUID() }));
+  for (const { name, toolCallId } of calls) assert.equal(await call(name, input, { toolCallId }), undefined);
   rmSync(root, { recursive: true });
   symlinkSync("private", root);
-  await assert.rejects(() => execute("sandbox_grep", input, undefined, id), /Sandbox path changed/);
+  for (const { name, toolCallId } of calls) {
+    await assert.rejects(() => execute(name, input, undefined, toolCallId), /Sandbox path changed/);
+  }
 });
 
 const sandboxBashTaskNames = ["sandbox_wait_task", "sandbox_stop_task", "sandbox_task_input", "sandbox_list_tasks"];
@@ -3689,6 +4039,31 @@ test("sandbox_bash keeps stock Pi behavior after a late Pi2 Bash override", { ti
     assert.equal(result.structuredContent.output, "fixture");
     assert.equal(result.structuredContent.exit_code, 0);
   }
+});
+
+test("real Pi SDK wraps selected stock originals without activating excluded tools", async (t) => {
+  mkdirSync(dirs.project, { recursive: true });
+  const permissionPath = fileURLToPath(new URL("../extensions/permission.ts", import.meta.url));
+  const resourceLoader = new DefaultResourceLoader({ cwd: dirs.project, agentDir: dirs.agent, noExtensions: true,
+    additionalExtensionPaths: [permissionPath] });
+  await resourceLoader.reload();
+  assert.deepEqual(resourceLoader.getExtensions().errors, []);
+  const { session } = await createAgentSession({ cwd: dirs.project, agentDir: dirs.agent, resourceLoader,
+    tools: ["bash", "grep", "find", "ls", "read", "edit", "write"], sessionManager: SessionManager.inMemory() });
+  t.after(async () => {
+    await session.extensionRunner.emit({ type: "session_shutdown" });
+    session.dispose();
+  });
+  await session.bindExtensions({ mode: "rpc", onError: (error) => assert.fail(String(error)) });
+  const runner = session.extensionRunner;
+  await runner.emitBeforeAgentStart({ messageType: "user", prompt: "Harmless SDK fixture" }, runner.createCommandContext().getSystemPromptOptions());
+  const selected = session.getActiveToolNames();
+  for (const name of ["bash", "grep", "find", "ls", "read", "edit", "write"]) {
+    assert.ok(selected.includes(name), name);
+    assert.equal(session.getAllTools().find((tool) => tool.name === name).sourceInfo.path, permissionPath);
+    assert.equal(session.getToolDefinition(name).parameters.properties.filesystemAccess.type, "array");
+  }
+  assert.ok(!selected.includes("powershell"));
 });
 
 test("real Pi SDK exposes the stock sandbox_bash schema next to Pi2 Bash without prompt guidance", async (t) => {
@@ -3792,7 +4167,7 @@ test("sandbox_grep tracks a late effective trusted Pi2 owner without importing i
       await assert.rejects(() => execute("sandbox_grep", { ...input, output: "files" }, undefined, callId), /OS sandbox unavailable/);
     } else {
       const result = await execute("sandbox_grep", { ...input, output: "files" }, undefined, callId);
-      assert.equal(result.content[0].text, "worker fixture");
+      assert.deepEqual(result.content, [{ type: "text", text: "worker fixture" }]);
     }
   }
   const changedParameters = { ...parameters, properties: { ...parameters.properties, context: { type: "number" } } };
@@ -3812,7 +4187,7 @@ test("FFF indexing and explicit workspace approvals have distinct validated sess
   const { workspace } = setup();
   const policy = loadPolicy(workspace, false);
   const rules = policy.sandbox("ffgrep", {});
-  const scope = { kind: "filesystem", tool: "sandbox_ffgrep", path: ".", selection: rules.selection, policy: policy.filesystemGrantPolicy };
+  const scope = { kind: "filesystem", tool: "sandbox_ffgrep", path: ".", selection: rules.selection, policy: policy.grantPolicy };
   const explicit = { ...scope, fffAccess: "explicit" };
   const index = { ...scope, fffAccess: "index" };
   const key = (scope) => filesystemGrantKey(scope, workspace, "read", [workspace], true);
@@ -3892,7 +4267,8 @@ test("confined FFF keeps query policy independent of exact read declarations and
       beforeExecute?.();
       return tools.get(toolName).execute(toolCallId, input, undefined, undefined, ctx);
     };
-    handlers.get('session_start')({}, ctx);
+    handlers.get('session_start')({ reason: 'startup' }, ctx);
+    handlers.get('before_agent_start')();
     const checkOriginals = async (supported) => {
       for (const toolName of names) {
         assert.ok(tools.has('sandbox_' + toolName));
@@ -3976,7 +4352,8 @@ test("confined FFF keeps query policy independent of exact read declarations and
       const policy = ${JSON.stringify(policy)};
       policy.groups.entry.sandbox.filesystem['.'] = 'ask';
       writeFileSync(${JSON.stringify(configPath("global"))}, JSON.stringify(policy));
-      handlers.get('session_start')({}, ctx);
+      handlers.get('session_start')({ reason: 'reload' }, ctx);
+      handlers.get('before_agent_start')();
       for (const name of names) assert.match((await call(name, 'review.txt')).reason, /Cannot safely enforce.*workspace filesystem profile/);
     }
     assert.equal(prompts, 0);`;
@@ -3984,21 +4361,24 @@ test("confined FFF keeps query policy independent of exact read declarations and
   assert.equal(result.status, 0, result.stderr);
 });
 
-test("sandbox_ls filters before Pi's sort, directory indicators, and entry limit", async () => {
+test("confined ls and sandbox_ls preserve stock entries, directory indicators, and entry limits", async () => {
   mkdirSync(join(dirs.project, "B-visible"), { recursive: true });
   mkdirSync(join(dirs.project, "A-private"));
   writeFileSync(join(dirs.project, "c-review.txt"), "fixture");
   writeFileSync(join(dirs.project, "d-visible.txt"), "fixture");
   symlinkSync("A-private", join(dirs.project, "b-link"));
-  const { executeApproved, tools } = setup({ defaultGroup: "globalEntry", groups: { globalEntry: { tools: { ls: "listing" } },
-    listing: { tools: { ls: "allow" }, sandbox: { filesystem: {
+  const { call, executeApproved, tools } = setup({ defaultGroup: "globalEntry", groups: { globalEntry: { tools: { ls: "listing" } },
+    listing: { tools: { ls: "pass" }, sandbox: { filesystem: {
       "./A-private": "deny", "./c-review.txt": "ask", "./**": "allow",
     } } } } }, "rpc", true, { installed: ["ls"] });
   assert.deepEqual(tools.get("sandbox_ls").parameters, tools.get("ls").parameters);
-  const all = await executeApproved("sandbox_ls", {});
-  assert.equal(all.content[0].text, "B-visible/\nd-visible.txt");
-  const limited = await executeApproved("sandbox_ls", { limit: 1 });
-  assert.equal(limited.content[0].text, "B-visible/\n\n[1 entries limit reached. Use limit=2 for more]");
+  for (const name of ["sandbox_ls", "ls"]) {
+    const all = await executeApproved(name, {});
+    assert.equal(all.content[0].text, "A-private/\nb-link/\nB-visible/\nc-review.txt\nd-visible.txt");
+    const limited = await executeApproved(name, { limit: 1 });
+    assert.equal(limited.content[0].text, "A-private/\n\n[1 entries limit reached. Use limit=2 for more]");
+    assert.match((await call(name, { path: "A-private" })).reason, /Sandbox policy denied ls/);
+  }
 });
 
 test("sandbox_ls rejects stale approvals when filesystem policy changes", async () => {
@@ -4026,7 +4406,7 @@ test("sandbox_find uses named sandbox rules and the original path approval scope
   dialog.resolve("Allow in this session");
   assert.equal(await pending, undefined);
   assert.equal(await call("sandbox_find", { ...input, pattern: "review*" }, {}, { hasUI: false }), undefined);
-  assert.match((await call("find", input)).reason, /Cannot use canonical find/);
+  assert.match((await call("find", input, {}, { hasUI: false })).reason, /An interactive UI is required to approve sandbox access for find/);
   await command("sandbox filesystem deny review.txt");
   assert.match((await call("sandbox_find", input)).reason, /Sandbox policy denied find/);
 });
@@ -4058,16 +4438,127 @@ test("search subprocesses can find public fixtures but cannot read denied descen
   writeFileSync(join(dirs.project, "public.txt"), "before\nfixture visible\nafter\n");
   writeFileSync(join(dirs.project, "private", "hidden.txt"), "fixture hidden\n");
   const { executeApproved } = setup(aliasPolicy);
-  const grep = await executeApproved("sandbox_grep", { pattern: "fixture", context: 1, literal: true, glob: "*.txt" });
-  assert.match(grep.content[0].text, /public\.txt:2: fixture visible/);
-  assert.match(grep.content[0].text, /public\.txt-3- after/);
-  assert.doesNotMatch(grep.content[0].text, /hidden/);
-  const find = await executeApproved("sandbox_find", { pattern: "*.txt" });
-  assert.match(find.content[0].text, /public\.txt/);
-  assert.doesNotMatch(find.content[0].text, /hidden\.txt/);
+  for (const name of ["grep", "sandbox_grep"]) {
+    const grep = await executeApproved(name, { pattern: "fixture", context: 1, literal: true, glob: "*.txt" });
+    assert.match(grep.content[0].text, /public\.txt:2: fixture visible/);
+    assert.match(grep.content[0].text, /public\.txt-3- after/);
+    assert.match(grep.content[1].text, /^Exit code: [02]$/);
+    assert.doesNotMatch(grep.content.map(({ text }) => text).join("\n"), /hidden/);
+  }
+  for (const name of ["find", "sandbox_find"]) {
+    const find = await executeApproved(name, { pattern: "*.txt" });
+    assert.match(find.content[0].text, /public\.txt/);
+    assert.equal(find.content[1].text, "Exit code: 0");
+    assert.doesNotMatch(find.content.map(({ text }) => text).join("\n"), /hidden\.txt/);
+  }
 });
 
+test("real Pi SDK canonical Bash preserves effective shell path and prefix with sandbox off",
+  { skip: process.platform === "win32" }, async (t) => {
+    mkdirSync(dirs.project, { recursive: true });
+    const shell = join(dirs.project, "effective shell");
+    writeFileSync(shell, '#!/bin/sh\nprintf "effective shell: "\nexec /bin/sh "$@"\n', { mode: 0o700 });
+    const settingsManager = SettingsManager.inMemory();
+    const permissionPath = fileURLToPath(new URL("../extensions/permission.ts", import.meta.url));
+    const resourceLoader = new DefaultResourceLoader({ cwd: dirs.project, agentDir: dirs.agent, noExtensions: true,
+      additionalExtensionPaths: [permissionPath], settingsManager });
+    await resourceLoader.reload();
+    settingsManager.applyOverrides({ shellPath: pathToFileURL(shell).href, shellCommandPrefix: 'printf "effective prefix: "' });
+    const { session } = await createAgentSession({ cwd: dirs.project, agentDir: dirs.agent, resourceLoader, settingsManager,
+      sessionManager: SessionManager.inMemory() });
+    t.after(async () => {
+      await session.extensionRunner.emit({ type: "session_shutdown" });
+      session.dispose();
+    });
+    const ctx = () => session.extensionRunner.createCommandContext();
+    const input = { command: 'printf "fixture"' };
+    const stock = await session.getToolDefinition("bash").execute(randomUUID(), input, undefined, undefined, ctx());
+    assert.equal(stock.content[0].text, "effective shell: effective prefix: fixture");
+    const errors = [];
+    await session.bindExtensions({ mode: "rpc", onError: (error) => errors.push(error) });
+    const runner = session.extensionRunner;
+    await runner.emitBeforeAgentStart({ messageType: "user", prompt: "Harmless SDK fixture" }, ctx().getSystemPromptOptions());
+    await runner.getCommand("permission-groups").handler("yolo", ctx());
+    assert.equal(session.getAllTools().find(({ name }) => name === "bash").sourceInfo.path, permissionPath);
+    const event = { toolName: "bash", toolCallId: randomUUID(), input };
+    await runner.emit({ ...event, type: "tool_execution_start", args: input });
+    assert.equal(await runner.emitToolCall({ ...event, type: "tool_call" }), undefined);
+    try {
+      const guarded = await session.getToolDefinition("bash").execute(event.toolCallId, input, undefined, undefined, ctx());
+      assert.equal(guarded.content[0].text, stock.content[0].text);
+    } finally {
+      await runner.emit({ ...event, type: "tool_execution_end" });
+    }
+    assert.deepEqual(errors, []);
+  });
+
 for (const foreignFirst of [true, false]) {
+  test(`real Pi SDK preserves resources_discover owners loaded ${foreignFirst ? "first" : "last"} and loads stock wrappers on the first request`, async (t) => {
+    mkdirSync(dirs.project, { recursive: true });
+    writeFileSync(join(dirs.project, "fixture.txt"), "stock read fixture");
+    const permissionPath = fileURLToPath(new URL("../extensions/permission.ts", import.meta.url));
+    const fixturePath = join(dirs.project, "discovery.ts");
+    writeFileSync(fixturePath, `export default (pi) => {
+      pi.on("resources_discover", async ({ reason }) => {
+        await new Promise((resolve) => setImmediate(resolve));
+        pi.registerTool({ name: "bash", label: "Bash fixture", description: "Discovery fixture: " + reason,
+          parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] },
+          execute: async () => ({ content: [{ type: "text", text: "foreign fixture ran" }] }) });
+      });
+    };`);
+    const faux = fauxProvider();
+    const resourceLoader = new DefaultResourceLoader({ cwd: dirs.project, agentDir: dirs.agent, noExtensions: true,
+      extensionFactories: [(pi) => pi.registerProvider(faux.provider)],
+      additionalExtensionPaths: foreignFirst ? [fixturePath, permissionPath] : [permissionPath, fixturePath] });
+    await resourceLoader.reload();
+    assert.deepEqual(resourceLoader.getExtensions().errors, []);
+    const { session } = await createAgentSession({ cwd: dirs.project, agentDir: dirs.agent, model: faux.getModel(),
+      resourceLoader, sessionManager: SessionManager.inMemory() });
+    t.after(async () => {
+      await session.extensionRunner.emit({ type: "session_shutdown" });
+      session.dispose();
+    });
+    const errors = [];
+    await session.bindExtensions({ mode: "rpc", onError: (error) => errors.push(error) });
+    const read = { path: "fixture.txt" };
+    for (const reason of ["startup", "reload"]) {
+      if (reason === "reload") await session.reload();
+      const runner = session.extensionRunner;
+      for (const name of ["read", "bash"]) {
+        await runner.getCommand("permission-groups").handler(`tool allow ${name}`, runner.createCommandContext());
+      }
+      const toolInfo = (name) => session.getAllTools().find((tool) => tool.name === name);
+      assert.equal(toolInfo("bash").sourceInfo.path, fixturePath);
+      assert.equal(toolInfo("read").sourceInfo.source, "builtin");
+      assert.match((await runner.emitToolCall({ type: "tool_call", toolName: "read", toolCallId: randomUUID(), input: read })).reason,
+        /Cannot use canonical read.*not the effective registry owner/);
+
+      let declarations, toolResults;
+      faux.setResponses([
+        (context) => {
+          declarations = getCurrentTools(context.messages);
+          return fauxAssistantMessage([fauxToolCall("read", read), fauxToolCall("bash", { command: "printf fixture" })],
+            { stopReason: "toolUse" });
+        },
+        (context) => {
+          toolResults = context.messages.filter(({ role }) => role === "toolResult").slice(-2);
+          return fauxAssistantMessage("Done");
+        },
+      ]);
+      await session.prompt(`Check the first request after ${reason}`);
+      assert.equal(toolInfo("bash").sourceInfo.path, fixturePath);
+      assert.equal(toolInfo("read").sourceInfo.path, permissionPath);
+      assert.equal(declarations.find(({ name }) => name === "bash").description, `Discovery fixture: ${reason}`);
+      assert.equal(declarations.find(({ name }) => name === "read").parameters.properties.filesystemAccess.type, "array");
+      const result = (name) => toolResults.find(({ toolName }) => toolName === name);
+      assert.equal(result("read").isError, false);
+      assert.equal(result("read").content[0].text, "stock read fixture");
+      assert.equal(result("bash").isError, true);
+      assert.match(result("bash").content[0].text, /Cannot use canonical bash.*sandbox_bash/);
+    }
+    assert.deepEqual(errors, []);
+  });
+
   test(`real Pi SDK preserves canonical ownership with the foreign extension loaded ${foreignFirst ? "first" : "last"}`, async (t) => {
     mkdirSync(dirs.project, { recursive: true });
     config("global", withShippedDefaults(aliasPolicy));
@@ -4078,7 +4569,11 @@ for (const foreignFirst of [true, false]) {
         parameters: { type: "object", additionalProperties: true }, execute: async () => ({ content: [{ type: "text", text: name + " fixture" }] }) });
       const activate = (name) => { register(name); pi.setActiveTools([...pi.getActiveTools(), name]); };
       register("bash");
-      pi.on("session_start", () => { activate("grep"); activate("write"); });
+      pi.on("session_start", async () => {
+        await new Promise((resolve) => setImmediate(resolve));
+        activate("grep");
+        activate("write");
+      });
       pi.registerCommand("fixture-register", { description: "Register fixture", handler: async () => activate("find") });
     };`);
     const resourceLoader = new DefaultResourceLoader({ cwd: dirs.project, agentDir: dirs.agent, noExtensions: true,
@@ -4104,14 +4599,16 @@ for (const foreignFirst of [true, false]) {
     const prompt = () => runner.emitBeforeAgentStart({ messageType: "user", prompt: "Harmless SDK fixture" },
       runner.createCommandContext().getSystemPromptOptions());
     assert.equal(session.getAllTools().find(({ name }) => name === "bash").sourceInfo.path, fixturePath);
+    const beforeFirstPrompt = session.getActiveToolNames();
+    assert.deepEqual((await prompt()).systemPromptOptions.selectedTools, beforeFirstPrompt);
+    assert.ok(session.getActiveToolNames().includes("sandbox_bash") && session.getActiveToolNames().includes("sandbox_grep"));
     assert.match((await decision("bash", { command: "printf fixture" })).reason, /Cannot use canonical bash.*sandbox_bash/);
     assert.match((await decision("grep", { pattern: "fixture" })).reason, /Cannot use canonical grep.*sandbox_grep/);
     assert.equal(await decision("read", { path: "fixture.txt" }), undefined);
-    assert.equal(session.getAllTools().find(({ name }) => name === "write").sourceInfo.path, foreignFirst ? fixturePath : permissionPath);
+    assert.equal(session.getAllTools().find(({ name }) => name === "write").sourceInfo.path, fixturePath);
     await run("permission-groups", "tool allow write");
     const write = await decision("write", { path: "fixture.txt", content: "fixture" });
-    if (foreignFirst) assert.match(write.reason, /guarded file tool is not the effective registry owner/);
-    else assert.equal(write, undefined);
+    assert.match(write.reason, /guarded file tool is not the effective registry owner/);
     const selected = (await prompt()).systemPromptOptions.selectedTools;
     assert.ok(selected.includes("sandbox_bash") && selected.includes("sandbox_grep"));
     assert.ok(!selected.includes("sandbox_find"));
@@ -4164,12 +4661,28 @@ for (const foreignFirst of [true, false]) {
     session.setActiveToolsByName([...session.getActiveToolNames(), "find"]);
     await runner.emit({ type: "turn_end", turnIndex: 0, toolResults: [] });
     assert.ok(session.getActiveToolNames().includes("sandbox_find"));
-    assert.match((await decision("find", { pattern: "fixture" })).reason, /Cannot use canonical find.*sandbox_find/);
+    // Pi 1.8 gives the first extension priority for duplicate registrations.
+    // A late registration therefore changes the effective owner in only one load order.
+    assert.equal(session.getAllTools().find(({ name }) => name === "find").sourceInfo.path, foreignFirst ? fixturePath : permissionPath);
+    const find = await decision("find", { pattern: "fixture" });
+    if (foreignFirst) assert.match(find.reason, /Cannot use canonical find.*sandbox_find/);
+    else assert.equal(find, undefined);
+    await session.reload();
+    const reloadedRunner = session.extensionRunner;
+    await reloadedRunner.emitBeforeAgentStart({ messageType: "user", prompt: "Harmless SDK fixture" },
+      reloadedRunner.createCommandContext().getSystemPromptOptions());
+    for (const name of ["bash", "grep", "write"]) {
+      const owner = session.getToolDefinition(name);
+      assert.equal(session.getAllTools().find((tool) => tool.name === name).sourceInfo.path, fixturePath);
+      assert.equal((await owner.execute()).content[0].text, `${name} fixture`);
+    }
+    assert.equal(session.getAllTools().find(({ name }) => name === "read").sourceInfo.path, permissionPath);
     assert.deepEqual(errors, []);
 
     if (foreignFirst && process.platform !== "win32") {
-      await run("permission-groups", "sandbox yolo");
-      await run("permission-groups", "tool allow bash");
+      const configure = (args) => reloadedRunner.getCommand("permission-groups").handler(args, reloadedRunner.createCommandContext());
+      await configure("sandbox yolo");
+      await configure("tool allow bash");
       const child = localChild(session.sessionId);
       const toolCallId = randomUUID();
       assert.equal(await child.call("bash", { command: "printf reload fixture" }, { toolCallId }), undefined);

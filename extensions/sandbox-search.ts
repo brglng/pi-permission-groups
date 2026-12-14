@@ -1,6 +1,7 @@
 import { basename, isAbsolute, relative, resolve } from "node:path";
 import { DEFAULT_MAX_BYTES, truncateHead, truncateLine, type BashOperations } from "@earendil-works/pi-coding-agent";
 import { isRecord } from "./policy.ts";
+import { sandboxProcessError, type SandboxProcessStatus } from "./sandbox-runtime.ts";
 
 type SearchTool = "grep" | "find";
 
@@ -52,7 +53,8 @@ function rgText(value: unknown): string {
 }
 
 export async function runSandboxSearch(tool: SearchTool, input: Record<string, unknown>, root: string, cwd: string,
-  operations: BashOperations, signal: AbortSignal | undefined, readable: (path: string) => boolean) {
+  operations: BashOperations, signal: AbortSignal | undefined, readable: (path: string) => boolean,
+  processDiagnostics: SandboxProcessStatus) {
   validateSearchInput(tool, input);
   const pattern = String(input.pattern);
   const limit = Math.min(100_000, Math.max(1, Number(input.limit ?? (tool === "grep" ? 100 : 1000))));
@@ -63,7 +65,7 @@ export async function runSandboxSearch(tool: SearchTool, input: Record<string, u
   const { exitCode } = await operations.exec(command, cwd, { signal, timeout: 30, env: { PATH: process.env.PATH }, onData(data) {
     if (bytes < maxCapture) chunks.push(data.subarray(0, maxCapture - bytes));
     bytes += data.length;
-  } });
+  } }).catch((error: unknown) => { throw sandboxProcessError(error, processDiagnostics); });
   const records = Buffer.concat(chunks).toString("utf8").split(tool === "find" ? "\0" : "\n");
   // Both tools delimit every emitted record; a capture limit can cut the last one.
   records.pop();
@@ -95,11 +97,16 @@ export async function runSandboxSearch(tool: SearchTool, input: Record<string, u
     if (match && ++count === limit) trailing = { path, end: line + Number(input.context ?? 0) };
   }
   if (exitCode !== 0 && !(tool === "grep" && (exitCode === 1 || (exitCode === 2 && count)))) {
-    throw new Error(`Confined ${tool} failed (exit ${exitCode}). Check that ${tool === "grep" ? "rg" : "fd"} is installed and the search path is accessible.`);
+    const status = exitCode === null ? `no exit code${processDiagnostics.signal ? `, signal ${processDiagnostics.signal}` : ""}` : `exit ${exitCode}`;
+    throw new Error(`Confined ${tool} failed (${status}). Check that ${tool === "grep" ? "rg" : "fd"} is installed and the search path is accessible.`);
   }
   const result = truncateHead(lines.join("\n"), { maxLines: Number.MAX_SAFE_INTEGER });
   const notices = [count > limit && `Result limit reached (${limit}).`,
     (result.truncated || bytes > maxCapture) && "Output truncated."].filter(Boolean);
   const output = result.content || (tool === "grep" ? "No matches found" : "No files found matching pattern");
-  return { content: [{ type: "text" as const, text: notices.length ? `${output}\n\n[${notices.join(" ")}]` : output }], details: undefined };
+  // Only the formatted, read-checked result is safe to expose, not the raw search records or stderr.
+  return { content: [
+    { type: "text" as const, text: notices.length ? `${output}\n\n[${notices.join(" ")}]` : output },
+    { type: "text" as const, text: `Exit code: ${exitCode}` },
+  ], details: undefined };
 }

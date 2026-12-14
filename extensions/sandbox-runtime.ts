@@ -2,10 +2,11 @@ import { spawn, spawnSync } from "node:child_process";
 import { constants, accessSync, existsSync, lstatSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import type { Readable, Writable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
 import * as runtime from "@brglng/sandbox-runtime";
 import type { SandboxRuntimeConfig } from "@brglng/sandbox-runtime";
-import { getShellConfig, type BashOperations } from "@earendil-works/pi-coding-agent";
+import { getShellConfig, type BashOperations, type createBashToolDefinition } from "@earendil-works/pi-coding-agent";
 import { socksListenerEndpoint, type SandboxPolicy } from "./policy.ts";
 import { filesystemPaths, filesystemPattern, isWithin, nativePathMatcher, sandboxGlobBase, sandboxGlobMatcher, unaliasedRegularFile } from "./sandbox-policy.ts";
 
@@ -261,8 +262,9 @@ function checkSandboxDependencies(platform: NodeJS.Platform, manager: Pick<Retur
   return shell;
 }
 
-export function sandboxNetworkFilter(policy: SandboxPolicy, ask: (host: string, signal: AbortSignal) => Promise<boolean>, signal: AbortSignal) {
-  return async ({ host }: { host: string }) => {
+export function sandboxNetworkFilter(policy: SandboxPolicy, ask: (host: string, signal: AbortSignal) => Promise<boolean>, session: AbortSignal) {
+  return async ({ host, signal: request }: { host: string; signal?: AbortSignal }) => {
+    const signal = request ? AbortSignal.any([session, request]) : session;
     if (signal.aborted) return false;
     const action = policy.domain(host);
     if (action === "deny") return false;
@@ -270,46 +272,49 @@ export function sandboxNetworkFilter(policy: SandboxPolicy, ask: (host: string, 
   };
 }
 
-type SocksListenerPolicy = {
-  port: () => number | undefined;
-  liveFilter?: (endpoint: string) => Promise<boolean>;
-};
+type RecheckSocksListener = () => boolean | Promise<boolean>;
+type AuthorizeSocksListener = (endpoint: string, signal: AbortSignal) => Promise<RecheckSocksListener | undefined>;
 
 export function buildSandboxNetwork(policy: SandboxPolicy, platform = process.platform,
-  socksListener?: SocksListenerPolicy): SandboxRuntimeConfig["network"] {
+  socksListener?: { port: () => number | undefined; authorize?: AuthorizeSocksListener }): SandboxRuntimeConfig["network"] {
   // Only the optional shipped endpoint rules depend on this capability.
   // Explicit socket grants are still validated and rejected if unsupported.
   const optionalEnvironment = platform === "darwin" && "allowUnixSocketPaths" in NetworkConfigSchema.shape ? process.env : undefined;
   const { subtree: allowUnixSockets, literal: allowUnixSocketPaths } = policy.unixSocketPaths(optionalEnvironment);
   if (platform !== "darwin" && (allowUnixSockets.length || allowUnixSocketPaths.length)) throw new Error("Unix socket path grants are only supported on macOS.");
   const supportsScopedSocks = (platform === "darwin" || platform === "linux") &&
-    "filterUnauthenticatedSocksDestination" in NetworkConfigSchema.shape;
-  const filter = supportsScopedSocks ? policy.unauthenticatedSocksEndpointFilter() : undefined;
+    "authorizeUnauthenticatedSocksRequest" in NetworkConfigSchema.shape;
+  const decide = supportsScopedSocks ? policy.unauthenticatedSocksEndpointDecision() : undefined;
   const network = {
     allowedDomains: [], deniedDomains: [], allowUnixSockets,
     ...(allowUnixSocketPaths.length && { allowUnixSocketPaths }),
   };
-  // The pinned runtime calls this only for no-auth CONNECTs on its own
-  // listener, before and after the independent destination authorization.
-  // The callback's arguments are the destination, not the listening endpoint.
-  const filterUnauthenticatedSocksDestination = filter && (() => {
+  // The runtime retains a separate recheck for each no-auth CONNECT. Only
+  // our runtime-owned listening endpoint participates in this gate.
+  const authorizeUnauthenticatedSocksRequest = decide && (async (signal: AbortSignal) => {
+    if (signal.aborted) return;
     const port = socksListener?.port();
     const endpoint = socksListenerEndpoint(port);
-    if (!endpoint) return false;
-    if (!socksListener?.liveFilter) return filter(endpoint);
-    return socksListener.liveFilter(endpoint).then((allowed) => allowed && socksListener.port() === port);
+    if (!endpoint) return;
+    const active = () => !signal.aborted && socksListener?.port() === port;
+    const allowed = () => {
+      const { action } = decide(endpoint);
+      return action === "allow" || action === "pass";
+    };
+    const recheck = socksListener?.authorize ? await socksListener.authorize(endpoint, signal) : allowed() ? allowed : undefined;
+    if (recheck && active()) return async () => active() && await recheck() && active();
   });
-  const scopedNetwork = { ...network, filterUnauthenticatedSocksDestination };
+  const scopedNetwork = { ...network, ...(authorizeUnauthenticatedSocksRequest && { authorizeUnauthenticatedSocksRequest }) };
   const parsed = NetworkConfigSchema.safeParse(scopedNetwork);
   if (allowUnixSocketPaths.length && (!parsed.success || !("allowUnixSocketPaths" in parsed.data))) {
     throw new Error("Exact sandbox Unix socket grants require a runtime with literal socket path support; the pinned runtime only supports explicit /** subtrees.");
   }
-  if (filterUnauthenticatedSocksDestination && parsed.success && "filterUnauthenticatedSocksDestination" in parsed.data &&
-      parsed.data.filterUnauthenticatedSocksDestination === filterUnauthenticatedSocksDestination) {
+  if (authorizeUnauthenticatedSocksRequest && parsed.success && "authorizeUnauthenticatedSocksRequest" in parsed.data &&
+      parsed.data.authorizeUnauthenticatedSocksRequest === authorizeUnauthenticatedSocksRequest) {
     return scopedNetwork;
   }
-  if (policy.unauthenticatedSocksEndpointFilter(false)) {
-    throw new Error("Configured unauthenticatedSocksProxy requires a sandbox runtime with a scoped no-auth SOCKS callback; the installed runtime does not support it.");
+  if (policy.unauthenticatedSocksEndpointDecision(false)) {
+    throw new Error("Configured unauthenticatedSocksProxy requires a sandbox runtime with request-scoped no-auth SOCKS authorization; the installed runtime does not support it.");
   }
   return network;
 }
@@ -472,15 +477,141 @@ export async function supportsMacOSRegularFileReadGrants(): Promise<boolean> {
   } catch { return false; }
 }
 
+export type SandboxProcessStatus = {
+  spawned?: true;
+  exitCode?: number | null;
+  signal?: NodeJS.Signals | null;
+};
+
+type SandboxProcessDiagnostics = SandboxProcessStatus & {
+  onOutput?: (stream: "stdout" | "stderr", data: Buffer) => void;
+};
+
+function processErrorCode(error: unknown): string | undefined {
+  const code = error instanceof Error && "code" in error ? error.code : undefined;
+  return typeof code === "string" || typeof code === "number" ? `Error code: ${code}` : undefined;
+}
+
+export function sandboxProcessError(error: unknown, status: SandboxProcessStatus) {
+  try {
+    const diagnostics = [
+      status.exitCode == null ? undefined : `Exit code: ${status.exitCode}`,
+      status.signal ? `Signal: ${status.signal}` : undefined,
+      processErrorCode(error),
+    ].filter(Boolean);
+    if (!diagnostics.length) return error;
+    const enriched = error instanceof Error ? error : new Error(String(error), { cause: error });
+    enriched.message += `\n\n${diagnostics.join("\n\n")}`;
+    return enriched;
+  } catch { return error; }
+}
+
+const shellStreamBlockSize = 16 * 1024;
+const shellOutputUnavailable = { type: "text" as const, text: "Sandbox shell output diagnostics unavailable." };
+type ShellResult = Awaited<ReturnType<ReturnType<typeof createBashToolDefinition>["execute"]>>;
+
+function captureShellStream(name: "stdout" | "stderr") {
+  const decoder = new StringDecoder("utf8");
+  const blocks: Array<{ type: "text"; text: string }> = [];
+  let pending = "";
+  const flush = () => {
+    const label = blocks.length ? `${name} (continued)` : name;
+    blocks.push({ type: "text", text: `${label}:\n${pending}` });
+    pending = "";
+  };
+  const append = (text: string) => {
+    // Flush before adding a whole decoded slice so neither a UTF-8 byte
+    // sequence nor its decoded surrogate pair is split across blocks.
+    if (pending.length + text.length > shellStreamBlockSize) flush();
+    pending += text;
+  };
+  return {
+    write(data: Buffer) {
+      // Bound decoder input too, even if a single data event is very large.
+      const sliceSize = shellStreamBlockSize - 4; // Room for decoder carryover.
+      for (let offset = 0; offset < data.length; offset += sliceSize) {
+        append(decoder.write(data.subarray(offset, offset + sliceSize)));
+      }
+    },
+    finish() {
+      append(decoder.end());
+      if (pending || !blocks.length) flush();
+      return blocks;
+    },
+  };
+}
+
+export function captureSandboxShellOutput() {
+  let streams: Record<"stdout" | "stderr", ReturnType<typeof captureShellStream>> | undefined;
+  let observedOutput = false;
+  let captureFailed = false;
+  const processDiagnostics: SandboxProcessDiagnostics = { onOutput(stream, data) {
+    observedOutput = true;
+    if (captureFailed) return;
+    try {
+      streams ??= { stdout: captureShellStream("stdout"), stderr: captureShellStream("stderr") };
+      streams[stream].write(data);
+    } catch { captureFailed = true; streams = undefined; }
+  } };
+  const hasDiagnostics = () => processDiagnostics.spawned || observedOutput;
+  const appendDiagnostics = (result: ShellResult): ShellResult => {
+    try {
+      const { exitCode, signal } = processDiagnostics;
+      const status = { type: "text" as const, text: `Exit code: ${exitCode === null ? "none" : exitCode ?? "unavailable"}\nSignal: ${signal === null ? "none" : signal ?? "unavailable"}` };
+      const content = [...result.content, status];
+      try {
+        if (captureFailed) content.push(shellOutputUnavailable);
+        else {
+          streams ??= { stdout: captureShellStream("stdout"), stderr: captureShellStream("stderr") };
+          // Copy blocks without a variadic push (which has an argument limit).
+          const stdout = streams.stdout.finish(), stderr = streams.stderr.finish();
+          for (const block of stdout) content.push(block);
+          for (const block of stderr) content.push(block);
+        }
+      } catch {
+        content.length = result.content.length + 1;
+        content.push(shellOutputUnavailable);
+      }
+      return { ...result, content };
+    } catch { return result; }
+    finally { streams = undefined; }
+  };
+  return {
+    processDiagnostics,
+    async execute(execute: () => Promise<ShellResult>): Promise<ShellResult> {
+      let result: ShellResult;
+      try { result = await execute(); }
+      catch (error) {
+        if (!hasDiagnostics()) throw sandboxProcessError(error, processDiagnostics);
+        // Match Pi's thrown-error result, but keep diagnostics as separate blocks.
+        try {
+          const message = error instanceof Error ? error.message : String(error);
+          const content = [{ type: "text" as const, text: message }];
+          try {
+            const code = processErrorCode(error);
+            if (code) content.push({ type: "text", text: code });
+          } catch { /* The original error message is still available. */ }
+          const stockError = { content, details: {}, isError: true };
+          const enriched = appendDiagnostics(stockError);
+          if (enriched !== stockError) return enriched;
+        } catch { /* Preserve the original thrown error if it cannot be represented. */ }
+        throw error;
+      }
+      return hasDiagnostics() ? appendDiagnostics(result) : result;
+    },
+  };
+}
+
 export function sandboxedBash(policy: SandboxPolicy, grants: FilesystemGrant[],
   askDomain: (host: string, signal: AbortSignal) => Promise<boolean>, sessionSignal: AbortSignal,
   shellPath?: string, platform = process.platform,
-  { filesystem: enforceFilesystem, network: enforceNetwork, beforeLaunch, liveSocksEndpointFilter, onStderr, onStdin,
-    onWrapperSpawn, onCleanup, isolatedCommandEnvironment, compiledFilesystem, onFilesystemDiagnostics }:
-    { filesystem: boolean; network: boolean; beforeLaunch?: () => Promise<void>; liveSocksEndpointFilter?: SocksListenerPolicy["liveFilter"];
+  { filesystem: enforceFilesystem, network: enforceNetwork, beforeLaunch, authorizeSocksListener, onStderr, onStdin,
+    onWrapperSpawn, onCleanup, isolatedCommandEnvironment, compiledFilesystem, onFilesystemDiagnostics, processDiagnostics }:
+    { filesystem: boolean; network: boolean; beforeLaunch?: (cwd: string) => Promise<void>; authorizeSocksListener?: AuthorizeSocksListener;
       onStderr?: (data: Buffer) => void; onStdin?: (stdin: Writable) => void;
       onWrapperSpawn?: () => void; onCleanup?: () => void; isolatedCommandEnvironment?: boolean;
-      compiledFilesystem?: ExactMacOSFilesystem; onFilesystemDiagnostics?: (report: Promise<readonly SandboxFilesystemDiagnostic[]>) => void } = { filesystem: true, network: true }): BashOperations {
+      compiledFilesystem?: ExactMacOSFilesystem; onFilesystemDiagnostics?: (report: Promise<readonly SandboxFilesystemDiagnostic[]>) => void;
+      processDiagnostics?: SandboxProcessDiagnostics } = { filesystem: true, network: true }): BashOperations {
   return {
     async exec(command, cwd, { onData, signal, timeout, env }) {
       const controller = new AbortController();
@@ -535,7 +666,7 @@ export function sandboxedBash(policy: SandboxPolicy, grants: FilesystemGrant[],
           let socksPort: number | undefined;
           const network = buildSandboxNetwork(policy, platform, {
             port: () => active.aborted ? undefined : socksPort,
-            liveFilter: liveSocksEndpointFilter,
+            authorize: authorizeSocksListener && ((endpoint, request) => authorizeSocksListener(endpoint, AbortSignal.any([active, request]))),
           });
           await manager.initialize({ network, filesystem }, sandboxNetworkFilter(policy, askDomain, active));
           socksPort = manager.getSocksProxyPort?.();
@@ -548,7 +679,7 @@ export function sandboxedBash(policy: SandboxPolicy, grants: FilesystemGrant[],
         diagnostics = collected;
         if (wrapped === confined.command) throw new Error("OS sandbox unavailable: runtime did not wrap the command.");
         wrappedCommand = true;
-        await beforeLaunch?.();
+        await beforeLaunch?.(cwd);
         active.throwIfAborted();
         linux?.assertUnchanged();
         const workloadData = linux?.takeWorkloadData();
@@ -556,7 +687,7 @@ export function sandboxedBash(policy: SandboxPolicy, grants: FilesystemGrant[],
         try {
           const { exitCode, diagnosticPipes } = await runWrapped(wrapperShell, workloadData ? `exec ${wrapped}` : wrapped, cwd, launcherEnv,
             onData, onStderr ?? onData, active, onStdin, onWrapperSpawn, workloadData,
-            linuxReport && { report: linuxReport, discard: () => cancelFilesystemDiagnostics(diagnostics) });
+            linuxReport && { report: linuxReport, discard: () => cancelFilesystemDiagnostics(diagnostics) }, processDiagnostics);
           closeDiagnosticPipes = diagnosticPipes?.close;
           if (diagnostics && onFilesystemDiagnostics) {
             // Time spent draining logs after process exit is not command runtime.
@@ -592,7 +723,7 @@ export function linuxWorkloadEnvironment(env: NodeJS.ProcessEnv): NodeJS.Process
 export function runWrapped(shell: string, command: string, cwd: string, env: NodeJS.ProcessEnv | undefined,
   onData: (data: Buffer) => void, onStderr: (data: Buffer) => void, signal: AbortSignal,
   onStdin?: (stdin: Writable) => void, onWrapperSpawn?: () => void, workloadData?: Buffer,
-  linuxDiagnostics?: { report: LinuxReport; discard(): void }): Promise<{
+  linuxDiagnostics?: { report: LinuxReport; discard(): void }, processDiagnostics?: SandboxProcessDiagnostics): Promise<{
     exitCode: number | null; diagnosticPipes?: { close(): void; complete(): boolean };
   }> {
   return new Promise((resolve, reject) => {
@@ -642,8 +773,15 @@ export function runWrapped(shell: string, command: string, cwd: string, env: Nod
         complete: () => !reportFailed && !!report && "readableEnded" in report && report.readableEnded,
       } });
     };
-    child.stdout?.on("data", onData);
-    child.stderr?.on("data", onStderr);
+    child.stdout?.on("data", (data: Buffer) => { processDiagnostics?.onOutput?.("stdout", data); onData(data); });
+    child.stderr?.on("data", (data: Buffer) => { processDiagnostics?.onOutput?.("stderr", data); onStderr(data); });
+    if (processDiagnostics) {
+      child.once("spawn", () => { processDiagnostics.spawned = true; });
+      child.once("exit", (code, signal) => {
+        processDiagnostics.exitCode = code;
+        processDiagnostics.signal = signal;
+      });
+    }
     child.once("error", fail);
     signal.addEventListener("abort", abort, { once: true });
     if (linuxDiagnostics) {
