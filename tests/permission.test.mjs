@@ -3196,7 +3196,14 @@ for (const [name, change] of [["operator shell", "cwd"], ["sandbox_bash", "cwd"]
     } } }, "rpc", true, { cwd: workspace });
     const alias = fixture.startRelay(t);
     await fixture.command("sandbox filesystem yolo");
-    const command = 'printf "%s\\n" "${FTP_PROXY##*:}" > proxy-port; exec sleep 20';
+    // This is a host-side unauthenticated client. On Linux FTP_PROXY points at the namespace bridge, not the host listener.
+    const linux = process.platform === "linux";
+    const portEnvKey = linux ? "CLAUDE_CODE_HOST_SOCKS_PROXY_PORT" : "FTP_PROXY";
+    const inherited = process.env[portEnvKey];
+    delete process.env[portEnvKey];
+    if (inherited !== undefined) t.after(() => { process.env[portEnvKey] = inherited; });
+    const portExpansion = `\${${portEnvKey}${linux ? "" : "##*:"}}`;
+    const command = `printf "%s\\n" "${portExpansion}" > host-socks-port.tmp && mv host-socks-port.tmp host-socks-port && exec sleep 20`;
     const stop = new AbortController();
     let run;
     if (name === "operator shell") {
@@ -3208,7 +3215,7 @@ for (const [name, change] of [["operator shell", "cwd"], ["sandbox_bash", "cwd"]
       run = fixture.execute(name, { command }, stop.signal, toolCallId);
     }
     const stopped = run.then(() => ({ done: true }), (error) => ({ done: true, error }));
-    const portPath = join(dirs.project, "proxy-port");
+    const portPath = join(dirs.project, "host-socks-port");
     let dialed = false;
     const upstream = createServer((socket) => { dialed = true; socket.end(); });
     upstream.listen(0, "127.0.0.1");
@@ -3224,14 +3231,14 @@ for (const [name, change] of [["operator shell", "cwd"], ["sandbox_bash", "cwd"]
     try {
       await once(upstream, "listening", { signal: t.signal });
       const targetPort = upstream.address().port;
-      let port;
-      while (!port) {
-        if (existsSync(portPath)) port = Number(readFileSync(portPath, "utf8"));
-        if (!port) {
-          const result = await Promise.race([stopped, setTimeout(20, undefined, { signal: t.signal })]);
-          assert.equal(result, undefined, `Shell completed before initializing the proxy fixture: ${result?.error}`);
-        }
+      while (!existsSync(portPath)) {
+        const result = await Promise.race([stopped, setTimeout(20, undefined, { signal: t.signal })]);
+        assert.equal(result, undefined, `Shell completed before initializing the proxy fixture: ${result?.error}`);
       }
+      const hostPort = readFileSync(portPath, "utf8").trim();
+      assert.match(hostPort, /^[1-9]\d{0,4}$/, `Expected a runtime host SOCKS port from ${portExpansion}`);
+      const port = Number(hostPort);
+      assert.ok(port <= 65535, "Runtime host SOCKS port exceeds 65535");
       const shown = fixture.nextDialog(t.signal);
       const pending = request(port, targetPort);
       const dialog = await Promise.race([shown, pending.reply.then(() => assert.fail("Expected SOCKS listener prompt"))]);
