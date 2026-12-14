@@ -20,11 +20,8 @@ jobs:
       matrix:
         runner: [ubuntu-24.04, macos-15]
     env:
-      # Remove the v0.13.0 source clause after runtime 0.0.86 is published.
       RUNTIME_SOURCE_COMMIT: >-
-        ${{ (github.ref_name == 'release/v0.13.0' &&
-        'cb572374ba767fdb44c20f62acbf3c2330166699') ||
-        (github.ref_name == 'release/file-only-grants' &&
+        ${{ (github.ref_name == 'release/file-only-grants' &&
         'a75911b0a8cb41d8c412c43eacc6b7afd595ab00') ||
         (github.ref_name == 'release-validation/0.10.0-0.0.84' &&
         '1f61e26e3ab5ca079bd0a287326d838ece5e58f7') || '' }}
