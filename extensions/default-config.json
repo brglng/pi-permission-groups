@@ -18,12 +18,11 @@
         "**": "ask"
       },
       "sandbox": {
-        "network": { "*": "allow" },
+        "network": { "*": "pass" },
         "unauthenticatedSocksProxy": { "${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}": "pass" },
-        "unixSockets": { "${SSH_AUTH_SOCK}": "allow" },
+        "unixSockets": { "${SSH_AUTH_SOCK}": "pass" },
         "userShell": "pass",
         "filesystem": {
-          "/**": "allowRead",
           "./**": "allow",
           "./.env": "deny",
           "./.netrc": "deny",

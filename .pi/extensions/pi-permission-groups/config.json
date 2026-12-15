@@ -22,7 +22,7 @@
         "unixSockets": { "**": "default" },
         "unauthenticatedSocksProxy": { "*": "default" },
         "filesystem": {
-          "~/github/brglng/sandbox-runtime": "allow",
+          "~/github/brglng/sandbox-runtime": "pass",
           "**": "default"
         }
       }

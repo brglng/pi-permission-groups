@@ -4,9 +4,9 @@ import { delimiter, isAbsolute, join, resolve } from "node:path";
 import type { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { getAgentDir, type ToolInfo } from "@earendil-works/pi-coding-agent";
-import { isRecord, type SandboxPolicy } from "./policy.ts";
+import { isRecord, readUserPi2Installation, type SandboxPolicy } from "./policy.ts";
 import { filesystemPattern, isWithin, unaliasedPath, unaliasedRegularFile } from "./sandbox-policy.ts";
-import { buildSandboxFilesystem, sandboxedBash, type ExactMacOSFilesystem, type FilesystemGrant } from "./sandbox-runtime.ts";
+import { buildSandboxFilesystem, sandboxedBash, SandboxBackendError, SandboxExecutorError, SandboxFilesystemGrantError, SandboxFilesystemPolicyError, type ExactMacOSFilesystem, type FilesystemGrant } from "./sandbox-runtime.ts";
 
 export const fffTools = ["fffind", "ffgrep", "fff-multi-grep"] as const;
 type FffTool = typeof fffTools[number];
@@ -14,7 +14,6 @@ export type SearchTool = "grep" | "find" | FffTool;
 export type SearchOwner = { kind: "pi2" | "fff"; entry: string; identity: string };
 export const isFffTool = (tool: string): tool is FffTool => fffTools.some((name) => name === tool);
 const fffPackage = "@ff-labs/pi-fff";
-const npmSource = `npm:${fffPackage}`;
 
 function pathIdentity(path: string, directory: boolean): string {
   const stat = statSync(path, { bigint: true });
@@ -25,14 +24,15 @@ function pathIdentity(path: string, directory: boolean): string {
 function pinInstallation(configured: string | undefined, kind: SearchOwner["kind"]) {
   if (!configured || !isAbsolute(configured)) return;
   try {
-    const root = realpathSync(configured);
+    const realpath = kind === "pi2" ? realpathSync.native : realpathSync;
+    const root = realpath(configured);
     const directory = kind === "fff" ? join(root, "npm", "node_modules", fffPackage) : root;
     const manifest = kind === "fff" ? join(directory, "package.json") : undefined;
     const entry = join(directory, kind === "fff" ? "src/index.ts" : "extensions/search-tools.ts");
     const readIdentity = () => JSON.stringify([root, pathIdentity(root, true), directory, pathIdentity(directory, true),
       entry, pathIdentity(entry, false), manifest && pathIdentity(manifest, false)]);
-    const canonical = () => realpathSync(configured) === root && realpathSync(directory) === directory &&
-      realpathSync(entry) === entry && (!manifest || realpathSync(manifest) === manifest);
+    const canonical = () => realpath(configured) === root && realpath(directory) === directory &&
+      realpath(entry) === entry && (!manifest || realpath(manifest) === manifest);
     if (!canonical()) return;
     if (manifest) {
       if (statSync(manifest).size > 64 * 1024) return;
@@ -42,7 +42,7 @@ function pinInstallation(configured: string | undefined, kind: SearchOwner["kind
     }
     const identity = readIdentity();
     let revoked = false;
-    return { owner: { kind, entry, identity }, unchanged(current: string | undefined) {
+    return { root, owner: { kind, entry, identity }, unchanged(current: string | undefined) {
       if (revoked) return false;
       revoked = true;
       if (current === configured && canonical() && readIdentity() === identity) revoked = false;
@@ -51,26 +51,48 @@ function pinInstallation(configured: string | undefined, kind: SearchOwner["kind
   } catch { return; }
 }
 
-const pi2Root = () => process.env.PI_PERMISSION_GROUPS_PI2_ROOT;
-
-export function captureSearchTrust() {
-  const pi2 = pinInstallation(pi2Root(), "pi2");
-  const fff = pinInstallation(getAgentDir(), "fff");
-  return (tool: SearchTool, info: ToolInfo | undefined, cwd: string): SearchOwner | undefined => {
-    const source = info?.sourceInfo;
-    if (!source || !isAbsolute(source.path)) return;
-    const fuzzy = isFffTool(tool);
-    if (fuzzy ? source.scope !== "user" || source.origin !== "package" ||
-      !(source.source === npmSource || source.source.startsWith(`${npmSource}@`))
-      : source.scope !== "temporary" || source.source !== "cli") return;
-    const pinned = fuzzy ? fff : pi2;
+function pinPi2Installation(cwd: string) {
+  try {
+    const workspace = realpathSync.native(cwd);
+    const configured = readUserPi2Installation(workspace);
+    if (!configured) return;
+    const pinned = pinInstallation(configured.root, "pi2");
     if (!pinned) return;
+    const paths = [configured.configPath, resolve(configured.root), pinned.root, pinned.owner.entry];
+    const outsideWorkspace = (workspace: string) => paths.every((path) => !isWithin(path, workspace));
+    if (outsideWorkspace(workspace)) return { pinned, outsideWorkspace, root: configured.root };
+  } catch { return; }
+}
+
+export function captureSearchTrust(cwd = process.cwd()) {
+  const pi2 = pinPi2Installation(cwd);
+  const fff = pinInstallation(getAgentDir(), "fff");
+  const recognizedPi2Paths = new Set(pi2 ? [pi2.pinned.owner.entry, join(pi2.root, "extensions", "search-tools.ts")] : []);
+  const owner = (tool: SearchTool, info: ToolInfo | undefined, cwd: string): SearchOwner | undefined => {
+    if (!info) return;
+    const fuzzy = isFffTool(tool);
     try {
-      const { owner } = pinned;
-      if (pinned.unchanged(fuzzy ? getAgentDir() : pi2Root()) && realpathSync(source.path) === owner.entry &&
-          !isWithin(owner.entry, realpathSync(cwd))) return owner;
+      if (fuzzy) {
+        if (fff?.unchanged(getAgentDir()) && !isWithin(fff.owner.entry, realpathSync(cwd))) return fff.owner;
+        return;
+      }
+      const source = info.sourceInfo;
+      if (!source || !isAbsolute(source.path) || source.scope !== "temporary" || source.source !== "cli") return;
+      if (pi2?.pinned.unchanged(pi2.root) && realpathSync.native(source.path) === pi2.pinned.owner.entry &&
+          pi2.outsideWorkspace(realpathSync.native(cwd))) {
+        recognizedPi2Paths.add(resolve(source.path));
+        return pi2.pinned.owner;
+      }
     } catch { return; }
   };
+  // Classification may survive revocation, but is never used to authorize a worker.
+  return Object.assign(owner, { recognizesPi2(info: ToolInfo | undefined): boolean {
+    const path = info?.sourceInfo?.path;
+    if (!pi2 || !path || !isAbsolute(path)) return false;
+    if (recognizedPi2Paths.has(resolve(path))) return true;
+    try { return realpathSync.native(path) === pi2.pinned.owner.entry; }
+    catch { return false; }
+  } });
 }
 
 const trustKey = Symbol.for(`${realpathSync(fileURLToPath(import.meta.url))}:search-trust`);
@@ -101,34 +123,43 @@ export function companionRequest(input: Record<string, unknown>, signal?: AbortS
 
 const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
 
-// Linux's pinned bind-mount backend omits nonexistent deny paths. An index
-// can outlive their creation; an existence check before launch is not proof.
-export const supportsCompanionBackend = (platform = process.platform) => platform === "darwin";
+export const supportsCompanionBackend = (platform = process.platform) => platform === "darwin" || platform === "linux";
 
 export function requireCompanionBackend(platform = process.platform): void {
   if (!supportsCompanionBackend(platform)) {
-    throw new Error("Confined companion search is unavailable on this backend: it cannot guarantee denied-content confinement throughout the scan. No unconfined search was run.");
+    throw new SandboxBackendError("Confined companion search is unavailable on this backend: it cannot guarantee denied-content confinement throughout the scan. No unconfined search was run.");
   }
 }
 
 export function compileCompanionFilesystem(policy: SandboxPolicy, cwd: string, grants: FilesystemGrant[],
-  runtimePaths?: readonly string[]): ExactMacOSFilesystem {
+  runtimePaths: readonly string[] | undefined, platform: "darwin"): ExactMacOSFilesystem;
+export function compileCompanionFilesystem(policy: SandboxPolicy, cwd: string, grants: FilesystemGrant[],
+  runtimePaths?: readonly string[], platform?: NodeJS.Platform): ReturnType<typeof buildSandboxFilesystem>;
+export function compileCompanionFilesystem(policy: SandboxPolicy, cwd: string, grants: FilesystemGrant[],
+  runtimePaths?: readonly string[], platform = process.platform) {
+  requireCompanionBackend(platform);
+  if (platform === "linux") return buildSandboxFilesystem(policy, cwd, grants, platform, false, runtimePaths);
   policy.assertUnaliasedFilesystemRules();
   const filesystem = buildSandboxFilesystem(policy, cwd, grants, "darwin", true, runtimePaths);
   const macOSExactFilesystem = filesystem.macOSExactFilesystem;
-  if (!macOSExactFilesystem) throw new Error("Confined search filesystem snapshot is unavailable.");
+  if (!macOSExactFilesystem) throw new SandboxFilesystemPolicyError("Confined search filesystem snapshot is unavailable.");
   for (const path of [...filesystem.denyRead, ...filesystem.denyWrite, ...(filesystem.allowRead ?? []),
     ...filesystem.allowWrite, ...macOSExactFilesystem.allowReadFiles]) {
     if (!isAbsolute(path) || resolve(path) !== path || filesystemPattern(path) !== path || !unaliasedPath(path)) {
-      throw new Error(`Confined search requires a canonical literal filesystem path: ${JSON.stringify(path)}.`);
+      throw new SandboxFilesystemPolicyError(`Confined search requires a canonical literal filesystem path: ${JSON.stringify(path)}.`, path);
     }
   }
   return { ...filesystem, macOSExactFilesystem };
 }
 
 export function compileFffFilesystem(policy: SandboxPolicy, cwd: string, grants: FilesystemGrant[],
-  runtimePaths?: readonly string[]): ExactMacOSFilesystem {
-  const filesystem = compileCompanionFilesystem(policy, cwd, grants.filter(({ directory }) => directory), runtimePaths);
+  runtimePaths: readonly string[] | undefined, platform: "darwin"): ExactMacOSFilesystem;
+export function compileFffFilesystem(policy: SandboxPolicy, cwd: string, grants: FilesystemGrant[],
+  runtimePaths?: readonly string[], platform?: NodeJS.Platform): ReturnType<typeof buildSandboxFilesystem>;
+export function compileFffFilesystem(policy: SandboxPolicy, cwd: string, grants: FilesystemGrant[],
+  runtimePaths?: readonly string[], platform = process.platform) {
+  if (platform !== "darwin") return compileCompanionFilesystem(policy, cwd, grants, runtimePaths, platform);
+  const filesystem = compileCompanionFilesystem(policy, cwd, grants.filter(({ directory }) => directory), runtimePaths, platform);
   const files = grants.filter(({ directory }) => !directory);
   if (!files.length) return filesystem;
   const { denyRead, denyWrite, macOSExactFilesystem } = filesystem;
@@ -141,7 +172,7 @@ export function compileFffFilesystem(policy: SandboxPolicy, cwd: string, grants:
         !denyRead.includes(path) || !denyWrite.includes(path) ||
         [...denyRead.filter((entry) => entry !== path), ...denyWrite.filter((entry) => entry !== path),
           ...macOSExactFilesystem.allowReadFiles, ...regularFileReadGrants].some((entry) => overlaps(entry, path))) {
-      throw new Error(`Cannot enforce an exact file-only FFF grant for ${JSON.stringify(path)}.`);
+      throw new SandboxFilesystemGrantError(`Cannot enforce an exact file-only FFF grant for ${JSON.stringify(path)}.`, { path, kind });
     }
     regularFileReadGrants.push(path);
   }
@@ -159,7 +190,7 @@ export function requireFffWorkspace(workspace: string) {
 }
 
 export function startCompanionWorker(tool: SearchTool, owner: SearchOwner, cwd: string, policy: SandboxPolicy,
-  grants: FilesystemGrant[], compiledFilesystem: ReturnType<typeof compileCompanionFilesystem>, network: boolean,
+  grants: FilesystemGrant[], compiledFilesystem: ExactMacOSFilesystem | undefined, network: boolean,
   session: AbortSignal, beforeLaunch: () => Promise<void>) {
   requireCompanionBackend();
   session.throwIfAborted();
@@ -179,7 +210,7 @@ export function startCompanionWorker(tool: SearchTool, owner: SearchOwner, cwd: 
         return !isWithin(realpathSync(candidate), workspace);
       } catch { return false; }
     });
-  if (!node) throw new Error("Confined search needs a standalone Node.js on PATH.");
+  if (!node) throw new SandboxBackendError("Confined search needs a standalone Node.js on PATH.");
   const scratch = realpathSync(mkdtempSync(join(tmpdir(), "pi-search-worker-")));
   const stop = new AbortController();
   const signal = AbortSignal.any([stop.signal, session]);
@@ -199,7 +230,7 @@ export function startCompanionWorker(tool: SearchTool, owner: SearchOwner, cwd: 
   };
   // Only framed replies belong to an individual call. Worker stderr and exit status may span calls.
   const operations = sandboxedBash(policy, grants, async () => false, signal, "/bin/sh", process.platform, {
-    filesystem: true, network, beforeLaunch, compiledFilesystem, isolatedCommandEnvironment: true, onStderr: () => {},
+    filesystem: true, network, beforeLaunch, compiledFilesystem: process.platform === "darwin" ? compiledFilesystem : undefined, isolatedCommandEnvironment: true, onStderr: () => {}, reportExecutorErrors: true,
     onStdin(stream) { stdin = stream; if (pending) stdin.write(pending.frame); },
   });
   const command = `exec ${[node, workerScript, owner.entry, tool, scratch].map(quote).join(" ")}`;
@@ -222,7 +253,7 @@ export function startCompanionWorker(tool: SearchTool, owner: SearchOwner, cwd: 
       else if (typeof response.error === "string") pending.receive(new Error(response.error));
       else return protocolError();
     },
-  }).then(() => pending?.receive(new Error("Confined search worker stopped before returning a result.")),
+  }).then(({ exitCode }) => pending?.receive(new SandboxExecutorError(new Error(`Confined search worker stopped before returning a result (exit code: ${exitCode}).`))),
     (error: Error) => pending?.receive(error)).finally(() => {
     closed = true;
     if (idle) clearTimeout(idle);

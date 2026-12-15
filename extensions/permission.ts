@@ -8,12 +8,12 @@ import { stripVTControlCharacters } from "node:util";
 import { isKeyRepeat, matchesKey, Text, visibleWidth } from "@earendil-works/pi-tui";
 import { Type, type TSchema } from "typebox";
 import { createBashToolDefinition, createPowerShellToolDefinition, SettingsManager, createEditToolDefinition, createWriteToolDefinition, createReadToolDefinition, createFindToolDefinition, createGrepToolDefinition, createLsToolDefinition, detectSupportedImageMimeTypeFromFile, formatReadLineRange, ToolExecutionComponent, type ExtensionAPI, type ExtensionContext, type MessageUpdateEvent, type ToolCallEvent, type ToolCallEventResult, type ToolDefinition, type ToolInfo, type ToolRenderers } from "@earendil-works/pi-coding-agent";
-import { emptySessionRules, isRecord, loadPolicy, pathSubject, supportsPathRules, updateSessionRules, type Policy } from "./policy.ts";
+import { emptySessionRules, isRecord, loadPolicy, pathSubject, supportsPathRules, updateSessionRules, type Policy, type SandboxPolicy } from "./policy.ts";
 
 import { requestCanonicalLease, requestScopedApproval, requestSessionState, serveApprovals, type ApprovalRequest, type CanonicalLeaseRequest, type ScopedApprovalReply } from "./approval-relay.ts";
 import { domainHost, filesystemPattern, filesystemPaths, isWithin, nativeAbsolutePath, nativeFilesystemPaths, nativePathVariants, unaliasedRegularFile } from "./sandbox-policy.ts";
 import { filesystemGrantKey, socksListenerGrantKey, permissionCommandCompletions, sessionCommandWords, updateEnforcement, type ApprovalScope, type FilesystemApprovalScope, type SessionGrant, type SessionState, type SocksListenerApprovalScope, type ToolGrant } from "./session-state.ts";
-import { buildSandboxFilesystem, captureSandboxShellOutput, checkSandboxBackend, findSandboxPowerShell, requireExactMacOSFilesystem, sandboxedBash, sandboxPowerShellCommand, shellGrantTarget, supportsMacOSRegularFileReadGrants, type FilesystemGrant, type SandboxFilesystemDiagnostic, type SandboxProcessStatus } from "./sandbox-runtime.ts";
+import { buildSandboxFilesystem, findSandboxPowerShell, requireExactMacOSFilesystem, sandboxedBash, sandboxPowerShellCommand, sandboxFailureDiagnostic, SandboxBackendError, SandboxExecutorError, SandboxFilesystemPolicyError, shellGrantTarget, type ExactMacOSFilesystem, type FilesystemGrant, type SandboxFilesystemDiagnostic, type SandboxProcessStatus } from "./sandbox-runtime.ts";
 import { runSandboxSearch, validateSearchInput } from "./sandbox-search.ts";
 import { companionRequest, compileCompanionFilesystem, compileFffFilesystem, fffTools, isFffTool, requireCompanionBackend, requireFffWorkspace, startCompanionWorker, supportsCompanionBackend,
   startupSearchTrust, validateCompanionInput,
@@ -21,19 +21,20 @@ import { companionRequest, compileCompanionFilesystem, compileFffFilesystem, fff
 
 type ShellTool = "bash" | "powershell";
 const isShellTool = (tool: string): tool is ShellTool => tool === "bash" || tool === "powershell";
-const confinedTools = ["bash", "powershell", "grep", "find", "ls", ...fffTools] as const;
-const guardedFileTools = ["read", "write", "edit"] as const;
+const confinedTools = ["bash", "powershell", "grep", "find", "ls", "read", "write", "edit", ...fffTools] as const;
 // FFF originals retain ordinary extension-tool admission with filesystem enforcement off.
 const isLeasedOriginal = (name: string) => !isFffTool(name) &&
-  (confinedTools.some((tool) => tool === name) || guardedFileTools.some((tool) => tool === name));
+  confinedTools.some((tool) => tool === name);
 type ConfinedTool = typeof confinedTools[number];
 const sandboxAlias = (tool: ConfinedTool) => `sandbox_${tool}`;
 const selfPath = realpathSync(fileURLToPath(import.meta.url));
-const powerShellReloadKey = Symbol.for(`${selfPath}:powershell-reload`);
-const powerShellReloadState = globalThis as typeof globalThis & { [powerShellReloadKey]?: WeakMap<ExtensionContext["sessionManager"], string> };
+const aliasReloadKey = Symbol.for(`${selfPath}:sandbox-alias-reload`);
+const aliasReloadState = globalThis as typeof globalThis & {
+  [aliasReloadKey]?: WeakMap<ExtensionContext["sessionManager"], { sessionId: string; aliases: string[] }>;
+};
 // Pi retains the session manager but reloads extension modules. Hand off only
 // automatic selection provenance, scoped to that manager and its session ID.
-const automaticPowerShellOnReload = powerShellReloadState[powerShellReloadKey] ??= new WeakMap();
+const automaticAliasesOnReload = aliasReloadState[aliasReloadKey] ??= new WeakMap();
 
 function validatePowerShellTimeout(timeout: number | undefined) {
   if (timeout === undefined) return;
@@ -619,9 +620,9 @@ async function reviewForwardedDiff(ctx: ExtensionContext, request: ApprovalReque
   }
 }
 
-type NativeGuard = { subject: string; target: string; cwd: string; input?: string; searchGrant?: FilesystemGrant;
+type NativeGuard = { subject: string; target: string; cwd: string; input?: string; searchGrants?: FilesystemGrant[];
   companion?: { owner: string; cwd: string; input: string; fff?: {
-    grants: FilesystemGrant[]; filesystem: ReturnType<typeof compileCompanionFilesystem>;
+    grants: FilesystemGrant[];
   } }; check: (path?: string, createParents?: boolean) => Promise<string[]> };
 
 function formatSandboxPath(path: string): string {
@@ -629,19 +630,7 @@ function formatSandboxPath(path: string): string {
     character.split("").map((unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`).join(""));
 }
 
-export function formatSandboxFilesystemDiagnostics(diagnostics: readonly SandboxFilesystemDiagnostic[]): string {
-  if (diagnostics[0]?.quality === "possible-blocked-write") {
-    return `Sandbox filesystem diagnostics (Linux possible blocked writes for this invocation):\n${diagnostics.map(({ path }) =>
-      `- write ${formatSandboxPath(path)}`).join("\n")}\nThese are hints: a reported write may have been allowed. They are not denials or permission decisions and do not establish the command's exit cause or eligibility for approval.`;
-  }
-  if (diagnostics.length) {
-    return `Sandbox filesystem diagnostics (macOS kernel-reported denials for this invocation):\n${diagnostics.map(({ path, access }) =>
-      `- ${access} ${formatSandboxPath(path)}`).join("\n")}\nThese reports do not establish the command's exit cause or whether access is eligible for approval.`;
-  }
-  return "Sandbox filesystem diagnostic: cause, path, and access type are unverified. A nonzero exit does not establish a sandbox denial.";
-}
-
-const sandboxSideEffects = "Partial side effects may already have occurred. Check for them before retrying.";
+const pi2BashReminder = "sandbox_bash supports only built-in Pi Bash features and arguments, not Pi2 Bash features.";
 const filesystemAccessSchema = Type.Optional(Type.Array(Type.Object({
   path: Type.String({ minLength: 1 }),
   kind: Type.Union([Type.Literal("read"), Type.Literal("write")]),
@@ -674,6 +663,33 @@ function filesystemAccessRequests(input: Record<string, unknown>): FilesystemAcc
   });
 }
 
+export function shellFilesystemRetryGuidance(cwd: string, rules: SandboxPolicy, grants: FilesystemGrant[],
+  diagnostics: readonly SandboxFilesystemDiagnostic[]): string[] {
+  const entries: string[] = [];
+  for (const { path, access: kind, quality } of diagnostics) {
+    if (quality !== "kernel-denial" || !isAbsolute(path) || filesystemPattern(path) !== path ||
+        grants.some((grant) => grant.path === path && grant.kind === kind)) continue;
+    try {
+      const paths = filesystemPaths(cwd, path);
+      if (paths.some((spelling) => spelling !== path) || rules.path(paths, true, kind) !== "ask") continue;
+      const grant = shellGrantTarget(cwd, path, kind);
+      buildSandboxFilesystem(rules, cwd, [...grants, grant]);
+      entries.push(`- { "path": ${formatSandboxPath(path)}, "kind": "${kind}", "reason": "<why this access is needed>" }` +
+        (grant.directory ? " (a shell directory grant covers its subtree)" : ""));
+    } catch { /* Do not suggest a specific grant the backend cannot represent. */ }
+  }
+  return entries;
+}
+
+function kernelDenialDiagnostic(diagnostics: readonly SandboxFilesystemDiagnostic[], commandFailed: boolean): string | undefined {
+  return diagnostics.flatMap(({ path, access, quality }) => quality === "kernel-denial"
+    ? [`Sandbox kernel denied ${access} access. Failed path: ${formatSandboxPath(path)}`]
+    : commandFailed && quality === "possible-blocked-write"
+      ? [`Sandbox possible blocked ${access} access. Path hint: ${formatSandboxPath(path)}`] : []).join("\n") || undefined;
+}
+
+const failedSandboxCommand = ({ exitCode }: SandboxProcessStatus) => exitCode !== undefined && exitCode !== 0;
+
 const canonicalCwd = (cwd: string) => filesystemPaths(cwd, cwd).at(-1)!;
 const withinFffWorkspace = (paths: string[], cwd: string, canonical: string) =>
   paths.every((entry) => isWithin(entry, canonical) || isWithin(entry, cwd));
@@ -682,7 +698,7 @@ function filesystemScope(tool: string, path: string, selection: string, current:
   return { kind: "filesystem", tool, path, selection, policy: current.grantPolicy };
 }
 
-function missingWriteParents(target: string, rules: ReturnType<Policy["sandbox"]> | undefined, grants: Set<string>, scope?: Extract<ApprovalScope, { kind: "filesystem" }>, cwd?: string): string[] {
+function missingWriteParents(target: string, rules: SandboxPolicy | undefined, approved: (paths: string[]) => boolean): string[] {
   const parents: string[] = [];
   for (let dir = dirname(target); ; dir = dirname(dir)) {
     const stat = statSync(dir, { throwIfNoEntry: false });
@@ -691,7 +707,7 @@ function missingWriteParents(target: string, rules: ReturnType<Policy["sandbox"]
     if (rules) {
       const paths = filesystemPaths(dirname(target), dir);
       const decision = rules.path(paths, true, "write");
-      if (decision === "deny" || (decision === "ask" && (!scope || !cwd || !grants.has(filesystemGrantKey(scope, cwd, "write", paths))))) {
+      if (decision === "deny" || (decision === "ask" && !approved(paths))) {
         throw new Error(`Sandbox access not granted for write parent ${formatSandboxPath(dir)}.`);
       }
     }
@@ -727,7 +743,7 @@ function toolGrant(tool: string, input: Record<string, unknown>, cwd: string): {
   return { key: { tool, subject: null }, description: toolSessionDescription };
 }
 
-function scopedGrant(request: ApprovalRequest): { grant: SessionGrant; description: string; fffFile?: true } | undefined {
+function scopedGrant(request: ApprovalRequest): { grant: SessionGrant; description: string } | undefined {
   const { scope, tool, input, cwd } = request;
   if (!scope) return;
   if (scope.kind === "tool") {
@@ -749,20 +765,18 @@ function scopedGrant(request: ApprovalRequest): { grant: SessionGrant; descripti
   const kind = tool === "sandbox write" ? "write" : tool === "sandbox read" ? "read" : undefined;
   if (!kind) return;
   const original = confinedTools.find((name) => sandboxAlias(name) === scope.tool) ?? scope.tool;
-  const shell = isShellTool(original);
+  const executorPaths = isShellTool(original) || original === "grep" || original === "find";
   const fff = isFffTool(original) && scope.tool === sandboxAlias(original);
   if (fff ? (kind !== "read" || !scope.fffAccess || (scope.fffAccess === "index" && scope.path !== ".")) : scope.fffAccess !== undefined) return;
-  if (!shell && !fff && (!supportsPathRules(original) || nativeSubject(original, { path: scope.path }, true) !== scope.path ||
-    (kind === "write") !== (original === "write" || original === "edit"))) return;
-  const paths = shell || fff ? filesystemPaths(cwd, scope.path) : nativeFilesystemPaths(cwd, scope.path, original === "read");
+  if (!executorPaths && !fff && (!supportsPathRules(original) || nativeSubject(original, { path: scope.path }, true) !== scope.path)) return;
+  const paths = executorPaths || fff ? filesystemPaths(cwd, scope.path) : nativeFilesystemPaths(cwd, scope.path, original === "read" && kind === "read");
   const canonical = canonicalCwd(cwd);
   if (fff && !withinFffWorkspace(paths, cwd, canonical)) return;
-  const target = shell || fff ? shellGrantTarget(cwd, scope.path, kind) : undefined;
+  const target = executorPaths || fff ? shellGrantTarget(cwd, scope.path, kind) : undefined;
   if ((target?.path ?? paths[0]) !== input.target) return;
-  const fffFile = fff && target && !target.directory;
+  const fffFile = process.platform === "darwin" && fff && target && !target.directory;
   if (fffFile && (paths.length !== 1 || !unaliasedRegularFile(target.path))) return;
   return { grant: { kind: "filesystem", key: filesystemGrantKey(scope, canonical, kind, paths, target?.directory) },
-    ...(fffFile && { fffFile: true as const }),
     description: scope.fffAccess === "index" ? "Approve FFF's workspace indexing access for this tool in this session."
       : target?.directory ? "Approve this directory and its subtree for this tool in this session, when declared again."
         : "Approve this exact tool, path, and access type in this session." };
@@ -870,6 +884,8 @@ export default function permission(pi: ExtensionAPI) {
   const approvedDiffs = new Set<string>();
   const isChild = process.env.PI_SUBAGENT_CHILD === "1";
   const parent = isChild ? process.env.PI_SUBAGENT_PARENT_SESSION : undefined;
+  const canRequestApproval = (ctx: ExtensionContext, state: SessionState) => isChild
+    ? Boolean(parent) && !state.approvalUnavailable : ctx.hasUI;
   let aliases: string[] = [];
   let stopRelay: (() => void) | undefined;
   let permissionTail = Promise.resolve();
@@ -1021,19 +1037,22 @@ export default function permission(pi: ExtensionAPI) {
     return approval?.version;
   }
 
-  async function takeNativeGuard(id: string, tool: string, input: Record<string, unknown>, cwd: string, signal?: AbortSignal) {
+  async function takeNativeGuard(id: string, tool: "read" | "write" | "edit", calledName: string, input: Record<string, unknown>, cwd: string, signal?: AbortSignal) {
     const grant = nativeCalls.get(id);
     nativeCalls.delete(id);
     const state = await requireState(signal);
-    const version = takeCallVersion(id, state, tool, input);
+    const version = takeCallVersion(id, state, calledName, input);
     if (grant) {
-      requireCheckedOwner(tool, version);
+      if (!version || !confinedRouteAvailable(tool, calledName) || (calledName !== tool && !state.enforcement.filesystem)) {
+        throw new Error(`No current authorization for guarded ${calledName}.`);
+      }
       if (grant.cwd !== canonicalCwd(cwd) || (grant.input !== undefined && grant.input !== JSON.stringify(input)) ||
           nativeSubject(tool, input, state.enforcement.filesystem) !== grant.subject) throw new Error(`Sandbox path changed for ${tool}.`);
       await grant.check();
       return grant;
     }
     if (input.filesystemAccess !== undefined) throw new Error(`No current filesystemAccess approval for ${tool}.`);
+    if (calledName !== tool) throw new Error(`No current sandbox approval for ${calledName}.`);
     requireCheckedOwner(tool, version);
     const action = state.enforcement.tool ? policy?.(tool, withoutFilesystemAccess(input), state.rules) : "pass";
     if (action === "allow" || (!state.enforcement.filesystem && (action === "pass" || action === "ask"))) return;
@@ -1052,8 +1071,9 @@ export default function permission(pi: ExtensionAPI) {
     });
   }
 
-  registerCheckedTool({ ...createReadToolDefinition(process.cwd()), async execute(id, params, signal, onUpdate, ctx) {
-    const guard = await takeNativeGuard(id, "read", params, ctx.cwd, signal);
+  const stockRead = createReadToolDefinition(process.cwd());
+  async function executeRead(calledName: string, ...[id, params, signal, onUpdate, ctx]: Parameters<typeof stockRead.execute>) {
+    const guard = await takeNativeGuard(id, "read", calledName, params, ctx.cwd, signal);
     const options = guard && { operations: {
       async access(path: string) { await guard.check(path); await access(path, constants.R_OK); },
       async readFile(path: string) { await guard.check(path); return readFile(path); },
@@ -1064,22 +1084,39 @@ export default function permission(pi: ExtensionAPI) {
       },
     } };
     return createReadToolDefinition(ctx.cwd, options).execute(id, withoutFilesystemAccess(params), signal, onUpdate, ctx);
-  } });
-  registerCheckedTool({ ...createWriteToolDefinition(process.cwd()), async execute(id, params, signal, onUpdate, ctx) {
-    const guard = await takeNativeGuard(id, "write", params, ctx.cwd, signal);
+  }
+  registerCheckedTool({ ...stockRead, execute: (...args) => executeRead("read", ...args) });
+  const stockWrite = createWriteToolDefinition(process.cwd());
+  async function executeWrite(calledName: string, ...[id, params, signal, onUpdate, ctx]: Parameters<typeof stockWrite.execute>) {
+    const guard = await takeNativeGuard(id, "write", calledName, params, ctx.cwd, signal);
     return (guard ? guardedWrite(ctx.cwd, guard) : createWriteToolDefinition(ctx.cwd)).execute(id, withoutFilesystemAccess(params), signal, onUpdate, ctx);
-  } });
-  registerCheckedTool({ ...createEditToolDefinition(process.cwd()), async execute(id, params, signal, onUpdate, ctx) {
-    const guard = await takeNativeGuard(id, "edit", params, ctx.cwd, signal);
+  }
+  registerCheckedTool({ ...stockWrite, execute: (...args) => executeWrite("write", ...args) });
+  const stockEdit = createEditToolDefinition(process.cwd());
+  async function executeEdit(calledName: string, ...[id, params, signal, onUpdate, ctx]: Parameters<typeof stockEdit.execute>) {
+    const guard = await takeNativeGuard(id, "edit", calledName, params, ctx.cwd, signal);
     return (guard ? guardedEdit(ctx.cwd, guard) : createEditToolDefinition(ctx.cwd)).execute(id, withoutFilesystemAccess(params), signal, onUpdate, ctx);
-  } });
+  }
+  registerCheckedTool({ ...stockEdit, execute: (...args) => executeEdit("edit", ...args) });
   const stockLs = createLsToolDefinition(process.cwd());
   registerCheckedTool({ ...stockLs, execute: (id, params, signal, update, ctx) => executeLs("ls", id, params, signal, update, ctx) });
   const registeredAliases = new Map<string, { parameters: ToolInfo["parameters"]; sourceParameters: ToolInfo["parameters"]; owner?: string }>();
   const companionOwner = (tool: ConfinedTool, registry = pi.getAllTools()) =>
-    !isShellTool(tool) && tool !== "ls" ? trustedSearchOwner(tool, registry.find(({ name }) => name === tool), sessionState.rules.cwd) : undefined;
+    tool === "grep" || tool === "find" || isFffTool(tool)
+      ? trustedSearchOwner(tool, registry.find(({ name }) => name === tool), sessionState.rules.cwd) : undefined;
+  let pi2RpcSession = false;
   const omittedRunAliases = new Set<string>();
-  let autoSelectedPowerShellAlias = false;
+  function needsPi2Companion(tool: ConfinedTool, registry: ToolInfo[]): boolean {
+    if (tool !== "grep" && tool !== "find") return false;
+    const info = registry.find(({ name }) => name === tool);
+    if (trustedSearchOwner.recognizesPi2(info)) return true;
+    const source = info?.sourceInfo;
+    // In RPC an allowlist can hide the implementation from the registry.
+    // Missing ownership and a Pi2-looking owner are reasons to withhold stock, not proof of trust.
+    return pi2RpcSession && (!info || (source?.source === "cli" && source.scope === "temporary" && isAbsolute(source.path) &&
+      basename(source.path) === "search-tools.ts" && basename(dirname(source.path)) === "extensions"));
+  }
+  const autoSelectedAliases = new Set<string>();
   let offeredRunAliases: readonly string[] | undefined;
   function ownsTool(info: ToolInfo | undefined, parameters: TSchema | undefined): boolean {
     if (!info || !parameters || info.parameters !== parameters || !isAbsolute(info.sourceInfo?.path ?? "")) return false;
@@ -1108,15 +1145,46 @@ export default function permission(pi: ExtensionAPI) {
     return JSON.stringify([source.path, source.source, source.scope, source.origin]);
   }
 
+  function registeredRouteSchema(route: string): string | undefined {
+    const info = toolInfo(route);
+    if (!info || !(ownsAlias(info) || ownsTool(info, checkedToolParameters.get(route)))) return;
+    return JSON.stringify(info.parameters);
+  }
+
+  function filesystemRetryGuidance(tool: ConfinedTool, calledName: string, state: SessionState, ctx: ExtensionContext): string {
+    const active = pi.getActiveTools();
+    const alias = sandboxAlias(tool);
+    const route = active.includes(calledName) && confinedRouteAvailable(tool, calledName) ? calledName
+      : active.includes(alias) && aliasAvailable(tool) ? alias : undefined;
+    const schema = route && registeredRouteSchema(route);
+    const caution = "Check for partial side effects before retrying. This call is never retried automatically.";
+    if (!route || !schema) return `${caution} No trusted sandbox retry route is currently available.`;
+    const constraint = isFffTool(tool) ? " Request only reads inside the workspace and restart without a cursor." : "";
+    const availability = !state.enforcement.filesystem ? " Filesystem enforcement must be enabled to use filesystemAccess."
+      : !canRequestApproval(ctx, state) ? " Ask requests require an approval UI, which is unavailable in this session." : "";
+    return `${caution} If safe and the failure is addressable by filesystem access, ${route === calledName ? `explicitly retry ${route}` : `call ${route} instead`} with filesystemAccess. ` +
+      "Use an independently known exact literal path and access kind; supply your actual reason. " +
+      "Policy still applies: denied access cannot be approved, and ask access requires extension approval. Do not guess a path." +
+      constraint + availability + (pi2RpcSession && tool === "bash" && route === alias ? ` ${pi2BashReminder}` : "") +
+      `\nRegistered parameter schema for ${route}: ${schema}`;
+  }
+
+  function appendFilesystemRetryGuidance(error: unknown, tool: ConfinedTool, calledName: string,
+    state: SessionState, ctx: ExtensionContext): void {
+    if (!(error instanceof SandboxExecutorError || error instanceof SandboxFilesystemPolicyError || error instanceof SandboxBackendError)) return;
+    if (!(error instanceof SandboxExecutorError)) error.message = sandboxFailureDiagnostic(error);
+    error.message += `\n\n${filesystemRetryGuidance(tool, calledName, state, ctx)}`;
+  }
+
   function aliasAvailable(tool: ConfinedTool): boolean {
     const alias = sandboxAlias(tool);
     if (omittedRunAliases.has(alias)) return false;
     const registry = pi.getAllTools();
     const owner = companionOwner(tool, registry)?.identity;
     const selection = pi.getActiveTools();
-    const selected = tool === "powershell" ? selection.includes(alias) && (!autoSelectedPowerShellAlias || selection.includes(tool))
-      : selection.includes(tool) && registry.some(({ name }) => name === tool);
-    return selected && (!isFffTool(tool) || owner !== undefined) && owner === registeredAliases.get(alias)?.owner &&
+    const selected = selection.includes(alias) && (!autoSelectedAliases.has(alias) || selection.includes(tool));
+    return selected && (owner !== undefined || (!isFffTool(tool) && !needsPi2Companion(tool, registry))) &&
+      owner === registeredAliases.get(alias)?.owner &&
       ownsAlias(registry.find(({ name }) => name === alias));
   }
 
@@ -1127,7 +1195,7 @@ export default function permission(pi: ExtensionAPI) {
     registeredAliases.set(name, { parameters, sourceParameters, owner });
     pi.registerTool({ ...definition, parameters, name, label: name, defaultActive: false, promptGuidelines: undefined,
       prepareLoadout(loadout) {
-        if (tool === "powershell" && !autoSelectedPowerShellAlias) return;
+        if (!autoSelectedAliases.has(name)) return;
         if (!loadout.declared.some((entry) => entry.name === tool)) return { hiddenDeclarations: [name] };
       },
     });
@@ -1136,40 +1204,29 @@ export default function permission(pi: ExtensionAPI) {
   function reconcileAliases(selected: string[]): string[] {
     let registry = pi.getAllTools();
     const available = new Set<string>();
-    // Unix Pi loadouts need not select canonical PowerShell. Register an inactive
-    // alias so Pi can honor an explicit selection without enabling the original.
-    const powerShellAlias = sandboxAlias("powershell");
-    if (findSandboxPowerShell() && !omittedRunAliases.has(powerShellAlias)) {
-      if (!registeredAliases.has(powerShellAlias) && !registry.some(({ name }) => name === powerShellAlias)) {
-        registerAlias("powershell", powerShellAliasDefinition);
-        registry = pi.getAllTools();
-      }
-      if (ownsAlias(registry.find(({ name }) => name === powerShellAlias))) {
-        const aliasSelected = pi.getActiveTools().includes(powerShellAlias);
-        const originalSelected = selected.includes("powershell");
-        if (!aliasSelected) autoSelectedPowerShellAlias = originalSelected;
-        if (originalSelected || (aliasSelected && !autoSelectedPowerShellAlias)) available.add(powerShellAlias);
-      }
-    }
     for (const tool of confinedTools) {
-      if (tool === "powershell") continue;
-      if (!selected.includes(tool) || !registry.some(({ name }) => name === tool)) continue;
       const name = sandboxAlias(tool);
-      if (omittedRunAliases.has(name)) continue;
-      const original = registry.find((entry) => entry.name === tool)!;
+      if (omittedRunAliases.has(name) || (tool === "powershell" && !findSandboxPowerShell())) continue;
+      const original = registry.find((entry) => entry.name === tool);
+      const originalSelected = original !== undefined && selected.includes(tool);
       const current = registry.find((entry) => entry.name === name);
       const owner = companionOwner(tool, registry);
       const identity = owner?.identity;
-      if (isFffTool(tool) && !owner) continue;
+      if (!owner && (isFffTool(tool) || needsPi2Companion(tool, registry))) continue;
       const registered = registeredAliases.get(name);
       if ((!current || ownsAlias(current)) && (!registered || registered.owner !== identity ||
-          (owner && original.parameters !== registered.sourceParameters))) {
+          (owner && original?.parameters !== registered.sourceParameters))) {
         if (tool === "bash") registerAlias(tool, bashAliasDefinition);
         else if (tool === "ls") registerAlias(tool, lsAliasDefinition);
-        else if (owner) registerAlias(tool, {
+        else if (tool === "read") registerAlias(tool, { ...stockRead, execute: (...args) => executeRead("sandbox_read", ...args) });
+        else if (tool === "write") registerAlias(tool, { ...stockWrite, execute: (...args) => executeWrite("sandbox_write", ...args) });
+        else if (tool === "edit") registerAlias(tool, { ...stockEdit, execute: (...args) => executeEdit("sandbox_edit", ...args) });
+        else if (tool === "powershell") registerAlias(tool, powerShellAliasDefinition);
+        else if (owner && original && (tool === "grep" || tool === "find" || isFffTool(tool))) registerAlias(tool, {
           name: tool, label: tool, parameters: original.parameters,
           description: `${original.description} Runs in an OS-confined worker. Denied filenames and counts may still be visible.` +
-            (isFffTool(tool) ? " The entire current workspace is indexed; use workspace-relative path constraints and reuse the same arguments with a returned cursor." : ""),
+            (isFffTool(tool) ? " The entire current workspace is indexed; use workspace-relative path constraints." +
+              (process.platform === "darwin" ? " Reuse the same arguments with a reusable cursor." : " Returned cursors are not reusable.") : ""),
           execute: (id, params, signal, _update, ctx) => {
             if (!isRecord(params)) throw new Error("Invalid confined search arguments.");
             return executeCompanion(tool, owner, id, params, signal, ctx);
@@ -1179,7 +1236,14 @@ export default function permission(pi: ExtensionAPI) {
         else if (tool === "find") registerAlias(tool, findAliasDefinition);
         registry = pi.getAllTools();
       }
-      if (ownsAlias(registry.find((entry) => entry.name === name))) available.add(name);
+      // Pi can activate an explicitly allowlisted alias as soon as it is registered.
+      const aliasSelected = pi.getActiveTools().includes(name);
+      if (!aliasSelected) autoSelectedAliases.delete(name);
+      if (ownsAlias(registry.find((entry) => entry.name === name)) &&
+          (originalSelected || (aliasSelected && !autoSelectedAliases.has(name)))) {
+        if (!aliasSelected) autoSelectedAliases.add(name);
+        available.add(name);
+      }
     }
     const next = selected.filter((name) => !confinedTools.some((tool) => sandboxAlias(tool) === name) || available.has(name));
     for (const name of available) if (!next.includes(name)) next.push(name);
@@ -1190,7 +1254,7 @@ export default function permission(pi: ExtensionAPI) {
     const next = reconcileAliases(pi.getActiveTools());
     const active = pi.getActiveTools();
     if (next.some((name, i) => name !== active[i]) || next.length !== active.length) pi.setActiveTools(next);
-    if (!next.includes(sandboxAlias("powershell"))) autoSelectedPowerShellAlias = false;
+    for (const name of autoSelectedAliases) if (!next.includes(name)) autoSelectedAliases.delete(name);
     for (const [tool, { worker, owner }] of fffWorkers) {
       if (worker.closed || !aliasAvailable(tool) || companionOwner(tool)?.identity !== owner) {
         worker.close();
@@ -1410,7 +1474,11 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     if (shellTool === "powershell") validatePowerShellTimeout(params.timeout);
     const shellPath = shellTool === "powershell" ? "/bin/sh" : bashSettings?.getShellPath();
     const powerShell = shellTool === "powershell" ? findSandboxPowerShell() : undefined;
-    if (shellTool === "powershell" && !powerShell) throw new Error("No supported PowerShell executable found. Install pwsh on PATH on macOS or Linux.");
+    if (shellTool === "powershell" && !powerShell) {
+      const error = new SandboxBackendError("No supported PowerShell executable found. Install pwsh on PATH on macOS or Linux.");
+      appendFilesystemRetryGuidance(error, shellTool, calledName, state, ctx);
+      throw error;
+    }
     const rules = current.sandbox(shellTool, stockInput, state.rules);
     const sessionSignal = sandboxSession.signal;
     const active = AbortSignal.any([sessionSignal, ...(signal ? [signal] : [])]);
@@ -1427,10 +1495,18 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
         return { grant, scope, decision, reason, key: filesystemGrantKey(scope, cwd, kind, paths, grant.directory) };
       });
     }
-    const checked = checkRequests(state);
-    if (new Set(checked.map(({ key }) => key)).size !== checked.length) throw new Error("Duplicate sandbox filesystemAccess request.");
-    const filesystemGrants = checked.flatMap(({ decision, grant }) => decision === "ask" ? [grant] : []);
-    const filesystemSnapshot = checked.length ? JSON.stringify(buildSandboxFilesystem(rules, ctx.cwd, filesystemGrants)) : undefined;
+    const rethrowRequestError = (error: unknown): never => {
+      appendFilesystemRetryGuidance(error, shellTool, calledName, state, ctx);
+      throw error;
+    };
+    const { checked, filesystemGrants } = (() => {
+      try {
+        const checked = checkRequests(state);
+        if (new Set(checked.map(({ key }) => key)).size !== checked.length) throw new Error("Duplicate sandbox filesystemAccess request.");
+        const filesystemGrants = checked.flatMap(({ decision, grant }) => decision === "ask" ? [grant] : []);
+        return { checked, filesystemGrants };
+      } catch (error) { return rethrowRequestError(error); }
+    })();
     const beforeLaunch = async (actualCwd?: string) => {
       const latest = await requireState(active);
       if (latest.version !== state.version || !confinedRouteAvailable(shellTool, calledName) || policy !== current || !cwdUnchanged() ||
@@ -1438,14 +1514,11 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
           JSON.stringify(params) !== input || JSON.stringify(checkRequests(latest)) !== JSON.stringify(checked)) {
         throw new Error(`Permission state, tool availability, or filesystem request changed before ${calledName} launch.`);
       }
-      if (filesystemSnapshot !== undefined && JSON.stringify(buildSandboxFilesystem(current.sandbox(shellTool, stockInput, latest.rules),
-        ctx.cwd, filesystemGrants)) !== filesystemSnapshot) throw new Error(`Sandbox filesystem policy changed before ${calledName} launch.`);
       if (powerShell && findSandboxPowerShell() !== powerShell) throw new Error("PowerShell executable changed before sandbox launch.");
       launchCwd = actualCwd;
     };
     if (checked.length) await queue(async () => {
       await beforeLaunch();
-      checkSandboxBackend();
       for (const { decision, grant, scope, reason, key } of checked) {
         if (decision !== "ask") continue;
         const now = await requireState(active);
@@ -1455,12 +1528,12 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
           await beforeLaunch();
           return true;
         }, { reason, command: params.command });
-        if (!choice) throw new Error(`Sandbox ${grant.kind} access not granted for ${formatSandboxPath(grant.path)}. ${sandboxSideEffects}`);
+        if (!choice) throw new Error(`Sandbox ${grant.kind} access not granted for ${formatSandboxPath(grant.path)}. No command was started.`);
       }
       await beforeLaunch();
-    });
+    }).catch(rethrowRequestError);
+    const processDiagnostics: SandboxProcessStatus = {};
     let diagnosticsReport: Promise<readonly SandboxFilesystemDiagnostic[]> | undefined;
-    const shellOutput = captureSandboxShellOutput();
     // Filesystem mounts are fixed at launch; the network callback can recheck each new host decision.
     const operations = sandboxedBash({ ...rules, domain: () => "ask" }, filesystemGrants, async (host, active) => {
       try {
@@ -1483,9 +1556,8 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
         });
       } catch { return false; }
     }, sessionSignal, shellPath, process.platform, {
-      filesystem, network, beforeLaunch,
-      processDiagnostics: shellOutput.processDiagnostics,
-      onFilesystemDiagnostics: (report) => { diagnosticsReport = report; },
+      filesystem, network, beforeLaunch, processDiagnostics, reportExecutorErrors: true,
+      onFilesystemDiagnostics: filesystem && supportsCompanionBackend() ? (report) => { diagnosticsReport = report; } : undefined,
       authorizeSocksListener: authorizeLiveSocksListener(ctx, current, calledName, cwd, launchCwdUnchanged, (latest) => current.sandbox(shellTool, stockInput, latest.rules), (latest) => {
         const next = latest.enforcement.tool ? current(shellTool, stockInput, latest.rules) : "pass";
         return confinedRouteAvailable(shellTool, calledName) && next !== "deny" && (next !== "ask" || action === "ask");
@@ -1496,26 +1568,27 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
       exposeSessionEnvironment: false,
     }) : createBashToolDefinition(ctx.cwd, { operations, shellPath, commandPrefix: bashSettings?.getShellCommandPrefix(),
       exposeSessionEnvironment: false });
-    const result = await shellOutput.execute(() => definition.execute(id, stockInput, signal, onUpdate, ctx));
-    const status = result.structuredContent;
-    if (!filesystem || active.aborted || !isRecord(status) || typeof status.exit_code !== "number") return result;
-    const failed = status.exit_code !== 0;
-    let diagnostic: string | undefined;
+    const denialGuidance = async () => {
+      const diagnostics = await diagnosticsReport?.catch(() => undefined);
+      if (!diagnostics) return;
+      const diagnostic = kernelDenialDiagnostic(diagnostics, failedSandboxCommand(processDiagnostics));
+      if (!diagnostic) return;
+      const entries = canRequestApproval(ctx, state) && policy === current && launchCwdUnchanged()
+        ? shellFilesystemRetryGuidance(cwd, rules, filesystemGrants, diagnostics) : [];
+      const hint = entries.length ? `\nKnown paths eligible for an ask request:\n${entries.join("\n")}` : "";
+      return `${diagnostic}\n\n${filesystemRetryGuidance(shellTool, calledName, state, ctx)}${hint}`;
+    };
+    let result: Awaited<ReturnType<typeof definition.execute>>;
     try {
-      const diagnostics = await diagnosticsReport ?? [];
-      if (failed || diagnostics.length) diagnostic = formatSandboxFilesystemDiagnostics(diagnostics);
-    } catch { diagnostic = "Sandbox filesystem diagnostics unavailable."; }
-    if (active.aborted) return result;
-    if (!failed) return diagnostic ? { ...result, content: [...result.content, { type: "text" as const, text: diagnostic }] } : result;
-
-    const latest = (isChild ? Boolean(parent) : ctx.hasUI) ? await liveState(active) : undefined;
-    if (active.aborted) return result;
-    // Observations are display-only; the next call independently validates a declared request.
-    const canRequest = latest?.version === state.version && latest.enforcement.filesystem && policy === current && confinedRouteAvailable(shellTool, calledName);
-    const guidance = canRequest
-      ? ` Do not request access based only on command output. If you independently identify the exact literal path and read or write access, and confirm it is ask-eligible, add it with a reason to filesystemAccess on an explicit retry of ${calledName} for supervised approval before execution. Never request hard-denied access or writes to read-only paths. ${sandboxSideEffects}`
-      : ` ${sandboxSideEffects}`;
-    return { ...result, content: [...result.content, { type: "text" as const, text: `${diagnostic}${guidance} This call is never retried automatically.` }] };
+      result = await definition.execute(id, stockInput, signal, onUpdate, ctx);
+    } catch (error) {
+      const guidance = await denialGuidance();
+      if (guidance && error instanceof Error && !(error instanceof SandboxExecutorError)) error.message += `\n\n${guidance}`;
+      else appendFilesystemRetryGuidance(error, shellTool, calledName, state, ctx);
+      throw error;
+    }
+    const guidance = await denialGuidance();
+    return guidance ? { ...result, content: [...result.content, { type: "text" as const, text: guidance }] } : result;
   }
 
   async function executeSearch(tool: "grep" | "find", id: string, input: Record<string, unknown>, signal: AbortSignal | undefined,
@@ -1546,11 +1619,13 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     await beforeLaunch();
     const root = filesystemPaths(ctx.cwd, guard.target).at(-1)!;
     const rules = current.sandbox(tool, stockInput, state.rules);
-    const grants = guard.searchGrant ? [guard.searchGrant] : [];
+    const grants = guard.searchGrants ?? [];
     const processDiagnostics: SandboxProcessStatus = {};
+    let diagnosticsReport: Promise<readonly SandboxFilesystemDiagnostic[]> | undefined;
     const operations = sandboxedBash(rules, grants, async () => false, sandboxSession.signal, undefined, process.platform, {
       filesystem: true, network: state.enforcement.network, beforeLaunch,
-      isolatedCommandEnvironment: true, onStderr: () => {}, processDiagnostics,
+      isolatedCommandEnvironment: true, onStderr: () => {}, processDiagnostics, reportExecutorErrors: true,
+      onFilesystemDiagnostics: supportsCompanionBackend() ? (report) => { diagnosticsReport = report; } : undefined,
     });
     const readable = (path: string) => {
       const paths = filesystemPaths(ctx.cwd, path);
@@ -1558,7 +1633,21 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
       return access !== "deny" && (access !== "ask" || grants.some((grant) => paths.every((entry) =>
         entry === grant.path || (grant.directory && isWithin(entry, grant.path)))));
     };
-    return runSandboxSearch(tool, stockInput, root, ctx.cwd, operations, signal, readable, processDiagnostics);
+    const denialGuidance = async () => {
+      const diagnostics = await diagnosticsReport?.catch(() => undefined);
+      const diagnostic = diagnostics && kernelDenialDiagnostic(diagnostics, failedSandboxCommand(processDiagnostics));
+      return diagnostic && `${diagnostic}\n\n${filesystemRetryGuidance(tool, calledName, state, ctx)}`;
+    };
+    try {
+      const result = await runSandboxSearch(tool, stockInput, root, ctx.cwd, operations, signal, readable, processDiagnostics);
+      const guidance = await denialGuidance();
+      return guidance ? { ...result, content: [...result.content, { type: "text" as const, text: guidance }] } : result;
+    } catch (error) {
+      const guidance = await denialGuidance();
+      if (guidance && error instanceof Error) error.message += `\n\n${guidance}`;
+      else appendFilesystemRetryGuidance(error, tool, calledName, state, ctx);
+      throw error;
+    }
   }
   async function executeCompanion(tool: SearchTool, owner: SearchOwner, id: string, input: Record<string, unknown>,
     signal: AbortSignal | undefined, ctx: ExtensionContext) {
@@ -1574,8 +1663,9 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     const stockInput = withoutFilesystemAccess(input);
     validateCompanionInput(tool, stockInput);
     const frame = companionRequest(fff ? stockInput : { ...stockInput, path: guard.target }, signal);
-    const grants = guard.companion.fff?.grants ?? (guard.searchGrant ? [guard.searchGrant] : []);
-    const retainWorker = fff && grants.length === 0;
+    const grants = guard.companion.fff?.grants ?? guard.searchGrants ?? [];
+    const exactMacOS = process.platform === "darwin";
+    const retainWorker = exactMacOS && fff && grants.length === 0;
     const snapshot = async () => {
       await guard.check();
       const latest = await requireState(signal);
@@ -1586,15 +1676,22 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
       const cwd = realpathSync(ctx.cwd);
       // Never reuse the policy instance that memoized path resolution on an earlier check.
       const rules = current.sandbox(tool, stockInput, latest.rules);
-      const filesystem = guard.companion!.fff?.filesystem ?? compileCompanionFilesystem(rules, cwd, grants);
+      let filesystem: ExactMacOSFilesystem | undefined;
+      try {
+        if (exactMacOS) filesystem = fff ? compileFffFilesystem(rules, cwd, grants, undefined, "darwin")
+          : compileCompanionFilesystem(rules, cwd, grants, undefined, "darwin");
+      } catch (error) {
+        throw error instanceof SandboxFilesystemPolicyError ? error : new SandboxExecutorError(error);
+      }
       const key = JSON.stringify([owner.identity, latest.version, cwd, rules.selection, filesystem, latest.grants]);
       return { key, cwd, rules, filesystem };
     };
-    requireCompanionBackend();
     let previous = fffWorkers.get(tool);
     let worker: ReturnType<typeof startCompanionWorker> | undefined;
     let accepted = false;
     try {
+      requireCompanionBackend();
+      if (exactMacOS) requireExactMacOSFilesystem();
       const { key, cwd, rules, filesystem } = await snapshot();
       const check = async () => {
         if ((await snapshot()).key !== key) throw new Error(`Sandbox filesystem policy changed for ${sandboxAlias(tool)}.`);
@@ -1609,8 +1706,11 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
       const text = await worker.run(frame, signal);
       await check();
       accepted = true;
-      const cursorNote = fff && !retainWorker ? "\n\nTemporary filesystem access was confined to this call; any returned cursor is not reusable." : "";
+      const cursorNote = fff && !retainWorker ? "\n\nThe worker was confined to this call; any returned cursor is not reusable." : "";
       return { content: [{ type: "text" as const, text: text + cursorNote }], details: undefined };
+    } catch (error) {
+      appendFilesystemRetryGuidance(error, tool, sandboxAlias(tool), state, ctx);
+      throw error;
     } finally {
       if (!retainWorker || !accepted) {
         const discard = worker ?? previous?.worker;
@@ -1673,11 +1773,16 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
 
   // Pi rebinds extensions for new/resumed/forked sessions and on reload.
   pi.on("session_start", (event, ctx) => {
+    pi2RpcSession = ctx.mode === "rpc" && Boolean(process.env.PI_NVIM_SCOPE_FILE);
     installCanonicalWrappersOnNextRun = true;
     const manager = ctx.sessionManager;
-    autoSelectedPowerShellAlias = Boolean(event.reason === "reload" && manager &&
-      automaticPowerShellOnReload.get(manager) === manager.getSessionId());
-    if (manager) automaticPowerShellOnReload.delete(manager);
+    if (manager) {
+      const automatic = automaticAliasesOnReload.get(manager);
+      if (event.reason === "reload" && automatic && automatic.sessionId === manager.getSessionId()) {
+        for (const name of automatic.aliases) autoSelectedAliases.add(name);
+      }
+      automaticAliasesOnReload.delete(manager);
+    }
     stopRelay?.();
     stopRelay = undefined;
     sessionState = newSession(ctx.cwd);
@@ -1741,8 +1846,6 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
           if (!enforcement[layer] || (request.scope && version !== request.version)) return;
           const candidate = scopedGrant(request);
           if (request.scope && !candidate) return;
-          if (candidate?.fffFile && (!await supportsMacOSRegularFileReadGrants() || signal.aborted ||
-            sessionState.version !== version || JSON.stringify(scopedGrant(request)) !== JSON.stringify(candidate))) return;
           const isPi2 = ctx.mode === "rpc" && Boolean(process.env.PI_NVIM_SCOPE_FILE);
           const fileReview = request.tool === "write" || request.tool === "edit";
           if (isPi2 && fileReview) {
@@ -1779,15 +1882,16 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
       }, async (previous, signal) => {
         const state = await liveState(signal, previous);
         if (!state || isChild) return state;
-        return { ...state, canonicalAuthority: canonicalEndpoint(), ...(transitionClosed && { canonicalAdmissionClosed: true as const }) };
+        return { ...state, canonicalAuthority: canonicalEndpoint(), ...(transitionClosed && { canonicalAdmissionClosed: true as const }),
+          ...(!ctx.hasUI && { approvalUnavailable: true as const }) };
       });
     }
   });
 
   pi.on("session_shutdown", (event, ctx) => {
-    if (event?.reason === "reload" && autoSelectedPowerShellAlias &&
-        pi.getActiveTools().includes(sandboxAlias("powershell"))) {
-      automaticPowerShellOnReload.set(ctx.sessionManager, ctx.sessionManager.getSessionId());
+    if (event?.reason === "reload") {
+      const aliases = pi.getActiveTools().filter((name) => autoSelectedAliases.has(name));
+      if (aliases.length) automaticAliasesOnReload.set(ctx.sessionManager, { sessionId: ctx.sessionManager.getSessionId(), aliases });
     }
     transitionClosed = true;
     if (!isChild) canonicalVersion(canonicalAuthority);
@@ -1805,7 +1909,6 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     const aliasTool = confinedTools.find((name) => sandboxAlias(name) === calledName);
     const confinedOriginal = confinedTools.find((name) => name === calledName);
     const leasedOriginal = isLeasedOriginal(calledName);
-    const guardedFile = guardedFileTools.some((name) => name === calledName);
     const toolName = aliasTool ?? calledName;
     const isFileTool = toolName === "edit" || toolName === "write";
     const active = AbortSignal.any([sandboxSession.signal, ...(ctx.signal ? [ctx.signal] : [])]);
@@ -1815,28 +1918,35 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     const state = initialState;
     const { tool, filesystem, network } = state.enforcement;
     if (aliasTool && (!aliasAvailable(aliasTool) || !sandboxLayerActive(aliasTool, state))) {
+      if (needsPi2Companion(aliasTool, pi.getAllTools()) && !companionOwner(aliasTool)) {
+        return rejected(`Cannot use ${calledName}: the Pi2 search companion could not be verified. No stock replacement was run.`);
+      }
       return rejected(`${calledName} is not available with active sandbox enforcement. Use ${aliasTool} only if permitted to run without this sandbox.`);
     }
     const isPi2Rpc = ctx.mode === "rpc" && Boolean(process.env.PI_NVIM_SCOPE_FILE);
     const aliasGuidance = () => {
-      const alternative = confinedOriginal && aliasAvailable(confinedOriginal) && sandboxLayerActive(confinedOriginal, state)
-        ? ` Use ${sandboxAlias(confinedOriginal)} with an applicable policy instead.`
-        : confinedOriginal || guardedFile ? " No sandbox alias is available for this call." : "";
-      const bashFeatures = calledName === "bash" && isPi2Rpc
-        ? " sandbox_bash supports only built-in Pi Bash features, not Pi2 Bash features." : "";
-      return alternative + bashFeatures;
+      if (!confinedOriginal || !aliasAvailable(confinedOriginal) || !sandboxLayerActive(confinedOriginal, state)) {
+        return confinedOriginal ? " No sandbox alias is available for this call." : "";
+      }
+      const alias = sandboxAlias(confinedOriginal);
+      const schema = registeredRouteSchema(alias);
+      if (!schema) return " No sandbox alias is available for this call.";
+      const bashFeatures = isPi2Rpc && calledName === "bash" ? ` ${pi2BashReminder}` : "";
+      const approval = canRequestApproval(ctx, state) ? "" : " Filesystem ask requests cannot be approved without an approval UI.";
+      return ` Use ${alias} instead, with filesystemAccess if needed and permitted by policy.${bashFeatures}${approval} Check for partial side effects before retrying a previously executed operation.
+Registered parameter schema for ${alias}: ${schema}`;
     };
     const original = leasedOriginal ? toolInfo(calledName) : undefined;
     const checked = ownsTool(original, checkedToolParameters.get(calledName));
     // Pi does not expose the dispatch wrapper to this hook. Canonical routing
     // requires stable registrations and fails closed on detectable owner changes.
     if (confinedOriginal && sandboxLayerActive(confinedOriginal, state) && !checked) {
-      const guidance = isFffTool(confinedOriginal) && !supportsCompanionBackend()
-        ? " No supported confined route is available on this backend." : aliasGuidance();
+      const pi2Search = needsPi2Companion(confinedOriginal, pi.getAllTools());
+      const guidance = (isFffTool(confinedOriginal) || pi2Search) && !supportsCompanionBackend()
+        ? " No supported confined route is available on this backend."
+        : pi2Search && !companionOwner(confinedOriginal)
+          ? " The Pi2 search companion could not be verified; no stock replacement was run." : aliasGuidance();
       return rejected(`Cannot use canonical ${calledName} with sandbox enforcement active.${guidance}`, isFileTool);
-    }
-    if (guardedFile && filesystem && !checked) {
-      return rejected(`Cannot use canonical ${calledName} with sandbox enforcement active: the guarded file tool is not the effective registry owner.${aliasGuidance()}`, isFileTool);
     }
     const stock = original?.sourceInfo?.source === "builtin";
     const replacementOwner = foreignToolOwner(original);
@@ -1864,7 +1974,8 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     const supportsPass = () => aliasTool !== undefined ? aliasAvailable(aliasTool) && sandboxLayerActive(aliasTool, state)
       : guardedRoute && originalUnchanged();
     const unavailablePass = () => rejected(`Cannot apply pass to ${calledName}: no supported sandbox route with the active enforcement layers.${aliasGuidance()} ` +
-      "Use ask for explicit approval or allow only if unsandboxed execution is intended.", isFileTool);
+      (canRequestApproval(ctx, state) ? "Use ask for explicit approval or allow only if unsandboxed execution is intended."
+        : "Use allow only if unsandboxed execution is intended."), isFileTool);
     const isGuarded = aliasTool !== undefined || checked;
     const declared = isGuarded && isRecord(event.input) && "filesystemAccess" in event.input && event.input.filesystemAccess !== undefined;
     if (declared && !filesystem) return rejected("Sandbox filesystem enforcement is not active.", isFileTool);
@@ -1895,7 +2006,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     }
     async function permit(toolApproval = false, reviewedInput?: string) {
       if (isGuarded && typeof toolCallId === "string") {
-        callVersions.set(toolCallId, { version, calledName, ...(checked && { input: inputSnapshot }) });
+        callVersions.set(toolCallId, { version, calledName, input: inputSnapshot });
         if (guard) nativeCalls.set(toolCallId, guard);
       }
       if (confined && isShellTool(confined) && typeof toolCallId === "string") {
@@ -1917,16 +2028,13 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
       }
       const workspaceIndex = aliasTool !== undefined && isFffTool(aliasTool);
       const owner = aliasTool && companionOwner(aliasTool);
-      if (owner && aliasTool && !isShellTool(aliasTool) && aliasTool !== "ls") {
+      if (owner && aliasTool && (aliasTool === "grep" || aliasTool === "find" || isFffTool(aliasTool))) {
         requireCompanionBackend();
         validateCompanionInput(aliasTool, stockInput);
       } else if (confined === "grep" || confined === "find") validateSearchInput(confined, stockInput);
       const pathTool = replacementOwner === undefined && supportsPathRules(toolName);
       const pathForApproval = () => nativeSubject(toolName, stockInput, filesystem);
       const subject = pathTool ? pathForApproval() : undefined;
-      if (declared && !workspaceIndex && !isShellTool(toolName) && (!pathTool || typeof stockInput.path !== "string" || !stockInput.path)) {
-        return rejected(`Sandbox filesystemAccess requires an explicit operation path for ${calledName}.`, isFileTool);
-      }
       if (pathTool && !workspaceIndex && (subject === undefined || subject.includes("\0"))) return rejected(`Invalid or unsupported ${toolName} path.`, isFileTool);
       if (tool && action === "pass" && !supportsPass()) return unavailablePass();
       if (workspaceIndex && owner) {
@@ -1950,7 +2058,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
             if (!withinFffWorkspace(paths, cwd, canonical)) {
               throw new Error(`Sandbox filesystemAccess for ${calledName} must stay within its workspace: ${formatSandboxPath(paths[0])}.`);
             }
-            if (decision === "ask" && !grant.directory && paths.length !== 1) {
+            if (process.platform === "darwin" && decision === "ask" && !grant.directory && paths.length !== 1) {
               throw new Error(`Cannot enforce an exact file-only FFF grant for ${formatSandboxPath(paths[0])}.`);
             }
             const explanation = grant.path === canonical ? `Read the entire workspace for FFF indexing. ${reason}` : reason;
@@ -1959,18 +2067,10 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
           if (new Set(targets.map(({ grant }) => grant.path)).size !== targets.length) throw new Error("Duplicate sandbox filesystemAccess request.");
           const needingApproval = targets.filter(({ decision }) => decision === "ask");
           const grants = needingApproval.map(({ grant }) => grant);
-          let compiled: ReturnType<typeof compileCompanionFilesystem>;
-          try { compiled = compileFffFilesystem(rules, canonical, grants); }
-          catch (error) {
-            throw new Error(`Cannot safely enforce the ${calledName} workspace filesystem profile. ${error instanceof Error ? error.message : ""}`);
-          }
-          return { targets, needingApproval, grants, filesystem: compiled };
+          return { targets, needingApproval, grants };
         };
         const profile = getProfile(state);
         const profileKey = JSON.stringify(profile);
-        if (profile.filesystem.macOSExactFilesystem.regularFileReadGrants?.length && !await supportsMacOSRegularFileReadGrants()) {
-          return rejected("The macOS backend cannot enforce an exact file-only FFF grant. No approval was requested.");
-        }
         const validate = async () => {
           const latest = await requireState(active);
           if (latest.version !== version || !latest.enforcement.filesystem || policy !== loaded || canonicalCwd(cwd) !== canonical ||
@@ -1980,22 +2080,18 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
           }
           return latest;
         };
-        if (declared || profile.grants.length) {
-          requireExactMacOSFilesystem();
-          checkSandboxBackend();
-        }
         if (profile.grants.length && stockInput.cursor !== undefined) return rejected(`Confined search cursor cannot be used with temporary filesystem grants. Restart without a cursor.`);
         const once = new Set<string>();
         for (const { grant, scope, reason, key } of profile.needingApproval) {
           const latest = await validate();
           if (latest.grants.some((entry) => entry.kind === "filesystem" && entry.key === key)) continue;
           const choice = await sandboxApproval(ctx, state, "read", grant.path, scope, active, async () => Boolean(await validate()), { reason });
-          if (!choice) return rejected(`Sandbox read access not granted for ${formatSandboxPath(grant.path)}.`);
+          if (!choice) return rejected(`Sandbox read access not granted for ${formatSandboxPath(grant.path)}. The operation was not started.`);
           if (choice === "Allow") once.add(key);
         }
         guard = {
           subject: ".", target: canonical, cwd: canonical, input: inputSnapshot,
-          companion: { owner: owner.identity, cwd, input: inputSnapshot, fff: { grants: profile.grants, filesystem: profile.filesystem } },
+          companion: { owner: owner.identity, cwd, input: inputSnapshot, fff: { grants: profile.grants } },
           async check() {
             const latest = await validate();
             for (const { key, grant } of profile.needingApproval) {
@@ -2015,71 +2111,77 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
         const rules = filesystem ? loaded!.sandbox(toolName, stockInput, state.rules) : undefined;
         const access = isFileTool ? "write" : "read";
         const accessPath = `${access} access to requested path ${formatSandboxPath(paths[0])}`;
-        if (declared && (requests.length !== 1 || requests[0].kind !== access || nativePathVariants(cwd, requests[0].path, false)[0] !== paths[0])) {
-          return rejected(`Sandbox filesystemAccess must match the ${access} operation at ${formatSandboxPath(paths[0])}.`, isFileTool);
-        }
-        const sandbox = rules?.path(paths, true, access);
-        if (sandbox === "deny") return rejected(`Sandbox policy denied ${toolName} ${accessPath}.`, isFileTool);
-        const scope = rules && filesystemScope(calledName, subject, rules.selection, loaded!);
-        const key = scope && filesystemGrantKey(scope, canonical, access, paths);
-        const grants = new Set(state.grants.flatMap((grant) => grant.kind === "filesystem" ? [grant.key] : []));
-        let onceApproved = false;
         const target = nativePathVariants(cwd, subject, false)[0];
         const createsParents = toolName === "write";
-        const searchGrant = (owner || confined === "find" || confined === "grep") && sandbox === "ask"
-          ? shellGrantTarget(cwd, target, "read") : undefined;
-        if (searchGrant && rules) buildSandboxFilesystem(rules, cwd, [searchGrant]);
-        if (createsParents) {
-          try { missingWriteParents(target, rules, grants, scope, canonical); }
-          catch (error) { return rejected((error as Error).message, isFileTool); }
-        }
+        const search = confined === "find" || confined === "grep";
+        const getAccess = (liveRules: SandboxPolicy | undefined) => {
+          if (!liveRules) return [];
+          const pathEntries = (path: string, kind: FilesystemAccess["kind"]) => search ? filesystemPaths(cwd, path)
+            : nativeFilesystemPaths(cwd, path, read && kind === "read");
+          const entries = requests.map((request) => ({ ...request, paths: pathEntries(request.path, request.kind) }));
+          const operationPaths = pathEntries(subject, access);
+          if (!entries.some(({ kind, paths }) => kind === access && JSON.stringify(paths) === JSON.stringify(operationPaths))) {
+            entries.unshift({ path: subject, kind: access, reason: "", paths: operationPaths });
+          }
+          const checked = entries.map(({ path, kind, reason, paths }) => {
+            const decision = liveRules.path(paths, true, kind);
+            if (decision === "deny") throw new Error(`Sandbox policy denied ${toolName} ${kind} access to requested path ${formatSandboxPath(paths[0])}.`);
+            const scope = filesystemScope(calledName, path, liveRules.selection, loaded!);
+            const grant = search && decision === "ask" ? shellGrantTarget(cwd, path, kind) : undefined;
+            return { paths, decision, scope, kind, reason, grant, key: filesystemGrantKey(scope, canonical, kind, paths, grant?.directory) };
+          });
+          if (new Set(checked.map(({ key }) => key)).size !== checked.length) throw new Error("Duplicate sandbox filesystemAccess request.");
+          return checked;
+        };
+        const checked = getAccess(rules);
+        const accessSnapshot = JSON.stringify(checked);
+        const asking = checked.filter(({ decision }) => decision === "ask");
+        const once = new Set<string>();
+        const hasGrant = (latest: SessionState, key: string) => once.has(key) || latest.grants.some((grant) => grant.kind === "filesystem" && grant.key === key);
+        const validate = async (actualPath?: string) => {
+          const latest = await requireState(active);
+          if (latest.version !== version) throw new Error(`Permission state changed for ${toolName}.`);
+          if (policy !== loaded || canonicalCwd(cwd) !== canonical || !originalUnchanged() || (aliasTool && !aliasAvailable(aliasTool)) ||
+              ((declared || asking.length) && JSON.stringify(event.input) !== inputSnapshot) || pathForApproval() !== subject ||
+              (tool && loaded!(toolName, stockInput, latest.rules) !== action)) {
+            throw new Error(`Sandbox policy changed for ${toolName}.`);
+          }
+          const current = nativeFilesystemPaths(cwd, subject, read);
+          if (JSON.stringify(current) !== JSON.stringify(paths) ||
+              (actualPath !== undefined && !nativePathVariants(cwd, subject, read).includes(actualPath))) {
+            throw new Error(`Sandbox path changed during approval for ${toolName}.`);
+          }
+          const liveRules = rules && loaded!.sandbox(toolName, stockInput, latest.rules);
+          if (liveRules?.selection !== rules?.selection || JSON.stringify(getAccess(liveRules)) !== accessSnapshot) {
+            throw new Error(`Sandbox access not granted for ${toolName}: ${accessPath}.`);
+          }
+          return { latest, liveRules };
+        };
+        const parentApproved = (paths: string[], latest: SessionState, pending: boolean) => rules !== undefined &&
+          (hasGrant(latest, filesystemGrantKey(filesystemScope(calledName, paths[0], rules.selection, loaded!), canonical, "write", paths)) ||
+            (pending && asking.some((entry) => entry.kind === "write" && JSON.stringify(entry.paths) === JSON.stringify(paths))));
+        if (createsParents) missingWriteParents(target, rules, (paths) => parentApproved(paths, state, true));
         guard = {
-          subject,
-          target,
-          cwd: canonical,
-          input: declared || sandbox === "ask" ? inputSnapshot : undefined,
-          searchGrant,
-          companion: owner && { owner: owner.identity, cwd, input: JSON.stringify(input) },
+          subject, target, cwd: canonical,
+          input: declared || asking.length ? inputSnapshot : undefined,
+          searchGrants: asking.flatMap(({ grant }) => grant ? [grant] : []),
+          companion: owner && { owner: owner.identity, cwd, input: inputSnapshot },
           async check(actualPath, createParents = createsParents) {
-            const latest = await requireState(active);
-            if (latest.version !== state.version) throw new Error(`Permission state changed for ${toolName}.`);
-            if (policy !== loaded || canonicalCwd(cwd) !== canonical || !originalUnchanged() || (aliasTool && !aliasAvailable(aliasTool)) ||
-                ((declared || sandbox === "ask") && JSON.stringify(event.input) !== inputSnapshot) || pathForApproval() !== subject ||
-                (tool && loaded!(toolName, stockInput, latest.rules) !== action)) {
-              throw new Error(`Sandbox policy changed for ${toolName}.`);
+            const { latest, liveRules } = await validate(actualPath);
+            for (const { key, kind, paths } of asking) {
+              if (!hasGrant(latest, key)) throw new Error(`Sandbox ${kind} access not granted for ${formatSandboxPath(paths[0])}.`);
             }
-            const current = nativeFilesystemPaths(cwd, subject, read);
-            if (JSON.stringify(current) !== JSON.stringify(paths) ||
-                (actualPath !== undefined && !nativePathVariants(cwd, subject, read).includes(actualPath))) {
-              throw new Error(`Sandbox path changed during approval for ${toolName}.`);
-            }
-            const rulesNow = rules && loaded!.sandbox(toolName, stockInput, latest.rules);
-            const decision = rulesNow?.path(current, true, access);
-            const currentGrants = new Set(latest.grants.flatMap((grant) => grant.kind === "filesystem" ? [grant.key] : []));
-            const hasGrant = (key !== undefined && currentGrants.has(key)) || onceApproved;
-            if (rulesNow?.selection !== rules?.selection || decision === "deny" || (decision === "ask" && !hasGrant)) {
-              throw new Error(`Sandbox access not granted for ${toolName}: ${accessPath}.`);
-            }
-            return createParents ? missingWriteParents(target, rulesNow, currentGrants, scope, canonical) : [];
+            return createParents ? missingWriteParents(target, liveRules, (paths) => parentApproved(paths, latest, false)) : [];
           },
         };
-        if (sandbox === "ask" && scope && key !== undefined && !grants.has(key)) {
-          if (!ctx.hasUI && !parent) return rejected(`An interactive UI is required to approve sandbox access for ${toolName}: ${accessPath}.`, isFileTool);
-          const nativeGuard = guard;
-          try {
-            const choice = await sandboxApproval(ctx, state, access, paths[0], scope, active, async () => {
-              onceApproved = true;
-              try {
-                await nativeGuard.check();
-                return (await liveState(active))?.version === state.version;
-              } finally { onceApproved = false; }
-            }, declared ? { reason: requests[0].reason } : undefined);
-            if (!choice) return rejected(`Sandbox access not granted for ${toolName}: ${accessPath}. ${sandboxSideEffects}`, isFileTool);
-            onceApproved = choice === "Allow";
-          } catch (error) {
-            if (error instanceof Error && error.message.startsWith("Sandbox ")) return rejected(error.message, isFileTool);
-            throw error;
-          }
+        for (const { kind, paths, scope, key, grant, reason } of asking) {
+          const { latest } = await validate();
+          if (hasGrant(latest, key)) continue;
+          const requestedPath = grant?.path ?? paths[0];
+          if (!canRequestApproval(ctx, state)) return rejected(`An interactive UI is required to approve sandbox access for ${toolName}: ${kind} access to requested path ${formatSandboxPath(requestedPath)}.`, isFileTool);
+          const choice = await sandboxApproval(ctx, state, kind, requestedPath, scope, active, async () => Boolean(await validate()), reason ? { reason } : undefined);
+          if (!choice) return rejected(`Sandbox access not granted for ${toolName}: ${kind} access to requested path ${formatSandboxPath(requestedPath)}. The operation was not started.`, isFileTool);
+          if (choice === "Allow") once.add(key);
         }
       }
       if (action === "pass" || action === "allow") {
@@ -2089,10 +2191,13 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
         return permit();
       }
     } catch (error) {
-      if (error instanceof Error && (confined || error.message.startsWith("Sandbox filesystemAccess"))) return rejected(error.message, isFileTool);
+      if (error instanceof Error && (confined || error.message.startsWith("Sandbox filesystemAccess"))) {
+        if (confined) appendFilesystemRetryGuidance(error, confined, calledName, state, ctx);
+        return rejected(error.message, isFileTool);
+      }
       return rejected(`Permission policy failed for ${toolName}.`, isFileTool);
     }
-    if (!ctx.hasUI && !parent) {
+    if (!canRequestApproval(ctx, state)) {
       return rejected(`An interactive UI is required to approve ${toolName}.`, isFileTool);
     }
 

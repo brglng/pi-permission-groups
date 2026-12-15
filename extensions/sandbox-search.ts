@@ -1,7 +1,7 @@
 import { basename, isAbsolute, relative, resolve } from "node:path";
 import { DEFAULT_MAX_BYTES, truncateHead, truncateLine, type BashOperations } from "@earendil-works/pi-coding-agent";
 import { isRecord } from "./policy.ts";
-import { sandboxProcessError, type SandboxProcessStatus } from "./sandbox-runtime.ts";
+import { type SandboxProcessStatus } from "./sandbox-runtime.ts";
 
 type SearchTool = "grep" | "find";
 
@@ -65,7 +65,7 @@ export async function runSandboxSearch(tool: SearchTool, input: Record<string, u
   const { exitCode } = await operations.exec(command, cwd, { signal, timeout: 30, env: { PATH: process.env.PATH }, onData(data) {
     if (bytes < maxCapture) chunks.push(data.subarray(0, maxCapture - bytes));
     bytes += data.length;
-  } }).catch((error: unknown) => { throw sandboxProcessError(error, processDiagnostics); });
+  } });
   const records = Buffer.concat(chunks).toString("utf8").split(tool === "find" ? "\0" : "\n");
   // Both tools delimit every emitted record; a capture limit can cut the last one.
   records.pop();
@@ -104,9 +104,7 @@ export async function runSandboxSearch(tool: SearchTool, input: Record<string, u
   const notices = [count > limit && `Result limit reached (${limit}).`,
     (result.truncated || bytes > maxCapture) && "Output truncated."].filter(Boolean);
   const output = result.content || (tool === "grep" ? "No matches found" : "No files found matching pattern");
-  // Only the formatted, read-checked result is safe to expose, not the raw search records or stderr.
   return { content: [
     { type: "text" as const, text: notices.length ? `${output}\n\n[${notices.join(" ")}]` : output },
-    { type: "text" as const, text: `Exit code: ${exitCode}` },
   ], details: undefined };
 }

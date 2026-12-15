@@ -7,12 +7,12 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { createBashToolDefinition, createPowerShellToolDefinition } from "@earendil-works/pi-coding-agent";
+import { createBashToolDefinition } from "@earendil-works/pi-coding-agent";
 import * as runtime from "@brglng/sandbox-runtime";
 const { createSandboxManager, NetworkConfigSchema } = runtime;
 import { emptySessionRules, loadPolicy, updateSessionRules } from "../extensions/policy.ts";
 import { authorizeSocksListener } from "../extensions/permission.ts";
-import { buildSandboxFilesystem, buildSandboxNetwork, captureSandboxShellOutput, checkSandboxBackend, findSandboxPowerShell, matchesShellGrant, sandboxedBash, sandboxPowerShellCommand, sandboxNetworkFilter, shellGrantTarget, linuxWorkloadEnvironment, wrapSandboxCommand, finishFilesystemDiagnostics, drainFilesystemDiagnostics, runWrapped } from "../extensions/sandbox-runtime.ts";
+import { buildSandboxFilesystem, buildSandboxNetwork, checkSandboxBackend, findSandboxPowerShell, matchesShellGrant, sandboxedBash, sandboxPowerShellCommand, sandboxNetworkFilter, shellGrantTarget, linuxWorkloadEnvironment, wrapSandboxCommand, finishFilesystemDiagnostics, drainFilesystemDiagnostics, runWrapped } from "../extensions/sandbox-runtime.ts";
 import { hasLiveSandbox, requireLiveSandbox } from "./live-sandbox.mjs";
 import { runSandboxSearch } from "../extensions/sandbox-search.ts";
 
@@ -23,12 +23,14 @@ function fixture(t, groups, delegateDefaults = true) {
   mkdirSync(cwd);
   const old = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = join(root, "agent");
+  if (!groups && delegateDefaults) groups = { custom: {} };
   if (groups) {
     if (delegateDefaults) {
       const custom = groups.custom;
       const sandbox = custom.sandbox ?? {};
+      const hasRoot = Boolean(sandbox.filesystem && ("/" in sandbox.filesystem || "/**" in sandbox.filesystem));
       groups = { ...groups, custom: { ...custom, sandbox: {
-        ...sandbox, filesystem: { "**": "default", ...sandbox.filesystem }, network: { "*": "default", ...sandbox.network },
+        ...sandbox, filesystem: { "**": "default", ...(!hasRoot && { "/**": "allowRead" }), ...sandbox.filesystem }, network: { "*": "default", ...sandbox.network },
         unixSockets: { "**": "default", ...sandbox.unixSockets }, unauthenticatedSocksProxy: { "*": "default", ...sandbox.unauthenticatedSocksProxy },
       } } };
     }
@@ -191,151 +193,37 @@ test("drainFilesystemDiagnostics starts at process close without delaying the st
   assert.deepEqual(steps, ["close", "drain", "cleanup"]);
 });
 
-function assertShellStream(blocks, name, expected) {
-  assert.ok(blocks.length > 0);
-  const pieces = blocks.map((text, index) => {
-    const label = `${name}${index ? " (continued)" : ""}:\n`;
-    assert.ok(text.startsWith(label));
-    const payload = text.slice(label.length);
-    assert.ok(payload.length <= 16 * 1024);
-    assert.doesNotMatch(payload, /[\uD800-\uDBFF]$|^[\uDC00-\uDFFF]/);
-    return payload;
-  });
-  assert.equal(pieces.join(""), expected);
-}
-
-test("captureSandboxShellOutput keeps the stock Bash and PowerShell result and adds full separate UTF-8 streams", async (t) => {
-  for (const [createDefinition, exitCode] of [[createBashToolDefinition, 47], [createPowerShellToolDefinition, 0]]) {
-    const cwd = process.cwd();
-    const capture = captureSandboxShellOutput();
-    const stdout = ` \n☃\r\n${"x".repeat(16 * 1024 - 8)}🙂${"x".repeat(1024 * 1024 + 1)}\n  `;
-    const stderr = "\t 🙂 error\r\n\n";
-    const out = Buffer.from(stdout), err = Buffer.from(stderr);
-    let calls = 0;
-    const stock = createDefinition(cwd, { exposeSessionEnvironment: false, operations: { async exec(_command, _cwd, { onData }) {
-      calls++;
-      for (const [stream, chunk] of [["stdout", out.subarray(0, 3)], ["stderr", err.subarray(0, 4)],
-        ["stdout", out.subarray(3)], ["stderr", err.subarray(4)]]) {
-        capture.processDiagnostics.onOutput(stream, chunk);
-        onData(chunk);
-      }
-      Object.assign(capture.processDiagnostics, { spawned: true, exitCode, signal: null });
-      return { exitCode };
-    } } });
-    const result = await capture.execute(() => stock.execute("fixture", { command: "fixture" }, undefined, undefined, { cwd }));
-    const outputPath = result.details?.fullOutputPath;
-    if (outputPath) t.after(() => rmSync(outputPath, { force: true }));
-    assert.equal(calls, 1);
-    assert.ok(outputPath);
-    assert.match(result.content[0].text, /Full output:/);
-    assert.equal(result.isError, exitCode ? true : undefined);
-    if (exitCode) assert.match(result.content[0].text, /Command exited with code 47/);
-    assert.equal(result.structuredContent.exit_code, exitCode);
-    assert.equal(result.structuredContent.truncated, true);
-    assert.equal(result.structuredContent.full_output_path, outputPath);
-    assert.equal(typeof result.structuredContent.wall_time_seconds, "number");
-    const [status, ...streams] = result.content.slice(1).map(({ text }) => text);
-    assert.equal(status, `Exit code: ${exitCode}\nSignal: none`);
-    assert.ok(streams.length > 2);
-    assertShellStream(streams.slice(0, -1), "stdout", stdout);
-    assertShellStream(streams.slice(-1), "stderr", stderr);
-  }
-});
-
-test("captureSandboxShellOutput preserves stock error and cancellation behavior with partial streams", async () => {
-  const cwd = process.cwd();
-  for (const [error, message] of [[new Error("aborted"), /Command aborted/], [new Error("timeout:2"), /Command timed out after 2 seconds/],
-    [Object.assign(new Error("spawn failed"), { code: "ENOENT" }), /^spawn failed$/],
-    [undefined, /Command terminated without an exit code/]]) {
-    const capture = captureSandboxShellOutput();
-    const stdout = `  partial stdout\n ${"x".repeat(32 * 1024)}🙂 \n`;
-    const stock = createBashToolDefinition(cwd, { exposeSessionEnvironment: false, operations: { async exec(_command, _cwd, { onData }) {
-      const output = Buffer.from(stdout);
-      capture.processDiagnostics.onOutput("stdout", output);
-      onData(output);
-      if (error) throw error;
-      return { exitCode: null };
-    } } });
-    const result = await capture.execute(() => stock.execute("fixture", { command: "fixture" }, undefined, undefined, { cwd }));
-    assert.equal(result.isError, true);
-    const [stockMessage, ...diagnostics] = result.content.map(({ text }) => text);
-    assert.match(stockMessage, message);
-    if (error?.code) assert.equal(diagnostics.shift(), "Error code: ENOENT");
-    assert.equal(diagnostics.shift(), "Exit code: unavailable\nSignal: unavailable");
-    assert.ok(diagnostics.length > 2);
-    assertShellStream(diagnostics.slice(0, -1), "stdout", stdout);
-    assertShellStream(diagnostics.slice(-1), "stderr", "");
-  }
-  const native = new Error("No current approval for bash.");
-  await assert.rejects(captureSandboxShellOutput().execute(async () => { throw native; }), (error) => error === native && error.message === "No current approval for bash.");
-});
-
-test("captureSandboxShellOutput leaves the stock outcome and process status intact on diagnostic failure", async () => {
-  const stock = {
-    content: [{ type: "text", text: "Stock output with its full output file notice" }],
-    details: { fullOutputPath: "/fixture/stock-output" },
-    structuredContent: { exit_code: 9, truncated: true, full_output_path: "/fixture/stock-output" },
-    isError: true,
-  };
-  const stockError = new Error("Original stock failure");
-  const diagnosticInput = Buffer.from("shell output");
-  diagnosticInput.subarray = () => { throw new Error("injected capture failure"); };
-  for (const throws of [false, true]) {
-    const capture = captureSandboxShellOutput();
-    let calls = 0;
-    const result = await capture.execute(async () => {
-      calls++;
-      Object.assign(capture.processDiagnostics, { spawned: true, exitCode: 9, signal: null });
-      capture.processDiagnostics.onOutput("stdout", diagnosticInput);
-      if (throws) throw stockError;
-      return stock;
-    });
-    assert.equal(calls, 1);
-    assert.equal(result.isError, true);
-    assert.deepEqual(result.content.slice(1).map(({ text }) => text), [
-      "Exit code: 9\nSignal: none", "Sandbox shell output diagnostics unavailable.",
-    ]);
-    if (throws) assert.equal(result.content[0].text, stockError.message);
-    else {
-      assert.equal(result.content[0], stock.content[0]);
-      assert.equal(result.details, stock.details);
-      assert.equal(result.structuredContent, stock.structuredContent);
-    }
-  }
-});
-
-test("runWrapped captures redirections, silent process status, and partial output before abort", { skip: process.platform === "win32", timeout: 5000 }, async (t) => {
+test("runWrapped preserves stock Bash redirection, signal and cancellation outcomes", { skip: process.platform === "win32", timeout: 5000 }, async (t) => {
   const { cwd } = fixture(t);
   const run = async (command, signal, onOutput) => {
-    const capture = captureSandboxShellOutput();
     const stock = createBashToolDefinition(cwd, { exposeSessionEnvironment: false, operations: { exec(command, cwd, { onData, signal }) {
-      return runWrapped("/bin/sh", command, cwd, undefined, (data) => { onData(data); onOutput?.(); }, onData, signal,
-        undefined, undefined, undefined, undefined, capture.processDiagnostics);
+      return runWrapped("/bin/sh", command, cwd, undefined, (data) => { onData(data); onOutput?.(); }, onData, signal);
     } } });
-    return capture.execute(() => stock.execute("fixture", { command }, signal, undefined, { cwd }));
+    return stock.execute("fixture", { command }, signal, undefined, { cwd });
   };
-  const redirected = await run("printf 'in file\\n' > redirected.txt; printf '  merged  \\n' 1>&2; printf 'out\\n'", t.signal);
+  const redirected = await run("printf 'in file\n' > redirected.txt; printf 'merged\n' >&2; printf 'out\n'", t.signal);
   assert.equal(readFileSync(join(cwd, "redirected.txt"), "utf8"), "in file\n");
-  assert.deepEqual(redirected.content.slice(1).map(({ text }) => text), ["Exit code: 0\nSignal: none", "stdout:\nout\n", "stderr:\n  merged  \n"]);
+  assert.equal(redirected.content.length, 1);
+  assert.match(redirected.content[0].text, /merged/);
+  assert.match(redirected.content[0].text, /out/);
   assert.doesNotMatch(redirected.content[0].text, /in file/);
 
   const silent = await run(":", t.signal);
-  assert.deepEqual(silent.content.slice(1).map(({ text }) => text), ["Exit code: 0\nSignal: none", "stdout:\n", "stderr:\n"]);
+  assert.equal(silent.structuredContent.exit_code, 0);
+  assert.equal(silent.content.length, 1);
 
-  const signaled = await run('kill -TERM "$$"', t.signal);
-  assert.equal(signaled.isError, true);
-  assert.match(signaled.content[0].text, /Command terminated without an exit code/);
-  assert.deepEqual(signaled.content.slice(1).map(({ text }) => text), ["Exit code: none\nSignal: SIGTERM", "stdout:\n", "stderr:\n"]);
+  const nonzero = await run("printf 'Sandbox executor failed: unverified.txt' >&2; exit 9", t.signal);
+  assert.deepEqual(nonzero.content, [{ type: "text", text: "Sandbox executor failed: unverified.txt\n\nCommand exited with code 9" }]);
+  assert.equal(nonzero.structuredContent.exit_code, 9);
+  assert.equal(nonzero.isError, true);
+  await assert.rejects(run('kill -TERM "$$"', t.signal), /Command terminated without an exit code/);
 
   const controller = new AbortController();
-  const aborted = await run("printf 'partial\n'; sleep 60", AbortSignal.any([t.signal, controller.signal]),
-    () => controller.abort());
-  assert.equal(aborted.isError, true);
-  assert.match(aborted.content[0].text, /Command aborted/);
-  assert.deepEqual(aborted.content.slice(1).map(({ text }) => text), ["Exit code: none\nSignal: SIGKILL", "stdout:\npartial\n", "stderr:\n"]);
+  await assert.rejects(run("printf 'partial\n'; sleep 60", AbortSignal.any([t.signal, controller.signal]),
+    () => controller.abort()), /partial[\s\S]*Command aborted/);
 });
 
-test("runSandboxSearch reports safe status without exposing raw records or stderr", { skip: process.platform === "win32" }, async (t) => {
+test("runSandboxSearch preserves formatted matches without extra process output", { skip: process.platform === "win32" }, async (t) => {
   const { cwd } = fixture(t);
   const rgRecord = (path, text) => JSON.stringify({ type: "match", data: { path: { text: path }, line_number: 1, lines: { text } } });
   for (const [tool, stdout, code, expected] of [
@@ -360,14 +248,14 @@ test("runSandboxSearch reports safe status without exposing raw records or stder
       await assert.rejects(result, { message: `Confined find failed (${status}). Check that fd is installed and the search path is accessible.` });
     } else {
       assert.deepEqual((await result).content.map(({ text }) => text), [
-        `${expected}${code === 1 ? "" : "\n\n[Result limit reached (1).]"}`, `Exit code: ${code}`,
+        `${expected}${code === 1 ? "" : "\n\n[Result limit reached (1).]"}`,
       ]);
     }
     assert.equal(Buffer.concat(stderr).toString(), "private stderr path\n");
   }
   const spawnError = Object.assign(new Error("spawn failed"), { code: "EACCES" });
   await assert.rejects(runSandboxSearch("grep", { pattern: "fixture" }, cwd, cwd, { async exec() { throw spawnError; } },
-    t.signal, () => true, {}), { message: "spawn failed\n\nError code: EACCES" });
+    t.signal, () => true, {}), (error) => error === spawnError);
 });
 
 test("runWrapped completes stdout and stderr before retained diagnostic pipes are drained", {
@@ -394,7 +282,7 @@ test("runWrapped completes stdout and stderr before retained diagnostic pipes ar
   let reportStream, helperStream, pendingRecords, resolvePartial;
   const partialReceived = new Promise((resolve) => { resolvePartial = resolve; });
   let partial = "";
-  const capture = captureSandboxShellOutput();
+  const status = {};
   t.after(() => { reportStream?.destroy(); helperStream?.destroy(); });
   const result = await runWrapped("/bin/sh", `exec ${command}`, cwd, undefined,
     (data) => { output.stdout += data; }, (data) => { output.stderr += data; }, t.signal,
@@ -408,11 +296,10 @@ test("runWrapped completes stdout and stderr before retained diagnostic pipes ar
         pendingRecords = new Promise((resolve) => stream.once("end", () => resolve([])));
       }, writeHelper(stream) { helperStream = stream; stream.end("helper"); } },
       discard() {},
-    }, capture.processDiagnostics);
+    }, status);
   assert.equal(result.exitCode, 9);
   assert.deepEqual(output, { stdout: "stdout", stderr: "stderr" });
-  assert.deepEqual((await capture.execute(async () => ({ content: [] }))).content.map(({ text }) => text),
-    ["Exit code: 9\nSignal: none", "stdout:\nstdout", "stderr:\nstderr"]);
+  assert.deepEqual(status, { spawned: true, exitCode: 9, signal: null });
   assert.equal(reportStream.readableEnded, false);
   assert.equal(result.diagnosticPipes.complete(), false);
   assert.equal(await partialReceived, "partial");
@@ -666,7 +553,9 @@ test("buildSandboxFilesystem preserves explicit allowRead and rejects incompatib
     const childWrite = fixture(t, { custom: { sandbox: { filesystem: { "docs": "allowRead", "docs/output": "allow" } } } });
     assert.throws(() => buildSandboxFilesystem(childWrite.rules, childWrite.cwd, [], platform), /write grant inside a read-only grant/);
     const readonlyRoot = fixture(t, { custom: { sandbox: { filesystem: { "/**": "allowRead" } } } });
-    assert.throws(() => buildSandboxFilesystem(readonlyRoot.rules, readonlyRoot.cwd, [], platform), /required runtime write path inside a read-only grant/);
+    const baseline = buildSandboxFilesystem(readonlyRoot.rules, readonlyRoot.cwd, [], platform);
+    assert.ok(baseline.allowWrite.includes(readonlyRoot.cwd));
+    assert.throws(() => buildSandboxFilesystem(rules, cwd, [], platform, false, [docs]), /required runtime write path inside a read-only grant/);
   }
 });
 
@@ -703,6 +592,91 @@ test("sandboxedBash fails closed on unsupported or degraded backends and cancell
   await assert.rejects(cancelled.exec("echo not-run", cwd, { onData: unexpected }), /aborted/);
 });
 
+test("sandboxedBash checks macOS executor ownership and modes without probing sandbox-exec", { skip: process.platform !== "darwin" }, () => {
+  const runtime = new URL("../extensions/sandbox-runtime.ts", import.meta.url);
+  const source = `import assert from 'node:assert/strict';
+    import childProcess from 'node:child_process';
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { checkSandboxPrerequisites, sandboxedBash } from ${JSON.stringify(runtime.href)};
+    childProcess.spawnSync = () => assert.fail('unexpected executor probe');
+    childProcess.spawn = () => assert.fail('unexpected workload launch');
+    syncBuiltinESMExports();
+    const stop = new Error('Stop before starting a workload');
+    const operations = sandboxedBash(undefined, [], () => assert.fail('unexpected approval'),
+      new AbortController().signal, '/bin/sh', 'darwin', {
+        filesystem: true, network: false,
+        compiledFilesystem: { denyRead: [], denyWrite: [], allowWrite: [], macOSExactFilesystem: { allowReadFiles: [] } },
+        beforeLaunch: () => { throw stop; },
+      });
+    const exec = () => operations.exec('exit 0', process.cwd(), { onData() {} });
+    await assert.rejects(exec(), error => error === stop);
+    const originalStat = fs.lstatSync;
+    const executor = '/usr/bin/sandbox-exec';
+    for (const [target, metadata] of [
+      [executor, { uid: 501 }],
+      [executor, { mode: 0o775 }],
+      [executor, { isFile: () => false }],
+      ['/usr/bin', { mode: 0o757 }],
+      ['/usr', { uid: 501 }],
+      ['/', { isDirectory: () => false }],
+    ]) {
+      fs.lstatSync = (path, ...args) => {
+        const info = originalStat(path, ...args);
+        return path === target ? Object.assign(info, metadata) : info;
+      };
+      syncBuiltinESMExports();
+      const rejectsUntrusted = (error) => error.message.includes('OS sandbox unavailable: ' + target + ' must be a root-owned');
+      assert.throws(() => checkSandboxPrerequisites('darwin'), rejectsUntrusted);
+      await assert.rejects(exec(), rejectsUntrusted);
+    }`;
+  const result = spawnSync(process.execPath, ["--input-type=module", "-e", source], { encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test("stock Bash surfaces the full sandbox executor error without inventing a command result", async (t) => {
+  const { cwd, rules } = fixture(t);
+  const operations = sandboxedBash(rules, [], () => assert.fail("unexpected approval"), t.signal, undefined, "win32", {
+    filesystem: true, network: true, reportExecutorErrors: true,
+    onWrapperSpawn: () => assert.fail("executor must fail before launch"),
+  });
+  const stock = createBashToolDefinition(cwd, { operations, exposeSessionEnvironment: false });
+  await assert.rejects(stock.execute("fixture", { command: "printf 'should not run' > marker" }, t.signal, undefined, { cwd }), (error) => {
+    assert.equal(error.name, "SandboxExecutorError");
+    assert.equal(error.message, "Sandbox executor failed: OS sandbox unavailable on win32.\n\n" +
+      "Changing filesystemAccess cannot fix this sandbox backend failure.");
+    assert.doesNotMatch(error.message, /retry|filesystemAccess:/);
+    assert.equal(error.cause.message, "OS sandbox unavailable on win32.");
+    return true;
+  });
+  assert.equal(existsSync(join(cwd, "marker")), false);
+});
+
+test("sandboxedBash preserves Node spawn diagnostics after compiling explicit grants", { skip: process.platform !== "darwin" }, async (t) => {
+  const { cwd } = fixture(t);
+  checkSandboxBackend();
+  const grant = join(cwd, "approved.txt");
+  writeFileSync(grant, "fixture");
+  const operations = sandboxedBash(undefined, [{ kind: "read", path: grant, directory: false }],
+    () => assert.fail("unexpected approval"), t.signal, "/bin/sh", "darwin", {
+      filesystem: true, network: false, reportExecutorErrors: true,
+      compiledFilesystem: { denyRead: [], denyWrite: [], allowWrite: [], macOSExactFilesystem: {
+        allowReadFiles: [], regularFileReadGrants: [grant],
+      } },
+      onWrapperSpawn() { assert.fail("a missing cwd cannot spawn a workload"); },
+    });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await assert.rejects(operations.exec("printf fixture", join(cwd, "missing"), { onData() {} }), (error) => {
+      assert.equal(error.name, "SandboxExecutorError");
+      assert.equal(error.cause.code, "ENOENT");
+      assert.ok(error.message.includes(error.cause.message));
+      assert.match(error.message, /Error code: ENOENT/);
+      assert.ok(error.message.includes(`Failed path: ${JSON.stringify(error.cause.path)}`));
+      return true;
+    });
+  }
+});
+
 test("sandboxedBash keeps wrapping when one resource layer is off", { timeout: 10000 }, async (t) => {
   if (!hasLiveSandbox(t)) return;
   const { root, cwd, rules } = fixture(t);
@@ -734,14 +708,17 @@ test("sandboxedBash keeps wrapping when one resource layer is off", { timeout: 1
   assert.equal(existsSync(join(root, "blocked.txt")), false);
 });
 
-test("buildSandboxFilesystem accepts Linux host fd paths with piped stdio for native and simulated backends", { skip: process.platform !== "linux" }, () => {
+test("buildSandboxFilesystem accepts Linux host fd paths with piped stdio for native and simulated backends", { skip: process.platform !== "linux" }, (t) => {
+  const { root } = fixture(t);
   const runtime = new URL("../extensions/sandbox-runtime.ts", import.meta.url);
   const source = `import { buildSandboxFilesystem } from ${JSON.stringify(runtime.href)};
     import { loadPolicy } from ${JSON.stringify(new URL("../extensions/policy.ts", import.meta.url).href)};
     const cwd = process.cwd();
     const rules = loadPolicy(cwd, false).defaultSandbox();
     for (const platform of ["linux", "darwin"]) buildSandboxFilesystem(rules, cwd, [], platform);`;
-  const probe = spawnSync(process.execPath, ["--input-type=module", "-e", source], { encoding: "utf8" });
+  const probe = spawnSync(process.execPath, ["--input-type=module", "-e", source], {
+    encoding: "utf8", env: { ...process.env, PI_CODING_AGENT_DIR: join(root, "agent") },
+  });
   assert.equal(probe.status, 0, probe.stderr);
 });
 
@@ -769,8 +746,13 @@ test("buildSandboxFilesystem only restores verified public SSH files under the h
   const ssh = join(home, ".ssh");
   mkdirSync(ssh, { recursive: true });
   const prior = process.env.HOME;
+  const priorAgent = process.env.PI_CODING_AGENT_DIR;
   process.env.HOME = home;
-  t.after(() => { if (prior === undefined) delete process.env.HOME; else process.env.HOME = prior; });
+  process.env.PI_CODING_AGENT_DIR = join(root, "agent");
+  t.after(() => {
+    if (prior === undefined) delete process.env.HOME; else process.env.HOME = prior;
+    if (priorAgent === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = priorAgent;
+  });
   const key = join(ssh, "id_ed25519.pub");
   const privateKey = join(ssh, "id_ed25519");
   const directory = join(ssh, "authorized_keys");
@@ -821,9 +803,9 @@ test("buildSandboxFilesystem rejects an unrepresentable root miss without explic
   assert.equal(rules.path(["/outside-fixture"], true), "ask");
   assert.equal(rules.hasExactLiteralReadAsk(join(cwd, "missing")), false);
   for (const platform of ["darwin", "linux"]) {
-    assert.throws(() => buildSandboxFilesystem(rules, cwd, [], platform), /cannot restrict reads at the filesystem root.*"\*\*": "default"/);
+    assert.throws(() => buildSandboxFilesystem(rules, cwd, [], platform), /cannot restrict reads at the filesystem root/);
   }
-  const explicit = fixture(t, { custom: { sandbox: { filesystem: { ".": "allow", "**": "default" } } } }, false);
+  const explicit = fixture(t, { custom: { sandbox: { filesystem: { ".": "allow", "/**": "allowRead", "**": "default" } } } }, false);
   for (const platform of ["darwin", "linux"]) {
     const compiled = buildSandboxFilesystem(explicit.rules, explicit.cwd, [], platform);
     assert.ok(compiled.allowWrite.includes(explicit.cwd));
@@ -842,7 +824,7 @@ test("buildSandboxFilesystem compiles a scoped read approval for a shipped exact
   const config = join(agent, "extensions", "pi-permission-groups");
   mkdirSync(config, { recursive: true });
   writeFileSync(join(config, "config.json"), JSON.stringify({ defaultGroup: "custom", groups: {
-    custom: { sandbox: { filesystem: { "**": "default", "~/.ssh/known_hosts": "ask" } } },
+    custom: { sandbox: { filesystem: { "**": "default", "/**": "allowRead", "~/.ssh/known_hosts": "ask" } } },
   } }));
   const prior = process.env.HOME;
   const priorAgent = process.env.PI_CODING_AGENT_DIR;
@@ -1026,7 +1008,7 @@ test("buildSandboxNetwork treats the shipped agent socket as an optional exact e
   assert.deepEqual(noDelegation.unixSocketPaths(process.env).literal, []);
   assert.equal(noDelegation.unauthenticatedSocksEndpointDecision(), undefined);
   const delegates = fixture(t, { custom: { sandbox: {
-    filesystem: { "**": "default" }, unixSockets: { "**": "default" }, unauthenticatedSocksProxy: { "*": "default" },
+    filesystem: { "**": "default", "/**": "allowRead" }, unixSockets: { "**": "default" }, unauthenticatedSocksProxy: { "*": "default" },
   } } }, false).rules;
   assert.deepEqual(delegates.unixSocketPaths(process.env).literal, [endpoint]);
   assert.equal(delegates.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, "pass");
