@@ -541,7 +541,9 @@ shorthand string:
 
 Inside an object-valued `sandbox`, any omitted resource key (`network`,
 `filesystem`, `unixSockets`, `unauthenticatedSocksProxy`) automatically falls
-back to `"default"`. Use an empty object `{}` for a resource to opt out of that
+back to the parent layer’s active group (`"default"` in global configuration,
+or the active global `defaultGroup`—defaulting to `"default"`—in project
+configuration). Use an empty object `{}` for a resource to opt out of that
 fallback, or omit `sandbox` altogether when a group defines no sandbox rules.
 The resource maps below accept `pass`, `allow`, `deny`, `ask`, or another group
 visible to that file.

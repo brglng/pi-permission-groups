@@ -329,7 +329,7 @@ function sessionToolConfig(session: SessionRules): Pick<Config, "groups" | "defa
   return { defaultGroup: "default", groups: new Map([["default", { tools, sandbox: emptySandbox() }]]) };
 }
 
-function parseConfig(value: unknown, global: boolean, inherited?: Config["groups"]): Config {
+function parseConfig(value: unknown, global: boolean, inherited?: Config["groups"], fallbackGroup?: string): Config {
   const shipped = value === defaultConfig;
   const keys = ["groups", "defaultGroup"];
   if (global) keys.push("allowProjectPolicyLooserThanGlobal", "approvalTimeoutMs", "trustedPi2Installation");
@@ -382,8 +382,8 @@ function parseConfig(value: unknown, global: boolean, inherited?: Config["groups
         const sections = new Map(entries(sandboxValue, sandboxLocation, [...resources]));
         for (const kind of resources) {
           if (!sections.has(kind)) {
-            if (!(shipped && name === "default")) {
-              sandbox[kind].set(kind === "filesystem" || kind === "unixSockets" ? "**" : "*", "default");
+            if (fallbackGroup !== undefined) {
+              sandbox[kind].set(kind === "filesystem" || kind === "unixSockets" ? "**" : "*", fallbackGroup);
             }
             continue;
           }
@@ -662,7 +662,7 @@ function isMissing(error: unknown): boolean {
   return isRecord(error) && error.code === "ENOENT";
 }
 
-function parseConfigSource(source: string, global: boolean, inherited: Config["groups"]): Config {
+function parseConfigSource(source: string, global: boolean, inherited: Config["groups"], fallbackGroup: string): Config {
   const value: unknown = JSON.parse(source);
   // JSON.parse discards duplicate keys. Look at decoded member names in the
   // root and groups objects before accepting the parsed configuration.
@@ -680,10 +680,10 @@ function parseConfigSource(source: string, global: boolean, inherited: Config["g
       parent.key = key;
     }
   }
-  return parseConfig(value, global, inherited);
+  return parseConfig(value, global, inherited, fallbackGroup);
 }
 
-function readConfig(path: string, global: boolean, inherited: Config["groups"]): Config | undefined {
+function readConfig(path: string, global: boolean, inherited: Config["groups"], fallbackGroup: string): Config | undefined {
   try {
     let source: string;
     try {
@@ -699,7 +699,7 @@ function readConfig(path: string, global: boolean, inherited: Config["groups"]):
       }
       throw error;
     }
-    return { ...parseConfigSource(source, global, inherited), sourceDigest: createHash("sha256").update(source).digest("hex") };
+    return { ...parseConfigSource(source, global, inherited, fallbackGroup), sourceDigest: createHash("sha256").update(source).digest("hex") };
   } catch (error) {
     throw new Error(`${path}: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -1170,7 +1170,7 @@ export function readUserPi2Installation(workspace: string): { root: string; conf
     const after = lstatSync(path, { bigint: true });
     if (before.dev !== after.dev || before.ino !== after.ino || before.ctimeNs !== after.ctimeNs ||
         !after.isFile() || after.nlink !== 1n || realpathSync.native(path) !== path) return;
-    const { trustedPi2Installation: root } = parseConfigSource(source, true, builtinConfig.groups);
+    const { trustedPi2Installation: root } = parseConfigSource(source, true, builtinConfig.groups, builtinConfig.defaultGroup!);
     if (root !== undefined) return { root, configPath: path };
   } catch {
     // A missing, unsafe or invalid trust source never authorizes Pi2; ordinary
@@ -1181,8 +1181,8 @@ export function readUserPi2Installation(workspace: string): { root: string; conf
 }
 
 export function loadPolicy(cwd: string, trusted: boolean): Policy & { approvalTimeoutMs: number } {
-  const global = readConfig(userConfigPath(), true, builtinConfig.groups);
-  const project = trusted ? readConfig(join(cwd, ".pi", ...configPath), false, global?.groups ?? builtinConfig.groups) : undefined;
+  const global = readConfig(userConfigPath(), true, builtinConfig.groups, builtinConfig.defaultGroup!);
+  const project = trusted ? readConfig(join(cwd, ".pi", ...configPath), false, global?.groups ?? builtinConfig.groups, global?.defaultGroup ?? builtinConfig.defaultGroup!) : undefined;
   const origins = new Map<Group, Origin>();
   for (const [origin, config] of [[builtinOrigin, builtinConfig], [globalOrigin, global], [projectOrigin, project]] as const) {
     for (const group of config?.groups.values() ?? []) if (!origins.has(group)) origins.set(group, origin);

@@ -3643,7 +3643,7 @@ test("unauthenticatedSocksProxy ranks listener selectors independently from dest
   const projectMatches = trusted.defaultSandbox().unauthenticatedSocksEndpointDecision();
   assert.equal(projectMatches("127.0.0.1:4500").action, "deny");
   assert.equal(projectMatches("127.0.0.1:4501").action, "allow");
-  assert.equal(trusted.defaultSandbox().domain("destination.example.com"), "pass");
+  assert.equal(trusted.defaultSandbox().domain("destination.example.com"), "ask");
   assert.equal(projectMatches("127.0.0.1:4503").action, "allow");
   const session = updateSessionRules(emptySessionRules(dirs.project), ["sandbox", "unauthenticatedSocksProxy", "allow", "localhost:4500"]);
   assert.deepEqual(session.unauthenticatedSocksProxy, [["127.0.0.1:4500", "allow"]]);
@@ -5825,6 +5825,38 @@ test("object-valued sandbox falls back omitted resource keys to default unless o
   assert.equal(sandbox.path([join(dirs.project, ".env")]), "ask");
   assert.equal(sandbox.path([join(dirs.project, "notes.txt")]), "ask");
   assert.equal(sandbox.unauthenticatedSocksEndpointDecision(), undefined);
+
+  // In project config, omitted resource keys in an object-valued sandbox fall back to the active global defaultGroup.
+  config("global", {
+    defaultGroup: "corpDefault",
+    groups: {
+      corpDefault: {
+        sandbox: {
+          network: { "corp.internal": "allow", "*": "deny" },
+          filesystem: { "./**": "allow", "./corp-secret": "deny" },
+        },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "projPartial",
+    groups: {
+      projPartial: {
+        sandbox: {
+          filesystem: { "./extra": "allow" },
+        },
+      },
+    },
+  });
+  policy = loadPolicy(dirs.project, true);
+  sandbox = policy.defaultSandbox();
+  assert.equal(sandbox.domain("corp.internal"), "allow");
+  assert.equal(sandbox.domain("public.example"), "deny");
+  assert.equal(sandbox.path([join(dirs.project, "extra")]), "allow");
+  assert.equal(sandbox.path([join(dirs.project, "corp-secret")]), "ask");
+  // corpDefault omitted unauthenticatedSocksProxy, which fell back to built-in "default", so projPartial -> corpDefault -> default.
+  assert.equal(sandbox.unauthenticatedSocksEndpointDecision(true)("127.0.0.1:45678").action, "pass");
+  assert.equal(sandbox.unauthenticatedSocksEndpointDecision(false), undefined);
 });
 
 test("shipped default denies common agent auth files and secret files without conflicting with runtime logs", () => {

@@ -319,7 +319,7 @@ Pi 的操作者 shell 默认使用操作系统沙箱。它采用已启用的沙�
 - **终止动作（`allow`、`deny`、`ask`、`pass`）：** 作为最宽泛的兜底规则应用于全部四项沙箱资源（`network: "*"`、`filesystem: "/"`、`unauthenticatedSocksProxy: "127.0.0.1:*"` 以及 `unixSockets` 兜底通配），不影响顶层 `userShell`。`sandbox` 不接受 `allowRead`。
 - **可见的组名：** 通过各资源对应的命名回退键将全部四项沙箱资源委托给该组，不影响 `userShell`。
 
-在对象形式的 `sandbox` 中，任何省略的资源键（`network`、`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`）都会自动回退到 `"default"`。如需关闭某项资源的默认回退，可将其显式设为 `{}`；如果某个组不定义任何沙箱规则，则直接省略 `sandbox`。以下资源映射接受 `pass`、`allow`、`deny`、`ask` 或该文件中可见的其他组名。
+在对象形式的 `sandbox` 中，任何省略的资源键（`network`、`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`）都会自动回退到上一层的活动组（全局配置中为 `"default"`，项目配置中为全局配置通过 `defaultGroup` 选定的活动组，未指定时为 `"default"`）。如需关闭某项资源的默认回退，可将其显式设为 `{}`；如果某个组不定义任何沙箱规则，则直接省略 `sandbox`。以下资源映射接受 `pass`、`allow`、`deny`、`ask` 或该文件中可见的其他组名。
 
 - **范围：** 在所有规则类型中，`pass` 均表示「放行当前规则并继续检查其他规则」（无沙箱工具除外：无沙箱工具最终解析为 `pass` 属于配置错误）。沙箱规则中的 `pass` 和 `allow` 只放行匹配的资源检查；对于文件系统规则，两者均允许读写。`allowRead` 允许读取、拒绝写入，并且不会提示申请授权。`allowRead` 是保留动作名（不能用作组名），仅在最终解析于 `sandbox.filesystem` 时有效；在 `tools`、`userShell` 或其他沙箱资源（`network`、`unixSockets`、`unauthenticatedSocksProxy`）中配置 `allowRead`，或在无沙箱工具上配置 `pass`，只有当判定**最终解析**为 `allowRead` 或 `pass` 时才报错，若被遮蔽或不可达则不报错。
 - **权限组叠加：** 所有匹配工具分支可达且具有沙箱规则的组都与选定的入口组一起参与比较，即使该分支未赢得工具判定。资源规则中的组引用只决定能否到达，具体程度由实际判定的资源模式决定。工具审批与沙箱审批仍相互独立。
