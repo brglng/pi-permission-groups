@@ -47,7 +47,8 @@ export type ExactMacOSFilesystem = CompiledFilesystem & { macOSExactFilesystem: 
 export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grants: FilesystemGrant[], platform = process.platform,
   exactMacOS = false, runtimePaths: readonly string[] = getDefaultWritePaths()): CompiledFilesystem & Partial<Pick<ExactMacOSFilesystem, "macOSExactFilesystem">> {
   const rootRead = policy.literalPath(["/"], true, "read");
-  if (rootRead === "ask" || rootRead === "deny") {
+  const rootReadGranted = rootRead === "ask" && grants.some(({ path, kind }) => path === "/" && kind === "read");
+  if (rootRead === "deny" || (rootRead === "ask" && !rootReadGranted)) {
     throw new SandboxFilesystemPolicyError("Cannot enforce sandbox filesystem policy: the backend cannot restrict reads at the filesystem root " +
       "while preserving the trusted bootstrap and narrower policy rules.", "/");
   }
@@ -77,7 +78,8 @@ export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grant
     return read !== "ask" || matching.some(({ kind }) => kind === "read") ? "read" : "ask";
   };
   const roots = new Map([...new Set([...policy.filesystemRoots(), ...grants.map(({ path }) => path)])]
-    .map((path) => [path, permission(path)] as const));
+    .map((path) => [path, permission(path)] as const)
+    .filter(([path, mode]) => !(path === "/" && mode === "read")));
   const restrict = [...roots].filter(([, mode]) => mode === "ask" || mode === "deny").map(([path]) => path);
   const readOnly = [...roots].filter(([, mode]) => mode === "read").map(([path]) => path);
   const cannotCompile = (reason: string, path: string, grant?: FilesystemGrant) => {
@@ -89,7 +91,11 @@ export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grant
   }
   for (const grant of grants) {
     const { path, directory } = grant;
-    if (canonical(path) !== path || (existsSync(path) && statSync(path).isDirectory() !== directory)) {
+    const stat = statSync(path, { throwIfNoEntry: false });
+    if (stat && !stat.isDirectory() && !stat.isFile()) {
+      throw new SandboxFilesystemGrantError("Sandbox access requests need a regular file or directory.", grant);
+    }
+    if (canonical(path) !== path || (stat && stat.isDirectory() !== directory)) {
       cannotCompile("approved target changed", path, grant);
     }
     const mode = roots.get(path);
@@ -809,6 +815,5 @@ export function shellGrantTarget(cwd: string, input: string, kind: FilesystemGra
   const paths = filesystemPaths(cwd, input);
   const path = paths.at(-1)!;
   const stat = statSync(path, { throwIfNoEntry: false });
-  if (stat && !stat.isDirectory() && !stat.isFile()) throw new SandboxFilesystemGrantError("Sandbox access requests need a regular file or directory.", { path, kind });
   return { kind, path, directory: stat?.isDirectory() === true };
 }

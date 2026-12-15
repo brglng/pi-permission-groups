@@ -803,7 +803,17 @@ test("buildSandboxFilesystem rejects an unrepresentable root miss without explic
   assert.equal(rules.path(["/outside-fixture"], true), "ask");
   assert.equal(rules.hasExactLiteralReadAsk(join(cwd, "missing")), false);
   for (const platform of ["darwin", "linux"]) {
-    assert.throws(() => buildSandboxFilesystem(rules, cwd, [], platform), /cannot restrict reads at the filesystem root/);
+    assert.throws(() => buildSandboxFilesystem(rules, cwd, [], platform), (error) => {
+      assert.match(error.message, /cannot restrict reads at the filesystem root/);
+      assert.equal(error.path, "/");
+      return true;
+    });
+    const approved = buildSandboxFilesystem(rules, cwd, [{ kind: "read", path: "/", directory: true }], platform);
+    assert.ok(approved.allowWrite.includes(cwd));
+    assert.ok(!approved.denyWrite.includes("/"));
+    assert.ok(!approved.allowRead.includes("/"));
+    assert.ok(!approved.denyRead.includes("/"));
+    assert.ok(!approved.allowWrite.includes("/"));
   }
   const explicit = fixture(t, { custom: { sandbox: { filesystem: { ".": "allow", "/**": "allowRead", "**": "default" } } } }, false);
   for (const platform of ["darwin", "linux"]) {
@@ -811,6 +821,13 @@ test("buildSandboxFilesystem rejects an unrepresentable root miss without explic
     assert.ok(compiled.allowWrite.includes(explicit.cwd));
     assert.ok(compiled.denyRead.includes(join(explicit.cwd, ".env")));
   }
+});
+
+test("shellGrantTarget defers non-file/non-directory rejection to buildSandboxFilesystem", { skip: process.platform === "win32" }, (t) => {
+  const { cwd, rules } = fixture(t, { custom: { sandbox: { filesystem: { "**": "default", "/**": "allowRead", "/dev/null": "ask" } } } });
+  const grant = shellGrantTarget(cwd, "/dev/null", "read");
+  assert.deepEqual(grant, { kind: "read", path: "/dev/null", directory: false });
+  assert.throws(() => buildSandboxFilesystem(rules, cwd, [grant], "darwin", false, []), /Sandbox access requests need a regular file or directory/);
 });
 
 test("buildSandboxFilesystem compiles a scoped read approval for a shipped exact exception", (t) => {

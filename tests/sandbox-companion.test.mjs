@@ -404,6 +404,27 @@ test('compileCompanionFilesystem and compileFffFilesystem use standard Linux fil
   assert.deepEqual(compileFffFilesystem(policy, cwd, [grant], [], 'linux'), filesystem);
 });
 
+test('compileCompanionFilesystem and compileFffFilesystem accept an approved root read grant when rootRead is ask', (t) => {
+  const { root, cwd } = fixture(t);
+  const agent = join(root, 'agent');
+  environment(t, 'PI_CODING_AGENT_DIR', agent);
+  const path = configPath(agent);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, JSON.stringify({ defaultGroup: 'entry', groups: { entry: { sandbox: { filesystem: {
+    '.': 'allow', 'restricted': 'deny',
+  } } } } }));
+  const rules = loadPolicy(cwd, false).sandbox('fffind', {});
+  const rootGrant = { kind: 'read', path: '/', directory: true };
+  for (const platform of ['darwin', 'linux']) {
+    assert.throws(() => compileFffFilesystem(rules, cwd, [], [], platform), /cannot restrict reads at the filesystem root/);
+    const compiled = compileFffFilesystem(rules, cwd, [rootGrant], [], platform);
+    assert.ok(compiled.denyRead.includes(join(cwd, 'restricted')));
+    assert.ok(!compiled.denyWrite.includes('/'));
+    assert.ok(!compiled.allowRead.includes('/'));
+    assert.ok(!compiled.denyRead.includes('/'));
+  }
+});
+
 test('FFF rejects auxiliary path scopes', () => {
   for (const path of ['../fixture', 'src/../../fixture', '~/fixture', '/tmp/fixture']) {
     assert.throws(() => validateCompanionInput('fffind', { path }), /only search the current workspace/);
