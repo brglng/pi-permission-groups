@@ -42,6 +42,6 @@
     ]
   },
   "dependencies": {
-    "@brglng/sandbox-runtime": "0.0.88"
+    "@brglng/sandbox-runtime": "0.0.89"
   }
 }

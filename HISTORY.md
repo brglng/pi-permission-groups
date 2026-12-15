@@ -23,7 +23,7 @@ at the top.
   (`sandbox_fffind`, `sandbox_ffgrep`, `sandbox_fff-multi-grep`) companion
   workers on Linux as well as macOS, and detect registered FFF tools without
   checking tool provenance.
-- Pin `@brglng/sandbox-runtime` `0.0.88`, remove non-upstream
+- Pin `@brglng/sandbox-runtime` `0.0.89`, remove non-upstream
   `supportsProbeFreeSandboxExecution` checks, remove `"/**": "allowRead"` from
   the built-in `default` group (allowing user/project configs to opt into
   `"/**": "allowRead"` as a read-only root baseline), and use `pass` for
