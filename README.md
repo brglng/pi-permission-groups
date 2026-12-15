@@ -196,7 +196,7 @@ tool name, plus any parameter match shown in the table.
 | `grep`, `find`, `ffgrep`, `fffind`, `ls` | `path` scope matched against path globs; search patterns are ignored | Exact `path` scope; search patterns are ignored |
 | `bash`, `powershell` | Raw `command` matched against globs, without shell parsing | Exact full `command`, including whitespace |
 | `codemode` | Exact full `code`, including whitespace and newlines; source keys are literal, not globs | Exact full `code`, including whitespace and newlines |
-| `fff-multi-grep` | Current workspace (`.`) matched against path globs | Current workspace; patterns and constraints are ignored |
+| `fff_multi_grep` | Current workspace (`.`) matched against path globs | Current workspace; patterns and constraints are ignored |
 | All other tools | Argument maps are not supported; use a string-valued rule | Tool name only; arguments are ignored |
 
 For search tools and `ls`, an omitted `path` is treated as `.`; an empty `ls`
@@ -340,7 +340,7 @@ symlinks:
 | `bash`, `powershell` | `sandbox_bash`, `sandbox_powershell` | Filesystem and network, independently |
 | `grep`, `find`, `ls` | `sandbox_grep`, `sandbox_find`, `sandbox_ls` | Filesystem |
 | `read`, `write`, `edit` | `sandbox_read`, `sandbox_write`, `sandbox_edit` | Filesystem (native path checks; `allow` bypasses those checks) |
-| `fffind`, `ffgrep`, `fff-multi-grep` | `sandbox_fffind`, `sandbox_ffgrep`, `sandbox_fff-multi-grep` | No guarded canonical route; use an alias with filesystem enforcement active |
+| `fffind`, `ffgrep`, `fff_multi_grep` | `sandbox_fffind`, `sandbox_ffgrep`, `sandbox_fff_multi_grep` | No guarded canonical route; use an alias with filesystem enforcement active |
 
 - After startup or reload, the extension overrides a canonical tool only when
   Pi provides it (`builtin`, not overridden by a third-party extension). This
@@ -353,7 +353,7 @@ symlinks:
   corresponding `sandbox_*` alias with its registered parameter schema, without
   telling the model to retry the canonical tool. All 11 supported tools
   (`bash`, `powershell`, `grep`, `find`, `ls`, `read`, `write`, `edit`,
-  `fffind`, `ffgrep`, `fff-multi-grep`) always have `sandbox_*` aliases
+  `fffind`, `ffgrep`, `fff_multi_grep`) always have `sandbox_*` aliases
   provided regardless of canonical ownership. With the relevant layers off,
   known owners follow ordinary tool policy. Neither route falls back to
   unconfined execution when required confinement is unavailable.
@@ -397,7 +397,7 @@ Pi can approve an entire batch before any tools start.
   vice versa. An `allow` on the original skips the alias's tool prompt, not its
   sandbox.
 - All 11 supported tools (`bash`, `powershell`, `grep`, `find`, `ls`, `read`,
-  `write`, `edit`, `fffind`, `ffgrep`, `fff-multi-grep`) always have `sandbox_*`
+  `write`, `edit`, `fffind`, `ffgrep`, `fff_multi_grep`) always have `sandbox_*`
   aliases provided regardless of canonical ownership.
   An alias is offered alongside an eligible selected original, or can be
   selected on its own (for example, `pi --tools read,sandbox_bash`). Pi's
@@ -458,10 +458,10 @@ With filesystem confinement off, canonical Pi2 searches follow ordinary tool
 policy. Pi2 does not replace the built-in `ls` tool.
 
 For FFF tools, the extension does not check which extension provides `fffind`,
-`ffgrep`, or `fff-multi-grep`. Whenever those tools exist in the tool registry
+`ffgrep`, or `fff_multi_grep`. Whenever those tools exist in the tool registry
 (and `@ff-labs/pi-fff` is installed by Pi in its global npm directory outside
 the workspace), the extension assumes they are provided by `@ff-labs/pi-fff`,
-provides `sandbox_fffind`, `sandbox_ffgrep`, and `sandbox_fff-multi-grep`, and
+provides `sandbox_fffind`, `sandbox_ffgrep`, and `sandbox_fff_multi_grep`, and
 runs `@ff-labs/pi-fff`'s implementation inside the confined worker. Project
 installations and lookalike files are not loaded by the worker.
 Companion searches return only their per-call framed result or error. Worker
@@ -864,7 +864,7 @@ listener rules are not implicit grants for other entry groups.
 | --- | --- |
 | `read`, `grep`, `find`, `ls`, `ffgrep`, `fffind` | `pass` for the project root or a descendant; otherwise `ask` where the call passes validation. |
 | `codemode` | `allow`; the extension does not sandbox the call itself. |
-| `write`, `edit`, `fff-multi-grep`, and other original tools | `ask`. |
+| `write`, `edit`, `fff_multi_grep`, and other original tools | `ask`. |
 
 Sandbox aliases inherit the corresponding original tool’s policy.
 

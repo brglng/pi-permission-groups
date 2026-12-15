@@ -8,7 +8,7 @@ import { isRecord, readUserPi2Installation, type SandboxPolicy } from "./policy.
 import { filesystemPattern, isWithin, unaliasedPath, unaliasedRegularFile } from "./sandbox-policy.ts";
 import { buildSandboxFilesystem, sandboxedBash, SandboxBackendError, SandboxExecutorError, SandboxFilesystemGrantError, SandboxFilesystemPolicyError, type ExactMacOSFilesystem, type FilesystemGrant } from "./sandbox-runtime.ts";
 
-export const fffTools = ["fffind", "ffgrep", "fff-multi-grep"] as const;
+export const fffTools = ["fffind", "ffgrep", "fff_multi_grep"] as const;
 type FffTool = typeof fffTools[number];
 export type SearchTool = "grep" | "find" | FffTool;
 export type SearchOwner = { kind: "pi2" | "fff"; entry: string; identity: string };

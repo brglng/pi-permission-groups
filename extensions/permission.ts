@@ -725,7 +725,7 @@ function missingWriteParents(target: string, rules: SandboxPolicy | undefined, a
 
 function nativeSubject(tool: string, input: Record<string, unknown>, enforceFilesystem: boolean): string | undefined {
   const { path } = input;
-  if (tool === "fff-multi-grep") return ".";
+  if (tool === "fff_multi_grep") return ".";
   if (tool === "read" || tool === "edit" || tool === "write") return typeof path === "string" ? path : undefined;
   if (path !== undefined && typeof path !== "string") return;
   if (enforceFilesystem && (tool === "ffgrep" || tool === "fffind") && typeof path === "string" && !/^(?:[A-Za-z0-9_./-]+)?$/.test(path)) return;

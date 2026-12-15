@@ -76,8 +76,8 @@ test('trustedSearchOwner resolves FFF tools to @ff-labs/pi-fff without checking 
   writeFileSync(join(directory, 'package.json'), JSON.stringify({ name: '@ff-labs/pi-fff', pi: { extensions: ['./src/index.ts'] } }));
   const trustedSearchOwner = captureSearchTrust();
   const sourceInfo = { path, source: 'npm:@ff-labs/pi-fff@0.11.0', scope: 'user', origin: 'package' };
-  assert.equal(trustedSearchOwner('fff-multi-grep', undefined, cwd), undefined);
-  assert.equal(trustedSearchOwner('fff-multi-grep', { sourceInfo }, cwd).entry, path);
+  assert.equal(trustedSearchOwner('fff_multi_grep', undefined, cwd), undefined);
+  assert.equal(trustedSearchOwner('fff_multi_grep', { sourceInfo }, cwd).entry, path);
   assert.equal(trustedSearchOwner('ffgrep', { sourceInfo: { ...sourceInfo, scope: 'project' } }, cwd).entry, path);
   assert.equal(trustedSearchOwner('fffind', { sourceInfo: { ...sourceInfo, source: 'cli' } }, cwd).entry, path);
   assert.equal(trustedSearchOwner('fffind', { sourceInfo: { ...sourceInfo, path: join(cwd, 'index.ts') } }, cwd).entry, path);

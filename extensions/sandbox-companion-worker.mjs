@@ -4,7 +4,7 @@ import { discoverAndLoadExtensions } from '@earendil-works/pi-coding-agent';
 import { Value } from 'typebox/value';
 
 const [entry, tool, scratch] = process.argv.slice(2);
-const fff = tool === 'fffind' || tool === 'ffgrep' || tool === 'fff-multi-grep';
+const fff = tool === 'fffind' || tool === 'ffgrep' || tool === 'fff_multi_grep';
 const maxRequest = 64 * 1024;
 const maxResponse = 256 * 1024;
 const send = (response) => {
