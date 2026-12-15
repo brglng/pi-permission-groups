@@ -279,7 +279,7 @@ test('compileFffFilesystem requires literal ask provenance across config layers 
   mkdirSync(dirname(localFile), { recursive: true });
   writeFileSync(candidate, 'fixture');
   const config = (filesystem, detail, group = 'entry') => ({ defaultGroup: group, groups: {
-    [group]: { sandbox: { filesystem: { "**": "default", "/**": "allowRead", ...filesystem } } }, ...(detail && { detail: { sandbox: { filesystem: detail } } }),
+    [group]: { tools: { "*": "default" }, sandbox: { filesystem: { "/**": "allowRead", ...filesystem } } }, ...(detail && { detail: { sandbox: { filesystem: detail } } }),
   } });
   const global = (filesystem, detail) => writeFileSync(globalFile, JSON.stringify(config(filesystem, detail)));
   const compile = (trusted = false, session) => {

@@ -144,7 +144,7 @@ option changes only rule ranking, not independent safety or confinement checks.
       "userShell": "pass",
       "sandbox": {
         "network": { "*.example.com": "pass", "private.example.com": "deny" },
-        "filesystem": { "**": "default", "./**": "pass", "./.env": "deny" }
+        "filesystem": { "/**": "default", "./**": "pass", "./.env": "deny" }
       }
     }
   }
@@ -287,13 +287,16 @@ the value**:
 | --- | --- |
 | `tools` (tool name, including names containing `/`) | `"*"` |
 | `bash` and `powershell` command arguments | `"*"` |
-| Path tool arguments, `sandbox.filesystem`, `sandbox.unixSockets` | `"**"` |
+| Path tool arguments, `sandbox.unixSockets` | `"**"` |
+| `sandbox.filesystem` | `"/"` or `"/**"` |
 | `sandbox.network`, `sandbox.unauthenticatedSocksProxy` | `"*"` |
 
 `"*"` and `"**"` are not group names. A fallback is always reachable in its
 scope and its terminal rules compete with matching local rules; it is not
-tried only after a miss. For example, `"filesystem": {"**": "default"}`
-retains the built-in filesystem baseline and credential protections. To
+tried only after a miss. For example, `"filesystem": {"/**": "default"}`
+retains the built-in filesystem baseline and credential protections, whereas
+`"**"` in `sandbox.filesystem` keeps its sandbox-runtime glob meaning
+(matching files under the current working directory). To
 reuse a global policy, name its group explicitly. Terminal wildcard rules
 keep their normal meaning; a path `*` matches only one component where
 supported. `codemode` source keys are always literal (even `"*"`); delegate
@@ -540,11 +543,12 @@ shorthand string:
   via each resource's named fallback key without affecting `userShell`.
 
 Inside an object-valued `sandbox`, any omitted resource key (`network`,
-`filesystem`, `unixSockets`, `unauthenticatedSocksProxy`) automatically falls
-back to the parent layer’s active group (`"default"` in global configuration,
-or the active global `defaultGroup`—defaulting to `"default"`—in project
-configuration). Use an empty object `{}` for a resource to opt out of that
-fallback, or omit `sandbox` altogether when a group defines no sandbox rules.
+`filesystem`, `unixSockets`, `unauthenticatedSocksProxy`) does **not** fall
+back to `"default"` or the active global group—unmatched lookups fall back to
+`ask` (and Unix sockets or unauthenticated SOCKS are not permitted unless
+explicitly allowed). To delegate a resource to another group, write its named
+fallback key explicitly (for example, `"network": { "*": "default" }`,
+`"filesystem": { "/**": "default" }`, or `"sandbox": "default"`).
 The resource maps below accept `pass`, `allow`, `deny`, `ask`, or another group
 visible to that file.
 

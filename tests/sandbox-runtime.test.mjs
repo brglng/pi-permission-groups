@@ -29,8 +29,8 @@ function fixture(t, groups, delegateDefaults = true) {
       const custom = groups.custom;
       const sandbox = custom.sandbox ?? {};
       const hasRoot = Boolean(sandbox.filesystem && ("/" in sandbox.filesystem || "/**" in sandbox.filesystem));
-      groups = { ...groups, custom: { ...custom, sandbox: {
-        ...sandbox, filesystem: { "**": "default", ...(!hasRoot && { "/**": "allowRead" }), ...sandbox.filesystem }, network: { "*": "default", ...sandbox.network },
+      groups = { ...groups, custom: { ...custom, tools: { "*": "default", ...custom.tools }, sandbox: {
+        ...sandbox, filesystem: { ...(!hasRoot && { "/**": "allowRead" }), ...sandbox.filesystem }, network: { "*": "default", ...sandbox.network },
         unixSockets: { "**": "default", ...sandbox.unixSockets }, unauthenticatedSocksProxy: { "*": "default", ...sandbox.unauthenticatedSocksProxy },
       } } };
     }
@@ -40,7 +40,7 @@ function fixture(t, groups, delegateDefaults = true) {
   }
   try {
     const policy = loadPolicy(cwd, false);
-    return { root, cwd, policy, rules: policy.defaultSandbox() };
+    return { root, cwd, policy, rules: delegateDefaults ? policy.sandbox("bash", {}) : policy.defaultSandbox() };
   }
   finally {
     if (old === undefined) delete process.env.PI_CODING_AGENT_DIR;
@@ -815,16 +815,16 @@ test("buildSandboxFilesystem rejects an unrepresentable root miss without explic
     assert.ok(!approved.denyRead.includes("/"));
     assert.ok(!approved.allowWrite.includes("/"));
   }
-  const explicit = fixture(t, { custom: { sandbox: { filesystem: { ".": "allow", "/**": "allowRead", "**": "default" } } } }, false);
+  const explicit = fixture(t, { custom: { tools: { "*": "default" }, sandbox: { filesystem: { ".": "allow", "/**": "allowRead" } } } }, false);
   for (const platform of ["darwin", "linux"]) {
-    const compiled = buildSandboxFilesystem(explicit.rules, explicit.cwd, [], platform);
+    const compiled = buildSandboxFilesystem(explicit.policy.sandbox("bash", {}), explicit.cwd, [], platform);
     assert.ok(compiled.allowWrite.includes(explicit.cwd));
     assert.ok(compiled.denyRead.includes(join(explicit.cwd, ".env")));
   }
 });
 
 test("shellGrantTarget defers non-file/non-directory rejection to buildSandboxFilesystem", { skip: process.platform === "win32" }, (t) => {
-  const { cwd, rules } = fixture(t, { custom: { sandbox: { filesystem: { "**": "default", "/**": "allowRead", "/dev/null": "ask" } } } });
+  const { cwd, rules } = fixture(t, { custom: { sandbox: { filesystem: { "/**": "allowRead", "/dev/null": "ask" } } } });
   const grant = shellGrantTarget(cwd, "/dev/null", "read");
   assert.deepEqual(grant, { kind: "read", path: "/dev/null", directory: false });
   assert.throws(() => buildSandboxFilesystem(rules, cwd, [grant], "darwin", false, []), /Sandbox access requests need a regular file or directory/);
@@ -841,7 +841,7 @@ test("buildSandboxFilesystem compiles a scoped read approval for a shipped exact
   const config = join(agent, "extensions", "pi-permission-groups");
   mkdirSync(config, { recursive: true });
   writeFileSync(join(config, "config.json"), JSON.stringify({ defaultGroup: "custom", groups: {
-    custom: { sandbox: { filesystem: { "**": "default", "/**": "allowRead", "~/.ssh/known_hosts": "ask" } } },
+    custom: { tools: { "*": "default" }, sandbox: { filesystem: { "/**": "allowRead", "~/.ssh/known_hosts": "ask" } } },
   } }));
   const prior = process.env.HOME;
   const priorAgent = process.env.PI_CODING_AGENT_DIR;
@@ -851,7 +851,7 @@ test("buildSandboxFilesystem compiles a scoped read approval for a shipped exact
     if (prior === undefined) delete process.env.HOME; else process.env.HOME = prior;
     if (priorAgent === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = priorAgent;
   });
-  const rules = loadPolicy(cwd, false).defaultSandbox();
+  const rules = loadPolicy(cwd, false).sandbox("bash", {});
   assert.equal(rules.literalPath([key], true, "read"), "ask");
   const grant = shellGrantTarget(cwd, key, "read");
   assert.deepEqual(buildSandboxFilesystem(rules, cwd, [], "darwin", true).macOSExactFilesystem.allowReadFiles, []);
@@ -1022,19 +1022,18 @@ test("buildSandboxNetwork treats the shipped agent socket as an optional exact e
   assert.deepEqual(network.allowUnixSocketPaths, "allowUnixSocketPaths" in NetworkConfigSchema.shape ? [endpoint] : undefined);
   assert.equal(buildSandboxNetwork(rules, "linux").allowUnixSocketPaths, undefined);
   const noDelegation = fixture(t, { custom: { sandbox: {
-    filesystem: { "**": "default", "/**": "allowRead" }, unixSockets: {}, unauthenticatedSocksProxy: {},
+    filesystem: { "/**": "allowRead" }, unixSockets: {}, unauthenticatedSocksProxy: {},
   } } }, false).rules;
   assert.deepEqual(noDelegation.unixSocketPaths(process.env).literal, []);
   assert.equal(noDelegation.unauthenticatedSocksEndpointDecision(), undefined);
-  const implicitDelegation = fixture(t, { custom: { sandbox: { filesystem: { "**": "default", "/**": "allowRead" } } } }, false).rules;
-  assert.deepEqual(implicitDelegation.unixSocketPaths(process.env).literal, [endpoint]);
-  assert.equal(implicitDelegation.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, "pass");
-  assert.equal(implicitDelegation.unauthenticatedSocksEndpointDecision(false), undefined);
+  const omittedResources = fixture(t, { custom: { sandbox: { filesystem: { "/**": "allowRead" } } } }, false).rules;
+  assert.deepEqual(omittedResources.unixSocketPaths(process.env).literal, []);
+  assert.equal(omittedResources.unauthenticatedSocksEndpointDecision(), undefined);
   const omittedSandbox = fixture(t, { custom: { tools: { read: "pass" } } }, false).rules;
   assert.deepEqual(omittedSandbox.unixSocketPaths(process.env).literal, []);
   assert.equal(omittedSandbox.unauthenticatedSocksEndpointDecision(), undefined);
   const delegates = fixture(t, { custom: { sandbox: {
-    filesystem: { "**": "default", "/**": "allowRead" }, unixSockets: { "**": "default" }, unauthenticatedSocksProxy: { "*": "default" },
+    filesystem: { "/**": "default" }, unixSockets: { "**": "default" }, unauthenticatedSocksProxy: { "*": "default" },
   } } }, false).rules;
   assert.deepEqual(delegates.unixSocketPaths(process.env).literal, [endpoint]);
   assert.equal(delegates.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, "pass");

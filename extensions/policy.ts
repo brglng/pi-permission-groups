@@ -108,7 +108,7 @@ function namedFallback(pattern: string, destination: string, key: "*" | "**"): b
 }
 
 function resourceFallback(kind: Resource, pattern: string, destination: string): boolean {
-  return namedFallback(pattern, destination, kind === "filesystem" || kind === "unixSockets" ? "**" : "*");
+  return kind !== "filesystem" && namedFallback(pattern, destination, kind === "unixSockets" ? "**" : "*");
 }
 
 function resourcePattern(kind: Resource, pattern: string) {
@@ -329,7 +329,7 @@ function sessionToolConfig(session: SessionRules): Pick<Config, "groups" | "defa
   return { defaultGroup: "default", groups: new Map([["default", { tools, sandbox: emptySandbox() }]]) };
 }
 
-function parseConfig(value: unknown, global: boolean, inherited?: Config["groups"], fallbackGroup?: string): Config {
+function parseConfig(value: unknown, global: boolean, inherited?: Config["groups"]): Config {
   const shipped = value === defaultConfig;
   const keys = ["groups", "defaultGroup"];
   if (global) keys.push("allowProjectPolicyLooseningGlobal", "approvalTimeoutMs", "trustedPi2Installation");
@@ -381,12 +381,7 @@ function parseConfig(value: unknown, global: boolean, inherited?: Config["groups
       if (isRecord(sandboxValue)) {
         const sections = new Map(entries(sandboxValue, sandboxLocation, [...resources]));
         for (const kind of resources) {
-          if (!sections.has(kind)) {
-            if (fallbackGroup !== undefined) {
-              sandbox[kind].set(kind === "filesystem" || kind === "unixSockets" ? "**" : "*", fallbackGroup);
-            }
-            continue;
-          }
+          if (!sections.has(kind)) continue;
           const at = `${sandboxLocation}.${kind}`;
           for (const [pattern, destination] of targets(sections.get(kind), at)) {
             const variable = environmentVariablePattern.exec(pattern)?.[1];
@@ -402,14 +397,11 @@ function parseConfig(value: unknown, global: boolean, inherited?: Config["groups
             const fallback = resourceFallback(kind, pattern, destination);
             const normalized = optionalSocket || socksVariable || fallback ? pattern : resourcePattern(kind, pattern);
             if (normalized === undefined) invalid(at, resourcePatternError(kind, pattern));
-            // A normalized filesystem glob such as **/ must not become a bare named fallback.
-            const key = kind === "filesystem" && !fallback && normalized === "**" && resourceFallback(kind, normalized, destination)
-              ? `./${normalized}` : normalized;
             const error = optionalSocket ? undefined : resourceActionError(kind, normalized, destination);
             if (error) invalid(at, error);
-            if (sandbox[kind].has(key)) invalid(at, `duplicate pattern ${JSON.stringify(pattern)}`);
-            sandbox[kind].set(key, destination);
-            if (kind === "filesystem" && pattern.endsWith("/**")) filesystemSubtrees.add(key);
+            if (sandbox[kind].has(normalized)) invalid(at, `duplicate pattern ${JSON.stringify(pattern)}`);
+            sandbox[kind].set(normalized, destination);
+            if (kind === "filesystem" && pattern.endsWith("/**")) filesystemSubtrees.add(normalized);
           }
         }
       } else {
@@ -422,7 +414,7 @@ function parseConfig(value: unknown, global: boolean, inherited?: Config["groups
           unixSocketsWildcard = destination;
         } else {
           for (const kind of resources) {
-            sandbox[kind].set(kind === "filesystem" || kind === "unixSockets" ? "**" : "*", destination);
+            sandbox[kind].set(kind === "filesystem" ? "/" : kind === "unixSockets" ? "**" : "*", destination);
           }
         }
       }
@@ -662,7 +654,7 @@ function isMissing(error: unknown): boolean {
   return isRecord(error) && error.code === "ENOENT";
 }
 
-function parseConfigSource(source: string, global: boolean, inherited: Config["groups"], fallbackGroup: string): Config {
+function parseConfigSource(source: string, global: boolean, inherited: Config["groups"]): Config {
   const value: unknown = JSON.parse(source);
   // JSON.parse discards duplicate keys. Look at decoded member names in the
   // root and groups objects before accepting the parsed configuration.
@@ -680,10 +672,10 @@ function parseConfigSource(source: string, global: boolean, inherited: Config["g
       parent.key = key;
     }
   }
-  return parseConfig(value, global, inherited, fallbackGroup);
+  return parseConfig(value, global, inherited);
 }
 
-function readConfig(path: string, global: boolean, inherited: Config["groups"], fallbackGroup: string): Config | undefined {
+function readConfig(path: string, global: boolean, inherited: Config["groups"]): Config | undefined {
   try {
     let source: string;
     try {
@@ -699,7 +691,7 @@ function readConfig(path: string, global: boolean, inherited: Config["groups"], 
       }
       throw error;
     }
-    return { ...parseConfigSource(source, global, inherited, fallbackGroup), sourceDigest: createHash("sha256").update(source).digest("hex") };
+    return { ...parseConfigSource(source, global, inherited), sourceDigest: createHash("sha256").update(source).digest("hex") };
   } catch (error) {
     throw new Error(`${path}: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -852,8 +844,9 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
   const readException = (pattern: string) => credentialReadExceptions.get(expandHome(pattern)) === pattern;
   const literalRoots = () => [...new Set(resourcePatterns("filesystem").flatMap(([pattern, group]) => {
     const rules = group.sandbox.filesystem;
-    return resourceFallback("filesystem", pattern, rules.get(pattern)!) || isSandboxGlob(pattern) ||
-      (pattern === "/" && rules.get(pattern) === "allowRead") ||
+    const destination = rules.get(pattern)!;
+    return isSandboxGlob(pattern) ||
+      (pattern === "/" && (destination === "allowRead" || !isTerminalAction(destination))) ||
       (rules === builtinRoots && readException(pattern) && !unaliasedRegularFile(expandHome(pattern))) ? [] : rulePaths(pattern, rules);
   }))];
   const blocksReadException = (pattern: string, root: string, path: string) =>
@@ -867,7 +860,6 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
       return distance === undefined ? undefined : { distance };
     };
     return (rules, subtrees) => [...rules].flatMap<ResourceCandidate>(([pattern, name]) => {
-      if (resourceFallback("filesystem", pattern, name)) return [{ name, specificity: [] }];
       if (rules === builtinRoots && pattern === "/") return [{ name, specificity: [3] }];
       if (rules === builtinRoots && readException(pattern) &&
           (symbolic || path !== expandHome(pattern) || !unaliasedRegularFile(path))) return [];
@@ -927,10 +919,6 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
     function visit(group: Group, scopes: Scope[]) {
       const rules = group.sandbox.filesystem;
       for (const [pattern, name] of rules) {
-        if (resourceFallback("filesystem", pattern, name)) {
-          visit(groups.get(name)!, scopes);
-          continue;
-        }
         const glob = isSandboxGlob(pattern);
         for (const path of rulePaths(pattern, rules)) {
           const scope = { path, glob, base: glob ? sandboxGlobBase(path) : path };
@@ -1092,7 +1080,7 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
       const candidates = filesystemCandidates(path, true, false, true);
       const matches = nativePathMatcher(path);
       const mayReach = (pattern: string, rules: Rules<string>) => {
-        if (resourceFallback("filesystem", pattern, rules.get(pattern)!) || isSandboxGlob(pattern)) return true;
+        if (isSandboxGlob(pattern)) return true;
         // The compiled restriction covers descendants too. Only prune a named
         // edge if every spelling is disjoint in both directions.
         return rulePaths(pattern, rules).some((root) => {
@@ -1104,8 +1092,9 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
       };
       return !resourcePatterns("filesystem", mayReach).some(([pattern, group, subtree]) => {
         const rules = group.sandbox.filesystem;
-        if (!subtree || (pattern === "/" && rules.get(pattern) === "allowRead") || !rulePaths(pattern, rules).some((root) => matches(root))) return false;
-        const destination = { name: rules.get(pattern)!, specificity: [] };
+        const target = rules.get(pattern)!;
+        if (!subtree || (pattern === "/" && (target === "allowRead" || !isTerminalAction(target))) || !rulePaths(pattern, rules).some((root) => matches(root))) return false;
+        const destination = { name: target, specificity: [] };
         const read = resourceResolver("filesystem", candidates, "read").target(group, destination)?.action;
         const write = resourceResolver("filesystem", candidates, "write").target(group, destination)?.action;
         return read === "ask" || read === "deny" || write === "deny";
@@ -1114,7 +1103,6 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
     assertUnaliasedFilesystemRules() {
       for (const [pattern, group] of resourcePatterns("filesystem")) {
         const rules = group.sandbox.filesystem;
-        if (resourceFallback("filesystem", pattern, rules.get(pattern)!)) continue;
         if (rules === builtinRoots && readException(pattern) && !unaliasedRegularFile(expandHome(pattern))) continue;
         const base = rules === sessionFilesystem ? session!.cwd : cwd;
         const absolute = resolvePath(base, expandHome(pattern));
@@ -1170,7 +1158,7 @@ export function readUserPi2Installation(workspace: string): { root: string; conf
     const after = lstatSync(path, { bigint: true });
     if (before.dev !== after.dev || before.ino !== after.ino || before.ctimeNs !== after.ctimeNs ||
         !after.isFile() || after.nlink !== 1n || realpathSync.native(path) !== path) return;
-    const { trustedPi2Installation: root } = parseConfigSource(source, true, builtinConfig.groups, builtinConfig.defaultGroup!);
+    const { trustedPi2Installation: root } = parseConfigSource(source, true, builtinConfig.groups);
     if (root !== undefined) return { root, configPath: path };
   } catch {
     // A missing, unsafe or invalid trust source never authorizes Pi2; ordinary
@@ -1181,8 +1169,8 @@ export function readUserPi2Installation(workspace: string): { root: string; conf
 }
 
 export function loadPolicy(cwd: string, trusted: boolean): Policy & { approvalTimeoutMs: number } {
-  const global = readConfig(userConfigPath(), true, builtinConfig.groups, builtinConfig.defaultGroup!);
-  const project = trusted ? readConfig(join(cwd, ".pi", ...configPath), false, global?.groups ?? builtinConfig.groups, global?.defaultGroup ?? builtinConfig.defaultGroup!) : undefined;
+  const global = readConfig(userConfigPath(), true, builtinConfig.groups);
+  const project = trusted ? readConfig(join(cwd, ".pi", ...configPath), false, global?.groups ?? builtinConfig.groups) : undefined;
   const origins = new Map<Group, Origin>();
   for (const [origin, config] of [[builtinOrigin, builtinConfig], [globalOrigin, global], [projectOrigin, project]] as const) {
     for (const group of config?.groups.values() ?? []) if (!origins.has(group)) origins.set(group, origin);
