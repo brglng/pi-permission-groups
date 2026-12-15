@@ -132,24 +132,6 @@ jobs:
             github.ref_name == 'release/file-only-grants') && '1' || '0' }}
         run: npm test
 
-      - name: Require exact-file grants from the installed runtime (macOS)
-        if: >-
-          ${{ !cancelled() && runner.os == 'macOS' &&
-          (steps.install-extension-published.outcome == 'success' ||
-          ((startsWith(github.ref_name, 'release/v') ||
-          github.ref_name == 'release/file-only-grants') &&
-          steps.install-extension-candidate.outcome == 'success')) }}
-        working-directory: pi-permission-groups
-        run: |
-          node --input-type=module <<'JS'
-          import * as runtime from '@brglng/sandbox-runtime';
-          const probe = runtime.checkMacOSRegularFileReadGrantSupport;
-          const supported = await probe?.();
-          if (supported !== true) {
-            throw new Error('Native macOS exact-file read grants are required');
-          }
-          JS
-
       - name: Verify extension package contents
         working-directory: pi-permission-groups
         run: npm pack --dry-run

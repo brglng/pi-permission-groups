@@ -1571,9 +1571,11 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     const denialGuidance = async () => {
       const diagnostics = await diagnosticsReport?.catch(() => undefined);
       if (!diagnostics) return;
+      const latest = await liveState(active);
+      if (!latest || latest.version !== state.version || !latest.enforcement.filesystem || policy !== current) return;
       const diagnostic = kernelDenialDiagnostic(diagnostics, failedSandboxCommand(processDiagnostics));
       if (!diagnostic) return;
-      const entries = canRequestApproval(ctx, state) && policy === current && launchCwdUnchanged()
+      const entries = canRequestApproval(ctx, state) && launchCwdUnchanged()
         ? shellFilesystemRetryGuidance(cwd, rules, filesystemGrants, diagnostics) : [];
       const hint = entries.length ? `\nKnown paths eligible for an ask request:\n${entries.join("\n")}` : "";
       return `${diagnostic}\n\n${filesystemRetryGuidance(shellTool, calledName, state, ctx)}${hint}`;

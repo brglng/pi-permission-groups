@@ -36,10 +36,16 @@ export function matchesShellGrant(grant: ShellGrant, selection: string, command?
   return grant.selection === selection && (grant.command === undefined || grant.command === command);
 }
 type Filesystem = SandboxRuntimeConfig["filesystem"];
-export type ExactMacOSFilesystem = Filesystem & { macOSExactFilesystem: { allowReadFiles: string[]; regularFileReadGrants?: string[] } };
+type CompiledFilesystem = Omit<Filesystem, "denyRead" | "denyWrite" | "allowRead" | "allowWrite"> & {
+  denyRead: string[];
+  denyWrite: string[];
+  allowRead: string[];
+  allowWrite: string[];
+};
+export type ExactMacOSFilesystem = CompiledFilesystem & { macOSExactFilesystem: { allowReadFiles: string[]; regularFileReadGrants?: string[] } };
 
 export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grants: FilesystemGrant[], platform = process.platform,
-  exactMacOS = false, runtimePaths: readonly string[] = getDefaultWritePaths()): Filesystem & Partial<Pick<ExactMacOSFilesystem, "macOSExactFilesystem">> {
+  exactMacOS = false, runtimePaths: readonly string[] = getDefaultWritePaths()): CompiledFilesystem & Partial<Pick<ExactMacOSFilesystem, "macOSExactFilesystem">> {
   const rootRead = policy.literalPath(["/"], true, "read");
   if (rootRead === "ask" || rootRead === "deny") {
     throw new SandboxFilesystemPolicyError("Cannot enforce sandbox filesystem policy: the backend cannot restrict reads at the filesystem root " +

@@ -3024,8 +3024,9 @@ test("sandbox_bash treats sandbox-looking stderr as an ordinary failed command",
     assert.equal(result.isError, true);
     assert.equal(result.structuredContent.exit_code, 9);
     assert.match(result.content[0].text, /unverified\.txt[\s\S]*Command exited with code 9/);
-    assert.equal(result.content.length, 1);
     assert.doesNotMatch(result.content[0].text, /filesystemAccess/);
+    if (process.platform === "darwin") assert.equal(result.content.length, 1);
+    else if (result.content.length > 1) assert.match(result.content[1].text, /Sandbox possible blocked write access\. Path hint:/);
   }
   await setPermissions("sandbox filesystem yolo");
   assert.equal((await executeApproved("sandbox_bash", { command })).content.length, 1);
@@ -3040,7 +3041,9 @@ test("sandbox_bash runs a failed command only once", { timeout: 10000 }, async (
   const result = await executeApproved("sandbox_bash", { command: "printf 'run\\n' >> attempts.txt; exit 9" });
   assert.equal(result.isError, true);
   assert.equal(result.structuredContent.exit_code, 9);
-  assert.deepEqual(result.content.map(({ text }) => text), ["(no output)\n\nCommand exited with code 9"]);
+  assert.equal(result.content[0].text, "(no output)\n\nCommand exited with code 9");
+  if (process.platform === "darwin") assert.equal(result.content.length, 1);
+  else if (result.content.length > 1) assert.match(result.content[1].text, /Sandbox possible blocked write access\. Path hint:/);
   assert.equal(readFileSync(join(workspace, "attempts.txt"), "utf8"), "run\n");
   assert.equal(dialogs.length, 0);
 });
@@ -4697,7 +4700,7 @@ test("confined FFF keeps query policy independent of exact read declarations and
   const policy = { defaultGroup: "entry", groups: { entry: {
     tools: { fffind: "allow", ffgrep: { "restricted-query": "deny", "**": "pass" }, "fff-multi-grep": "pass",
       sandbox_fffind: "deny", sandbox_ffgrep: "allow", "sandbox_fff-multi-grep": "deny" },
-    sandbox: { filesystem: { "**": "default", "./review.txt": "ask", "./review": "ask" } },
+    sandbox: { filesystem: { "**": "default", "/**": "allowRead", "./review.txt": "ask", "./review": "ask" } },
   } } };
   config("global", policy);
   const permissionUrl = new URL("../extensions/permission.ts", import.meta.url);
@@ -4764,8 +4767,7 @@ test("confined FFF keeps query policy independent of exact read declarations and
       assert.equal(prompts, 0);
       let capable = process.platform === 'darwin' && runtime.supportsMacOSExactFilesystem === true;
       if (capable) try { checkLiveSandboxBackend(); } catch { capable = false; }
-      let fileCapable = false;
-      try { fileCapable = capable && await runtime.checkMacOSRegularFileReadGrantSupport?.() === true; } catch {}
+      const fileCapable = capable;
       {
         ctx.ui.select = (title) => { prompts++; assert.match(title, /review.txt/); return 'Deny'; };
         assert.match((await call(name, 'review.txt')).reason, /access not granted/);

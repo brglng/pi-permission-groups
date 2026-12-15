@@ -1026,7 +1026,7 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
       };
       return !resourcePatterns("filesystem", mayReach).some(([pattern, group, subtree]) => {
         const rules = group.sandbox.filesystem;
-        if (!subtree || (rules === builtinRoots && pattern === "/") || !rulePaths(pattern, rules).some((root) => matches(root))) return false;
+        if (!subtree || (pattern === "/" && rules.get(pattern) === "allowRead") || !rulePaths(pattern, rules).some((root) => matches(root))) return false;
         const destination = { name: rules.get(pattern)!, specificity: [] };
         const read = resourceResolver("filesystem", candidates, "read").target(group, destination)?.action;
         const write = resourceResolver("filesystem", candidates, "write").target(group, destination)?.action;
