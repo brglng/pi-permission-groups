@@ -4881,7 +4881,7 @@ test("sandbox_fffind prompts before execution for unrepresentable ask filesystem
   const entry = join(directory, "src", "index.ts");
   mkdirSync(dirname(entry), { recursive: true });
   mkdirSync(dirs.project);
-  const outside = join(dirs.root, "outside-fff");
+  const outside = join(dirname(dirs.project), "outside-fff");
   mkdirSync(outside, { recursive: true });
   writeFileSync(join(dirs.project, "target.txt"), "fixture");
   symlinkSync(join(dirs.project, "target.txt"), join(dirs.project, "alias.txt"));
