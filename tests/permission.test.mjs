@@ -1718,7 +1718,7 @@ test("tool specificity outranks origin and only the global opt-in changes a proj
   assert.match((await call("write", write, {}, noUI)).reason, /interactive UI/);
   assert.equal(await call("bash", {}, {}, noUI), undefined);
 
-  config("global", { ...global, allowProjectPolicyLooserThanGlobal: true });
+  config("global", { ...global, allowProjectPolicyLooseningGlobal: true });
   assert.match((await read("tie.txt")).reason, /policy denied/);
   sessionStart();
   await command("sandbox yolo");
@@ -1742,7 +1742,7 @@ test("invalid configuration fails closed", async () => {
     [{ defaultGroup: "projectEntry", groups: { projectEntry: { toolz: {} } } }, /groups\.projectEntry: unknown key "toolz"/],
     [{ defaultGroup: "projectEntry", groups: { projectEntry: { tools: { write: { "**": false } } } } }, /expected a group name/],
     [{ defaultGroup: "projectEntry", groups: { projectEntry: {}, allow: { tools: { read: "deny" } } } }, /terminal/],
-    [{ groups: {}, allowProjectPolicyLooserThanGlobal: true }, /unknown key/],
+    [{ groups: {}, allowProjectPolicyLooseningGlobal: true }, /unknown key/],
     [{ defaultGroup: "projectEntry", groups: { projectEntry: { tools: { unsupported: { "*": "allow" } } } } }, /object rules/],
   ]) {
     config("project", value);
@@ -1996,7 +1996,7 @@ test("defaultGroup selects one entry without implicit global or built-in fallbac
   assert.equal(policy.defaultSandbox().path([join(dirs.project, ".env")]), "deny");
   assert.equal(loadPolicy(dirs.project, false)("write", {}), "ask");
 
-  config("global", { ...global, allowProjectPolicyLooserThanGlobal: true });
+  config("global", { ...global, allowProjectPolicyLooseningGlobal: true });
   policy = loadPolicy(dirs.project, true);
   assert.equal(policy("read", {}), "allow");
   assert.equal(policy.defaultSandbox().domain("org.example"), "allow");
@@ -2150,8 +2150,8 @@ test("tools arrays and the old override option are not configuration keys", () =
     config("global", { [key]: true });
     assert.throws(() => loadPolicy(dirs.project, true), { message: new RegExp(`unknown key "${key}"`) });
   }
-  config("global", { allowProjectPolicyLooserThanGlobal: null });
-  assert.throws(() => loadPolicy(dirs.project, true), /allowProjectPolicyLooserThanGlobal: expected a boolean/);
+  config("global", { allowProjectPolicyLooseningGlobal: null });
+  assert.throws(() => loadPolicy(dirs.project, true), /allowProjectPolicyLooseningGlobal: expected a boolean/);
 });
 
 test("tool path rules retain symlink deny protection across scopes", () => {
@@ -2167,7 +2167,7 @@ test("tool path rules retain symlink deny protection across scopes", () => {
 test("tool symlink deny protection keeps strict ties with the global opt-in", () => {
   mkdirSync(join(dirs.project, "target"), { recursive: true });
   symlinkSync("target", join(dirs.project, "alias"), "dir");
-  config("global", { allowProjectPolicyLooserThanGlobal: true, defaultGroup: "shared", groups: {
+  config("global", { allowProjectPolicyLooseningGlobal: true, defaultGroup: "shared", groups: {
     shared: { tools: { read: { "target/fixture.txt": "deny" } } },
   } });
   config("project", { defaultGroup: "local", groups: { local: { tools: { "*": "shared", read: {
@@ -2267,7 +2267,7 @@ test("invalid tool path traversal fails closed for reachable path restrictions",
   mkdirSync(project, { recursive: true });
   mkdirSync(outside);
   symlinkSync(outside, join(project, "linked"), "dir");
-  config("global", { allowProjectPolicyLooserThanGlobal: true, defaultGroup: "entry", groups: {
+  config("global", { allowProjectPolicyLooseningGlobal: true, defaultGroup: "entry", groups: {
     entry: { tools: {
       read: { "protected/**": "restricted" }, write: { "review/**": "ask", "**": "allow" },
       edit: "pass", "edi?": { "linked/**": "allow" }, bash: "allow",
@@ -2528,7 +2528,7 @@ test("sandbox ranks resource terminals by specificity and opted-in project origi
   const globalPath = [join(dirs.project, "global", "file")];
   assert.equal(rules.path(globalPath), "deny");
   assert.equal(loadPolicy(dirs.project, false).sandbox("bash", {}).domain("outside.test"), "ask");
-  config("global", { ...global, allowProjectPolicyLooserThanGlobal: true });
+  config("global", { ...global, allowProjectPolicyLooseningGlobal: true });
   const override = loadPolicy(dirs.project, true).sandbox("bash", {});
   assert.equal(override.domain("secret.example.com"), "ask");
   assert.equal(override.domain("blocked.example.com"), "deny");
@@ -2562,8 +2562,8 @@ test("sandbox ranks terminal rules from every matching tool overlay and resource
     network: { "*": "entry", "global.test": "allow" },
     unauthenticatedSocksProxy: { "127.0.0.1:40123": "allow" },
   } } } });
-  const check = (allowProjectPolicyLooserThanGlobal) => {
-    config("global", { ...global, allowProjectPolicyLooserThanGlobal });
+  const check = (allowProjectPolicyLooseningGlobal) => {
+    config("global", { ...global, allowProjectPolicyLooseningGlobal });
     const policy = loadPolicy(dirs.project, true);
     const input = { command: "printf fixture" };
     assert.equal(policy("bash", input), "pass");
@@ -2571,20 +2571,20 @@ test("sandbox ranks terminal rules from every matching tool overlay and resource
     assert.equal(sandbox.domain("api.branch.test"), "allow", "terminal rank, not gate rank");
     assert.equal(sandbox.domain("api.leaf.test"), "allow", "losing tool branch contributes");
     assert.equal(policy.defaultSandbox().domain("api.leaf.test"), "deny");
-    assert.equal(sandbox.domain("global.test"), allowProjectPolicyLooserThanGlobal ? "allow" : "ask");
+    assert.equal(sandbox.domain("global.test"), allowProjectPolicyLooseningGlobal ? "allow" : "ask");
     assert.equal(sandbox.path([join(dirs.project, "fixtures/visible/file")]), "allow");
     assert.equal(sandbox.path([join(dirs.project, "fixtures/hidden/file")]), "deny");
     if (process.platform === "darwin") assert.deepEqual(sandbox.unixSocketPaths(), {
       literal: [join(dirs.project, "run/fixture.sock")], subtree: [join(dirs.project, "run/local")], allowAll: false,
     });
-    assert.equal(sandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:40123").action, allowProjectPolicyLooserThanGlobal ? "allow" : "deny");
+    assert.equal(sandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:40123").action, allowProjectPolicyLooseningGlobal ? "allow" : "deny");
   };
   check(false);
   check(true);
 });
 
 test("filesystem compiler rejects unrepresentable overlaps with the global opt-in", () => {
-  config("global", { allowProjectPolicyLooserThanGlobal: true, defaultGroup: "shared", groups: {
+  config("global", { allowProjectPolicyLooseningGlobal: true, defaultGroup: "shared", groups: {
     shared: { sandbox: { filesystem: { "**": "default", "/**": "allowRead", "restricted": "deny" } } },
   } });
   config("project", { defaultGroup: "local", groups: { local: { sandbox: { filesystem: {
@@ -2601,8 +2601,8 @@ test("built-in credential rules defeat broad grants and the opt-in leaves global
   } } };
   config("project", { defaultGroup: "projectEntry", groups: { projectEntry: { sandbox: { filesystem: { "**": "default", "./**": "pass" } } } } });
   const path = [join(dirs.project, ".env")];
-  for (const allowProjectPolicyLooserThanGlobal of [false, true]) {
-    config("global", { ...global, allowProjectPolicyLooserThanGlobal });
+  for (const allowProjectPolicyLooseningGlobal of [false, true]) {
+    config("global", { ...global, allowProjectPolicyLooseningGlobal });
     assert.equal(loadPolicy(dirs.project, true).defaultSandbox().path(path), "deny");
     const nonProject = loadPolicy(dirs.project, false);
     assert.equal(nonProject.defaultSandbox().path(path), "deny");
@@ -2641,7 +2641,7 @@ test("allowRead is filesystem-only and resolves named filesystem groups with res
   assert.equal(policy.defaultSandbox().path(paths("alias/draft"), true, "read"), "allow");
   assert.equal(policy.defaultSandbox().path(paths("alias/draft"), true, "write"), "allow");
   assert.equal(policy.defaultSandbox().path(paths("alias/output"), true, "write"), "allow");
-  config("global", { defaultGroup: "globalEntry", groups, allowProjectPolicyLooserThanGlobal: true });
+  config("global", { defaultGroup: "globalEntry", groups, allowProjectPolicyLooseningGlobal: true });
   policy = loadPolicy(dirs.project, true);
   assert.equal(policy.defaultSandbox().path(paths("alias/draft"), true, "write"), "allow");
   assert.equal(loadPolicy(dirs.project, false).defaultSandbox().path(paths("alias/draft"), true, "write"), "deny");
@@ -3384,7 +3384,7 @@ test("user_bash confines both operator shell forms without agent tool prompts or
   assert.equal(await shell(false), undefined);
   await command("sandbox network enforce");
   assert.equal(typeof (await shell(false)).operations.exec, "function");
-  config("global", { allowProjectPolicyLooserThanGlobal: true, defaultGroup: "globalEntry", groups: { globalEntry: { userShell: "allow" } } });
+  config("global", { allowProjectPolicyLooseningGlobal: true, defaultGroup: "globalEntry", groups: { globalEntry: { userShell: "allow" } } });
   sessionStart();
   assert.equal(await shell(false), undefined);
   await command("sandbox userShell enforce");
@@ -3397,7 +3397,7 @@ test("user_bash confines both operator shell forms without agent tool prompts or
 });
 
 test("userShell treats all matches as equally specific and honors the global opt-in for project terminals", () => {
-  const global = (userShell, allowProjectPolicyLooserThanGlobal) => ({ allowProjectPolicyLooserThanGlobal, defaultGroup: "globalEntry", groups: {
+  const global = (userShell, allowProjectPolicyLooseningGlobal) => ({ allowProjectPolicyLooseningGlobal, defaultGroup: "globalEntry", groups: {
     globalEntry: { tools: { bash: "shell" }, userShell: "pass" },
     shell: { userShell }, inherited: { userShell: "allow" },
   } });
@@ -3619,7 +3619,7 @@ test("foreign canonical Bash and searches reject policy allow, deny, ask and pas
 });
 
 test("unauthenticatedSocksProxy ranks listener selectors independently from destinations", () => {
-  config("global", { allowProjectPolicyLooserThanGlobal: true, defaultGroup: "globalEntry", groups: {
+  config("global", { allowProjectPolicyLooseningGlobal: true, defaultGroup: "globalEntry", groups: {
     globalEntry: { sandbox: {
       network: { "destination.example.com": "ask" },
       unauthenticatedSocksProxy: { "127.*:*": "follow", "localhost:4501": "deny" },
@@ -3657,7 +3657,7 @@ test("unauthenticatedSocksProxy ranks one decision with session override and opt
   const endpoint = "127.0.0.1:4510";
   const variable = "${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}";
   const sandbox = (action, pattern = endpoint) => ({ unauthenticatedSocksProxy: { [pattern]: action } });
-  const global = (allowProjectPolicyLooserThanGlobal, base, overlay) => ({ allowProjectPolicyLooserThanGlobal, defaultGroup: "globalEntry", groups: {
+  const global = (allowProjectPolicyLooseningGlobal, base, overlay) => ({ allowProjectPolicyLooseningGlobal, defaultGroup: "globalEntry", groups: {
     globalEntry: { tools: { bash: "overlay" }, sandbox: sandbox(base) },
     overlay: { sandbox: sandbox(overlay) },
   } });

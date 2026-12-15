@@ -120,7 +120,7 @@ is `ask`; other entry groups are not tried implicitly.
 
 At equal specificity, the action order is `deny` > `ask` > `pass` > `allow`,
 then project > global > built-in. The **global** file can set
-`"allowProjectPolicyLooserThanGlobal": true` (default `false`) to prefer a
+`"allowProjectPolicyLooseningGlobal": true` (default `false`) to prefer a
 project terminal rule over a non-project terminal rule in a tie, even when the
 project rule is less strict. For example, a tied project `allow` can beat a
 global `ask` or `deny`. The option does not change global vs. built-in ties.
@@ -915,7 +915,7 @@ This is not a recursive credential-name filter. Nested credentials and
 otherwise named files (for example, `./service/.env` or `./.env.staging`)
 need explicit rules. A broad custom grant does not replace a more specific
 shipped credential denial. An equally specific project rule can win only when
-`allowProjectPolicyLooserThanGlobal` is enabled; independent confinement checks
+`allowProjectPolicyLooseningGlobal` is enabled; independent confinement checks
 still apply.
 
 ## Approval

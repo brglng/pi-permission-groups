@@ -1,5 +1,5 @@
 {
-  "allowProjectPolicyLooserThanGlobal": false,
+  "allowProjectPolicyLooseningGlobal": false,
   "approvalTimeoutMs": 0,
   "defaultGroup": "default",
   "groups": {

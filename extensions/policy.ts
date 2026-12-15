@@ -47,7 +47,7 @@ type Config = {
   // Only explicitly selected entries participate in entry selection.
   defaultGroup?: string;
   groups: ReadonlyMap<string, Group>;
-  allowProjectPolicyLooserThanGlobal: boolean;
+  allowProjectPolicyLooseningGlobal: boolean;
   approvalTimeoutMs: number;
   trustedPi2Installation?: string;
   sourceDigest?: string;
@@ -332,7 +332,7 @@ function sessionToolConfig(session: SessionRules): Pick<Config, "groups" | "defa
 function parseConfig(value: unknown, global: boolean, inherited?: Config["groups"], fallbackGroup?: string): Config {
   const shipped = value === defaultConfig;
   const keys = ["groups", "defaultGroup"];
-  if (global) keys.push("allowProjectPolicyLooserThanGlobal", "approvalTimeoutMs", "trustedPi2Installation");
+  if (global) keys.push("allowProjectPolicyLooseningGlobal", "approvalTimeoutMs", "trustedPi2Installation");
   const root = new Map(entries(value, "config", keys));
   let trustedPi2Installation: string | undefined;
   if (root.has("trustedPi2Installation")) {
@@ -347,9 +347,9 @@ function parseConfig(value: unknown, global: boolean, inherited?: Config["groups
   if (typeof timeout !== "number" || !Number.isInteger(timeout) || timeout < 0 || timeout > 2_147_483_647) {
     invalid("config.approvalTimeoutMs", "expected an integer from 0 to 2147483647");
   }
-  const allowProjectPolicyLooserThanGlobal = root.get("allowProjectPolicyLooserThanGlobal") ?? defaultConfig.allowProjectPolicyLooserThanGlobal;
-  if (root.has("allowProjectPolicyLooserThanGlobal") && typeof root.get("allowProjectPolicyLooserThanGlobal") !== "boolean") {
-    invalid("config.allowProjectPolicyLooserThanGlobal", "expected a boolean");
+  const allowProjectPolicyLooseningGlobal = root.get("allowProjectPolicyLooseningGlobal") ?? defaultConfig.allowProjectPolicyLooseningGlobal;
+  if (root.has("allowProjectPolicyLooseningGlobal") && typeof root.get("allowProjectPolicyLooseningGlobal") !== "boolean") {
+    invalid("config.allowProjectPolicyLooseningGlobal", "expected a boolean");
   }
   const groups = new Map(inherited);
   for (const [name, definition] of root.has("groups") ? entries(root.get("groups"), "groups") : []) {
@@ -452,7 +452,7 @@ function parseConfig(value: unknown, global: boolean, inherited?: Config["groups
     visited.add(name);
   }
   for (const name of groups.keys()) visit(name);
-  return { defaultGroup, groups, allowProjectPolicyLooserThanGlobal: allowProjectPolicyLooserThanGlobal === true,
+  return { defaultGroup, groups, allowProjectPolicyLooseningGlobal: allowProjectPolicyLooseningGlobal === true,
     approvalTimeoutMs: timeout, trustedPi2Installation };
 }
 
@@ -1188,7 +1188,7 @@ export function loadPolicy(cwd: string, trusted: boolean): Policy & { approvalTi
     for (const group of config?.groups.values() ?? []) if (!origins.has(group)) origins.set(group, origin);
   }
   const groups = project?.groups ?? global?.groups ?? builtinConfig.groups;
-  const preferProject = global?.allowProjectPolicyLooserThanGlobal ?? builtinConfig.allowProjectPolicyLooserThanGlobal;
+  const preferProject = global?.allowProjectPolicyLooseningGlobal ?? builtinConfig.allowProjectPolicyLooseningGlobal;
   const entry = project?.defaultGroup ?? global?.defaultGroup ?? builtinConfig.defaultGroup!;
   const config = { groups, defaultGroup: entry };
   const select = (tool: string, input: Record<string, unknown>) => resolveTools(config, tool, input, cwd, origins, preferProject);
