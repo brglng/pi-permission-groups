@@ -3,6 +3,34 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.14.0
+
+- Always provide `sandbox_*` aliases for all 11 supported tools, including
+  `sandbox_read`, `sandbox_write`, and `sandbox_edit`, regardless of canonical
+  tool ownership. Override canonical tools only when provided by Pi (`builtin`),
+  leaving 3rd-party overrides in place and redirecting unowned canonical calls
+  to their `sandbox_*` alias with its registered parameter schema.
+- Surface full sandbox executor diagnostics (error code, failed path or Linux
+  path hint, full message, registered schema with `filesystemAccess`, and
+  partial side-effects warning) on both macOS and Linux, including when
+  sandboxed shell commands exit non-zero. Gate the `pi2.nvim` stock-Bash
+  reminder on `pi2.nvim` RPC sessions.
+- Ask for `filesystemAccess` approval in the extension and pass approved
+  requests directly to the sandbox executor without pre-ask compilation
+  preflights; allow arbitrary ask-eligible `filesystemAccess` paths on `grep`
+  and `find` (stock and `pi2.nvim` companion) and parent write paths on `write`.
+- Enable `pi2.nvim` (`sandbox_find`, `sandbox_grep`) and `@ff-labs/pi-fff`
+  (`sandbox_fffind`, `sandbox_ffgrep`, `sandbox_fff-multi-grep`) companion
+  workers on Linux as well as macOS, and detect registered FFF tools without
+  checking tool provenance.
+- Pin `@brglng/sandbox-runtime` `0.0.88`, remove non-upstream
+  `supportsProbeFreeSandboxExecution` checks, remove `"/**": "allowRead"` from
+  the built-in `default` group (allowing user/project configs to opt into
+  `"/**": "allowRead"` as a read-only root baseline), and use `pass` for
+  built-in `network` and `unixSockets` defaults.
+- Move trusted `pi2.nvim` installation configuration to global
+  `trustedPi2Installation` in `config.json`.
+
 ## 0.13.0
 
 - Confine stock Bash, PowerShell, and search tools under their canonical names

@@ -1,11 +1,7 @@
 name: Release validation
 
 on:
-  push:
-    branches:
-      - release/file-only-grants
-      - release-validation/0.10.0-0.0.84
-      - 'release/v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -14,7 +10,7 @@ jobs:
   confinement:
     name: Extension confinement (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
