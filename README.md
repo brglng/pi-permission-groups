@@ -339,17 +339,23 @@ symlinks:
 | --- | --- | --- |
 | `bash`, `powershell` | `sandbox_bash`, `sandbox_powershell` | Filesystem and network, independently |
 | `grep`, `find`, `ls` | `sandbox_grep`, `sandbox_find`, `sandbox_ls` | Filesystem |
-| `read`, `write`, `edit` | None | Filesystem (native path checks; `allow` bypasses those checks) |
+| `read`, `write`, `edit` | `sandbox_read`, `sandbox_write`, `sandbox_edit` | Filesystem (native path checks; `allow` bypasses those checks) |
 | `fffind`, `ffgrep`, `fff-multi-grep` | `sandbox_fffind`, `sandbox_ffgrep`, `sandbox_fff-multi-grep` | No guarded canonical route; use an alias with filesystem enforcement active |
 
-- After startup or reload, the extension wraps tools that Pi reports as built-in
-  in the first `before_agent_start`, after all `session_start` and
+- After startup or reload, the extension overrides a canonical tool only when
+  Pi provides it (`builtin`, not overridden by a third-party extension). This
+  binding runs in the first `before_agent_start`, after all `session_start` and
   `resources_discover` handlers have finished and before Pi selects the tool
-  loadout for that request. It leaves identifiable foreign owners in place.
-  While a relevant sandbox layer is active, canonical calls without a recognized
-  guarded owner are blocked regardless of tool policy, including before wrappers
-  are installed. With the relevant layers off, known owners follow ordinary tool
-  policy. Alias guidance appears on rejection. Neither route falls back to
+  loadout for that request. When owned, the canonical tool provides
+  `filesystemAccess` and does not redirect to `sandbox_*`. When not owned,
+  canonical calls with a relevant sandbox layer active are blocked regardless
+  of tool policy (including before wrappers are installed) and redirect to the
+  corresponding `sandbox_*` alias with its registered parameter schema, without
+  telling the model to retry the canonical tool. All 11 supported tools
+  (`bash`, `powershell`, `grep`, `find`, `ls`, `read`, `write`, `edit`,
+  `fffind`, `ffgrep`, `fff-multi-grep`) always have `sandbox_*` aliases
+  provided regardless of canonical ownership. With the relevant layers off,
+  known owners follow ordinary tool policy. Neither route falls back to
   unconfined execution when required confinement is unavailable.
 - Guarded shell and search tools use the same checks as their stock aliases;
   both routes use the original tool's policy. `ls` and the file tools use
@@ -390,36 +396,35 @@ Pi can approve an entire batch before any tools start.
   filesystem approval for an alias does not authorize the canonical route, or
   vice versa. An `allow` on the original skips the alias's tool prompt, not its
   sandbox.
-- Aliases usually follow the availability of the original tools, not mode or
-  permission changes. They fail closed without active enforcement or a working
-  backend. Except for standalone PowerShell, a Pi tool allowlist must include
-  both the original and its alias. The extension does not activate excluded
-  originals or override an alias already occupied by another tool.
+- All 11 supported tools (`bash`, `powershell`, `grep`, `find`, `ls`, `read`,
+  `write`, `edit`, `fffind`, `ffgrep`, `fff-multi-grep`) always have `sandbox_*`
+  aliases provided regardless of canonical ownership.
+  An alias is offered alongside an eligible selected original, or can be
+  selected on its own (for example, `pi --tools read,sandbox_bash`). Pi's
+  allowlist and exclusions still apply. The extension does not activate
+  excluded originals or override occupied aliases. Aliases fail closed without
+  active enforcement or a working backend; companion aliases additionally
+  require their verified original implementation.
 
 | Alias | Options and behavior |
 | --- | --- |
 | `sandbox_bash`, `sandbox_powershell` | Stock arguments (plus `filesystemAccess`), timeouts, and results. Execution uses the OS sandbox. |
 | `sandbox_grep`, `sandbox_find` | Stock options; the standard implementations use `rg` or `fd` from `PATH` inside the sandbox. |
 | `sandbox_ls` | Stock schema and formatting; requires filesystem enforcement. |
+| `sandbox_read`, `sandbox_write`, `sandbox_edit` | Stock schema and formatting; uses native path checks with filesystem enforcement. |
 
-In Pi2, `sandbox_bash` supports built-in Pi Bash features only, not Pi2 background
-tasks, deadlines, or task controls.
+When running in `pi2.nvim`, alias redirection and retry guidance for
+`sandbox_bash` include a reminder that `sandbox_bash` supports only built-in Pi
+Bash features, not Pi2 Bash features (such as background tasks, deadlines, or
+task controls).
 
-Confined Bash and PowerShell calls (canonical tools and aliases) retain the
-stock combined output, truncation/file notices, and structured result fields.
-They also report the exact exit or process error code when available and append
-separate UTF-8 `stdout` and `stderr` inline, including output captured before a
-timeout, cancellation, or runtime error. These separate streams have no
-extension-side truncation; Pi, the provider, or the model context may still
-limit what is delivered. Shell redirections still apply, so output redirected
-to a file is not part of the captured streams. Calls are not rerun to recover
-output.
-
-Confined native `grep` and `find` report the process status when available but
-keep their normal filtered and limited search output. Raw `rg`/`fd` records and
-stderr can contain paths or results the search would otherwise hide, so those
-streams are not shown. Tools that do not launch a process retain their native
-errors without synthetic exit codes or streams.
+Confined Bash and PowerShell calls retain stock Pi output and errors. A failed
+command can also include [filesystem retry guidance](#shell-access) when a
+sandbox denial or path hint is reported. Confined native `grep` and `find` retain their
+usual search results and errors. If sandbox setup, launch, or its private
+transport fails, the tool reports the executor's full error message separately.
+A command's output or exit status alone is not evidence of an executor failure.
+Commands are never retried automatically.
 
 ##### PowerShell Selection
 
@@ -435,42 +440,66 @@ errors without synthetic exit codes or streams.
 
 #### Pi2 and FFF Companion Search
 
-When `PI_PERMISSION_GROUPS_PI2_ROOT` is set to a trusted absolute installation
-outside the workspace before launching Pi, `sandbox_grep` and `sandbox_find`
-reuse Pi2's options and implementation if the corresponding effective tool
-comes from that installation's `extensions/search-tools.ts`. An unrecognized
-owner does not contribute code or options to these aliases. If the effective
-`fffind`, `ffgrep`, or `fff-multi-grep` comes from `@ff-labs/pi-fff` installed
-by Pi in its global npm directory, the corresponding `sandbox_` alias uses
-that implementation. Project installations and lookalike files do not qualify.
+To enable Pi2 companion search, set `"trustedPi2Installation": "/absolute/path/to/pi2.nvim"`
+at the top level of your global permission-groups `config.json` before launching
+Pi. The setting is optional and has no default. Use a literal absolute path,
+or a literal path starting with `~/` (`~` alone means the current user's home).
+Other users' home shortcuts such as `~otheruser` are not supported. The setting
+is not allowed in project configuration, even for trusted projects. The
+user config must be a regular file at its canonical path, and neither the
+config nor the installation may be inside the workspace.
+
+`sandbox_grep` and `sandbox_find` reuse Pi2's options and implementation if the
+corresponding effective tool comes from that installation's CLI-loaded
+`extensions/search-tools.ts`. With filesystem
+confinement required, use these aliases for Pi2 search. If the Pi2 CLI search
+owner cannot be verified, the extension will not substitute stock search.
+With filesystem confinement off, canonical Pi2 searches follow ordinary tool
+policy. Pi2 does not replace the built-in `ls` tool.
+
+For FFF tools, the extension does not check which extension provides `fffind`,
+`ffgrep`, or `fff-multi-grep`. Whenever those tools exist in the tool registry
+(and `@ff-labs/pi-fff` is installed by Pi in its global npm directory outside
+the workspace), the extension assumes they are provided by `@ff-labs/pi-fff`,
+provides `sandbox_fffind`, `sandbox_ffgrep`, and `sandbox_fff-multi-grep`, and
+runs `@ff-labs/pi-fff`'s implementation inside the confined worker. Project
+installations and lookalike files are not loaded by the worker.
 Companion searches return only their per-call framed result or error. Worker
 stdout carries the protocol, stderr can contain private or unrelated runtime
 output, and a retained worker's exit status is not a per-call exit code. Those
 process streams and worker exit statuses are not shown.
 
-The installation identities are pinned when the extension first starts in a
-Pi process. Restart Pi after moving or updating a trusted installation.
+The trust setting and installation identities are pinned when the extension
+first starts in a Pi process. `/reload` does not add or change trust. Restart Pi
+after changing the setting or moving or updating a trusted installation.
 
-- **Platform and privacy:** Workers load only the verified extension, after
-  OS confinement is active. Denied file contents are protected, but enumeration
-  can expose denied filenames or counts. A working macOS sandbox backend is
-  required; Linux refuses to launch because the pinned backend cannot guarantee
-  denials on new paths for the duration of a scan.
+- **Platform and privacy:** Companion workers (`pi2.nvim`
+  `sandbox_find`/`sandbox_grep` and `sandbox_ff*`) are supported on **both
+  macOS and Linux**. Workers load only the verified extension, after OS
+  confinement is active. Denied file contents are protected, but enumeration
+  can expose denied filenames or counts. On macOS, workers use exact-filesystem
+  snapshots and can retain an FFF worker across calls when no temporary
+  filesystem grants are active. On Linux, workers use standard bind-mount
+  confinement and run per call without retaining workers across calls.
 - **Policy checks:** Aliases use the same `filesystemAccess` schema on all
   platforms. They reject unsupported confinement before requesting access and
   never substitute an unconfined call. Path policy is checked before launch or
-  reuse and before results are returned. Policy paths that resolve through
-  aliases, and filesystem grants or restrictions that need globs, are rejected.
-- **Runtime rules:** The runtime renders read and write rules from the same
-  validated path snapshot without resolving paths again. Denies take precedence
-  and protect denied paths and their ancestors from moves. Verified public SSH
-  files remain exact-file read exceptions.
+  reuse and before results are returned. On macOS, policy paths that resolve
+  through aliases, and filesystem grants or restrictions that need globs, are
+  rejected.
+- **Runtime rules:** On macOS, the runtime renders read and write rules from
+  the same validated exact-filesystem path snapshot without resolving paths
+  again; denies take precedence and protect denied paths and their ancestors
+  from moves, while verified public SSH files remain exact-file read
+  exceptions. On Linux, standard bind-mount confinement applies per call.
 - **FFF workspace:** FFF indexes the whole workspace in a private worker, not an
   ambient database. Start Pi outside your home directory and the filesystem
   root; only workspace-relative path constraints are supported.
-- **Cursors:** Reuse a cursor with the same tool and arguments. Cursors expire
-  on worker exit, a change in owner, workspace, or effective permissions, or
-  idle timeout.
+- **Cursors:** On macOS, reuse a cursor with the same tool and arguments when
+  an FFF worker is retained (no temporary grants); cursors expire on worker
+  exit, a change in owner, workspace, or effective permissions, or idle
+  timeout. On Linux (and whenever temporary grants are active), workers are not
+  retained across calls, so returned cursors are not reusable.
 
 #### Operator Shell (`!` and `!!`)
 
@@ -649,16 +678,17 @@ authentication path. Linux cannot use the macOS SSH-agent socket grant.
 
 #### OS Backend Requirements
 
-OS confinement uses `@brglng/sandbox-runtime`. If the backend cannot enforce
-policy, confined calls fail rather than running unsandboxed. A named filesystem
+OS confinement uses `@brglng/sandbox-runtime`. When the runtime reports that
+it cannot start a confined call, the extension does not retry it unsandboxed.
+A named filesystem
 branch combining a rich glob with another path pattern must have a provably
 representable intersection; for example, a literal ancestor can gate a glob,
 but a partially overlapping gate that needs a new pattern is rejected.
 
 - **macOS:** Requires a functioning `sandbox-exec` and a runtime with trusted
   absolute bootstrap executables.
-- **Linux:** Requires a runtime that verifies and uses the same system `bwrap`
-  for its namespace probe and launch, absolute system helpers from `/usr/bin`
+- **Linux:** Requires a runtime that statically verifies the system `bwrap`
+  and uses it at launch, absolute system helpers from `/usr/bin`
   or `/bin`, and its bundled seccomp helper. The check requires `socat`, even
   in filesystem-only mode. With network enforcement, bridges start with a
   fixed shell and environment. The workload shell and its environment
@@ -673,25 +703,51 @@ When using this repository’s project policy on Linux, both writable checkout
 roots must exist: `~/github/brglng/pi-permission-groups` and
 `~/github/brglng/sandbox-runtime`.
 
-#### Shell Access and Diagnostics
+#### Known Limitation: macOS Sandbox Enforcement
+
+When sandboxing is enforced, the extension trusts the fixed path
+`/usr/bin/sandbox-exec` only if it is an executable regular file and it and each
+of its parent directories are root-owned, are not symlinks, and have no group or
+other write bits. If any check fails, the tool does not run.
+
+This check uses POSIX metadata only. It relies on macOS system-volume
+protections and does not inspect ACLs. It also does not probe whether
+`sandbox-exec` enforces its profile. In some macOS launch contexts, including
+some Node.js launches, `sandbox-exec` can accept a profile without enforcing it.
+This also applies to exact regular-file grants. Verify enforcement independently in your launch environment before relying on
+the macOS sandbox for isolation.
+
+#### Shell Access
 
 - **Reads:** The shell can generally read ordinary paths, including outside
-  the project.
+  the project. The current backends cannot enforce a general ask rule for
+  all reads outside the workspace; configure specific path restrictions instead.
 - **Writes:** The shell needs an allowed path, except for runtime scratch
   space (such as `/tmp/agents`) and required devices. There is no general write
   grant for `/tmp`. Explicit restrictions must still be enforced or execution
   is refused. These exceptions are for shell calls, not native path tools.
-- **Diagnostics:** With filesystem enforcement active and host/runtime support,
-  guarded shell tools and shell aliases can report best-effort diagnostics for
-  that invocation. macOS reports kernel denials; Linux reports possible blocked
-  writes. A Linux hint is not a denial or permission decision: the write may
-  have been allowed.
 
-OS filesystem denials do **not** synchronously open an approval dialog.
-Missing diagnostics do not rule out a denial. Neither kind of report establishes
-why a command exited or whether access can be approved. Do not infer what access to
-request from output or diagnostics alone. Check for partial side effects before
-a manual retry, and retry only if safe. Commands are never retried automatically.
+OS filesystem denials do **not** synchronously open an approval dialog. On both
+macOS and Linux, when the sandbox executor fails or denies filesystem access
+(including non-zero exits with macOS `kernel-denial` or Linux
+`possible-blocked-write` path hints), the tool surfaces the failed path or path
+hint (if any), the executor error code and full message, a partial side-effects
+warning, retry/alias instructions (retry the same owned tool with
+`filesystemAccess`, or call `sandbox_*` if not owned), and the destination's
+full registered parameter schema. Check for partial side effects and retry only
+if safe. When a tool call includes `filesystemAccess`, the extension evaluates
+policy (`deny` blocks, `ask` prompts in the extension, `allow`/`pass` proceeds)
+and passes the approved request straight to the sandbox executor without
+preflighting whether it will compile or succeed; if the executor fails again for
+any reason, the same guidance is returned.
+
+macOS kernel records may be unavailable or incomplete. Linux write-attempt
+records are advisory, not verified denials. When the OS wrapper and command
+share an exit status and stderr without a separate trusted diagnostic, the
+extension cannot identify which failed and keeps the ordinary tool result.
+A persistent search companion's stderr and exit status cannot authenticate a
+filesystem denial for an individual request. Never infer what access to request
+from stdout or stderr.
 
 #### Requesting Filesystem Access
 
@@ -708,15 +764,23 @@ objects with `path`, `kind` (`read` or `write`), and `reason`. For example:
 
 Tool approval and filesystem approval are separate. `filesystemAccess` does
 not change how tool policy matches the command, search arguments, or operation
-path, and is not accepted on unconfined routes.
+path, and is not accepted on unconfined routes. When a tool call includes
+`filesystemAccess`, the extension evaluates policy (`deny` blocks, `ask`
+prompts in the extension, `allow`/`pass` proceeds) and passes the approved
+request straight to the sandbox executor without preflighting whether it will
+compile or succeed; if the executor fails again for any reason, the same
+retry/alias guidance is returned.
 
 - **Confined shell calls:** Approval happens before launch. Do not use globs
   in requests. Each distinct `ask` request needs its own approval; `allow`
   paths do not prompt. Shell directory grants cover their subtrees; prefer
   file requests where possible.
-- **Guarded file tools and path-scoped confined searches:** Supply at most one
-  request, for the same explicit operation path and access type. It uses the
-  tool's existing filesystem approval prompt.
+- **Confined `grep` and `find` (stock and Pi2 companion):** Accept one or more
+  `filesystemAccess` requests for ask-eligible paths (not limited to matching
+  `input.path`, and allowed when `path` is omitted).
+- **Guarded `ls`, `read`, `write`, `edit` (canonical tools and `sandbox_*` aliases):**
+  Also accept `filesystemAccess` requests (including `ls` with omitted `path`
+  and `write` parent directories), using the tool's filesystem approval prompt.
 - **Refusals:** Only `ask` access prompts. Hard denies and writes to `allowRead`
   paths cannot be approved. A refused request stops the operation from running.
 
@@ -726,14 +790,15 @@ path, and is not accepted on unconfined routes.
   query path filters. It still checks access to the whole workspace for
   indexing. A narrow declaration does not replace that check or widen its
   grant.
-- A file that needs approval must be an existing canonical regular file with
-  one hard link and an exact literal `ask` rule. Before prompting, FFF requires
-  a macOS runtime that verifies file-only Seatbelt enforcement. If the probe
-  is unavailable or fails, FFF refuses before prompting; you can still declare
-  an already-allowed file.
+- On macOS, a file that needs approval must be an existing canonical regular
+  file with one hard link and an exact literal `ask` rule. Approved requests
+  are passed straight to the sandbox executor without preflighting compilation
+  before prompting, and without testing whether the profile takes effect. An
+  explicit failure does not trigger a broader fallback.
 - Directory requests cover their subtrees. FFF refuses combined profiles that
-  cannot preserve denied descendants. A worker with filesystem grants is
-  discarded after the call, so its cursors cannot be reused.
+  cannot preserve denied descendants. On macOS, a worker with temporary
+  filesystem grants is discarded after the call, so its cursors cannot be
+  reused; on Linux, companion workers always run per call without retention.
 
 ##### Grant Scope and Lifetime
 
@@ -755,9 +820,12 @@ root must also exist unless an existing writable directory already covers it.
 Some combinations cannot be safely compiled:
 
 - An effective filesystem-root read `ask` (including a miss) or `deny`.
-  Use explicit delegation to a baseline the backend can enforce, such as
-  `"filesystem": { "**": "default" }`. A wildcard delegation does not
-  supply exact-file approval provenance for confined FFF.
+  This includes the shipped `/**: ask` baseline when effective. An explicit
+  `filesystemAccess` approval cannot make it representable: the current
+  backends cannot combine an arbitrary root restriction with the trusted
+  bootstrap and narrower access rules. The sandboxed command is refused.
+  A wildcard delegation does not supply exact-file approval provenance for
+  confined FFF.
 - Grants below an explicit denied or `ask` root.
 - Read-only directory grants containing an explicit restriction or write grant.
 - Restrictions covering required runtime write paths.

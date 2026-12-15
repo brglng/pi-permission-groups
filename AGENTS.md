@@ -9,12 +9,22 @@ Backward compatibility is not a goal of this project. Do not consider backward c
 - Never hardcode permission policies in implementation code. Define all built-in policies in the `default` group of `extensions/default-config.json`. If the schema cannot express an intended policy, stop and ask the user how to proceed.
 - Never implicitly allow environment variables. Explicitly list each variable a policy uses in the declaring group's `allowedEnvironmentVariables`.
 
+## Sandbox executor
+
+- Never add sandbox executor preflight checks or probing in this extension.
+
+## Testing
+
+- Exclude all sandbox-related testing when running local testing. For sandbox-related testing, only truct CI.
+
 ## Release readiness
 
-When preparing a release of either this extension or the sandbox runtime, first create and push a branch named `release/v<version_number>`. Do all release preparation and make all release-related changes on that branch:
+When preparing a release of either this extension or the sandbox runtime:
 
-- For extension releases only, verify compatibility with the latest `pi2.nvim` API. If the extension is incompatible, update it without waiting for further approval and repeat verification until compatibility is confirmed.
-- Never modify `pi2.nvim` itself unless the user explicitly asks you to do so.
-- Check whether the sandbox runtime's upstream has changed since our last sandbox runtime release. If it has, integrate the upstream changes while preserving our additions and intentional behavior changes. Verify that the upstream functionality and our customizations still work together.
-
-Run CI on the release branch. Keep fixing issues and rerunning CI until all checks pass. Then merge the release branch into `main` and publish only after the merge.
+- First create and push a branch named `release/v<version_number>`.
+- Do all release preparation and make all release-related changes on that branch:
+  - For extension releases only, verify compatibility with the latest `pi2.nvim` API. If the extension is incompatible, update it without waiting for further approval and repeat verification until compatibility is confirmed.
+  - Never modify `pi2.nvim` itself unless the user explicitly asks you to do so.
+  - Check whether the sandbox runtime's upstream has changed since our last sandbox runtime release. If it has, integrate the upstream changes while preserving our additions and intentional behavior changes. Verify that the upstream functionality and our customizations still work together.
+  - Run CI on the release branch. Keep fixing issues and rerunning CI until all checks pass, unless user requests ignoring CI result.
+- Merge the release branch into `main` and publish only after the merge.
