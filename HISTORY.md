@@ -3,6 +3,26 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.14.1
+
+- Ask the user in the extension for every `ask`-resolved `filesystemAccess`
+  request before compiling the sandbox profile, including `{ path: "/", kind:
+  "read" }` root-read grants, and defer representability checks to the sandbox
+  compiler/executor so failures return full retry guidance.
+- Validate `allowRead` on unsupported resources (`tools`, `sandbox.userShell`,
+  `sandbox.network`, `sandbox.unixSockets`, `sandbox.unauthenticatedSocksProxy`)
+  at resolution time (`PolicyConfigurationError`) rather than parse time, so
+  shadowed or unreachable `allowRead` rules do not fail config loading.
+- Align sandbox filesystem glob resolution in `sandbox-policy.ts` and
+  `policy.ts` with `@brglng/sandbox-runtime` on the running platform (POSIX
+  character classes, literal invalid/unclosed brackets, macOS `deny`/`ask`
+  subtree matching without widening read grants, and Windows literal brackets).
+- Fix **Deny with Reason** (Pi TUI/select `ctx.ui.input` prompt) and custom
+  denial text in `pi2.nvim`’s `ask` float for sandbox `filesystemAccess`
+  approval prompts, report distinct reasons when a `sandbox_*` alias is
+  unavailable, and reuse 3rd-party `write`/`edit` TUI preview renderers (such
+  as `pi-tidy`) for `sandbox_write` and `sandbox_edit`.
+
 ## 0.14.0
 
 - Always provide `sandbox_*` aliases for all 11 supported tools, including

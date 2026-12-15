@@ -528,10 +528,17 @@ approval. `!!` still excludes output from agent context.
 In `groups.<name>`, the resource maps below accept `pass`, `allow`, `deny`,
 `ask`, or another group visible to that file.
 
-- **Scope:** Sandbox `pass` and `allow` grant only the matching resource check.
-  For filesystem rules, both permit reads and writes. `allowRead` permits reads
-  and denies writes without a grant prompt. It is not a tool action, network
-  action, or valid group name.
+- **Scope:** Across all rule kinds, `pass` means passing the current rule and
+  continuing to check other rules (except on unsandboxed tools, where finally
+  resolving to `pass` is a configuration error). Sandbox `pass` and `allow`
+  grant only the matching resource check; for filesystem rules, both permit
+  reads and writes. `allowRead` permits reads and denies writes without a grant
+  prompt. `allowRead` is reserved (not a valid group name) and is only valid
+  when finally resolved for `sandbox.filesystem`; configuring `allowRead` on
+  `tools` or other sandbox resources (`network`, `unixSockets`,
+  `unauthenticatedSocksProxy`, `userShell`) or `pass` on an unsandboxed tool is
+  a configuration error only if a decision actually resolves to it, not when
+  shadowed or unreachable.
 - **Group overlays:** All sandbox-bearing groups reached by matching tool
   branches participate alongside the selected entry, even if a branch did not
   win the tool decision. Resource references are gates; the deciding resource
@@ -578,9 +585,10 @@ access.
   represent are rejected. Literal sockets outrank subtrees; narrower matching
   subtrees outrank broader ones.
 - **Linux and Android:** Unix sockets cannot be granted by path.
-- **Rules:** `allowRead` is not supported; allowing a socket does not make its
-  protocol read-only. User-configured rules do not support environment patterns
-  and are not silently omitted.
+- **Rules:** `allowRead` is only valid for filesystem rules (resolving a Unix
+  socket rule to `allowRead` is a configuration error; allowing a socket does
+  not make its protocol read-only). User-configured rules do not support
+  environment patterns and are not silently omitted.
 
 **Shipped SSH agent exception.** The host Pi process's `SSH_AUTH_SOCK` is
 explicitly listed in the shipped group's `allowedEnvironmentVariables`. It
@@ -657,6 +665,13 @@ authentication path. Linux cannot use the macOS SSH-agent socket grant.
 | Literal path or trailing `/**` | Native subtree rules | Native mounts for writes and existing denied paths |
 | Interior `*`, `**`, `?`, and simple bracket classes (e.g. `[a-z]`) | Live OS patterns when representable | Supported `allowRead` snapshots only |
 
+- **Platform glob semantics:** Sandbox filesystem glob resolution follows the
+  running platform’s sandbox backend rules. On POSIX platforms (macOS, Linux,
+  Android), `*`, `**`, `?`, and `[...]` character classes match backend parsing
+  (`^`, `!`, `*`, and `?` are literal members inside `[...]`, and invalid or
+  unclosed brackets are treated as literal text), and on macOS `deny`/`ask`
+  globs cover their subtrees without widening `allow`/`pass`/`allowRead` read
+  grants. On Windows, `[` and `]` are treated as literal characters.
 - **macOS globs:** The runtime rejects conflicting glob overlap, grants that
   may intersect a deny, and read-only rules that conflict with narrower write
   grants.
@@ -782,7 +797,9 @@ retry/alias guidance is returned.
   Also accept `filesystemAccess` requests (including `ls` with omitted `path`
   and `write` parent directories), using the tool's filesystem approval prompt.
 - **Refusals:** Only `ask` access prompts. Hard denies and writes to `allowRead`
-  paths cannot be approved. A refused request stops the operation from running.
+  paths cannot be approved. A refused request stops the operation from running;
+  choosing **Deny with Reason** (in the Pi TUI/picker) or entering a custom
+  answer in `pi2.nvim`’s `ask` float returns your reason to the agent.
 
 ##### Confined FFF Requests
 
@@ -819,13 +836,15 @@ root must also exist unless an existing writable directory already covers it.
 
 Some combinations cannot be safely compiled:
 
-- An effective filesystem-root read `ask` (including a miss) or `deny`.
-  This includes the shipped `/**: ask` baseline when effective. An explicit
-  `filesystemAccess` approval cannot make it representable: the current
-  backends cannot combine an arbitrary root restriction with the trusted
-  bootstrap and narrower access rules. The sandboxed command is refused.
-  A wildcard delegation does not supply exact-file approval provenance for
-  confined FFF.
+- An effective filesystem-root read `deny`, or an unapproved root read `ask`
+  (including the shipped default where `"/**": "allowRead"` is omitted). When
+  root read resolves to `ask`, explicitly requesting
+  `{ "path": "/", "kind": "read", "reason": "..." }` via `filesystemAccess`
+  prompts in the extension and, once approved, satisfies the read-only root
+  baseline without widening explicit denials; without an approved grant or an
+  explicit `"/**": "allowRead"` rule, the compiler fails closed with
+  `Failed path: "/"`. A wildcard delegation does not supply exact-file approval
+  provenance for confined FFF.
 - Grants below an explicit denied or `ask` root.
 - Read-only directory grants containing an explicit restriction or write grant.
 - Restrictions covering required runtime write paths.
@@ -857,9 +876,10 @@ no guarded implementation) produces an error, not native execution.
 `pass` skips tool approval, not applicable sandbox checks. When the sandbox
 applies, the shipped filesystem policy:
 
-- Allows reads and writes within the project subtree and reads only elsewhere,
-  except for explicitly denied credential paths such as `./.env`, `./.netrc`,
-  and `~/.ssh`.
+- Allows reads and writes within the project subtree and defaults to `ask`
+  outside the project (except for explicitly denied credential paths such as
+  `./.env`, `./.netrc`, and `~/.ssh`), unless a user or project group opts into
+  `"/**": "allowRead"` or approves a root read grant.
 - Excepts only exact `allowRead` files from the home SSH denial, including
   `authorized_keys`, `known_hosts`, and selected public keys. Each exception
   requires an existing regular file at the configured path, without symlinks
