@@ -5827,3 +5827,64 @@ test("object-valued sandbox falls back omitted resource keys to default unless o
   assert.equal(sandbox.unauthenticatedSocksEndpointDecision(), undefined);
 });
 
+test("shipped default denies common agent auth files and secret files without conflicting with runtime logs", () => {
+  config("global", { defaultGroup: "withRootRead", groups: { withRootRead: { sandbox: { filesystem: { "**": "default", "/**": "allowRead" } } } } });
+  config("project", {});
+  const sandbox = loadPolicy(dirs.project, false).defaultSandbox();
+  const home = homedir();
+  const deniedPaths = [
+    join(dirs.project, ".env.local"),
+    join(dirs.project, ".env.development.local"),
+    join(dirs.project, ".env.production"),
+    join(dirs.project, ".env.production.local"),
+    join(dirs.project, ".env.test.local"),
+    join(dirs.project, ".pypirc"),
+    join(dirs.project, "id_ecdsa_sk"),
+    join(dirs.project, "id_ed25519_sk"),
+    join(home, ".pi/agent/auth.json"),
+    join(home, ".claude/.credentials.json"),
+    join(home, ".claude.json"),
+    join(home, ".codex/auth.json"),
+    join(home, ".gemini/oauth_creds.json"),
+    join(home, ".gemini/google_accounts.json"),
+    join(home, ".local/share/opencode/auth.json"),
+    join(home, ".config/github-copilot/hosts.json"),
+    join(home, ".config/github-copilot/apps.json"),
+    join(home, ".config/amp/secrets.json"),
+    join(home, ".local/share/amp/secrets.json"),
+    join(home, ".config/gcloud/application_default_credentials.json"),
+    join(home, ".azure/accessTokens.json"),
+    join(home, ".docker/config.json"),
+    join(home, ".terraform.d/credentials.tfrc.json"),
+    join(home, ".vault-token"),
+    join(home, ".pypirc"),
+    join(home, ".cargo/credentials"),
+    join(home, ".cargo/credentials.toml"),
+    join(home, ".gem/credentials"),
+    join(home, ".git-credentials"),
+    join(home, ".config/git/credentials"),
+    join(home, ".pgpass"),
+    join(home, ".my.cnf"),
+    join(home, ".config/gh/hosts.yml"),
+    join(home, ".config/glab-cli/config.yml"),
+    join(home, ".config/op/config"),
+    join(home, ".config/sops/age/keys.txt"),
+    join(home, ".config/stripe/config.toml"),
+    join(home, ".cache/huggingface/token"),
+    join(home, ".huggingface/token"),
+  ];
+  for (const path of deniedPaths) {
+    assert.equal(sandbox.path([path], true, "read"), "deny", `read ${path}`);
+    assert.equal(sandbox.path([path], true, "write"), "deny", `write ${path}`);
+  }
+  for (const platform of ["linux", "darwin"]) {
+    const compiled = buildSandboxFilesystem(sandbox, dirs.project, [], platform, platform === "darwin", [
+      "/tmp",
+      join(home, ".npm/_logs"),
+      join(home, ".claude/debug"),
+    ]);
+    assert.ok(compiled.denyRead.includes(join(home, ".pi/agent/auth.json")), platform);
+    assert.ok(compiled.denyRead.includes(join(home, ".claude/.credentials.json")), platform);
+    assert.ok(compiled.denyWrite.includes(join(home, ".codex/auth.json")), platform);
+  }
+});

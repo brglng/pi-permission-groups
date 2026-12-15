@@ -910,7 +910,7 @@ applies, the shipped filesystem policy:
   directory.
 
 This is not a recursive credential-name filter. Nested credentials and
-otherwise named files (for example, `./service/.env` or `./.env.production`)
+otherwise named files (for example, `./service/.env` or `./.env.staging`)
 need explicit rules. A broad custom grant does not replace a more specific
 shipped credential denial. An equally specific project rule can win only when
 `allowProjectPolicyLooserThanGlobal` is enabled; independent confinement checks
