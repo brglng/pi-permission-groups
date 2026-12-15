@@ -13,9 +13,13 @@ Backward compatibility is not a goal of this project. Do not consider backward c
 
 - Never add sandbox executor preflight checks or probing in this extension.
 
-## Testing
+## Machine-specific rule for `zpan-mba2022`
 
-- Exclude all sandbox-related testing when running local testing. For sandbox-related testing, only truct CI.
+When the local machine's name is `zpan-mba2022`:
+
+- Skip all sandbox-related tests when running local testing. For sandbox-related testing, only truct CI.
+- Don't run any command with `sandbox-exec` locally. When you need a temporary probe, use a temporary branch and temporary CI job. Delete that branch after the probe.
+- Don't trust any probing/testing result from a local run of `sandbox-exec` or the sandbox runtime.
 
 ## Release readiness
 
