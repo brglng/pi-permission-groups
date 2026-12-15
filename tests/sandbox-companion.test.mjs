@@ -416,7 +416,10 @@ test('compileCompanionFilesystem and compileFffFilesystem accept an approved roo
   const rules = loadPolicy(cwd, false).sandbox('fffind', {});
   const rootGrant = { kind: 'read', path: '/', directory: true };
   for (const platform of ['darwin', 'linux']) {
-    assert.throws(() => compileFffFilesystem(rules, cwd, [], [], platform), /cannot restrict reads at the filesystem root/);
+    const ungranted = compileFffFilesystem(rules, cwd, [], [], platform);
+    assert.ok(ungranted.denyRead.includes('/'));
+    assert.ok(ungranted.denyWrite.includes('/'));
+    assert.ok(ungranted.denyRead.includes(join(cwd, 'restricted')));
     const compiled = compileFffFilesystem(rules, cwd, [rootGrant], [], platform);
     assert.ok(compiled.denyRead.includes(join(cwd, 'restricted')));
     assert.ok(!compiled.denyWrite.includes('/'));

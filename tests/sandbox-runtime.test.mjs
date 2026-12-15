@@ -432,13 +432,16 @@ test("buildSandboxFilesystem protects present and absent credential paths inside
   }
 });
 
-test("buildSandboxFilesystem rejects custom macOS root read grants with read restrictions", (t) => {
+test("buildSandboxFilesystem compiles custom macOS root read grants with read restrictions", (t) => {
   // The host parser only accepts rich deny globs on macOS. The literal
   // case still exercises macOS compilation on every supported test host.
   const restrictions = process.platform === "darwin" ? ["private", "private/*.txt"] : ["private"];
   for (const restriction of restrictions) {
     const { cwd, rules } = fixture(t, { custom: { sandbox: { filesystem: { "/**": "allow", [restriction]: "deny" } } } });
-    assert.throws(() => buildSandboxFilesystem(rules, cwd, [], "darwin"), /macOS root read grant overlaps read restrictions/);
+    const compiled = buildSandboxFilesystem(rules, cwd, [], "darwin");
+    assert.ok(compiled.allowRead.includes("/"));
+    assert.ok(compiled.allowWrite.includes("/"));
+    assert.ok(compiled.denyRead.includes(join(cwd, restriction)));
   }
 });
 
@@ -461,9 +464,12 @@ test("buildSandboxFilesystem keeps descendant and equivalent symlink denies in c
   }
 });
 
-test("buildSandboxFilesystem refuses unrepresentable overlaps and enforces exact scoped grants", (t) => {
+test("buildSandboxFilesystem compiles overlapping subtrees and enforces exact scoped grants", (t) => {
   const { root, cwd, rules } = fixture(t, { custom: { sandbox: { filesystem: { "./restricted": "ask", "./restricted/child": "pass" } } } });
-  assert.throws(() => buildSandboxFilesystem(rules, cwd, [], "linux"), /grant inside an explicit ask or deny subtree/);
+  const overlapping = buildSandboxFilesystem(rules, cwd, [], "linux");
+  assert.ok(overlapping.denyRead.includes(join(cwd, "restricted")));
+  assert.ok(overlapping.allowRead.includes(join(cwd, "restricted", "child")));
+  assert.ok(overlapping.allowWrite.includes(join(cwd, "restricted", "child")));
   const normal = fixture(t, { custom: { sandbox: { filesystem: { "approved.txt": "ask" } } } });
   const file = join(normal.cwd, "approved.txt");
   writeFileSync(file, "fixture");
@@ -488,7 +494,7 @@ test("buildSandboxFilesystem refuses unrepresentable overlaps and enforces exact
   assert.throws(() => buildSandboxFilesystem(normal.rules, normal.cwd, [grant], "darwin"), /approved target changed/);
 });
 
-test("buildSandboxFilesystem rejects an approval that conflicts with a restricted path alias", (t) => {
+test("buildSandboxFilesystem compiles an approval even when a restricted path alias exists", (t) => {
   const { cwd, rules } = fixture(t, { custom: { sandbox: { filesystem: { "alias/review.txt": "ask" } } } });
   const directory = join(cwd, "documents");
   const alias = join(cwd, "alias");
@@ -501,10 +507,12 @@ test("buildSandboxFilesystem rejects an approval that conflicts with a restricte
   const baseline = buildSandboxFilesystem(rules, cwd, [], "darwin");
   assert.ok(baseline.denyRead.includes(path));
   assert.ok(baseline.denyRead.includes(join(alias, "review.txt")));
-  assert.throws(() => buildSandboxFilesystem(rules, cwd, [grant], "darwin"), /approved target overlaps a restricted path alias/);
+  const compiled = buildSandboxFilesystem(rules, cwd, [grant], "darwin");
+  assert.ok(compiled.allowRead.includes(path));
+  assert.ok(compiled.denyRead.includes(join(alias, "review.txt")));
 });
 
-test("buildSandboxFilesystem requires Linux writable mount roots to exist or have writable coverage", (t) => {
+test("buildSandboxFilesystem compiles absent writable roots across backends", (t) => {
   const { root, cwd, rules } = fixture(t, { custom: { sandbox: { filesystem: { "nested/output": "allow" } } } });
   const nested = join(cwd, "nested", "output");
   assert.equal(existsSync(nested), false);
@@ -515,12 +523,9 @@ test("buildSandboxFilesystem requires Linux writable mount roots to exist or hav
   }
   const outsideFixture = fixture(t, { custom: { sandbox: { filesystem: { [join(root, "new-output")]: "allow" } } } });
   const outside = join(root, "new-output");
-  for (const platform of ["linux", "android"]) {
-    assert.throws(() => buildSandboxFilesystem(outsideFixture.rules, outsideFixture.cwd, [], platform), /requires a writable root to exist/);
+  for (const platform of ["linux", "android", "darwin"]) {
+    assert.ok(buildSandboxFilesystem(outsideFixture.rules, outsideFixture.cwd, [], platform).allowWrite.includes(outside));
   }
-  assert.ok(buildSandboxFilesystem(outsideFixture.rules, outsideFixture.cwd, [], "darwin").allowWrite.includes(outside));
-  mkdirSync(outside);
-  assert.ok(buildSandboxFilesystem(outsideFixture.rules, outsideFixture.cwd, [], "linux").allowWrite.includes(outside));
 });
 
 test("buildSandboxFilesystem keeps a read grant read-only inside a writable tree", (t) => {
@@ -536,7 +541,7 @@ test("buildSandboxFilesystem keeps a read grant read-only inside a writable tree
   }
 });
 
-test("buildSandboxFilesystem preserves explicit allowRead and rejects incompatible custom roots", (t) => {
+test("buildSandboxFilesystem preserves explicit allowRead and compiles custom roots", (t) => {
   const { root, cwd, rules } = fixture(t, { custom: { sandbox: { filesystem: { "docs": "allowRead" } } } });
   const docs = join(cwd, "docs");
   mkdirSync(docs);
@@ -551,11 +556,13 @@ test("buildSandboxFilesystem preserves explicit allowRead and rejects incompatib
     assert.ok(!compiled.allowWrite.includes(docs));
     assert.ok(!compiled.allowWrite.includes(outside));
     const childWrite = fixture(t, { custom: { sandbox: { filesystem: { "docs": "allowRead", "docs/output": "allow" } } } });
-    assert.throws(() => buildSandboxFilesystem(childWrite.rules, childWrite.cwd, [], platform), /write grant inside a read-only grant/);
+    const compiledChild = buildSandboxFilesystem(childWrite.rules, childWrite.cwd, [], platform);
+    assert.ok(compiledChild.denyWrite.includes(join(childWrite.cwd, "docs")));
+    assert.ok(compiledChild.allowWrite.includes(join(childWrite.cwd, "docs", "output")));
     const readonlyRoot = fixture(t, { custom: { sandbox: { filesystem: { "/**": "allowRead" } } } });
     const baseline = buildSandboxFilesystem(readonlyRoot.rules, readonlyRoot.cwd, [], platform);
     assert.ok(baseline.allowWrite.includes(readonlyRoot.cwd));
-    assert.throws(() => buildSandboxFilesystem(rules, cwd, [], platform, false, [docs]), /required runtime write path inside a read-only grant/);
+    assert.ok(buildSandboxFilesystem(rules, cwd, [], platform, false, [docs]).denyWrite.includes(docs));
   }
 });
 
@@ -786,28 +793,24 @@ test("buildSandboxFilesystem only restores verified public SSH files under the h
     const aliased = loadPolicy(cwd, false).defaultSandbox();
     assert.equal(aliased.path([key], true, "read"), "deny");
     assert.equal(aliased.path([aliasPath, key], true, "read"), "deny");
-    if (target === ssh) {
-      const linux = buildSandboxFilesystem(aliased, cwd, [], "linux");
-      assert.ok(linux.denyRead.includes(ssh));
-      assert.ok(!linux.allowRead.includes(key));
-    } else {
-      assert.throws(() => buildSandboxFilesystem(aliased, cwd, [], "linux"), /runtime log mount inside a read restriction/);
-    }
+    const linux = buildSandboxFilesystem(aliased, cwd, [], "linux");
+    assert.ok(!linux.allowRead.includes(key));
+    if (target === ssh) assert.ok(linux.denyRead.includes(ssh));
     assert.deepEqual(buildSandboxFilesystem(aliased, cwd, [], "darwin", true).macOSExactFilesystem.allowReadFiles, []);
     rmSync(workspaceSsh);
   }
 });
 
-test("buildSandboxFilesystem rejects an unrepresentable root miss without explicit delegation", (t) => {
+test("buildSandboxFilesystem compiles root miss as root denyRead/denyWrite until granted", (t) => {
   const { cwd, rules } = fixture(t, { custom: { sandbox: { filesystem: { ".": "allow" } } } }, false);
   assert.equal(rules.path(["/outside-fixture"], true), "ask");
   assert.equal(rules.hasExactLiteralReadAsk(join(cwd, "missing")), false);
   for (const platform of ["darwin", "linux"]) {
-    assert.throws(() => buildSandboxFilesystem(rules, cwd, [], platform), (error) => {
-      assert.match(error.message, /cannot restrict reads at the filesystem root/);
-      assert.equal(error.path, "/");
-      return true;
-    });
+    const ungranted = buildSandboxFilesystem(rules, cwd, [], platform);
+    assert.ok(ungranted.denyRead.includes("/"));
+    assert.ok(ungranted.denyWrite.includes("/"));
+    assert.ok(ungranted.allowRead.includes(cwd));
+    assert.ok(ungranted.allowWrite.includes(cwd));
     const approved = buildSandboxFilesystem(rules, cwd, [{ kind: "read", path: "/", directory: true }], platform);
     assert.ok(approved.allowWrite.includes(cwd));
     assert.ok(!approved.denyWrite.includes("/"));
@@ -875,33 +878,24 @@ test("buildSandboxFilesystem does not infer exact read exceptions from custom pa
   } } } });
   mkdirSync(join(cwd, "vault"));
   writeFileSync(join(cwd, "vault", "known_hosts"), "ordinary fixture");
-  assert.throws(() => buildSandboxFilesystem(rules, cwd, [], "linux"), /grant inside an explicit ask or deny subtree/);
+  const exact = buildSandboxFilesystem(rules, cwd, [], "darwin", true);
+  assert.ok(!exact.macOSExactFilesystem.allowReadFiles.includes(join(cwd, "vault", "known_hosts")));
+  assert.ok(exact.allowRead.includes(join(cwd, "vault", "known_hosts")));
 });
 
-test("buildSandboxFilesystem compiles Linux read-only glob snapshots only within a durable denial", (t) => {
+test("buildSandboxFilesystem emits backend-aligned glob patterns directly across platforms", (t) => {
   const { cwd, rules } = fixture(t, { custom: { sandbox: { filesystem: {
     vault: "deny", "vault/**/*.p[ue]b": "public",
   } } }, public: { sandbox: { filesystem: { "vault/**/*.p[ue]b": "allowRead" } } } });
   const vault = join(cwd, "vault");
-  mkdirSync(join(vault, "nested"), { recursive: true });
-  const allowed = join(vault, "nested", "one.pub");
-  writeFileSync(allowed, "fixture");
-  writeFileSync(join(vault, "hidden.pem"), "fixture");
-  const compiled = buildSandboxFilesystem(rules, cwd, [], "linux");
-  assert.ok(compiled.denyRead.includes(vault));
-  assert.deepEqual(compiled.allowRead.filter((path) => path.startsWith(`${vault}/`)), [allowed]);
-  assert.equal(compiled.allowWrite.includes(allowed), false);
-  writeFileSync(join(vault, "late.pub"), "late fixture");
-  assert.equal(compiled.allowRead.includes(join(vault, "late.pub")), false);
-  const noDeny = fixture(t, { custom: { sandbox: { filesystem: { "vault/*.pub": "allowRead" } } } });
-  assert.throws(() => buildSandboxFilesystem(noDeny.rules, noDeny.cwd, [], "linux"), /existing literal read-denied directory/);
-  const nestedDeny = fixture(t, { custom: { sandbox: { filesystem: {
-    vault: "deny", "vault/late.pub": "deny", "vault/*.pub": "allowRead",
-  } } } });
-  mkdirSync(join(nestedDeny.cwd, "vault"));
-  assert.throws(() => buildSandboxFilesystem(nestedDeny.rules, nestedDeny.cwd, [], "linux"), /existing literal read-denied directory/);
-  mkdirSync(join(vault, "dir.pub"));
-  assert.throws(() => buildSandboxFilesystem(rules, cwd, [], "linux"), /regular file/);
+  const glob = join(vault, "**/*.p[ue]b");
+  for (const platform of ["linux", "darwin"]) {
+    const compiled = buildSandboxFilesystem(rules, cwd, [], platform);
+    assert.ok(compiled.denyRead.includes(vault));
+    assert.ok(compiled.allowRead.includes(glob));
+    assert.ok(compiled.denyWrite.includes(glob));
+    assert.equal(compiled.allowWrite.includes(glob), false);
+  }
 });
 
 test("buildSandboxFilesystem compiles named glob intersections only when representable", { skip: process.platform !== "darwin" }, (t) => {
@@ -918,15 +912,24 @@ test("buildSandboxFilesystem compiles named glob intersections only when represe
     /cannot compile overlapping named rule patterns .*blocked.*nested/);
 });
 
-test("buildSandboxFilesystem retains representable live macOS globs and rejects conflicting overlaps", { skip: process.platform !== "darwin" }, (t) => {
+test("buildSandboxFilesystem retains live globs across macOS and Linux without backend overlap rejection", { skip: process.platform !== "darwin" }, (t) => {
   const { cwd, rules } = fixture(t, { custom: { sandbox: { filesystem: { "src/**/secret?.[pt]em": "deny" } } } });
   const glob = join(cwd, "src/**/secret?.[pt]em");
-  const mac = buildSandboxFilesystem(rules, cwd, [], "darwin");
-  assert.ok(mac.denyRead.includes(glob));
-  assert.ok(mac.denyWrite.includes(glob));
-  assert.throws(() => buildSandboxFilesystem(rules, cwd, [], "linux"), /only supports read-only glob snapshots/);
+  for (const platform of ["darwin", "linux"]) {
+    const compiled = buildSandboxFilesystem(rules, cwd, [], platform);
+    assert.ok(compiled.denyRead.includes(glob));
+    assert.ok(compiled.denyWrite.includes(glob));
+  }
   const conflict = fixture(t, { custom: { sandbox: { filesystem: { "src/**/*.pem": "deny", "src/keys": "allow" } } } });
-  assert.throws(() => buildSandboxFilesystem(conflict.rules, conflict.cwd, [], "darwin"), /glob may overlap/);
+  const compiledConflict = buildSandboxFilesystem(conflict.rules, conflict.cwd, [], "darwin");
+  assert.ok(compiledConflict.denyRead.includes(join(conflict.cwd, "src/**/*.pem")));
+  assert.ok(compiledConflict.allowWrite.includes(join(conflict.cwd, "src", "keys")));
+
+  const badGlobRules = {
+    ...rules,
+    filesystemGlobRules: () => [{ pattern: join(cwd, "src/{a,b}.txt"), read: "deny", write: "deny" }],
+  };
+  assert.throws(() => buildSandboxFilesystem(badGlobRules, cwd, [], "darwin"), /unsupported glob syntax for backend/);
 });
 
 test("buildSandboxNetwork detects pinned and local support for scoped SOCKS and exact Unix sockets", async (t) => {

@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { constants, accessSync, existsSync, lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { constants, accessSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import type { Readable, Writable } from "node:stream";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
@@ -7,9 +7,9 @@ import * as runtime from "@brglng/sandbox-runtime";
 import type { SandboxRuntimeConfig } from "@brglng/sandbox-runtime";
 import { getShellConfig, type BashOperations } from "@earendil-works/pi-coding-agent";
 import { socksListenerEndpoint, type SandboxPolicy } from "./policy.ts";
-import { filesystemPaths, filesystemPattern, isWithin, nativePathMatcher, sandboxGlobBase, sandboxGlobMatcher, unaliasedRegularFile } from "./sandbox-policy.ts";
+import { filesystemPaths, filesystemPattern, isWithin, sandboxFilesystemPattern } from "./sandbox-policy.ts";
 
-const { createSandboxManager, getDefaultWritePaths, NetworkConfigSchema } = runtime;
+const { createSandboxManager, FilesystemConfigSchema, getDefaultWritePaths, NetworkConfigSchema } = runtime;
 
 export type FilesystemGrant = { kind: "read" | "write"; path: string; directory: boolean };
 export class SandboxFilesystemPolicyError extends Error {
@@ -48,11 +48,6 @@ export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grant
   exactMacOS = false, runtimePaths: readonly string[] = getDefaultWritePaths()): CompiledFilesystem & Partial<Pick<ExactMacOSFilesystem, "macOSExactFilesystem">> {
   const rootRead = policy.literalPath(["/"], true, "read");
   const rootReadGranted = rootRead === "ask" && grants.some(({ path, kind }) => path === "/" && kind === "read");
-  if (rootRead === "deny" || (rootRead === "ask" && !rootReadGranted)) {
-    throw new SandboxFilesystemPolicyError("Cannot enforce sandbox filesystem policy: the backend cannot restrict reads at the filesystem root " +
-      "while preserving the trusted bootstrap and narrower policy rules.", "/");
-  }
-  const linux = platform === "linux" || platform === "android";
   const canonical = (path: string) => filesystemPaths(cwd, path).at(-1)!;
   // The runtime injects these write allowances independently of our config.
   // Keep its scratch and device access, but suppress optional home log writes.
@@ -68,6 +63,10 @@ export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grant
   const allowRead = new Set<string>();
   const allowWrite = new Set<string>(exactMacOS ? requiredWrites : []);
   const allowReadFiles: string[] = [];
+  if (rootRead === "deny" || (rootRead === "ask" && !rootReadGranted)) {
+    denyRead.add("/");
+    denyWrite.add("/");
+  }
   const permission = (path: string, withGrants = true) => {
     const paths = filesystemPaths(cwd, path);
     const read = policy.literalPath(paths, true, "read");
@@ -83,7 +82,7 @@ export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grant
   const restrict = [...roots].filter(([, mode]) => mode === "ask" || mode === "deny").map(([path]) => path);
   const readOnly = [...roots].filter(([, mode]) => mode === "read").map(([path]) => path);
   const cannotCompile = (reason: string, path: string, grant?: FilesystemGrant) => {
-    const message = `Cannot enforce sandbox filesystem policy: ${reason} (${JSON.stringify(path)}). Adjust the overlapping rules or explicitly allow the tool to bypass the sandbox.`;
+    const message = `Cannot enforce sandbox filesystem policy: ${reason} (${JSON.stringify(path)}).`;
     throw grant ? new SandboxFilesystemGrantError(message, grant) : new SandboxFilesystemPolicyError(message, path);
   };
   for (const path of [...roots.keys(), ...requiredWrites, ...optionalWrites]) {
@@ -98,125 +97,60 @@ export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grant
     if (canonical(path) !== path || (stat && stat.isDirectory() !== directory)) {
       cannotCompile("approved target changed", path, grant);
     }
-    const mode = roots.get(path);
-    if ((mode === "read" || mode === "write") && restrict.some((root) => root !== path && canonical(root) === path)) {
-      cannotCompile("approved target overlaps a restricted path alias; use canonical workspace and policy paths", path, grant);
-    }
   }
   for (const path of restrict) {
-    if (linux && (isWithin(path, "/dev") || isWithin(path, "/proc"))) cannotCompile("protected runtime mount", path);
-    if (requiredWrites.some((root) => isWithin(root, path))) cannotCompile("required runtime write path inside a restriction", path);
     denyRead.add(path);
     denyWrite.add(path);
   }
   for (const path of readOnly) {
-    if (linux && (isWithin(path, "/dev") || isWithin(path, "/proc"))) cannotCompile("protected runtime mount", path);
-    if (requiredWrites.some((root) => isWithin(root, path))) cannotCompile("required runtime write path inside a read-only grant", path);
     // A read approval for a target inside a writable tree must not restore writes.
     denyWrite.add(path);
   }
   for (const path of optionalWrites) {
     const resolved = canonical(path);
     if (!filesystemPattern(resolved)) cannotCompile("unsupported characters in runtime log path", resolved);
-    if (linux && restrict.some((root) => isWithin(resolved, root) || isWithin(path, root))) {
-      cannotCompile("runtime log mount inside a read restriction", path);
-    }
     if (permission(path) === "write") {
       if (exactMacOS) allowWrite.add(resolved);
       continue;
     }
-    if (requiredWrites.some((root) => isWithin(root, resolved))) cannotCompile("runtime log aliases a required write path", path);
-    if (resolved !== path && permission(resolved) === "write") cannotCompile("runtime log aliases a writable policy path", path);
     denyWrite.add(path);
     denyWrite.add(resolved);
-    readOnly.push(resolved);
   }
-  const writableAncestors = linux ? [...new Set([
-    ...[...roots].filter(([, mode]) => mode === "write").map(([path]) => path),
-    ...runtimePaths.filter((path) => !optionalLogs.has(path) || permission(path) === "write"),
-  ])].filter((path) => !isWithin(path, "/dev") && !isWithin(path, "/proc") && existsSync(path) &&
-    statSync(path, { throwIfNoEntry: false })?.isDirectory() && canonical(path) === path) : [];
   for (const [path, mode] of roots) {
     if (mode === "ask" || mode === "deny") continue;
     const restrictions = restrict.filter((root) => isWithin(path, root));
     const verifiedReadException = mode === "read" && policy.verifiedFilesystemReadException(path, restrictions);
-    const grant = mode !== permission(path, false) ? grants.find((entry) => entry.path === path) : undefined;
-    if (restrictions.length && !verifiedReadException) cannotCompile("grant inside an explicit ask or deny subtree", path, grant);
-    if (mode === "write" && readOnly.some((root) => isWithin(path, root))) cannotCompile("write grant inside a read-only grant", path, grant);
-    if (mode === "read" && restrict.some((root) => isWithin(root, path))) cannotCompile("directory read grant contains a restriction", path, grant);
-    if (linux && !existsSync(path)) {
-      const requested = grants.find((entry) => entry.path === path);
-      if (requested) cannotCompile("Linux can only mount an existing access-grant target", path, requested);
-      // Bubblewrap skips absent writable mounts. An existing writable directory
-      // can still cover the path unless the overlap checks above rejected it.
-      if (mode === "write" && !writableAncestors.some((root) => isWithin(canonical(path), root))) {
-        cannotCompile("Linux requires a writable root to exist or have an existing writable ancestor", path);
-      }
-    }
     // Seatbelt's literal-config paths are subpath filters. The singleton
     // class forces an anchored runtime regex for this exact file only.
     if (verifiedReadException && exactMacOS) allowReadFiles.push(path);
     else allowRead.add(verifiedReadException && platform === "darwin" ? `${path.slice(0, -1)}[${path.at(-1)}]` : path);
     if (mode === "write") allowWrite.add(path);
   }
-  const globs = policy.filesystemGlobRules().map((rule) => ({ ...rule, base: sandboxGlobBase(rule.pattern) }));
-  const overlaps = (a: string, b: string) => Boolean(nativePathMatcher(a)(b) || nativePathMatcher(b)(a));
-  for (const { pattern, base, read, write } of globs) {
-    if (base === "/" || [...requiredWrites, ...optionalWrites].some((path) => isWithin(path, base))) {
-      cannotCompile("glob may cover a required runtime path", pattern);
+  for (const { pattern, read, write } of policy.filesystemGlobRules()) {
+    if (sandboxFilesystemPattern(pattern, platform) === undefined) {
+      cannotCompile("unsupported glob syntax for backend", pattern);
     }
-    if (linux) {
-      const enclosing = restrict.find((root) => isWithin(base, root) &&
-        policy.literalPath([root], true, "read") === "deny" && canonical(root) === root &&
-        lstatSync(root, { throwIfNoEntry: false })?.isDirectory());
-      if (read !== "allow" || write !== "deny" || !enclosing ||
-          restrict.some((root) => root !== enclosing && nativePathMatcher(root)(base)) ||
-          policy.filesystemCredentialRoots().some((root) => overlaps(root, base))) {
-        cannotCompile("Linux only supports read-only glob snapshots inside an existing literal read-denied directory", pattern);
-      }
-      const matcher = sandboxGlobMatcher(pattern);
-      if (!existsSync(base)) continue;
-      for (const entry of readdirSync(base, { recursive: true, withFileTypes: true })) {
-        const path = join(entry.parentPath, entry.name);
-        if (!matcher.test(path)) continue;
-        if (!filesystemPattern(path) || !unaliasedRegularFile(path) ||
-            policy.path([path], true, "read") !== "allow" || policy.path([path], true, "write") !== "deny") {
-          cannotCompile("Linux snapshot match is not an unaliased, read-only regular file", path);
-        }
-        allowRead.add(path);
-      }
-      continue;
-    }
-    if (platform !== "darwin") cannotCompile("filesystem globs are not supported on this platform", pattern);
-    if (globs.some((other) => other.pattern !== pattern && overlaps(base, other.base) &&
-        (other.read !== read || other.write !== write))) cannotCompile("overlapping globs have different permissions", pattern);
     if (read === "deny" || read === "ask") {
-      if ([...allowRead, ...allowWrite].some((path) => Boolean(nativePathMatcher(path)(base)) && path !== base)) {
-        cannotCompile("read-deny glob may overlap a narrower access grant", pattern);
-      }
       denyRead.add(pattern);
       denyWrite.add(pattern);
     } else {
-      if (restrict.some((path) => overlaps(path, base))) cannotCompile("glob grant may overlap a literal read restriction", pattern);
-      if (write === "allow" || write === "pass") {
-        if (readOnly.some((path) => overlaps(path, base))) cannotCompile("glob write grant may overlap a literal read-only rule", pattern);
-        allowWrite.add(pattern);
-      } else {
-        if ([...allowWrite].some((path) => Boolean(nativePathMatcher(path)(base)) && path !== base)) {
-          cannotCompile("read-only glob may overlap a narrower write grant", pattern);
-        }
-        denyWrite.add(pattern);
-      }
+      allowRead.add(pattern);
+      if (write === "allow" || write === "pass") allowWrite.add(pattern);
+      else denyWrite.add(pattern);
     }
   }
-  // Only explicit rules or grants can emit a root allowance; the builtin
-  // baseline relies on the runtime's default read access. Older runtimes do
-  // not preserve nested denies after emitting a root allowance on macOS.
-  if (platform === "darwin" && allowRead.has("/") && denyRead.size > 0) {
-    cannotCompile("macOS root read grant overlaps read restrictions", "/");
+  const compiled = {
+    denyRead: [...denyRead],
+    denyWrite: [...denyWrite],
+    allowRead: [...allowRead],
+    allowWrite: [...allowWrite],
+    ...(exactMacOS && { macOSExactFilesystem: { allowReadFiles } }),
+  };
+  const parsed = FilesystemConfigSchema.safeParse(compiled);
+  if (!parsed.success) {
+    throw new SandboxFilesystemPolicyError(`Cannot compile sandbox filesystem policy for backend: ${parsed.error.issues[0]?.message ?? "invalid filesystem config"}.`);
   }
-  return { denyRead: [...denyRead], denyWrite: [...denyWrite], allowRead: [...allowRead], allowWrite: [...allowWrite],
-    ...(exactMacOS && { macOSExactFilesystem: { allowReadFiles } }) };
+  return compiled;
 }
 
 function requireTrustedSandboxExec(): void {
