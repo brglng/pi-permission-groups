@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
-import { isKeyRepeat, matchesKey, Text, visibleWidth } from "@earendil-works/pi-tui";
+import { isKeyRepeat, matchesKey, Text, truncateToWidth, visibleWidth, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { Type, type TSchema } from "typebox";
 import { createBashToolDefinition, createPowerShellToolDefinition, SettingsManager, createEditToolDefinition, createWriteToolDefinition, createReadToolDefinition, createFindToolDefinition, createGrepToolDefinition, createLsToolDefinition, detectSupportedImageMimeTypeFromFile, formatReadLineRange, ToolExecutionComponent, type ExtensionAPI, type ExtensionContext, type MessageUpdateEvent, type ToolCallEvent, type ToolCallEventResult, type ToolDefinition, type ToolInfo, type ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { emptySessionRules, isRecord, loadPolicy, pathSubject, PolicyConfigurationError, supportsPathRules, updateSessionRules, type Policy, type SandboxPolicy } from "./policy.ts";
@@ -166,12 +166,51 @@ function formatFields(input: Record<string, unknown>, formatKey: (key: string) =
     ).join("\n");
   };
   const text = fields(input, inline);
-  return inline ? `{${text}}` : text || "No arguments";
+  return inline ? `{${text}}` : text;
 }
 
 type FilePreviewSource = { renderer?: ToolRenderers; outputPad?: number; hide: () => () => void };
 type PermissionCall = Pick<ToolCallEvent, "toolName" | "toolCallId"> & { input: Record<string, unknown>; previewInput?: Record<string, unknown> };
 type ForwardedPrompt = { cwd: string; signal: AbortSignal; timeout?: number };
+
+const collapsedPreviewLines = 5;
+
+function padToWidth(text: string, width: number): string {
+  if (width <= 0) return "";
+  const truncated = truncateToWidth(text, width, "...");
+  const pad = Math.max(0, width - visibleWidth(truncated));
+  return pad > 0 ? `${truncated}${" ".repeat(pad)}` : truncated;
+}
+
+function cropPreviewLines(
+  lines: readonly string[],
+  maxLines: number,
+  scrollOffset: number,
+  makeEllipsis: (hiddenCount: number) => string,
+): { lines: string[]; scrollOffset: number; maxScroll: number; cropped: boolean } {
+  if (!Number.isFinite(maxLines) || lines.length <= maxLines) {
+    return { lines: [...lines], scrollOffset: 0, maxScroll: 0, cropped: false };
+  }
+  if (maxLines <= 0) {
+    return { lines: [], scrollOffset: 0, maxScroll: 0, cropped: lines.length > 0 };
+  }
+  const maxScroll = Math.max(0, lines.length - maxLines);
+  const offset = Math.max(0, Math.min(scrollOffset, maxScroll));
+  if (maxLines === 1) {
+    return { lines: [makeEllipsis(lines.length)], scrollOffset: offset, maxScroll, cropped: true };
+  }
+  if (offset >= maxScroll) {
+    return { lines: lines.slice(maxScroll, maxScroll + maxLines), scrollOffset: maxScroll, maxScroll, cropped: true };
+  }
+  const visibleCount = maxLines - 1;
+  const hidden = lines.length - (offset + visibleCount);
+  return {
+    lines: [...lines.slice(offset, offset + visibleCount), makeEllipsis(hidden)],
+    scrollOffset: offset,
+    maxScroll,
+    cropped: true,
+  };
+}
 
 function selectTuiPermission(ctx: ExtensionContext, event: PermissionCall, sessionDescription: string,
   source: FilePreviewSource | undefined, cwd: string, signal?: AbortSignal) {
@@ -184,6 +223,15 @@ function selectTuiPermission(ctx: ExtensionContext, event: PermissionCall, sessi
     sessionDescription === toolSessionDescription ? `\n${sessionDescription}` : "";
   return ctx.ui.custom<string | undefined>((tui, theme, kb, done) => {
     let selected = 0;
+    let bodyCollapsed = false;
+    let fileCollapsed = false;
+    let scrollOffset = 0;
+    let maxScroll = 0;
+    let lastWidth = 0;
+    let lastRawPreviewCount = 0;
+    let lastPreviewCropped = false;
+    let previewStartRow = 0;
+    let previewEndRow = 0;
     const bold = (text: string) => theme.bold(text);
     let question = theme.fg("accent", bold(title));
     const compactRead = toolName === "read" && Object.keys(input).every((key) =>
@@ -194,9 +242,10 @@ function selectTuiPermission(ctx: ExtensionContext, event: PermissionCall, sessi
     }
     if (event.previewInput && typeof input.path === "string") question += ` ${singleLine(input.path)}`;
     const heading = new Text(`${question}${scope}`, 1, 0);
+    const hasBody = command !== undefined || (!isFileCall && readPath === undefined && Object.keys(input).length > 0);
     let previewText: string;
     if (command !== undefined) previewText = command;
-    else if (isFileCall || readPath !== undefined) previewText = "";
+    else if (!hasBody) previewText = "";
     else previewText = formatFields(input, bold, false);
     const body = new Text(previewText, 1, 0);
     function createFilePreview(renderer?: ToolRenderers) {
@@ -212,20 +261,92 @@ function selectTuiPermission(ctx: ExtensionContext, event: PermissionCall, sessi
     let usingFallback = !source?.renderer;
     // Acquire the transcript slot even if its renderer has not run yet.
     const restoreTranscript = native && source?.hide();
-    function renderBody(width: number): readonly string[] {
-      if (native) {
-        const lines = native.render(width);
-        if (usingFallback || lines.some((line) => stripVTControlCharacters(line).trim() !== "")) return lines;
-        usingFallback = true;
-        native = createFilePreview();
-        return native.render(width);
+    function renderNativeRaw(width: number): readonly string[] {
+      if (!native) return [];
+      const lines = native.render(width);
+      if (usingFallback || lines.some((line) => stripVTControlCharacters(line).trim() !== "")) return lines;
+      usingFallback = true;
+      native = createFilePreview();
+      return native.render(width);
+    }
+    function ellipsisText(hidden: number, collapsed: boolean): string {
+      const noun = hidden === 1 ? "line" : "lines";
+      if (collapsed) {
+        return tui.mode === "fullscreen"
+          ? `... (${hidden} more ${noun}, click to expand)`
+          : `... (${hidden} more ${noun})`;
       }
-      if (readPath !== undefined || width < 4) return body.render(width);
+      return `... (${hidden} more ${noun})`;
+    }
+    function renderBody(width: number, maxPreviewLines: number): readonly string[] {
+      if (native) {
+        const raw = renderNativeRaw(width);
+        lastRawPreviewCount = raw.length;
+        const limit = fileCollapsed ? Math.min(maxPreviewLines, collapsedPreviewLines) : maxPreviewLines;
+        const cropped = cropPreviewLines(raw, limit, scrollOffset, (hidden) =>
+          truncateToWidth(theme.fg("muted", ` ${ellipsisText(hidden, fileCollapsed)}`), width, "..."));
+        scrollOffset = cropped.scrollOffset;
+        maxScroll = cropped.maxScroll;
+        lastPreviewCropped = cropped.cropped;
+        return cropped.lines;
+      }
+      if (!hasBody) {
+        lastRawPreviewCount = 0;
+        scrollOffset = 0;
+        maxScroll = 0;
+        lastPreviewCropped = false;
+        return [];
+      }
+      if (maxPreviewLines <= 0) {
+        lastRawPreviewCount = body.render(width >= 4 ? width - 2 : width).length;
+        scrollOffset = 0;
+        maxScroll = 0;
+        lastPreviewCropped = lastRawPreviewCount > 0;
+        return [];
+      }
+      const boxed = width >= 4 && maxPreviewLines >= 3;
+      const contentWidth = boxed ? width - 2 : width;
+      const raw = body.render(contentWidth);
+      lastRawPreviewCount = raw.length;
+      const screenLimit = boxed ? maxPreviewLines - 2 : maxPreviewLines;
+      const limit = bodyCollapsed ? Math.min(screenLimit, collapsedPreviewLines) : screenLimit;
+      const cropped = cropPreviewLines(raw, limit, scrollOffset, (hidden) => {
+        const styled = theme.fg("muted", ` ${ellipsisText(hidden, bodyCollapsed)}`);
+        return boxed ? padToWidth(styled, contentWidth) : truncateToWidth(styled, contentWidth, "...");
+      });
+      scrollOffset = cropped.scrollOffset;
+      maxScroll = cropped.maxScroll;
+      lastPreviewCropped = cropped.cropped;
+      if (!boxed) return cropped.lines;
       const edge = (text: string) => theme.fg("muted", text);
       const rail = edge("│");
       const horizontal = "─".repeat(width - 2);
-      return [edge(`╭${horizontal}╮`), ...body.render(width - 2).map((line) => `${rail}${line}${rail}`),
+      return [edge(`╭${horizontal}╮`), ...cropped.lines.map((line) => `${rail}${line}${rail}`),
         edge(`╰${horizontal}╯`)];
+    }
+    function togglePreviewExpanded(): boolean {
+      scrollOffset = 0;
+      if (native) {
+        const before = lastWidth > 0 ? renderNativeRaw(lastWidth).length : lastRawPreviewCount;
+        const expanded = !ctx.ui.getToolsExpanded();
+        ctx.ui.setToolsExpanded(expanded);
+        native.setExpanded(expanded);
+        const after = lastWidth > 0 ? renderNativeRaw(lastWidth).length : before;
+        if (after === before && (before > collapsedPreviewLines || fileCollapsed)) {
+          fileCollapsed = !fileCollapsed;
+        } else {
+          fileCollapsed = false;
+        }
+        tui.requestRender();
+        return true;
+      }
+      if (!hasBody) return false;
+      if (lastRawPreviewCount > collapsedPreviewLines || lastPreviewCropped || bodyCollapsed) {
+        bodyCollapsed = !bodyCollapsed;
+        tui.requestRender();
+        return true;
+      }
+      return false;
     }
     const choices = new Text("", 1, 0);
     function refresh() {
@@ -254,22 +375,62 @@ function selectTuiPermission(ctx: ExtensionContext, event: PermissionCall, sessi
     if (signal?.aborted) onAbort();
     return {
       render(width: number) {
-        const preview = renderBody(width);
+        lastWidth = width;
         const prompt = heading.render(width);
         const options = choices.render(width);
-        if (preview.length === 0) return [...prompt, "", ...options];
-        return isFileCall
-          ? [...preview, "", ...prompt, "", ...options]
-          : [...prompt, ...preview, ...options];
+        const terminalRows = tui.terminal?.rows;
+        const reservedChrome = tui.mode === "fullscreen" ? 5 : 3;
+        const maxTotalLines = typeof terminalRows === "number" && Number.isFinite(terminalRows) && terminalRows > 0
+          ? Math.max(1, Math.floor(terminalRows) - reservedChrome)
+          : Infinity;
+        const fixedLines = isFileCall
+          ? prompt.length + options.length + 2
+          : prompt.length + options.length;
+        const maxPreviewLines = Number.isFinite(maxTotalLines)
+          ? Math.max(0, maxTotalLines - fixedLines)
+          : Infinity;
+        const preview = renderBody(width, maxPreviewLines);
+        if (preview.length === 0) {
+          previewStartRow = 0;
+          previewEndRow = 0;
+          return prompt.length + options.length + 1 <= maxTotalLines
+            ? [...prompt, "", ...options]
+            : [...prompt, ...options];
+        }
+        if (isFileCall) {
+          previewStartRow = 0;
+          previewEndRow = preview.length;
+          return [...preview, "", ...prompt, "", ...options];
+        }
+        previewStartRow = prompt.length;
+        previewEndRow = prompt.length + preview.length;
+        return [...prompt, ...preview, ...options];
       },
       invalidate: () => { heading.invalidate(); body.invalidate(); native?.invalidate(); choices.invalidate(); },
       dispose,
+      handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+        if (closed || signal?.aborted) return undefined;
+        if (previewEndRow <= previewStartRow || event.y < previewStartRow || event.y >= previewEndRow) {
+          return undefined;
+        }
+        if (event.type === "click" && event.button === "left") {
+          return togglePreviewExpanded() ? { handled: true, render: true } : undefined;
+        }
+        if (event.type === "wheel" && maxScroll > 0) {
+          const nextOffset = Math.max(0, Math.min(maxScroll, scrollOffset + (event.wheelDelta ?? 0)));
+          if (nextOffset !== scrollOffset) {
+            scrollOffset = nextOffset;
+            tui.requestRender();
+            return { handled: true, render: true };
+          }
+          return { handled: true, render: false };
+        }
+        return undefined;
+      },
       handleInput(data) {
         if (closed || signal?.aborted) return;
         if (kb.matches(data, "app.tools.expand")) {
-          const expanded = !ctx.ui.getToolsExpanded();
-          ctx.ui.setToolsExpanded(expanded);
-          native?.setExpanded(expanded);
+          togglePreviewExpanded();
         } else if (kb.matches(data, "tui.select.cancel")) {
           finish();
         } else if (kb.matches(data, "tui.select.confirm") || data === "\n") {

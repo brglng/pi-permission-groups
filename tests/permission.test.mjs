@@ -13,6 +13,7 @@ import { stripVTControlCharacters } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, getCurrentTools } from "@earendil-works/pi-ai";
 import { createAgentSession, createBashToolDefinition, createPowerShellToolDefinition, createEditToolDefinition, createReadToolDefinition, createWriteToolDefinition, DefaultResourceLoader, initTheme, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import { requestApproval, requestCanonicalLease, requestScopedApproval, requestSessionState, serveApprovals } from "../extensions/approval-relay.ts";
 import permission, { authorizeSocksListener, shellFilesystemRetryGuidance } from "../extensions/permission.ts";
 import { buildSandboxFilesystem, findSandboxPowerShell, SandboxExecutorError, sandboxedBash, sandboxPowerShellCommand } from "../extensions/sandbox-runtime.ts";
@@ -180,8 +181,14 @@ function setup(policy, mode = "rpc", trusted = true, { cwd = dirs.project, hasUI
           component?.dispose?.();
           resolve(value);
         };
-        component = factory({ requestRender: () => renders.emit("render") }, theme, kb, done);
-        recordDialog({ kind: "custom", options, render: (width = 100) => component.render(width).map((line) => line.trimEnd()).join("\n"),
+        const terminal = { columns: 100, rows: undefined };
+        const tui = { mode: "regular", terminal, requestRender: () => renders.emit("render") };
+        component = factory(tui, theme, kb, done);
+        recordDialog({ kind: "custom", options, tui,
+          render: (width = terminal.columns) => component.render(width).map((line) => line.trimEnd()).join("\n"),
+          renderLines: (width = terminal.columns) => component.render(width),
+          resize: (columns, rows) => { terminal.columns = columns; terminal.rows = rows; },
+          mouse: (event) => component.handleMouse?.(event),
           nextRender: (signal) => once(renders, "render", { signal }),
           key: (data) => component.handleInput(data), resolve: done });
       }),
@@ -1220,6 +1227,14 @@ test("TUI boxes ordinary tool arguments with bold keys and aligned literal value
   assert.ok(output.includes("\x1b[1m語語語\x1b[22m: 3"));
   prompt.key("d");
   assert.equal((await pending).block, true);
+
+  const emptyPending = call("other", {});
+  await setImmediate();
+  const emptyOutput = stripVTControlCharacters(dialogs[1].render(44));
+  assert.doesNotMatch(emptyOutput, /╭|╰|No arguments/);
+  assert.match(emptyOutput, /Allow other\?\n[\s\S]*regardless of arguments\.\n\n → \[a\] Allow/);
+  dialogs[1].key("d");
+  assert.equal((await emptyPending).block, true);
 });
 
 test("TUI defers native read and generic tool renderers until approval", { timeout: 2000 }, async () => {
@@ -1405,6 +1420,153 @@ test("TUI renders Pi's write contents above approval even if the transcript is n
   assert.equal((await pending).block, true);
   assert.equal(invalidations, 1);
   assert.match(renderer.renderCall(input, theme, context).render(100).join("\n"), /first proposed line/);
+});
+
+test("TUI crops long bash commands and parameters to screen height and re-wraps on resize", { timeout: 2000 }, async () => {
+  const { call, dialogs } = setup(reviewPolicy, "tui");
+  const longCommand = Array.from({ length: 40 }, (_, i) => `echo line-${String(i + 1).padStart(2, "0")} ${"x".repeat(30)}`).join("\n");
+  const pendingBash = call("sandbox_bash", { command: longCommand });
+  await setImmediate();
+  const bashDialog = dialogs[0];
+  bashDialog.tui.mode = "fullscreen";
+  bashDialog.resize(80, 18);
+
+  const initialLines = bashDialog.renderLines();
+  assert.ok(initialLines.length <= 13, `expected <= 13 lines, got ${initialLines.length}`);
+  for (const line of initialLines) assert.ok(visibleWidth(line) <= 80);
+  const initialText = stripVTControlCharacters(bashDialog.render());
+  assert.match(initialText, /Allow bash\?\n╭─+╮[\s\S]*\.\.\. \(\d+ more lines\)[\s\S]*╰─+╯\n → \[a\] Allow[\s\S]*\[r\] Deny with Reason$/);
+
+  // Narrower and shorter terminal re-wraps and re-crops while keeping the full prompt visible.
+  bashDialog.resize(36, 14);
+  const narrowLines = bashDialog.renderLines();
+  assert.ok(narrowLines.length <= 9, `expected <= 9 lines, got ${narrowLines.length}`);
+  for (const line of narrowLines) assert.ok(visibleWidth(line) <= 36);
+  const narrowText = stripVTControlCharacters(bashDialog.render());
+  assert.match(narrowText, /Allow bash\?[\s\S]*\.\.\.[\s\S]*\[a\] Allow[\s\S]*\[r\] Deny with Reason$/);
+
+  // Taller terminal shows the full command without cropping.
+  bashDialog.resize(80, 60);
+  const tallText = stripVTControlCharacters(bashDialog.render());
+  assert.match(tallText, /echo line-40/);
+  assert.doesNotMatch(tallText, /\.\.\. \(\d+ more lines/);
+
+  // Ultra-small terminal omits preview rather than pushing the permission prompt off screen.
+  bashDialog.resize(80, 8);
+  const tinyText = stripVTControlCharacters(bashDialog.render());
+  assert.match(tinyText, /Allow bash\?[\s\S]*\[a\] Allow[\s\S]*\[r\] Deny with Reason$/);
+
+  bashDialog.key("d");
+  assert.equal((await pendingBash).block, true);
+
+  // Ordinary tool with many parameters is cropped, scrollable by wheel, and collapsible by mouse click.
+  const longParams = Object.fromEntries(Array.from({ length: 25 }, (_, i) => [`param_${i + 1}`, `value_${i + 1}`]));
+  const pendingOther = call("other", longParams);
+  await setImmediate();
+  const otherDialog = dialogs[1];
+  otherDialog.tui.mode = "fullscreen";
+  otherDialog.resize(70, 22);
+
+  const paramLines = otherDialog.renderLines();
+  assert.ok(paramLines.length <= 17, `expected <= 17 lines, got ${paramLines.length}`);
+  for (const line of paramLines) assert.ok(visibleWidth(line) <= 70);
+  const paramText = stripVTControlCharacters(otherDialog.render());
+  assert.match(paramText, /param_1:[\s\S]*\.\.\. \(\d+ more lines\)[\s\S]*\[a\] Allow[\s\S]*\[r\] Deny with Reason$/);
+
+  // Wheel down scrolls the cropped parameters box.
+  const wheelRes = otherDialog.mouse({ type: "wheel", button: "none", x: 5, y: 3, screenX: 5, screenY: 3, width: 70, height: paramLines.length, shift: false, alt: false, ctrl: false, wheelDelta: 5 });
+  assert.deepEqual(wheelRes, { handled: true, render: true });
+  const scrolledText = stripVTControlCharacters(otherDialog.render());
+  assert.doesNotMatch(scrolledText, /\bparam_1:/);
+  assert.match(scrolledText, /\bparam_6:/);
+
+  // Left-click inside the preview box collapses it to a compact preview.
+  const clickCollapse = otherDialog.mouse({ type: "click", button: "left", x: 5, y: 3, screenX: 5, screenY: 3, width: 70, height: paramLines.length, shift: false, alt: false, ctrl: false, clickCount: 1 });
+  assert.deepEqual(clickCollapse, { handled: true, render: true });
+  const collapsedLines = otherDialog.renderLines();
+  assert.ok(collapsedLines.length < paramLines.length);
+  assert.match(stripVTControlCharacters(otherDialog.render()), /\.\.\. \(\d+ more lines, click to expand\)/);
+
+  // Left-click on options outside preview does not toggle.
+  const clickOutside = otherDialog.mouse({ type: "click", button: "left", x: 5, y: collapsedLines.length - 1, screenX: 5, screenY: collapsedLines.length - 1, width: 70, height: collapsedLines.length, shift: false, alt: false, ctrl: false, clickCount: 1 });
+  assert.equal(clickOutside, undefined);
+
+  // Left-click inside the preview box again expands it back.
+  const clickExpand = otherDialog.mouse({ type: "click", button: "left", x: 5, y: 3, screenX: 5, screenY: 3, width: 70, height: collapsedLines.length, shift: false, alt: false, ctrl: false, clickCount: 1 });
+  assert.deepEqual(clickExpand, { handled: true, render: true });
+  assert.equal(otherDialog.renderLines().length, paramLines.length);
+
+  otherDialog.key("d");
+  assert.equal((await pendingOther).block, true);
+});
+
+test("TUI crops long write and edit previews and supports mouse click collapse/expand and resize", { timeout: 2000 }, async () => {
+  const { command, call, dialogs, emit, resolveRenderer, getToolsExpanded } = setup(reviewPolicy, "tui");
+  await command("sandbox filesystem yolo");
+
+  // Long write preview cropped to terminal height, with mouse click toggling expanded state.
+  const writeId = "long-write";
+  const content = Array.from({ length: 60 }, (_, i) => `write-line-${i + 1}`).join("\n");
+  emit("tool_execution_start", { toolName: "write", toolCallId: writeId });
+  const pendingWrite = call("write", { path: "big.txt", content }, { toolCallId: writeId });
+  await setImmediate();
+  const writeDialog = dialogs[0];
+  writeDialog.tui.mode = "fullscreen";
+  writeDialog.resize(80, 16);
+
+  const writeLines = writeDialog.renderLines();
+  assert.ok(writeLines.length <= 11, `expected <= 11 lines, got ${writeLines.length}`);
+  for (const line of writeLines) assert.ok(visibleWidth(line) <= 80);
+  assert.match(stripVTControlCharacters(writeDialog.render()), /\.\.\. \(\d+ more lines\)[\s\S]*Allow write\?[\s\S]*\[a\] Allow[\s\S]*\[r\] Deny with Reason$/);
+
+  const prevExpanded = getToolsExpanded();
+  const clickWrite = writeDialog.mouse({ type: "click", button: "left", x: 2, y: 1, screenX: 2, screenY: 1, width: 80, height: writeLines.length, shift: false, alt: false, ctrl: false, clickCount: 1 });
+  assert.deepEqual(clickWrite, { handled: true, render: true });
+  assert.equal(getToolsExpanded(), !prevExpanded);
+  // Still stays within terminal height when expanded.
+  assert.ok(writeDialog.renderLines().length <= 11);
+  writeDialog.key("d");
+  assert.equal((await pendingWrite).block, true);
+
+  // Edit preview with static multi-line renderer collapses and expands via mouse click and re-crops on resize.
+  const editRenderer = {
+    renderShell: "self",
+    renderCall: () => ({
+      render: (width) => Array.from({ length: 30 }, (_, i) => `diff-line-${i + 1}`.slice(0, width)),
+      invalidate() {},
+    }),
+    renderResult: () => ({ render: () => [], invalidate() {} }),
+  };
+  const wrappedEdit = resolveRenderer("edit", editRenderer);
+  const editId = "long-edit";
+  emit("tool_execution_start", { toolName: "edit", toolCallId: editId });
+  wrappedEdit.renderCall({ path: "a.txt", edits: [{ oldText: "a", newText: "b" }] }, {}, { toolCallId: editId, cwd: dirs.project, state: {}, invalidate() {} });
+  const pendingEdit = call("edit", { path: "a.txt", edits: [{ oldText: "a", newText: "b" }] }, { toolCallId: editId });
+  await setImmediate();
+  const editDialog = dialogs[1];
+  editDialog.tui.mode = "fullscreen";
+  editDialog.resize(80, 24);
+
+  const editLines = editDialog.renderLines();
+  assert.ok(editLines.length <= 19, `expected <= 19 lines, got ${editLines.length}`);
+  assert.match(stripVTControlCharacters(editDialog.render()), /diff-line-1[\s\S]*\.\.\. \(\d+ more lines\)[\s\S]*Allow edit\?[\s\S]*\[r\] Deny with Reason$/);
+
+  // Click collapses the edit preview even though the renderer output itself does not change on setExpanded.
+  editDialog.mouse({ type: "click", button: "left", x: 2, y: 1, screenX: 2, screenY: 1, width: 80, height: editLines.length, shift: false, alt: false, ctrl: false, clickCount: 1 });
+  const collapsedEdit = editDialog.renderLines();
+  assert.ok(collapsedEdit.length < editLines.length);
+  assert.match(stripVTControlCharacters(editDialog.render()), /\.\.\. \(\d+ more lines, click to expand\)/);
+
+  // Click again expands back, and resizing taller reveals all 30 lines.
+  editDialog.mouse({ type: "click", button: "left", x: 2, y: 1, screenX: 2, screenY: 1, width: 80, height: collapsedEdit.length, shift: false, alt: false, ctrl: false, clickCount: 1 });
+  assert.equal(editDialog.renderLines().length, editLines.length);
+  editDialog.resize(80, 50);
+  const expandedEditText = stripVTControlCharacters(editDialog.render());
+  assert.match(expandedEditText, /diff-line-30/);
+  assert.doesNotMatch(expandedEditText, /\.\.\. \(\d+ more lines/);
+
+  editDialog.key("d");
+  assert.equal((await pendingEdit).block, true);
 });
 
 test("Pi2 session grants for reads and searches match only the path", { timeout: 2000 }, async () => {
