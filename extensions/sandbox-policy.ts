@@ -39,38 +39,147 @@ export function filesystemPattern(pattern: string): string | undefined {
   return normalized === "/" ? normalized : normalized.replace(/\/$/, "");
 }
 
-const globMagic = /[*?\[\]]/;
+const posixGlobMagic = /[*?\[\]]/;
+const winGlobMagic = /[*?]/;
 
-export function isSandboxGlob(pattern: string): boolean {
-  return globMagic.test(pattern);
+function globMagicForPlatform(platform: NodeJS.Platform = process.platform): RegExp {
+  return platform === "win32" ? winGlobMagic : posixGlobMagic;
 }
 
-// This subset is representable by the runtime's POSIX regex converter.
-export function sandboxFilesystemPattern(pattern: string): string | undefined {
+export function isSandboxGlob(pattern: string, platform: NodeJS.Platform = process.platform): boolean {
+  return globMagicForPlatform(platform).test(pattern);
+}
+
+export function sandboxFilesystemPattern(pattern: string, platform: NodeJS.Platform = process.platform): string | undefined {
   const literal = filesystemPattern(pattern);
   if (literal !== undefined) return literal;
-  if (!isSandboxGlob(pattern) || pattern.endsWith("/**") || /[\x00-\x1f\x7f\\{}()]|\$\{|^~[^/]|(?:^|\/)\.\.(?:\/|$)|__GLOBSTAR/.test(pattern)) return;
-  for (const component of pattern.split("/")) {
-    if (component.includes("**") && component !== "**") return;
-    if (/[\[\]]/.test(component.replace(/\[[A-Za-z0-9_][A-Za-z0-9_-]*\]/g, (token) => {
-      try { new RegExp(token); return ""; } catch { return token; }
-    }))) return;
+  if (!pattern || /[\x00-\x1f\x7f\\{}()]|\$\{|^~[^/]|(?:^|\/)\.\.(?:\/|$)/.test(pattern)) return;
+  if (!isSandboxGlob(pattern, platform)) {
+    const path = pattern.endsWith("/**") ? pattern.slice(0, -2) : pattern;
+    if (!path) return;
+    const normalized = posix.normalize(path);
+    return normalized === "/" ? normalized : normalized.replace(/\/$/, "");
   }
+  if (pattern.endsWith("/**")) return;
   const normalized = posix.normalize(pattern).replace(/\/$/, "");
-  if (normalized.endsWith("/**")) return;
+  if (!normalized || normalized.endsWith("/**")) return;
   return normalized;
 }
 
-export function sandboxGlobBase(pattern: string): string {
-  const prefix = pattern.split(globMagic)[0];
+export function sandboxGlobBase(pattern: string, platform: NodeJS.Platform = process.platform): string {
+  const prefix = pattern.split(globMagicForPlatform(platform))[0];
   return prefix.endsWith("/") && prefix !== "/" ? prefix.slice(0, -1) : dirname(prefix);
 }
 
-export function sandboxGlobMatcher(pattern: string): RegExp {
-  return new RegExp(`^${pattern.replace(/[.^$+{}()|\\]/g, "\\$&")
-    .replace(/\*\*\//g, "__GLOBSTAR_SLASH__").replace(/\*\*/g, "__GLOBSTAR__")
-    .replace(/\*/g, "[^/]*").replace(/\?/g, "[^/]")
-    .replace(/__GLOBSTAR_SLASH__/g, "(.*/)?").replace(/__GLOBSTAR__/g, ".*")}$`);
+type GlobToken =
+  | { kind: "text"; text: string }
+  | { kind: "separator" | "anyChar" | "star" | "globstar" | "globstarSlash" }
+  | { kind: "set"; members: string };
+
+function setRanges(members: string): [number, number][] | undefined {
+  if (members === "") return undefined;
+  const ranges: [number, number][] = [];
+  for (let i = 0; i < members.length; i++) {
+    const isRange = members[i + 1] === "-" && i + 2 < members.length;
+    const from = members.charCodeAt(i);
+    if (isRange) i += 2;
+    const to = members.charCodeAt(i);
+    if (to < from) return undefined;
+    ranges.push([from, to]);
+  }
+  return ranges;
+}
+
+function parseGlobTokens(pattern: string, platform: NodeJS.Platform): GlobToken[] {
+  const tokens: GlobToken[] = [];
+  let textStart = 0;
+  const endText = (at: number) => {
+    if (textStart < at) tokens.push({ kind: "text", text: pattern.slice(textStart, at) });
+  };
+  const addWildcard = (kind: "star" | "globstar" | "globstarSlash") => {
+    const kindAt = (fromEnd: number) => tokens[tokens.length - fromEnd]?.kind;
+    if (kindAt(1) === "globstar" || kindAt(1) === kind) return;
+    const isGlobstar = kind === "globstar" ||
+      (kindAt(2) === kind && (kindAt(1) === "star" || kindAt(1) === "globstarSlash"));
+    if (!isGlobstar) {
+      tokens.push({ kind });
+      return;
+    }
+    while (kindAt(1) === "star" || kindAt(1) === "globstarSlash") tokens.pop();
+    tokens.push({ kind: "globstar" });
+  };
+  let bracketsAreTextUntil = 0;
+  let i = 0;
+  while (i < pattern.length) {
+    switch (pattern[i]) {
+      case "/":
+        endText(i);
+        tokens.push({ kind: "separator" });
+        textStart = ++i;
+        break;
+      case "?":
+        endText(i);
+        tokens.push({ kind: "anyChar" });
+        textStart = ++i;
+        break;
+      case "*": {
+        endText(i);
+        const start = i;
+        while (pattern[i] === "*") i++;
+        const withSeparator = i - start >= 2 && pattern[i] === "/";
+        const rest = i - start - (withSeparator ? 2 : 0);
+        if (rest >= 2) addWildcard("globstar");
+        if (rest === 1) addWildcard("star");
+        if (withSeparator) addWildcard("globstarSlash");
+        textStart = withSeparator ? ++i : i;
+        break;
+      }
+      case "[": {
+        if (platform === "win32" || i < bracketsAreTextUntil) {
+          i++;
+          break;
+        }
+        const close = pattern.indexOf("]", i + 1);
+        if (close === -1) {
+          bracketsAreTextUntil = pattern.length;
+          i++;
+          break;
+        }
+        const members = pattern.slice(i + 1, close);
+        if (setRanges(members) === undefined) {
+          bracketsAreTextUntil = close + 1;
+          i++;
+          break;
+        }
+        endText(i);
+        tokens.push({ kind: "set", members });
+        textStart = i = close + 1;
+        break;
+      }
+      default:
+        i++;
+    }
+  }
+  endText(i);
+  return tokens;
+}
+
+function globTokenToRegex(token: GlobToken): string {
+  switch (token.kind) {
+    case "text": return token.text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    case "separator": return "/";
+    case "anyChar": return "[^/]";
+    case "star": return "[^/]*";
+    case "globstar": return ".*";
+    case "globstarSlash": return "(.*/)?";
+    case "set": return `[${token.members.replace(/[.^$+{}()|\\]/g, "\\$&")}]`;
+  }
+}
+
+export function sandboxGlobMatcher(pattern: string, options?: { denySubtree?: boolean; platform?: NodeJS.Platform }): RegExp {
+  const platform = options?.platform ?? process.platform;
+  const source = parseGlobTokens(pattern, platform).map(globTokenToRegex).join("");
+  return new RegExp(`^${source}${options?.denySubtree ? "(/.*)?" : ""}$`);
 }
 
 export function unaliasedPath(path: string): boolean {
