@@ -1021,9 +1021,18 @@ test("buildSandboxNetwork treats the shipped agent socket as an optional exact e
   assert.deepEqual(network.allowUnixSockets, []);
   assert.deepEqual(network.allowUnixSocketPaths, "allowUnixSocketPaths" in NetworkConfigSchema.shape ? [endpoint] : undefined);
   assert.equal(buildSandboxNetwork(rules, "linux").allowUnixSocketPaths, undefined);
-  const noDelegation = fixture(t, { custom: { sandbox: { filesystem: { "**": "default" } } } }, false).rules;
+  const noDelegation = fixture(t, { custom: { sandbox: {
+    filesystem: { "**": "default", "/**": "allowRead" }, unixSockets: {}, unauthenticatedSocksProxy: {},
+  } } }, false).rules;
   assert.deepEqual(noDelegation.unixSocketPaths(process.env).literal, []);
   assert.equal(noDelegation.unauthenticatedSocksEndpointDecision(), undefined);
+  const implicitDelegation = fixture(t, { custom: { sandbox: { filesystem: { "**": "default", "/**": "allowRead" } } } }, false).rules;
+  assert.deepEqual(implicitDelegation.unixSocketPaths(process.env).literal, [endpoint]);
+  assert.equal(implicitDelegation.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, "pass");
+  assert.equal(implicitDelegation.unauthenticatedSocksEndpointDecision(false), undefined);
+  const omittedSandbox = fixture(t, { custom: { tools: { read: "pass" } } }, false).rules;
+  assert.deepEqual(omittedSandbox.unixSocketPaths(process.env).literal, []);
+  assert.equal(omittedSandbox.unauthenticatedSocksEndpointDecision(), undefined);
   const delegates = fixture(t, { custom: { sandbox: {
     filesystem: { "**": "default", "/**": "allowRead" }, unixSockets: { "**": "default" }, unauthenticatedSocksProxy: { "*": "default" },
   } } }, false).rules;
@@ -1187,4 +1196,32 @@ test("buildSandboxNetwork checks the owned SOCKS listener independently of desti
   assert.deepEqual(await request("denied.example.test"), rejected);
   assert.deepEqual(ordinary, ["denied.example.test", "prompt.example.test", "denied.example.test"]);
   assert.deepEqual(prompts, Array(3).fill(`127.0.0.1:${port}`));
+});
+
+test("buildSandboxNetwork emits allowAllUnixSockets on darwin and linux for string-valued sandbox allow/pass", (t) => {
+  for (const action of ["allow", "pass"]) {
+    const { rules } = fixture(t, { custom: { sandbox: action } }, false);
+    for (const platform of ["darwin", "linux"]) {
+      const network = buildSandboxNetwork(rules, platform);
+      assert.equal(network.allowAllUnixSockets, true, action + " on " + platform);
+      assert.deepEqual(network.allowUnixSockets, []);
+      assert.equal("allowUnixSocketPaths" in network, false);
+    }
+  }
+  for (const action of ["deny", "ask"]) {
+    const { rules } = fixture(t, { custom: { sandbox: action } }, false);
+    for (const platform of ["darwin", "linux"]) {
+      const network = buildSandboxNetwork(rules, platform);
+      assert.equal("allowAllUnixSockets" in network, false, action + " on " + platform);
+      assert.deepEqual(network.allowUnixSockets, []);
+      assert.equal("allowUnixSocketPaths" in network, false);
+    }
+  }
+  const conflict = fixture(t, {
+    custom: { tools: { bash: "sockDeny" }, sandbox: "allow" },
+    sockDeny: { sandbox: { unixSockets: { "blocked.sock": "deny" } } },
+  }, false);
+  const bashRules = conflict.policy.sandbox("bash", {});
+  assert.throws(() => buildSandboxNetwork(bashRules, "darwin"), /overlapping sandbox Unix socket policy/);
+  assert.throws(() => buildSandboxNetwork(bashRules, "linux"), /overlapping sandbox Unix socket policy/);
 });

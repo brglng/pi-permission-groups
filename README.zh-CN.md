@@ -97,9 +97,9 @@
         "powershell": { "Get-Location": "allow" },
         "list-*": "allow"
       },
+      "userShell": "pass",
       "sandbox": {
         "network": { "*.example.com": "pass", "private.example.com": "deny" },
-        "userShell": "pass",
         "filesystem": { "**": "default", "./**": "pass", "./.env": "deny" }
       }
     }
@@ -200,7 +200,7 @@
 | 路径参数、`sandbox.filesystem`、`sandbox.unixSockets` | `"**"` |
 | `sandbox.network`、`sandbox.unauthenticatedSocksProxy` | `"*"` |
 
-`"*"` 和 `"**"` 不能用作组名。回退分支在对应范围内始终可达，其终止规则与本组匹配的规则一起比较，并非仅在未匹配时使用。例如，`"filesystem": {"**": "default"}` 保留内置文件系统基线和凭据保护。若要复用全局规则，请显式指定其组名。通配符作为终止规则时保持原有含义；在支持路径 glob 的位置，`*` 只匹配一个路径分量。`codemode` 的源码键始终按字面值匹配（包括 `"*"`）；请通过工具名委托。`sandbox.userShell` 直接使用组名，例如 `"userShell": "default"`。
+`"*"` 和 `"**"` 不能用作组名。回退分支在对应范围内始终可达，其终止规则与本组匹配的规则一起比较，并非仅在未匹配时使用。例如，`"filesystem": {"**": "default"}` 保留内置文件系统基线和凭据保护。若要复用全局规则，请显式指定其组名。通配符作为终止规则时保持原有含义；在支持路径 glob 的位置，`*` 只匹配一个路径分量。`codemode` 的源码键始终按字面值匹配（包括 `"*"`）；请通过工具名委托。顶层 `userShell` 或字符串形式的 `sandbox` 直接使用组名，例如 `"userShell": "default"` 或 `"sandbox": "default"`（委托全部四项沙箱资源，不影响 `userShell`）。
 
 例如，将以下内容放入全局文件，并假定没有项目策略或符号链接：
 
@@ -300,13 +300,13 @@ Pi 可以在任何工具开始执行之前批准整批调用。
 
 Pi 的操作者 shell 默认使用操作系统沙箱。它采用已启用的沙箱层及命令选定的权限组，但不会请求代理工具审批。`!!` 仍然不会将输出纳入代理的上下文。
 
-| `sandbox.userShell` 的值 | 效果 |
+| `userShell` 的值 | 效果 |
 | --- | --- |
 | `pass` | 不提示审批，直接在沙箱内运行。 |
 | `ask` | 先交互式请求审批，再在沙箱内运行。 |
 | `deny` | 阻止。 |
 | `allow` | 在沙箱外运行。 |
-| 可见的组名 | 解析该组的 `sandbox.userShell`，不引入其他资源规则。 |
+| 可见的组名 | 解析该组的 `userShell`，不引入沙箱资源规则。 |
 
 - **优先顺序：** 所有适用的 `userShell` 规则视为同样具体，按相同的动作和来源层优先规则比较。只有可达时才比较内置的 `pass`。操作员 shell 的会话开关仍优先。
 - **审批或沙箱不可用：** 命令不会退回到沙箱外执行。需要单独审批的网络访问会被拒绝，除非已有会话授权涵盖该主机；不会再弹出一次审批提示。
@@ -314,9 +314,14 @@ Pi 的操作者 shell 默认使用操作系统沙箱。它采用已启用的沙�
 
 #### 沙箱资源规则
 
-在 `groups.<name>` 中，以下资源映射接受 `pass`、`allow`、`deny`、`ask` 或该文件中可见的其他组名。
+在 `groups.<name>` 中，`sandbox` 可以是包含资源映射的对象（`network`、`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`），也可以是简写字符串：
 
-- **范围：** 在所有规则类型中，`pass` 均表示「放行当前规则并继续检查其他规则」（无沙箱工具除外：无沙箱工具最终解析为 `pass` 属于配置错误）。沙箱规则中的 `pass` 和 `allow` 只放行匹配的资源检查；对于文件系统规则，两者均允许读写。`allowRead` 允许读取、拒绝写入，并且不会提示申请授权。`allowRead` 是保留动作名（不能用作组名），仅在最终解析于 `sandbox.filesystem` 时有效；在 `tools` 或其他沙箱资源（`network`、`unixSockets`、`unauthenticatedSocksProxy`、`userShell`）中配置 `allowRead`，或在无沙箱工具上配置 `pass`，只有当判定**最终解析**为 `allowRead` 或 `pass` 时才报错，若被遮蔽或不可达则不报错。
+- **终止动作（`allow`、`deny`、`ask`、`pass`）：** 作为最宽泛的兜底规则应用于全部四项沙箱资源（`network: "*"`、`filesystem: "/"`、`unauthenticatedSocksProxy: "127.0.0.1:*"` 以及 `unixSockets` 兜底通配），不影响顶层 `userShell`。`sandbox` 不接受 `allowRead`。
+- **可见的组名：** 通过各资源对应的命名回退键将全部四项沙箱资源委托给该组，不影响 `userShell`。
+
+在对象形式的 `sandbox` 中，任何省略的资源键（`network`、`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`）都会自动回退到 `"default"`。如需关闭某项资源的默认回退，可将其显式设为 `{}`；如果某个组不定义任何沙箱规则，则直接省略 `sandbox`。以下资源映射接受 `pass`、`allow`、`deny`、`ask` 或该文件中可见的其他组名。
+
+- **范围：** 在所有规则类型中，`pass` 均表示「放行当前规则并继续检查其他规则」（无沙箱工具除外：无沙箱工具最终解析为 `pass` 属于配置错误）。沙箱规则中的 `pass` 和 `allow` 只放行匹配的资源检查；对于文件系统规则，两者均允许读写。`allowRead` 允许读取、拒绝写入，并且不会提示申请授权。`allowRead` 是保留动作名（不能用作组名），仅在最终解析于 `sandbox.filesystem` 时有效；在 `tools`、`userShell` 或其他沙箱资源（`network`、`unixSockets`、`unauthenticatedSocksProxy`）中配置 `allowRead`，或在无沙箱工具上配置 `pass`，只有当判定**最终解析**为 `allowRead` 或 `pass` 时才报错，若被遮蔽或不可达则不报错。
 - **权限组叠加：** 所有匹配工具分支可达且具有沙箱规则的组都与选定的入口组一起参与比较，即使该分支未赢得工具判定。资源规则中的组引用只决定能否到达，具体程度由实际判定的资源模式决定。工具审批与沙箱审批仍相互独立。
 
 ##### 网络（`sandbox.network`）
@@ -340,6 +345,7 @@ Pi 的操作者 shell 默认使用操作系统沙箱。它采用已启用的沙�
 
 - **macOS：** 运行时具备相应能力时，字面路径可以放行一个套接字路径；固定版本的运行时也支持用 `/**` 显式指定子树。相对路径以项目为基准，`~/` 以主目录为基准。经由别名的路径、复杂的套接字 glob，以及含有后端无法表达的受限子路径的子树授权都会被拒绝。字面套接字路径优先于子树，较窄的匹配子树先于较宽的子树。
 - **Linux 和 Android：** 无法按路径授予 Unix 套接字访问权限。
+- **全部放行（`allowAllUnixSockets`）：** 当字符串形式的 `sandbox` 将 Unix 套接字解析为 `allow` 或 `pass` 时，运行时会在 macOS 和 Linux 上启用 `allowAllUnixSockets`。若存在与之重叠的显式 `deny` 或 `ask` Unix 套接字规则，配置会被拒绝，因为后端白名单无法在全放行规则中挖出拒绝例外。
 - **规则：** `allowRead` 仅对文件系统规则有效（Unix 套接字规则最终解析为 `allowRead` 属于配置错误；放行套接字并不会让其协议变为只读）。用户配置的规则不支持环境变量模式，也不会被悄悄忽略。
 
 **随扩展提供的 SSH 代理例外。** 宿主 Pi 进程的 `SSH_AUTH_SOCK` 已明确列在随扩展提供的权限组的 `allowedEnvironmentVariables` 中。其值必须是某个现有套接字的绝对路径，且不能经由别名。变量未设置或不可用、策略禁止访问，或者后端不支持精确的套接字规则时，只会省略这一条随附的例外。该规则不会将变量注入隔离的工具环境。

@@ -22,7 +22,7 @@ type Rules<T> = Map<string, T>;
 type ToolRule = string | { raw: Rules<string>; paths?: [string, string][] };
 const resources = ["network", "filesystem", "unixSockets", "unauthenticatedSocksProxy"] as const;
 type Resource = typeof resources[number];
-type Group = { tools: Rules<ToolRule>; sandbox: Record<Resource, Rules<string>>; userShell?: string; filesystemSubtrees?: ReadonlySet<string> };
+type Group = { tools: Rules<ToolRule>; sandbox: Record<Resource, Rules<string>>; userShell?: string; unixSocketsWildcard?: Action; filesystemSubtrees?: ReadonlySet<string> };
 
 function emptySandbox(): Group["sandbox"] {
   return { network: new Map(), filesystem: new Map(), unixSockets: new Map(), unauthenticatedSocksProxy: new Map() };
@@ -31,7 +31,7 @@ type SocksListenerDecision = { action: Exclude<Action, "ask"> } | { action: "ask
 export type SandboxPolicy = {
   selection: string;
   userShell: Action;
-  unixSocketPaths(optionalEnvironment?: NodeJS.ProcessEnv): { literal: string[]; subtree: string[] };
+  unixSocketPaths(optionalEnvironment?: NodeJS.ProcessEnv): { literal: string[]; subtree: string[]; allowAll: boolean };
   unauthenticatedSocksEndpointDecision(includeShipped?: boolean): ((endpoint: string) => SocksListenerDecision) | undefined;
   domain(host: string): Action;
   path(paths: string[], native?: boolean, access?: "read" | "write"): Action;
@@ -358,7 +358,7 @@ function parseConfig(value: unknown, global: boolean, inherited?: Config["groups
     if (name === "allowRead") invalid(location, "allowRead is a reserved filesystem action");
     if (groups.has(name)) invalid(location, `cannot redefine group ${JSON.stringify(name)}`);
     if (isAction(name)) invalid(location, "built-in terminal actions cannot be declared as groups");
-    const group = new Map(entries(definition, location, ["tools", "sandbox", "allowedEnvironmentVariables"]));
+    const group = new Map(entries(definition, location, ["tools", "sandbox", "userShell", "allowedEnvironmentVariables"]));
     const allowedEnvironmentVariables = new Set<string>();
     if (group.has("allowedEnvironmentVariables")) {
       const allowed = group.get("allowedEnvironmentVariables");
@@ -371,44 +371,63 @@ function parseConfig(value: unknown, global: boolean, inherited?: Config["groups
     const toolsLocation = `${location}.tools`;
     const tools = new Map<string, ToolRule>(group.has("tools") ? entries(value, toolsLocation).map(([pattern, rule]) =>
       [pattern, toolValue(rule, pattern, `${toolsLocation}.${pattern}`, allowedEnvironmentVariables)]) : []);
+    const userShell = group.has("userShell") ? target(group.get("userShell"), `${location}.userShell`) : undefined;
     const sandbox = emptySandbox();
     const filesystemSubtrees = new Set<string>();
-    let userShell: string | undefined;
+    let unixSocketsWildcard: Action | undefined;
     if (group.has("sandbox")) {
       const sandboxLocation = `${location}.sandbox`;
-      const sections = new Map(entries(group.get("sandbox"), sandboxLocation, [...resources, "userShell"]));
-      if (sections.has("userShell")) {
-        userShell = target(sections.get("userShell"), `${sandboxLocation}.userShell`);
-      }
-      for (const kind of resources) {
-        if (!sections.has(kind)) continue;
-        const at = `${sandboxLocation}.${kind}`;
-        for (const [pattern, destination] of targets(sections.get(kind), at)) {
-          const variable = environmentVariablePattern.exec(pattern)?.[1];
-          const socketVariable = shipped && name === "default" && kind === "unixSockets" ? variable : undefined;
-          const socksVariable = kind === "unauthenticatedSocksProxy" ? variable : undefined;
-          if (socketVariable && !allowedEnvironmentVariables.has(socketVariable)) {
-            invalid(at, `environment variable ${socketVariable} is not allowed for optional socket rules`);
+      const sandboxValue = group.get("sandbox");
+      if (isRecord(sandboxValue)) {
+        const sections = new Map(entries(sandboxValue, sandboxLocation, [...resources]));
+        for (const kind of resources) {
+          if (!sections.has(kind)) {
+            if (!(shipped && name === "default")) {
+              sandbox[kind].set(kind === "filesystem" || kind === "unixSockets" ? "**" : "*", "default");
+            }
+            continue;
           }
-          if (socksVariable && (socksVariable !== socksEndpointVariable || !allowedEnvironmentVariables.has(socksVariable))) {
-            invalid(at, `runtime endpoint variable ${socksVariable} is not allowed for unauthenticatedSocksProxy rules`);
+          const at = `${sandboxLocation}.${kind}`;
+          for (const [pattern, destination] of targets(sections.get(kind), at)) {
+            const variable = environmentVariablePattern.exec(pattern)?.[1];
+            const socketVariable = shipped && name === "default" && kind === "unixSockets" ? variable : undefined;
+            const socksVariable = kind === "unauthenticatedSocksProxy" ? variable : undefined;
+            if (socketVariable && !allowedEnvironmentVariables.has(socketVariable)) {
+              invalid(at, `environment variable ${socketVariable} is not allowed for optional socket rules`);
+            }
+            if (socksVariable && (socksVariable !== socksEndpointVariable || !allowedEnvironmentVariables.has(socksVariable))) {
+              invalid(at, `runtime endpoint variable ${socksVariable} is not allowed for unauthenticatedSocksProxy rules`);
+            }
+            const optionalSocket = socketVariable !== undefined;
+            const fallback = resourceFallback(kind, pattern, destination);
+            const normalized = optionalSocket || socksVariable || fallback ? pattern : resourcePattern(kind, pattern);
+            if (normalized === undefined) invalid(at, resourcePatternError(kind, pattern));
+            // A normalized filesystem glob such as **/ must not become a bare named fallback.
+            const key = kind === "filesystem" && !fallback && normalized === "**" && resourceFallback(kind, normalized, destination)
+              ? `./${normalized}` : normalized;
+            const error = optionalSocket ? undefined : resourceActionError(kind, normalized, destination);
+            if (error) invalid(at, error);
+            if (sandbox[kind].has(key)) invalid(at, `duplicate pattern ${JSON.stringify(pattern)}`);
+            sandbox[kind].set(key, destination);
+            if (kind === "filesystem" && pattern.endsWith("/**")) filesystemSubtrees.add(key);
           }
-          const optionalSocket = socketVariable !== undefined;
-          const fallback = resourceFallback(kind, pattern, destination);
-          const normalized = optionalSocket || socksVariable || fallback ? pattern : resourcePattern(kind, pattern);
-          if (normalized === undefined) invalid(at, resourcePatternError(kind, pattern));
-          // A normalized filesystem glob such as **/ must not become a bare named fallback.
-          const key = kind === "filesystem" && !fallback && normalized === "**" && resourceFallback(kind, normalized, destination)
-            ? `./${normalized}` : normalized;
-          const error = optionalSocket ? undefined : resourceActionError(kind, normalized, destination);
-          if (error) invalid(at, error);
-          if (sandbox[kind].has(key)) invalid(at, `duplicate pattern ${JSON.stringify(pattern)}`);
-          sandbox[kind].set(key, destination);
-          if (kind === "filesystem" && pattern.endsWith("/**")) filesystemSubtrees.add(key);
+        }
+      } else {
+        const destination = target(sandboxValue, sandboxLocation);
+        if (destination === "allowRead") invalid(sandboxLocation, "allowRead is a reserved filesystem action");
+        if (isAction(destination)) {
+          sandbox.network.set("*", destination);
+          sandbox.filesystem.set("/", destination);
+          sandbox.unauthenticatedSocksProxy.set("127.0.0.1:*", destination);
+          unixSocketsWildcard = destination;
+        } else {
+          for (const kind of resources) {
+            sandbox[kind].set(kind === "filesystem" || kind === "unixSockets" ? "**" : "*", destination);
+          }
         }
       }
     }
-    groups.set(name, { tools, sandbox, userShell, filesystemSubtrees });
+    groups.set(name, { tools, sandbox, userShell, unixSocketsWildcard, filesystemSubtrees });
   }
 
   const defaultGroup = root.has("defaultGroup") ? target(root.get("defaultGroup"), "config.defaultGroup") : undefined;
@@ -592,7 +611,7 @@ function resolveTools(config: Pick<Config, "groups" | "defaultGroup"> | undefine
     const group = config?.groups.get(name);
     if (!group) return;
     const origin = session ? sessionOrigin : origins.get(group)!;
-    if (overlay && (group.userShell !== undefined || resources.some((kind) => group.sandbox[kind].size))) sandboxGroups.add(name);
+    if (overlay && (group.userShell !== undefined || group.unixSocketsWildcard !== undefined || resources.some((kind) => group.sandbox[kind].size))) sandboxGroups.add(name);
     const selected: ToolDecisions = {};
     for (const { rule, specificity: selector } of toolRules(group)) {
       const targets = toolTargets(group, rule);
@@ -696,7 +715,7 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
     sandbox: { filesystem: sessionFilesystem, network: sessionNetwork, unixSockets: sessionUnixSockets, unauthenticatedSocksProxy: sessionSocks } };
   const roots = [...new Set(entries)].map((name) => groups.get(name)!);
   type ResourceCandidate = { name: string; specificity: Specificity; uncertain?: true; exactLiteral?: boolean; pattern?: string };
-  type ResourceCandidates = (rules: Rules<string>, subtrees?: ReadonlySet<string>) => ResourceCandidate[];
+  type ResourceCandidates = (rules: Rules<string>, subtrees?: ReadonlySet<string>, unixSocketsWildcard?: Action) => ResourceCandidate[];
   type Access = "read" | "write";
   type RuleSelector = readonly [group: string | null, pattern: string];
   type ResourceDecision = RankedDecision & { exactLiteral?: boolean; selectors?: readonly RuleSelector[] };
@@ -717,7 +736,7 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
       const seen = cache[Number(uncertain)];
       if (seen.has(group)) return seen.get(group);
       let selected: ResourceDecision | undefined;
-      for (const next of candidates(group.sandbox[kind], group.filesystemSubtrees)) {
+      for (const next of candidates(group.sandbox[kind], group.filesystemSubtrees, group.unixSocketsWildcard)) {
         const decision = target(group, next, uncertain);
         if (decision) selected = bestResource(selected, decision);
       }
@@ -764,7 +783,7 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
       if (group === sought) return true;
       if (visited.has(group)) return false;
       visited.add(group);
-      return candidates(group.sandbox[kind], group.filesystemSubtrees).some(({ name, uncertain }) => {
+      return candidates(group.sandbox[kind], group.filesystemSubtrees, group.unixSocketsWildcard).some(({ name, uncertain }) => {
         const target = groups.get(name);
         return !uncertain && target !== undefined && visit(target);
       });
@@ -938,7 +957,7 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
   }
   return {
     get userShell(): Action {
-      return requireSupportedAction(shellAction, "sandbox.userShell");
+      return requireSupportedAction(shellAction, "userShell");
     },
     unixSocketPaths(optionalEnvironment) {
       const kind = "unixSockets";
@@ -956,9 +975,9 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
         const rules = group.sandbox[kind];
         return optionalRule(pattern, rules) || resourceFallback(kind, pattern, rules.get(pattern)!) ? [] : [socketRule(pattern, rules)];
       });
-      const candidates = (path: string, subtree: boolean, optionalPattern?: string): ResourceCandidates => (rules) => {
+      const candidates = (path: string, subtree: boolean, optionalPattern?: string): ResourceCandidates => (rules, _subtrees, wildcard) => {
         const match = nativePathMatcher(path);
-        return [...rules].flatMap(([pattern, name]) => {
+        const matched: ResourceCandidate[] = [...rules].flatMap(([pattern, name]) => {
           if (optionalRule(pattern, rules)) return pattern === optionalPattern ? [{ name, specificity: exactSpecificity }] : [];
           if (resourceFallback(kind, pattern, name)) return [{ name, specificity: [] }];
           const root = socketRule(pattern, rules);
@@ -966,11 +985,26 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
           return result && (root.subtree || (!subtree && result.distance === 0))
             ? [{ name, uncertain: result.uncertain, specificity: root.subtree ? [1, result.distance] : exactSpecificity }] : [];
         });
+        if (wildcard !== undefined) matched.push({ name: wildcard, specificity: [2] });
+        return matched;
       };
+      const wildcardCandidates: ResourceCandidates = (rules, _subtrees, wildcard) => {
+        const matched: ResourceCandidate[] = [...rules].flatMap(([pattern, name]) =>
+          resourceFallback(kind, pattern, name) ? [{ name, specificity: [] }] : []);
+        if (wildcard !== undefined) matched.push({ name: wildcard, specificity: [2] });
+        return matched;
+      };
+      const allowAll = permits(decide(kind, wildcardCandidates));
       const decisions = entries.map(({ path, subtree }) => ({ path, subtree, action: decide(kind, candidates(path, subtree)) }));
       for (const { action, path } of decisions) {
         if (action === "allowRead") {
           throw new PolicyConfigurationError(`Unix socket access cannot be restricted to read-only; allowRead is only valid in sandbox filesystem rules (resolved for ${JSON.stringify(path)}).`);
+        }
+      }
+      if (allowAll) {
+        const blocked = decisions.find((block) => !permits(block.action));
+        if (blocked) {
+          throw new Error(`Cannot enforce overlapping sandbox Unix socket policy at ${JSON.stringify(blocked.path)}.`);
         }
       }
       const allowed = decisions.filter(({ action }) => permits(action));
@@ -1002,6 +1036,7 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
       return {
         literal: [...new Set([...allowed.filter(({ subtree }) => !subtree).map(({ path }) => path), ...optional])],
         subtree: [...new Set(allowed.filter(({ subtree }) => subtree).map(({ path }) => path))],
+        allowAll,
       };
     },
     unauthenticatedSocksEndpointDecision(includeShipped = true) {

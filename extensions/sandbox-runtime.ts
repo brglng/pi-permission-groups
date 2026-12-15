@@ -324,14 +324,17 @@ export function buildSandboxNetwork(policy: SandboxPolicy, platform = process.pl
   // Only the optional shipped endpoint rules depend on this capability.
   // Explicit socket grants are still validated and rejected if unsupported.
   const optionalEnvironment = platform === "darwin" && "allowUnixSocketPaths" in NetworkConfigSchema.shape ? process.env : undefined;
-  const { subtree: allowUnixSockets, literal: allowUnixSocketPaths } = policy.unixSocketPaths(optionalEnvironment);
-  if (platform !== "darwin" && (allowUnixSockets.length || allowUnixSocketPaths.length)) throw new Error("Unix socket path grants are only supported on macOS.");
+  const { subtree: allowUnixSockets, literal: allowUnixSocketPaths, allowAll: allowAllUnixSockets } = policy.unixSocketPaths(optionalEnvironment);
+  if (platform !== "darwin" && !allowAllUnixSockets && (allowUnixSockets.length || allowUnixSocketPaths.length)) {
+    throw new Error("Unix socket path grants are only supported on macOS.");
+  }
   const supportsScopedSocks = (platform === "darwin" || platform === "linux") &&
     "authorizeUnauthenticatedSocksRequest" in NetworkConfigSchema.shape;
   const decide = supportsScopedSocks ? policy.unauthenticatedSocksEndpointDecision() : undefined;
   const network = {
-    allowedDomains: [], deniedDomains: [], allowUnixSockets,
-    ...(allowUnixSocketPaths.length && { allowUnixSocketPaths }),
+    allowedDomains: [], deniedDomains: [],
+    allowUnixSockets: allowAllUnixSockets ? [] : allowUnixSockets,
+    ...(allowAllUnixSockets ? { allowAllUnixSockets: true } : allowUnixSocketPaths.length ? { allowUnixSocketPaths } : {}),
   };
   // The runtime retains a separate recheck for each no-auth CONNECT. Only
   // our runtime-owned listening endpoint participates in this gate.
@@ -350,7 +353,7 @@ export function buildSandboxNetwork(policy: SandboxPolicy, platform = process.pl
   });
   const scopedNetwork = { ...network, ...(authorizeUnauthenticatedSocksRequest && { authorizeUnauthenticatedSocksRequest }) };
   const parsed = NetworkConfigSchema.safeParse(scopedNetwork);
-  if (allowUnixSocketPaths.length && (!parsed.success || !("allowUnixSocketPaths" in parsed.data))) {
+  if (!allowAllUnixSockets && allowUnixSocketPaths.length && (!parsed.success || !("allowUnixSocketPaths" in parsed.data))) {
     throw new Error("Exact sandbox Unix socket grants require a runtime with literal socket path support; the pinned runtime only supports explicit /** subtrees.");
   }
   if (authorizeUnauthenticatedSocksRequest && parsed.success && "authorizeUnauthenticatedSocksRequest" in parsed.data &&

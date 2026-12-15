@@ -141,9 +141,9 @@ option changes only rule ranking, not independent safety or confinement checks.
         "powershell": { "Get-Location": "allow" },
         "list-*": "allow"
       },
+      "userShell": "pass",
       "sandbox": {
         "network": { "*.example.com": "pass", "private.example.com": "deny" },
-        "userShell": "pass",
         "filesystem": { "**": "default", "./**": "pass", "./.env": "deny" }
       }
     }
@@ -297,8 +297,10 @@ retains the built-in filesystem baseline and credential protections. To
 reuse a global policy, name its group explicitly. Terminal wildcard rules
 keep their normal meaning; a path `*` matches only one component where
 supported. `codemode` source keys are always literal (even `"*"`); delegate
-at the tool-name level instead. For `sandbox.userShell`, use the group name
-directly, for example `"userShell": "default"`.
+at the tool-name level instead. For top-level `userShell` or shorthand
+`sandbox`, use the group name directly, for example `"userShell": "default"`
+or `"sandbox": "default"` (delegating all four sandbox resources without
+`userShell`).
 
 For example, put this in the global file and assume no project policy and no
 symlinks:
@@ -507,13 +509,13 @@ Pi's operator shell uses the OS sandbox by default. It uses the active sandbox
 layers and any group selected by the command, but does not request agent tool
 approval. `!!` still excludes output from agent context.
 
-| `sandbox.userShell` value | Effect |
+| `userShell` value | Effect |
 | --- | --- |
 | `pass` | Wrap without prompting. |
 | `ask` | Request interactive approval for this command, then wrap. |
 | `deny` | Block. |
 | `allow` | Run outside the sandbox. |
-| Visible group name | Resolve its `sandbox.userShell` without importing other resource rules. |
+| Visible group name | Resolve its `userShell` without importing sandbox resource rules. |
 
 - **Precedence:** Treat every applicable `userShell` rule as equally specific
   and use the same action and layer tie-breaks. The shipped `pass` participates
@@ -525,8 +527,24 @@ approval. `!!` still excludes output from agent context.
 
 #### Sandbox Resource Rules
 
-In `groups.<name>`, the resource maps below accept `pass`, `allow`, `deny`,
-`ask`, or another group visible to that file.
+In `groups.<name>`, `sandbox` can be either an object of resource maps
+(`network`, `filesystem`, `unixSockets`, `unauthenticatedSocksProxy`) or a
+shorthand string:
+
+- **Terminal action (`allow`, `deny`, `ask`, `pass`):** Applies as the
+  broadest catch-all rule across all four sandbox resources (`network: "*"`,
+  `filesystem: "/"`, `unauthenticatedSocksProxy: "127.0.0.1:*"`, and a
+  catch-all `unixSockets` wildcard). It does not affect top-level `userShell`.
+  `allowRead` is rejected on `sandbox`.
+- **Visible group name:** Delegates all four sandbox resources to that group
+  via each resource's named fallback key without affecting `userShell`.
+
+Inside an object-valued `sandbox`, any omitted resource key (`network`,
+`filesystem`, `unixSockets`, `unauthenticatedSocksProxy`) automatically falls
+back to `"default"`. Use an empty object `{}` for a resource to opt out of that
+fallback, or omit `sandbox` altogether when a group defines no sandbox rules.
+The resource maps below accept `pass`, `allow`, `deny`, `ask`, or another group
+visible to that file.
 
 - **Scope:** Across all rule kinds, `pass` means passing the current rule and
   continuing to check other rules (except on unsandboxed tools, where finally
@@ -535,8 +553,8 @@ In `groups.<name>`, the resource maps below accept `pass`, `allow`, `deny`,
   reads and writes. `allowRead` permits reads and denies writes without a grant
   prompt. `allowRead` is reserved (not a valid group name) and is only valid
   when finally resolved for `sandbox.filesystem`; configuring `allowRead` on
-  `tools` or other sandbox resources (`network`, `unixSockets`,
-  `unauthenticatedSocksProxy`, `userShell`) or `pass` on an unsandboxed tool is
+  `tools`, `userShell`, or other sandbox resources (`network`, `unixSockets`,
+  `unauthenticatedSocksProxy`) or `pass` on an unsandboxed tool is
   a configuration error only if a decision actually resolves to it, not when
   shadowed or unreachable.
 - **Group overlays:** All sandbox-bearing groups reached by matching tool
@@ -585,6 +603,11 @@ access.
   represent are rejected. Literal sockets outrank subtrees; narrower matching
   subtrees outrank broader ones.
 - **Linux and Android:** Unix sockets cannot be granted by path.
+- **Catch-all (`allowAllUnixSockets`):** When a string-valued `sandbox`
+  resolves Unix sockets to `allow` or `pass`, the runtime enables
+  `allowAllUnixSockets` on both macOS and Linux. Any overlapping explicit
+  `deny` or `ask` Unix socket rule is rejected because the backend allowlist
+  cannot carve out a denial inside an all-sockets grant.
 - **Rules:** `allowRead` is only valid for filesystem rules (resolving a Unix
   socket rule to `allowRead` is a configuration error; allowing a socket does
   not make its protocol read-only). User-configured rules do not support
