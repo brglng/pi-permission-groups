@@ -3,6 +3,10 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.18.2
+
+- Remove `terminate: true` from all tool denials in `extensions/permission.ts` (including policy denials, sandbox denials, sandbox access prompts, validation errors, and Pi2 diff review rejections), so sessions can continue automatically after a denied tool call without stalling for user input.
+
 ## 0.18.1
 
 - Stop setting `terminate: true` when redirecting an unowned canonical `edit` or `write` tool call to `sandbox_edit` or `sandbox_write` under active sandbox enforcement, so the model can immediately retry via the sandbox alias instead of stalling the turn.
