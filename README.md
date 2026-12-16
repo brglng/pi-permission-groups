@@ -224,7 +224,7 @@ Sandbox aliases inherit the corresponding original tool's policy.
 - **Path qualification for `pass`:** Searches with no path use the project root. Outside paths (including symlink escapes) and indeterminate scopes do not qualify for `pass`. Configuring `pass` for an unsupported route (including `codemode` and search tools with no guarded implementation) produces an error rather than native execution.
 - **Shipped filesystem baseline:** `pass` skips tool approval, not applicable sandbox checks. When the sandbox applies, the shipped filesystem policy:
   - Passes reads and writes within the project subtree and `/tmp` (`"./**": "pass"`, `"/tmp": "pass"`), and defaults to `ask` outside those paths (except for explicitly denied credential paths such as `./.env`, `./.netrc`, and `~/.ssh`), unless a user or project group opts into `"/**": "allowRead"` / `"/**": "passRead"` or approves a root read grant.
-  - Carves out only exact `allowRead` exceptions from the home SSH denial, including `authorized_keys`, `known_hosts`, and selected public keys. Each exception requires an existing regular file at the configured path, with no symlinks or hard links. Project `.ssh` stays denied unless it is the actual home `.ssh` directory.
+  - Carves out only exact `passRead` exceptions from the home SSH denial, including `authorized_keys`, `known_hosts`, and selected public keys. Each exception requires an existing regular file at the configured path, with no symlinks or hard links. Project `.ssh` stays denied unless it is the actual home `.ssh` directory.
 - **Credential denial limits:** This is not a recursive credential-name filter—nested credentials and differently named files (such as `./service/.env` or `./.env.staging`) need explicit rules. A broad custom grant does not replace a more specific shipped credential denial. An equally specific project rule can win only when `allowProjectPolicyLooseningGlobal` is enabled, and independent confinement checks still apply.
 
 ## Slash Command
@@ -449,8 +449,8 @@ This check inspects POSIX metadata only: it relies on macOS system-volume protec
 
 ### Shell Access
 
-- **Reads:** The shell can generally read ordinary paths, including outside the project. Current backends cannot enforce a general `ask` rule for all reads outside the workspace, so configure specific path restrictions instead.
-- **Writes:** The shell needs an allowed path, except for runtime scratch space (such as `/tmp/agents`) and required devices. There is no general write grant for `/tmp`. Explicit restrictions must still be enforced or execution is refused. These exceptions apply only to shell calls, not native path tools.
+- **Reads:** Under the shipped default policy, root read resolves to `ask` (see [Backend Limits on Grants](#backend-limits-on-grants)), so a confined shell cannot launch until you either approve `{ "path": "/", "kind": "read", ... }` via `filesystemAccess` or configure an explicit root read rule (such as `"/**": "allowRead"` or `"/**": "passRead"`). Once root read is permitted, the shell can read ordinary paths outside the project; current backends cannot enforce a general `ask` rule for all reads outside the workspace, so configure specific path restrictions instead.
+- **Writes:** The shell needs an allowed path, except for runtime scratch space (such as `/tmp/agents`) and required devices. The shipped `default` group passes `/tmp` (including `/private/tmp` on macOS); custom groups that do not delegate to `default` have no implicit write grant for `/tmp`. Explicit restrictions must still be enforced or execution is refused. These exceptions apply only to shell calls, not native path tools.
 - **Denials and retry guidance:** OS filesystem denials do **not** synchronously open an approval dialog. On both macOS and Linux, when the sandbox executor fails or denies filesystem access (including non-zero exits with macOS `kernel-denial` or Linux `possible-blocked-write` path hints), the tool surfaces:
   - The failed path or path hint (if any)
   - The executor error code and full message
@@ -496,7 +496,7 @@ On Linux and Android, shell grant targets must already exist, and a configured w
 
 Some policy and grant combinations cannot be safely compiled:
 
-- An effective filesystem-root read `deny`, or an unapproved root read `ask` (including the shipped default where `"/**": "allowRead"` is omitted). When root read resolves to `ask`, explicitly requesting `{ "path": "/", "kind": "read", "reason": "..." }` via `filesystemAccess` prompts in the extension and, once approved, satisfies the read-only root baseline without widening explicit denials; without an approved grant or an explicit `"/**": "allowRead"` rule, the compiler fails closed with `Failed path: "/"`. A wildcard delegation does not supply exact-file approval provenance for confined FFF.
+- An effective filesystem-root read `deny`, or an unapproved root read `ask` (including the shipped default where `"/**": "allowRead"` / `"/**": "passRead"` is omitted). When root read resolves to `ask`, explicitly requesting `{ "path": "/", "kind": "read", "reason": "..." }` via `filesystemAccess` prompts in the extension and, once approved, satisfies the read-only root baseline without widening explicit denials; without an approved grant or an explicit `"/**": "allowRead"` / `"/**": "passRead"` rule, the compiler fails closed with `Failed path: "/"`. A wildcard delegation does not supply exact-file approval provenance for confined FFF.
 - Grants below an explicit denied or `ask` root.
 - Read-only directory grants containing an explicit restriction or write grant.
 - Restrictions covering required runtime write paths.
@@ -586,7 +586,7 @@ When pi2.nvim launches Pi in interactive RPC mode, `ask` for an eligible stock `
 
 ### Native Approval Float
 
-For other `ask` calls, pi2.nvim opens its native `ask` float with **Allow**, **Allow in this session**, and **Deny**.
+For other `ask` calls, pi2.nvim opens its native `ask` float with the same choices as the [TUI](#tui-choices-and-previews) (including path-aware tool choices and sandbox filesystem read/write choices), except **Deny with Reason**.
 
 - `bash` and `powershell` show just the command without a `command:` caption. Other tools show arguments as `{key: value}`. Both previews replace line breaks with spaces.
 - To deny with a reason, choose the built-in "Type your own answer…" option ("自己输入…" in Chinese). Your text goes back to the agent as the denial reason and never authorizes the call. If free text is disabled, **Deny** still works without a reason. Cancelling also blocks the call.
