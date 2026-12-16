@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import { isKeyRepeat, matchesKey, Text, truncateToWidth, visibleWidth, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { Type, type TSchema } from "typebox";
-import { createBashToolDefinition, createPowerShellToolDefinition, SettingsManager, createEditToolDefinition, createWriteToolDefinition, createReadToolDefinition, createFindToolDefinition, createGrepToolDefinition, createLsToolDefinition, detectSupportedImageMimeTypeFromFile, formatReadLineRange, ToolExecutionComponent, type ExtensionAPI, type ExtensionContext, type MessageUpdateEvent, type ToolCallEvent, type ToolCallEventResult, type ToolDefinition, type ToolInfo, type ToolRenderers } from "@earendil-works/pi-coding-agent";
+import { createBashToolDefinition, createPowerShellToolDefinition, SettingsManager, createEditToolDefinition, createWriteToolDefinition, createReadToolDefinition, createFindToolDefinition, createGrepToolDefinition, createLsToolDefinition, detectSupportedImageMimeTypeFromFile, formatReadLineRange, ToolExecutionComponent, type EditToolDetails, type ExtensionAPI, type ExtensionContext, type MessageUpdateEvent, type ToolCallEvent, type ToolCallEventResult, type ToolDefinition, type ToolInfo, type ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { emptySessionRules, isRecord, loadPolicy, pathSubject, PolicyConfigurationError, supportsPathRules, updateSessionRules, type Policy, type SandboxPolicy } from "./policy.ts";
 
 import { requestCanonicalLease, requestScopedApproval, requestSessionState, serveApprovals, type ApprovalRequest, type CanonicalLeaseRequest, type FilesystemPromptCapabilities, type ScopedApprovalReply } from "./approval-relay.ts";
@@ -220,47 +220,45 @@ function sandboxFilesystemPromptChoices(
   capabilities: FilesystemPromptCapabilities,
 ): PromptChoice[] {
   const displayPath = singleLine(target);
-  const isWrite = kind === "write";
-  const choices: PromptChoice[] = [];
-  if (!isWrite) {
-    choices.push({ key: "a", label: `Allow read from ${displayPath}`, description: "Approve read access to this path once.",
-      action: { kind: "allow" } });
-  }
-  if (capabilities.writeTarget) {
-    choices.push({ key: "w", label: `Allow read and write for ${displayPath}`, description: "Approve read and write access to this path once.",
-      action: { kind: "allow", readWrite: true } });
-  }
-  if (!isWrite) {
-    choices.push({ key: "s", label: `Allow read from ${displayPath} in this session`, description: "Approve read access to this path in this session.",
-      action: { kind: "session", mode: "exact" } });
-  }
-  if (capabilities.writeTarget) {
-    choices.push({ key: "e", label: `Allow read and write for ${displayPath} in this session`,
-      description: "Approve read and write access to this path in this session.",
-      action: { kind: "session", mode: "exact", readWrite: true } });
-  }
   const baseDir = scope.fffAccess === "index" ? undefined : filesystemBaseDir(target);
-  if (baseDir !== undefined) {
-    const dir = singleLine(baseDir);
-    if (!isWrite && capabilities.dirRead) {
-      choices.push({ key: "f", label: `Allow read in ${formatDirGlob(dir, "*")} in this session`,
-        description: "Approve read access to direct file children in this directory in this session.",
-        action: { kind: "session", mode: "children" } });
+  const dir = baseDir === undefined ? undefined : singleLine(baseDir);
+  const choices: PromptChoice[] = [];
+  if (kind === "write") {
+    if (capabilities.writeTarget) {
+      choices.push(
+        { key: "w", label: `Allow read and write for ${displayPath}`, description: "Approve read and write access to this path once.",
+          action: { kind: "allow", readWrite: true } },
+        { key: "e", label: `Allow read and write for ${displayPath} in this session`,
+          description: "Approve read and write access to this path in this session.",
+          action: { kind: "session", mode: "exact", readWrite: true } },
+      );
     }
-    if (capabilities.dirWrite) {
-      choices.push({ key: "c", label: `Allow read and write in ${formatDirGlob(dir, "*")} in this session`,
-        description: "Approve read and write access to direct file children in this directory in this session.",
-        action: { kind: "session", mode: "children", readWrite: true } });
+    if (dir !== undefined && capabilities.dirWrite) {
+      choices.push(
+        { key: "c", label: `Allow read and write in ${formatDirGlob(dir, "*")} in this session`,
+          description: "Approve read and write access to direct file children in this directory in this session.",
+          action: { kind: "session", mode: "children", readWrite: true } },
+        { key: "b", label: `Allow read and write in ${formatDirGlob(dir, "**")} in this session`,
+          description: "Approve read and write access to this directory and its subtree in this session.",
+          action: { kind: "session", mode: "subtree", readWrite: true } },
+      );
     }
-    if (!isWrite && capabilities.dirRead) {
-      choices.push({ key: "t", label: `Allow read in ${formatDirGlob(dir, "**")} in this session`,
-        description: "Approve read access to this directory and its subtree in this session.",
-        action: { kind: "session", mode: "subtree" } });
-    }
-    if (capabilities.dirWrite) {
-      choices.push({ key: "b", label: `Allow read and write in ${formatDirGlob(dir, "**")} in this session`,
-        description: "Approve read and write access to this directory and its subtree in this session.",
-        action: { kind: "session", mode: "subtree", readWrite: true } });
+  } else {
+    choices.push(
+      { key: "a", label: `Allow read from ${displayPath}`, description: "Approve read access to this path once.",
+        action: { kind: "allow" } },
+      { key: "s", label: `Allow read from ${displayPath} in this session`, description: "Approve read access to this path in this session.",
+        action: { kind: "session", mode: "exact" } },
+    );
+    if (dir !== undefined && capabilities.dirRead) {
+      choices.push(
+        { key: "f", label: `Allow read in ${formatDirGlob(dir, "*")} in this session`,
+          description: "Approve read access to direct file children in this directory in this session.",
+          action: { kind: "session", mode: "children" } },
+        { key: "t", label: `Allow read in ${formatDirGlob(dir, "**")} in this session`,
+          description: "Approve read access to this directory and its subtree in this session.",
+          action: { kind: "session", mode: "subtree" } },
+      );
     }
   }
   choices.push(
@@ -933,6 +931,7 @@ async function reviewForwardedDiff(ctx: ExtensionContext, request: ApprovalReque
 }
 
 type NativeGuard = { subject: string; target: string; cwd: string; input?: string; searchGrants?: FilesystemGrant[];
+  approvedResult?: { content: { type: "text"; text: string }[]; details?: EditToolDetails };
   companion?: { owner: string; cwd: string; input: string; fff?: {
     grants: FilesystemGrant[];
     requests: { grant: FilesystemGrant; paths: string[] }[];
@@ -1122,7 +1121,7 @@ function scopedGrantInfo(request: ApprovalRequest): {
     description,
     choices: sandboxFilesystemPromptChoices(kind, targetPath, scope, capabilities),
     grantsFor: (action) => {
-      if (action.readWrite && fff) return;
+      if (action.readWrite && (fff || kind !== "write")) return;
       if (!action.readWrite && kind === "write") return;
       const kinds: ("read" | "write")[] = action.readWrite ? ["read", "write"] : [kind];
       if (action.mode === "exact") {
@@ -1437,6 +1436,7 @@ export default function permission(pi: ExtensionAPI) {
       }
       if (grant.cwd !== canonicalCwd(cwd) || (grant.input !== undefined && grant.input !== JSON.stringify(input)) ||
           nativeSubject(tool, input, state.enforcement.filesystem) !== grant.subject) throw new Error(`Sandbox path changed for ${tool}.`);
+      if (grant.approvedResult) return grant;
       await grant.check();
       return grant;
     }
@@ -1478,12 +1478,14 @@ export default function permission(pi: ExtensionAPI) {
   const stockWrite = createWriteToolDefinition(process.cwd());
   async function executeWrite(calledName: string, ...[id, params, signal, onUpdate, ctx]: Parameters<typeof stockWrite.execute>) {
     const guard = await takeNativeGuard(id, "write", calledName, params, ctx.cwd, signal);
+    if (guard?.approvedResult) return { content: guard.approvedResult.content, details: undefined };
     return (guard ? guardedWrite(ctx.cwd, guard) : createWriteToolDefinition(ctx.cwd)).execute(id, withoutFilesystemAccess(params), signal, onUpdate, ctx);
   }
   registerCheckedTool({ ...stockWrite, execute: (...args) => executeWrite("write", ...args) });
   const stockEdit = createEditToolDefinition(process.cwd());
   async function executeEdit(calledName: string, ...[id, params, signal, onUpdate, ctx]: Parameters<typeof stockEdit.execute>) {
     const guard = await takeNativeGuard(id, "edit", calledName, params, ctx.cwd, signal);
+    if (guard?.approvedResult) return { content: guard.approvedResult.content, details: guard.approvedResult.details };
     return (guard ? guardedEdit(ctx.cwd, guard) : createEditToolDefinition(ctx.cwd)).execute(id, withoutFilesystemAccess(params), signal, onUpdate, ctx);
   }
   registerCheckedTool({ ...stockEdit, execute: (...args) => executeEdit("edit", ...args) });
@@ -1922,19 +1924,17 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
       appendFilesystemRetryGuidance(error, shellTool, calledName, state, ctx);
       throw error;
     };
-    const { checked, filesystemGrants, grantIndices } = (() => {
+    const { checked, filesystemGrants } = (() => {
       try {
         const checked = checkRequests(state);
         if (new Set(checked.map(({ key }) => key)).size !== checked.length) throw new Error("Duplicate sandbox filesystemAccess request.");
         const filesystemGrants: FilesystemGrant[] = [];
-        const grantIndices = new Map<string, number>();
-        for (const { decision, grant, key } of checked) {
+        for (const { decision, grant } of checked) {
           if (decision === "ask") {
-            grantIndices.set(key, filesystemGrants.length);
             filesystemGrants.push({ ...grant });
           }
         }
-        return { checked, filesystemGrants, grantIndices };
+        return { checked, filesystemGrants };
       } catch (error) { return rethrowRequestError(error); }
     })();
     const beforeLaunch = async (actualCwd?: string) => {
@@ -1964,14 +1964,6 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
         if (choice && "denialReason" in choice) throw new Error(choice.denialReason);
         if (!choice) throw new Error(`Sandbox ${grant.kind} access not granted for ${formatSandboxPath(grant.path)}. No command was started.`);
         once.add(key);
-        if (choice.readWrite) {
-          const index = grantIndices.get(key);
-          if (index !== undefined) filesystemGrants[index].kind = "write";
-          if (grant.kind === "read") {
-            const writeTarget = shellGrantTarget(ctx.cwd, scope.path, "write");
-            once.add(filesystemGrantKey(scope, cwd, "write", paths, writeTarget.directory));
-          }
-        }
       }
       await beforeLaunch();
     }).catch(rethrowRequestError);
@@ -2611,10 +2603,8 @@ Registered parameter schema for ${alias}: ${schema}`;
         const accessSnapshot = JSON.stringify(checked);
         const asking = checked.filter(({ decision }) => decision === "ask");
         const searchGrants: FilesystemGrant[] = [];
-        const searchGrantIndices = new Map<string, number>();
-        for (const { grant, key } of asking) {
+        for (const { grant } of asking) {
           if (grant) {
-            searchGrantIndices.set(key, searchGrants.length);
             searchGrants.push({ ...grant });
           }
         }
@@ -2670,15 +2660,6 @@ Registered parameter schema for ${alias}: ${schema}`;
           if (choice && "denialReason" in choice) return rejected(choice.denialReason);
           if (!choice) return rejected(`Sandbox access not granted for ${toolName}: ${kind} access to requested path ${formatSandboxPath(requestedPath)}. The operation was not started.`);
           once.add(key);
-          if (choice.readWrite) {
-            const index = searchGrantIndices.get(key);
-            if (index !== undefined) searchGrants[index].kind = "write";
-            if (kind === "read") {
-              const writePaths = search ? filesystemPaths(cwd, scope.path) : nativeFilesystemPaths(cwd, scope.path, false);
-              const writeGrant = search ? shellGrantTarget(cwd, scope.path, "write") : undefined;
-              once.add(filesystemGrantKey(scope, canonical, "write", writePaths, writeGrant?.directory));
-            }
-          }
         }
       }
       if (action === "pass" || action === "allow") {
@@ -2744,11 +2725,19 @@ Registered parameter schema for ${alias}: ${schema}`;
         if (preview.before === undefined ? current !== undefined : !current?.equals(preview.before)) return noApproval;
         const toolContext = { ...ctx, tools: [], executeTool: async () => { throw new Error("Review cannot call tools"); } };
         const approvedContent = typeof content === "string" ? content : request.content;
+        let appliedDetails: EditToolDetails | undefined;
         if ((typeof content === "string" || toolName === "write") && typeof approvedContent === "string") {
           await guardedWrite(ctx.cwd, guard).execute(toolCallId, { path, content: approvedContent }, ctx.signal, undefined, toolContext);
         } else if (toolName === "edit" && Array.isArray(request.edits)) {
-          await guardedEdit(ctx.cwd, guard).execute(toolCallId, { path, edits: request.edits }, ctx.signal, undefined, toolContext);
+          appliedDetails = (await guardedEdit(ctx.cwd, guard).execute(toolCallId, { path, edits: request.edits }, ctx.signal, undefined, toolContext)).details;
         } else return noApproval;
+        if (isGuarded && typeof toolCallId === "string") {
+          guard.input = inputSnapshot;
+          guard.approvedResult = { content: [{ type: "text", text: reason }], details: appliedDetails };
+          callVersions.set(toolCallId, { version, calledName, input: inputSnapshot });
+          nativeCalls.set(toolCallId, guard);
+          return undefined;
+        }
         // Nested calls do not get their own transcript tool-result messages.
         if (!event.parentToolCallId) approvedDiffs.add(toolCallId);
         return { block: true, reason };

@@ -17,9 +17,9 @@ import { visibleWidth } from "@earendil-works/pi-tui";
 import { requestApproval, requestCanonicalLease, requestScopedApproval, requestSessionState, serveApprovals } from "../extensions/approval-relay.ts";
 import permission, { authorizeSocksListener, shellFilesystemRetryGuidance } from "../extensions/permission.ts";
 import { buildSandboxFilesystem, findSandboxPowerShell, SandboxExecutorError, sandboxedBash, sandboxPowerShellCommand } from "../extensions/sandbox-runtime.ts";
-import { isSandboxGlob, nativeFilesystemPaths, sandboxFilesystemPattern, sandboxGlobBase, sandboxGlobMatcher } from "../extensions/sandbox-policy.ts";
+import { filesystemPaths, isSandboxGlob, nativeFilesystemPaths, sandboxFilesystemPattern, sandboxGlobBase, sandboxGlobMatcher } from "../extensions/sandbox-policy.ts";
 import { emptySessionRules, isSessionRules, loadPolicy, PolicyConfigurationError, updateSessionRules } from "../extensions/policy.ts";
-import { filesystemGrantKey, isApprovalScope, isSessionState, socksListenerGrantKey } from "../extensions/session-state.ts";
+import { filesystemGrantKey, isApprovalScope, isSessionState, permissionCommandCompletions, socksListenerGrantKey } from "../extensions/session-state.ts";
 import { hasLiveSandbox, hasSandboxDependencies } from "./live-sandbox.mjs";
 import * as sandboxRuntime from "@brglng/sandbox-runtime";
 
@@ -790,10 +790,12 @@ test("permission-groups completions offer only the current standalone and scoped
   assert.deepEqual(values("tool "), ["tool allow", "tool deny", "tool pass", "tool yolo", "tool enforce"]);
   assert.deepEqual(values("sandbox "), ["sandbox filesystem", "sandbox network", "sandbox unixSockets", "sandbox unauthenticatedSocksProxy", "sandbox userShell", "sandbox yolo", "sandbox enforce"]);
   assert.deepEqual(values("sandbox filesystem allow"), ["sandbox filesystem allow", "sandbox filesystem allowRead"]);
+  assert.deepEqual(values("sandbox filesystem pass"), ["sandbox filesystem pass", "sandbox filesystem passRead"]);
   assert.deepEqual(values("sandbox network allow"), ["sandbox network allow"]);
+  assert.deepEqual(values("sandbox network pass"), ["sandbox network pass"]);
   assert.deepEqual(values("sandbox filesystem yolo"), ["sandbox filesystem yolo"]);
   assert.deepEqual(values("sandbox network en"), ["sandbox network enforce"]);
-  for (const prefix of ["enable", "disable", "sandbox allow ", "sandbox network allowRead", "sandbox unixSockets allowRead", "sandbox unauthenticatedSocksProxy yolo", "sandbox unixSockets yolo", "yolo "]) assert.equal(values(prefix), null);
+  for (const prefix of ["enable", "disable", "sandbox allow ", "sandbox network allowRead", "sandbox network passRead", "sandbox unixSockets allowRead", "sandbox unixSockets passRead", "sandbox unauthenticatedSocksProxy yolo", "sandbox unixSockets yolo", "yolo "]) assert.equal(values(prefix), null);
 });
 
 test("sandbox resource YOLO modes retain tool policy, file validation, and saved rules", { timeout: 2000 }, async (t) => {
@@ -828,7 +830,7 @@ test("sandbox resource YOLO modes retain tool policy, file validation, and saved
   const allowed = nextDialog(t.signal);
   const second = call("write", input);
   (await allowed).resolve(JSON.stringify({ result: "Accepted" }));
-  assert.match((await second).reason, /approved/);
+  assert.equal(await second, undefined);
   assert.equal(readFileSync(join(workspace, input.path), "utf8"), input.content);
   await command("sandbox enforce");
   assert.match((await read()).reason, /Sandbox policy denied/);
@@ -952,21 +954,98 @@ test("Pi2 serializes ask floats and diff review without a second prompt for deni
 
 test("Pi2 applies an approved disposable review in the guarded tool",  { timeout: 2000 }, async () => {
   process.env[scopeKey] = "/mock/pi2-scope.json";
-  const { call, dialogs, emit, messageEnd } = setup(reviewPolicy);
-  const write = call("write", { path: "a.txt", content: "hello" }, { toolCallId: "write-id" });
+  const { call, dialogs, emit, execute, messageEnd } = setup(reviewPolicy);
+  const input = { path: "a.txt", content: "hello" };
+  const write = call("write", input, { toolCallId: "write-id" });
   await setImmediate();
   assert.deepEqual(dialogs[0].options, ["Accept", "Reject"]);
   dialogs[0].resolve(JSON.stringify({ result: "Accepted" }));
-  assert.deepEqual(await write, {
-    block: true, reason: "[accepted] User approved write to a.txt. Changes applied as proposed.",
-  });
-  const message = { role: "toolResult", toolCallId: "write-id", isError: true };
-  assert.deepEqual(messageEnd({ message }), { message: { ...message, isError: false } });
-  assert.equal(messageEnd({ message }), undefined);
+  assert.equal(await write, undefined);
   assert.equal(readFileSync(join(dirs.project, "a.txt"), "utf8"), "hello");
+  writeFileSync(join(dirs.project, "a.txt"), "sentinel");
+  assert.deepEqual(await execute("write", input, undefined, "write-id"), {
+    content: [{ type: "text", text: "[accepted] User approved write to a.txt. Changes applied as proposed." }],
+    details: undefined,
+  });
+  assert.equal(readFileSync(join(dirs.project, "a.txt"), "utf8"), "sentinel");
+  const message = { role: "toolResult", toolCallId: "write-id", isError: true };
+  assert.equal(messageEnd({ message }), undefined);
   assert.deepEqual(emit("session_before_switch"), { cancel: true });
   await emit("tool_execution_end", { toolName: "write", toolCallId: "write-id" });
   assert.equal(emit("session_before_switch"), undefined);
+});
+
+test("Pi2 guarded diff review supports nested parentToolCallId and AcceptModified without blocking", { timeout: 2000 }, async (t) => {
+  process.env[scopeKey] = "/mock/pi2-scope.json";
+  const { call, dialogs, execute, nextDialog, workspace } = setup({
+    defaultGroup: "entry",
+    groups: { entry: { tools: { write: "ask", edit: "ask" }, sandbox: { filesystem: { "./**": "allow" } } } },
+  }, "rpc", true, { installed: ["write", "edit"] });
+  mkdirSync(workspace, { recursive: true });
+  writeFileSync(join(workspace, "nested.txt"), "before\n");
+
+  // 1. Nested sandbox_edit (parentToolCallId set, e.g. codemode / runToolCall).
+  const editInput = { path: "nested.txt", edits: [{ oldText: "before", newText: "after" }] };
+  const editShown = nextDialog(t.signal);
+  const editCall = call("sandbox_edit", editInput, { toolCallId: "nested-edit-id", parentToolCallId: "codemode-parent" });
+  const editDialog = await editShown;
+  assert.deepEqual(editDialog.options, ["Accept", "Reject"]);
+  editDialog.resolve(JSON.stringify({ result: "Accepted", notes: [] }));
+  assert.equal(await editCall, undefined);
+  assert.equal(readFileSync(join(workspace, "nested.txt"), "utf8"), "after\n");
+  const editExec = await execute("sandbox_edit", editInput, undefined, "nested-edit-id");
+  assert.deepEqual(editExec.content, [{ type: "text", text: "[accepted] User approved edit to nested.txt. Changes applied as proposed." }]);
+  assert.match(editExec.details.diff, /after/);
+
+  // 2. Nested write (parentToolCallId set).
+  const writeInput = { path: "nested-write.txt", content: "written\n" };
+  const writeShown = nextDialog(t.signal);
+  const writeCall = call("write", writeInput, { toolCallId: "nested-write-id", parentToolCallId: "codemode-parent" });
+  const writeDialog = await writeShown;
+  writeDialog.resolve(JSON.stringify({ result: "Accepted", notes: [] }));
+  assert.equal(await writeCall, undefined);
+  assert.equal(readFileSync(join(workspace, "nested-write.txt"), "utf8"), "written\n");
+  writeFileSync(join(workspace, "nested-write.txt"), "unchanged\n");
+  assert.deepEqual(await execute("write", writeInput, undefined, "nested-write-id"), {
+    content: [{ type: "text", text: "[accepted] User approved write to nested-write.txt. Changes applied as proposed." }],
+    details: undefined,
+  });
+  assert.equal(readFileSync(join(workspace, "nested-write.txt"), "utf8"), "unchanged\n");
+
+  // 3. AcceptModified on guarded edit returns modified content in [accepted] text without re-applying.
+  const modInput = { path: "nested.txt", edits: [{ oldText: "after", newText: "proposed" }] };
+  const modShown = nextDialog(t.signal);
+  const modCall = call("edit", modInput, { toolCallId: "mod-edit-id" });
+  const modDialog = await modShown;
+  modDialog.resolve(JSON.stringify({ result: "AcceptModified", content: "user-edited\n", notes: [] }));
+  assert.equal(await modCall, undefined);
+  assert.equal(readFileSync(join(workspace, "nested.txt"), "utf8"), "user-edited\n");
+  const modExec = await execute("edit", modInput, undefined, "mod-edit-id");
+  assert.deepEqual(modExec, {
+    content: [{ type: "text", text: "[accepted] User approved edit to nested.txt with modifications.\n\nCurrent content of nested.txt:\n```\nuser-edited\n\n```" }],
+    details: undefined,
+  });
+  assert.equal(readFileSync(join(workspace, "nested.txt"), "utf8"), "user-edited\n");
+  assert.equal(dialogs.length, 3);
+});
+
+test("Pi2 falls back to blocking with message_end fixup for unowned stock write", { timeout: 2000 }, async (t) => {
+  process.env[scopeKey] = "/mock/pi2-scope.json";
+  const { call, command, messageEnd, nextDialog, tools, workspace } = setup(reviewPolicy);
+  await command("sandbox filesystem yolo");
+  tools.delete("write");
+  mkdirSync(workspace, { recursive: true });
+  const shown = nextDialog(t.signal);
+  const write = call("write", { path: "stock.txt", content: "hello" }, { toolCallId: "stock-write-id" });
+  const dialog = await shown;
+  dialog.resolve(JSON.stringify({ result: "Accepted" }));
+  assert.deepEqual(await write, {
+    block: true, reason: "[accepted] User approved write to stock.txt. Changes applied as proposed.",
+  });
+  const message = { role: "toolResult", toolCallId: "stock-write-id", isError: true };
+  assert.deepEqual(messageEnd({ message }), { message: { ...message, isError: false } });
+  assert.equal(messageEnd({ message }), undefined);
+  assert.equal(readFileSync(join(workspace, "stock.txt"), "utf8"), "hello");
 });
 
 test("Pi2 cannot apply an accepted edit after canonical admission closes", { timeout: 2000 }, async (t) => {
@@ -1948,10 +2027,10 @@ test("shipped rules grant the project subtree but deny explicit credential paths
   const project = loadPolicy(dirs.project, true);
   for (const policy of [builtin, global, project]) {
     const sandbox = policy.sandbox("read", {});
-    for (const [path, read, write] of [[".", "allow", "allow"], ["missing.txt", "allow", "allow"],
+    for (const [path, read, write] of [[".", "pass", "pass"], ["missing.txt", "pass", "pass"],
       ["outside-link", "ask", "ask"], ["../outside.txt", "ask", "ask"], ["credential-link", "deny", "deny"],
-      [".env", "deny", "deny"], [".ssh/id_rsa", "deny", "deny"], ["src/.ssh/credentials", "allow", "allow"],
-      ["server.key", "allow", "allow"]]) {
+      [".env", "deny", "deny"], [".ssh/id_rsa", "deny", "deny"], ["src/.ssh/credentials", "pass", "pass"],
+      ["server.key", "pass", "pass"]]) {
       const paths = nativeFilesystemPaths(dirs.project, path, true);
       assert.equal(sandbox.path(paths, true, "read"), read, path);
       assert.equal(sandbox.path(paths, true, "write"), write, path);
@@ -2002,7 +2081,7 @@ test("sandbox policy uses literal subtrees without traversing the workspace", ()
   mkdirSync(dirs.project);
   symlinkSync("loop", join(dirs.project, "loop"));
   const sandbox = loadPolicy(dirs.project, true).sandbox("grep", {});
-  assert.equal(sandbox.path(nativeFilesystemPaths(dirs.project, "new.txt", true)), "allow");
+  assert.equal(sandbox.path(nativeFilesystemPaths(dirs.project, "new.txt", true)), "pass");
   assert.equal(sandbox.path(nativeFilesystemPaths(dirs.project, "../new.txt", true)), "ask");
   assert.throws(() => nativeFilesystemPaths(dirs.project, "loop", true), /link chain/);
 });
@@ -5780,7 +5859,7 @@ test("pi2.nvim asks once per ask rule and uses diff review for edit and sandbox_
       },
     },
   };
-  const { call, dialogs, nextDialog, workspace } = setup(askAllPolicy, "rpc", true, { installed: ["edit", "read"] });
+  const { call, dialogs, execute, nextDialog, workspace } = setup(askAllPolicy, "rpc", true, { installed: ["edit", "read"] });
   mkdirSync(workspace, { recursive: true });
   const target = join(workspace, "note.txt");
   const extra = join(workspace, "extra.txt");
@@ -5788,8 +5867,9 @@ test("pi2.nvim asks once per ask rule and uses diff review for edit and sandbox_
   writeFileSync(extra, "extra\n");
 
   // 1. sandbox_edit hits filesystem ask (__pi_ask__) then tool edit ask (pi2.nvim diff review).
+  const editInput = { path: "note.txt", edits: [{ oldText: "hello", newText: "world" }] };
   const editFsShown = nextDialog(t.signal);
-  const editPending = call("sandbox_edit", { path: "note.txt", edits: [{ oldText: "hello", newText: "world" }] });
+  const editPending = call("sandbox_edit", editInput, { toolCallId: "sandbox-edit-id" });
   const editFsDialog = await Promise.race([editFsShown, editPending.then((r) => { throw new Error(`editPending resolved before fs dialog: ${JSON.stringify(r)}`); })]);
   assert.equal(editFsDialog.title, "__pi_ask__");
   assert.match(editFsDialog.options[0], /sandbox write/);
@@ -5801,9 +5881,11 @@ test("pi2.nvim asks once per ask rule and uses diff review for edit and sandbox_
   assert.equal(diffPayload.toolName, "edit");
   assert.equal(diffPayload.prompt, "edit: note.txt");
   diffDialog.resolve(JSON.stringify({ result: "Accepted", notes: [] }));
-  const editResult = await editPending;
-  assert.match(editResult.reason, /^\[accepted\] User approved edit to note\.txt/);
+  assert.equal(await editPending, undefined);
   assert.equal(readFileSync(target, "utf8"), "world\n");
+  const editExec = await execute("sandbox_edit", editInput, undefined, "sandbox-edit-id");
+  assert.match(editExec.content[0].text, /^\[accepted\] User approved edit to note\.txt/);
+  assert.match(editExec.details.diff, /world/);
   assert.equal(dialogs.length, 2);
 
   // 2. Single read call hitting 2 filesystem ask paths + 1 tool ask prompts 3 separate times.
@@ -6324,7 +6406,7 @@ test("sandbox.filesystem uses / or /** for whole-filesystem delegation while ** 
   });
   let sandbox = loadPolicy(dirs.project, false).defaultSandbox();
   assert.equal(sandbox.path([join(dirs.project, ".env")], true, "read"), "deny");
-  assert.equal(sandbox.path([join(dirs.project, "notes.txt")], true, "write"), "allow");
+  assert.equal(sandbox.path([join(dirs.project, "notes.txt")], true, "write"), "pass");
   // Outside cwd, "**" does not match, so only "/**": "allowRead" applies.
   assert.equal(sandbox.path([join(homedir(), ".ssh", "id_rsa")], true, "read"), "allow");
   assert.equal(sandbox.path([join(homedir(), ".ssh", "id_rsa")], true, "write"), "deny");
@@ -6340,7 +6422,7 @@ test("sandbox.filesystem uses / or /** for whole-filesystem delegation while ** 
     });
     sandbox = loadPolicy(dirs.project, false).defaultSandbox();
     assert.equal(sandbox.path([join(dirs.project, ".env")], true, "read"), "deny");
-    assert.equal(sandbox.path([join(dirs.project, "notes.txt")], true, "write"), "allow");
+    assert.equal(sandbox.path([join(dirs.project, "notes.txt")], true, "write"), "pass");
     assert.equal(sandbox.path([join(homedir(), ".ssh", "id_rsa")], true, "read"), "deny");
     assert.equal(sandbox.path([join(dirname(dirs.project), "outside.txt")], true, "read"), "ask");
   }
@@ -6604,7 +6686,7 @@ test("sandbox filesystem prompts filter impossible and policy-denied choices and
   writeFileSync(deniedDirFile, "denied-dir");
 
   const { call, dialogs } = setup({ defaultGroup: "entry", groups: { entry: {
-    tools: { read: "pass", write: "pass", ls: "pass" },
+    tools: { read: "pass", write: { "./**": "pass" }, ls: "pass" },
     sandbox: { filesystem: {
       "/": "ask",
       "work": "ask",
@@ -6615,25 +6697,21 @@ test("sandbox filesystem prompts filter impossible and policy-denied choices and
     } },
   } } }, "tui", true, { installed: ["read", "write", "ls"] });
 
-  // 1. Read on file where read/write on target and dirname are ask -> all 10 choices.
+  // 1. Read on file where read/write on target and dirname are ask -> ONLY read choices (never read and write).
   const r1 = call("read", { path: "work/a.txt" });
   await setImmediate();
   assert.deepEqual([...dialogs[0].render(300).matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
     ["a", `Allow read from ${workFile}`],
-    ["w", `Allow read and write for ${workFile}`],
     ["s", `Allow read from ${workFile} in this session`],
-    ["e", `Allow read and write for ${workFile} in this session`],
     ["f", `Allow read in ${workDir}/* in this session`],
-    ["c", `Allow read and write in ${workDir}/* in this session`],
     ["t", `Allow read in ${workDir}/** in this session`],
-    ["b", `Allow read and write in ${workDir}/** in this session`],
     ["d", "Deny"],
     ["r", "Deny with Reason"],
   ]);
   dialogs[0].key("d");
   assert.equal((await r1).block, true);
 
-  // 2. Write on file -> omits all read-only choices.
+  // 2. Write on file -> omits all read-only choices, keeps read and write choices.
   const w1 = call("write", { path: "work/a.txt", content: "updated" });
   await setImmediate();
   assert.deepEqual([...dialogs[1].render(300).matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
@@ -6647,72 +6725,121 @@ test("sandbox filesystem prompts filter impossible and policy-denied choices and
   dialogs[1].key("d");
   assert.equal((await w1).block, true);
 
-  // 3. Read on dir-like path -> uses <path> as base directory for /* and /**.
+  // 3. Read on dir-like path -> uses <path> as base directory for /* and /**, read-only choices only.
   const d1 = call("ls", { path: "work" });
   await setImmediate();
   assert.deepEqual([...dialogs[2].render(300).matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
     ["a", `Allow read from ${workDir}`],
-    ["w", `Allow read and write for ${workDir}`],
     ["s", `Allow read from ${workDir} in this session`],
-    ["e", `Allow read and write for ${workDir} in this session`],
     ["f", `Allow read in ${workDir}/* in this session`],
-    ["c", `Allow read and write in ${workDir}/* in this session`],
     ["t", `Allow read in ${workDir}/** in this session`],
-    ["b", `Allow read and write in ${workDir}/** in this session`],
     ["d", "Deny"],
     ["r", "Deny with Reason"],
   ]);
   dialogs[2].key("d");
   assert.equal((await d1).block, true);
 
-  // 4. Read on file whose dirname denies write (allowRead) -> omits c/b, keeps f/t.
-  const r2 = call("read", { path: "ro-dir/a.txt" });
+  // 4. Write on file whose dirname denies write (allowRead) -> omits c/b, keeps w/e.
+  const w2 = call("write", { path: "ro-dir/a.txt", content: "updated" });
   await setImmediate();
   assert.deepEqual([...dialogs[3].render(300).matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
-    ["a", `Allow read from ${roFile}`],
     ["w", `Allow read and write for ${roFile}`],
-    ["s", `Allow read from ${roFile} in this session`],
     ["e", `Allow read and write for ${roFile} in this session`],
-    ["f", `Allow read in ${roDir}/* in this session`],
-    ["t", `Allow read in ${roDir}/** in this session`],
     ["d", "Deny"],
     ["r", "Deny with Reason"],
   ]);
   dialogs[3].key("d");
-  assert.equal((await r2).block, true);
+  assert.equal((await w2).block, true);
 
-  // 5. Read on file whose dirname is denied -> omits f/c/t/b.
+  // 5. Read on file whose dirname is denied -> omits f/t, read-only choices only.
   const r3 = call("read", { path: "denied-dir/a.txt" });
   await setImmediate();
   assert.deepEqual([...dialogs[4].render(300).matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
     ["a", `Allow read from ${deniedDirFile}`],
-    ["w", `Allow read and write for ${deniedDirFile}`],
     ["s", `Allow read from ${deniedDirFile} in this session`],
-    ["e", `Allow read and write for ${deniedDirFile} in this session`],
     ["d", "Deny"],
     ["r", "Deny with Reason"],
   ]);
   dialogs[4].key("d");
   assert.equal((await r3).block, true);
 
-  // 6. Lowercase hotkey "e" selects read/write session grant (not "s" read-only).
-  const r4 = call("read", { path: "work/a.txt" });
+  // 6. Lowercase hotkey "e" on a write prompt selects read/write session grant covering both write and read.
+  const w3 = call("write", { path: "work/a.txt", content: "updated" });
   await setImmediate();
   dialogs[5].key("e");
-  assert.equal(await r4, undefined);
-  assert.equal(await call("read", { path: "work/a.txt" }), undefined);
-  assert.equal(await call("read", { path: "work/a.txt", filesystemAccess: [{ path: "work/a.txt", kind: "write", reason: "rw check" }] }), undefined);
+  assert.equal(await w3, undefined);
+  assert.equal(await call("write", { path: "work/a.txt", content: "again" }), undefined);
+  assert.equal(await call("write", { path: "work/a.txt", content: "rw", filesystemAccess: [{ path: "work/a.txt", kind: "read", reason: "read check" }] }), undefined);
   assert.equal(dialogs.length, 6);
 });
 
-test("sandbox filesystem read/write upgrades shell grants and /* vs /** match direct files vs subtrees and missing parents", { timeout: 5000 }, async (t) => {
+test("TUI and pi2.nvim __pi_ask__ have full choice parity for sandbox filesystem and path tool prompts", { timeout: 4000 }, async () => {
+  mkdirSync(join(dirs.project, "parity"), { recursive: true });
+  const targetFile = join(dirs.project, "parity", "a.txt");
+  writeFileSync(targetFile, "hello");
+
+  const sandboxPolicy = { defaultGroup: "entry", groups: { entry: {
+    tools: { read: "pass", write: "pass" },
+    sandbox: { filesystem: { "parity": "ask" } },
+  } } };
+  const pathToolPolicy = { defaultGroup: "entry", groups: { entry: {
+    tools: { read: { "./**": "ask" } },
+    sandbox: { filesystem: { "/": "allow" } },
+  } } };
+  const opts = { installed: ["read", "write"] };
+
+  const captureTuiLabels = async (policy, toolName, input) => {
+    delete process.env[scopeKey];
+    const { call, dialogs } = setup(policy, "tui", true, opts);
+    const pending = call(toolName, input);
+    await setImmediate();
+    const labels = [...dialogs[0].render(300).matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => m[2]);
+    dialogs[0].key("d");
+    assert.equal((await pending).block, true);
+    return labels;
+  };
+  const capturePi2Labels = async (policy, toolName, input) => {
+    process.env[scopeKey] = "/mock/pi2-scope.json";
+    try {
+      const { call, dialogs } = setup(policy, "rpc", true, opts);
+      const pending = call(toolName, input);
+      await setImmediate();
+      assert.equal(dialogs[0].title, "__pi_ask__");
+      const labels = JSON.parse(dialogs[0].options[0]).questions[0].options.map((o) => o.label);
+      dialogs[0].resolve(askOption(dialogs[0], labels.indexOf("Deny") + 1));
+      assert.equal((await pending).block, true);
+      return labels;
+    } finally {
+      delete process.env[scopeKey];
+    }
+  };
+
+  // 1. Read-only sandbox filesystem prompt: identical choices (minus Deny with Reason) and zero read-and-write options.
+  const tuiReadFs = await captureTuiLabels(sandboxPolicy, "read", { path: "parity/a.txt" });
+  const pi2ReadFs = await capturePi2Labels(sandboxPolicy, "read", { path: "parity/a.txt" });
+  assert.deepEqual(pi2ReadFs, tuiReadFs.filter((label) => label !== "Deny with Reason"));
+  assert.equal(pi2ReadFs.some((label) => /read and write/i.test(label)), false);
+
+  // 2. Write sandbox filesystem prompt: identical choices (minus Deny with Reason) and read-and-write options present.
+  const tuiWriteFs = await captureTuiLabels(sandboxPolicy, "write", { path: "parity/a.txt", content: "next" });
+  const pi2WriteFs = await capturePi2Labels(sandboxPolicy, "write", { path: "parity/a.txt", content: "next" });
+  assert.deepEqual(pi2WriteFs, tuiWriteFs.filter((label) => label !== "Deny with Reason"));
+  assert.equal(pi2WriteFs.filter((label) => label !== "Deny").every((label) => /read and write/i.test(label)), true);
+
+  // 3. Path tool prompt: identical choices (minus Deny with Reason).
+  const tuiPathTool = await captureTuiLabels(pathToolPolicy, "read", { path: "parity/a.txt" });
+  const pi2PathTool = await capturePi2Labels(pathToolPolicy, "read", { path: "parity/a.txt" });
+  assert.deepEqual(pi2PathTool, tuiPathTool.filter((label) => label !== "Deny with Reason"));
+});
+
+test("sandbox filesystem write session grants cover read and write and /* vs /** match direct files vs subtrees and missing parents", { timeout: 5000 }, async (t) => {
   mkdirSync(join(dirs.project, "box", "sub"), { recursive: true });
   writeFileSync(join(dirs.project, "box", "a.txt"), "a");
   writeFileSync(join(dirs.project, "box", "b.txt"), "b");
   writeFileSync(join(dirs.project, "box", "secret.txt"), "secret");
   writeFileSync(join(dirs.project, "box", "sub", "c.txt"), "c");
 
-  // 1. One-time [w] and session [e] on sandbox_bash read prompt upgrade FilesystemGrant to write.
+  // 1. One-time [w] and session [e] on sandbox_bash write prompt grant write (and session [e] covers subsequent read too).
   const calls = [];
   const initialize = await permissionWithSandboxedBash((grants) => {
     calls.push(grants.map((g) => ({ ...g })));
@@ -6723,21 +6850,23 @@ test("sandbox filesystem read/write upgrades shell grants and /* vs /** match di
       tools: { bash: "pass" },
       sandbox: { filesystem: { "box": "ask" } },
     } } }, "tui", true, { initialize });
-    const readInput = { command: "true", filesystemAccess: [{ path: "box/a.txt", kind: "read", reason: "Read a" }] };
+    const writeInput = { command: "true", filesystemAccess: [{ path: "box/a.txt", kind: "write", reason: "Write a" }] };
     const firstDialog = nextDialog(t.signal);
-    const firstFail = assert.rejects(executeApproved("sandbox_bash", readInput), /fixture permissions/);
+    const firstFail = assert.rejects(executeApproved("sandbox_bash", writeInput), /fixture permissions/);
     (await firstDialog).key("w");
     await firstFail;
     assert.deepEqual(calls.at(-1), [{ kind: "write", path: join(dirs.project, "box", "a.txt"), directory: false }]);
 
     const secondDialog = nextDialog(t.signal);
-    const secondFail = assert.rejects(executeApproved("sandbox_bash", readInput), /fixture permissions/);
+    const secondFail = assert.rejects(executeApproved("sandbox_bash", writeInput), /fixture permissions/);
     (await secondDialog).key("e");
     await secondFail;
     assert.deepEqual(calls.at(-1), [{ kind: "write", path: join(dirs.project, "box", "a.txt"), directory: false }]);
 
-    // Subsequent write request on the same path uses the recorded write session grant without prompting.
-    const writeInput = { command: "true", filesystemAccess: [{ path: "box/a.txt", kind: "write", reason: "Write a" }] };
+    // Subsequent read and write requests on the same path use the recorded session grants without prompting.
+    const readInput = { command: "true", filesystemAccess: [{ path: "box/a.txt", kind: "read", reason: "Read a" }] };
+    await assert.rejects(executeApproved("sandbox_bash", readInput), /fixture permissions/);
+    assert.deepEqual(calls.at(-1), [{ kind: "read", path: join(dirs.project, "box", "a.txt"), directory: false }]);
     await assert.rejects(executeApproved("sandbox_bash", writeInput), /fixture permissions/);
     assert.deepEqual(calls.at(-1), [{ kind: "write", path: join(dirs.project, "box", "a.txt"), directory: false }]);
   }
@@ -6811,13 +6940,13 @@ test("subagent relay forwards path tool /* and sandbox read/write and /** sessio
   const child = localChild(rootId, { installed: ["read", "write"] });
   const sibling = localChild(rootId, { installed: ["read", "write"] });
 
-  // 1. Child read triggers sandbox filesystem prompt then tool prompt on root TUI.
+  // 1. Child read triggers sandbox read prompt then tool prompt on root TUI.
   const fsShown = root.nextDialog(t.signal);
   const childRead = child.call("read", { path: "shared/a.txt" });
   const fsDialog = await fsShown;
   const toolShown = root.nextDialog(t.signal);
-  // Choose [b] Allow read/write in <shared>/** in this session.
-  fsDialog.key("b");
+  // Choose [t] Allow read in <shared>/** in this session.
+  fsDialog.key("t");
   const toolDialog = await toolShown;
   // Choose [f] Allow read in shared/* in this session.
   toolDialog.key("f");
@@ -6836,12 +6965,14 @@ test("subagent relay forwards path tool /* and sandbox read/write and /** sessio
   assert.equal(await nestedRead, undefined);
   assert.equal(root.dialogs.length, 3);
 
-  // 4. Child read with write filesystemAccess succeeds without a sandbox prompt because [b] recorded both read and write /** grants for read.
-  assert.equal(await sibling.call("read", {
-    path: "shared/b.txt",
-    filesystemAccess: [{ path: "shared/sub/new.txt", kind: "write", reason: "verify rw grant" }],
-  }), undefined);
-  assert.equal(root.dialogs.length, 3);
+  // 4. Child write triggers sandbox write prompt (read /** did not grant write); choosing [b] grants read/write /** for sibling too.
+  const writeFsShown = root.nextDialog(t.signal);
+  const childWrite = child.call("write", { path: "shared/sub/new.txt", content: "new" });
+  const writeFsDialog = await writeFsShown;
+  writeFsDialog.key("b");
+  assert.equal(await childWrite, undefined);
+  assert.equal(await sibling.call("write", { path: "shared/sub/other.txt", content: "other" }), undefined);
+  assert.equal(root.dialogs.length, 4);
 });
 
 test("FFF sandbox prompts omit read/write and omit /* /** for index access", { ...relayTestOptions, timeout: 4000 }, async (t) => {
@@ -6931,8 +7062,8 @@ test('"" universal group fallback works across sandbox resources, tool argument 
   let sandbox = policy.defaultSandbox();
   assert.equal(sandbox.domain("example.com"), "pass");
   assert.equal(sandbox.domain("blocked.example"), "deny");
-  assert.equal(sandbox.path([join(dirs.project, "notes.txt")], true, "read"), "allow");
-  assert.equal(sandbox.path([join(dirs.project, "notes.txt")], true, "write"), "allow");
+  assert.equal(sandbox.path([join(dirs.project, "notes.txt")], true, "read"), "pass");
+  assert.equal(sandbox.path([join(dirs.project, "notes.txt")], true, "write"), "pass");
   assert.equal(sandbox.path([join(dirs.project, ".env")], true, "read"), "deny");
   assert.equal(sandbox.path(["/outside/file.txt"], true, "read"), "allow");
   assert.equal(sandbox.path(["/outside/file.txt"], true, "write"), "deny");
@@ -6992,22 +7123,409 @@ test('"" universal group fallback works across sandbox resources, tool argument 
   assert.equal(policy("codemode", { code: "" }), "deny");
 });
 
-test('"" fallback rejects terminal actions in sandbox and tool argument maps, and keeps rejecting empty/whitespace keys', () => {
+test('"" fallback accepts terminal actions across tool argument and sandbox maps, and keeps rejecting empty/whitespace keys', () => {
   config("project", {});
-  for (const action of ["allow", "deny", "ask", "pass", "allowRead"]) {
-    for (const bad of [
-      { defaultGroup: "g", groups: { g: { sandbox: { network: { "": action } } } } },
-      { defaultGroup: "g", groups: { g: { sandbox: { filesystem: { "": action } } } } },
-      { defaultGroup: "g", groups: { g: { sandbox: { unixSockets: { "": action } } } } },
-      { defaultGroup: "g", groups: { g: { sandbox: { unauthenticatedSocksProxy: { "": action } } } } },
-      { defaultGroup: "g", groups: { g: { tools: { read: { "": action } } } } },
-      { defaultGroup: "g", groups: { g: { tools: { bash: { "": action } } } } },
-      { defaultGroup: "g", groups: { g: { tools: { codemode: { "": action } } } } },
-    ]) {
-      config("global", bad);
-      assert.throws(() => loadPolicy(dirs.project, false), /group fallback key "" must reference a group name/);
-    }
+  // tools.read (path tool): exact/glob/** beat "", "" ties with string shorthand, invalid path safety, symlink alias guard, allowRead runtime error.
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        tools: {
+          read: {
+            "exact.txt": "allow",
+            "docs/*.md": "ask",
+            "**": "pass",
+            "": "deny",
+          },
+        },
+      },
+    },
+  });
+  let policy = loadPolicy(dirs.project, false);
+  assert.equal(policy("read", { path: "exact.txt" }), "allow");
+  assert.equal(policy("read", { path: "docs/a.md" }), "ask");
+  assert.equal(policy("read", { path: "other/file.txt" }), "pass");
+
+  // "" beats nothing else when no glob matches (e.g. outside cwd relative glob), and ties with string shorthand.
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: { tools: { read: { "docs/**": "allow", "": "deny" } } },
+    },
+  });
+  policy = loadPolicy(dirs.project, false);
+  assert.equal(policy("read", { path: "docs/a.md" }), "allow");
+  assert.equal(policy("read", { path: "other.txt" }), "deny");
+  // Invalid path fails closed when "" is a restriction ("deny"), and does not match when "" is "allow".
+  assert.equal(policy("read", { path: "bad\0path" }), "deny");
+  config("global", { defaultGroup: "g", groups: { g: { tools: { read: { "": "allow" } } } } });
+  policy = loadPolicy(dirs.project, false);
+  assert.equal(policy("read", { path: "any.txt" }), "allow");
+  assert.equal(policy("read", { path: "bad\0path" }), "ask");
+
+  // "" ties with string shorthand (deny wins tie-break over allow).
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: { tools: { read: { "": "allow" }, "*": "shorthand" } },
+      shorthand: { tools: { read: "deny" } },
+    },
+  });
+  policy = loadPolicy(dirs.project, false);
+  assert.equal(policy("read", { path: "any.txt" }), "deny");
+
+  // Symlink alias guard: linked deny beats "" allow.
+  mkdirSync(join(dirs.project, "secret"), { recursive: true });
+  mkdirSync(join(dirs.project, "public"), { recursive: true });
+  writeFileSync(join(dirs.project, "secret", "key.txt"), "top-secret");
+  symlinkSync(join(dirs.project, "secret", "key.txt"), join(dirs.project, "public", "link.txt"));
+  config("global", {
+    defaultGroup: "g",
+    groups: { g: { tools: { read: { "secret/**": "deny", "": "allow" } } } },
+  });
+  policy = loadPolicy(dirs.project, false);
+  assert.equal(policy("read", { path: "public/link.txt" }), "deny");
+
+  // allowRead on tools.read "" throws PolicyConfigurationError only if resolved.
+  config("global", {
+    defaultGroup: "g",
+    groups: { g: { tools: { read: { "ok.txt": "allow", "": "allowRead" } } } },
+  });
+  policy = loadPolicy(dirs.project, false);
+  assert.equal(policy("read", { path: "ok.txt" }), "allow");
+  assert.throws(() => policy("read", { path: "other.txt" }), PolicyConfigurationError);
+
+  // tools.bash (command tool): exact/glob/** beat "", missing/non-string command hits "".
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        tools: {
+          bash: {
+            "echo hi": "allow",
+            "echo *": "ask",
+            "**": "pass",
+            "": "deny",
+          },
+        },
+      },
+    },
+  });
+  policy = loadPolicy(dirs.project, false);
+  assert.equal(policy("bash", { command: "echo hi" }), "allow");
+  assert.equal(policy("bash", { command: "echo world" }), "ask");
+  assert.equal(policy("bash", { command: "ls -la" }), "pass");
+  assert.equal(policy("bash", {}), "deny");
+  assert.equal(policy("bash", { command: 123 }), "deny");
+
+  config("global", {
+    defaultGroup: "g",
+    groups: { g: { tools: { bash: { "echo *": "allow", "": "deny" } } } },
+  });
+  policy = loadPolicy(dirs.project, false);
+  assert.equal(policy("bash", { command: "echo hi" }), "allow");
+  assert.equal(policy("bash", { command: "ls" }), "deny");
+  assert.equal(policy("bash", { command: "" }), "deny");
+
+  // tools.codemode: exact source beats "", empty source "" hits "".
+  config("global", {
+    defaultGroup: "g",
+    groups: { g: { tools: { codemode: { "return 1;": "allow", "": "deny" } } } },
+  });
+  policy = loadPolicy(dirs.project, false);
+  assert.equal(policy("codemode", { code: "return 1;" }), "allow");
+  assert.equal(policy("codemode", { code: "return 2;" }), "deny");
+  assert.equal(policy("codemode", { code: "" }), "deny");
+
+  // sandbox.network: exact and *.example.com beat "", "" ties with "*"/shorthand, allowRead throws only if resolved.
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        sandbox: {
+          network: {
+            "api.example.com": "allow",
+            "*.example.com": "ask",
+            "": "pass",
+          },
+        },
+      },
+    },
+  });
+  let sandbox = loadPolicy(dirs.project, false).defaultSandbox();
+  assert.equal(sandbox.domain("api.example.com"), "allow");
+  assert.equal(sandbox.domain("sub.example.com"), "ask");
+  assert.equal(sandbox.domain("other.test"), "pass");
+
+  // "" ties with "*" (deny beats allow on tie).
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        tools: { bash: "overlay" },
+        sandbox: { network: { "": "allow" } },
+      },
+      overlay: {
+        tools: { bash: "allow" },
+        sandbox: { network: { "*": "deny" } },
+      },
+    },
+  });
+  sandbox = loadPolicy(dirs.project, false).sandbox("bash", { command: "curl https://other.test" });
+  assert.equal(sandbox.domain("other.test"), "deny");
+
+  // allowRead on sandbox.network "" throws PolicyConfigurationError only if resolved.
+  config("global", {
+    defaultGroup: "g",
+    groups: { g: { sandbox: { network: { "ok.example": "allow", "": "allowRead" } } } },
+  });
+  sandbox = loadPolicy(dirs.project, false).defaultSandbox();
+  assert.equal(sandbox.domain("ok.example"), "allow");
+  assert.throws(() => sandbox.domain("other.example"), PolicyConfigurationError);
+
+  // sandbox.filesystem: glob, literal, and user "/"/"/**" beat ""; "" beats built-in "/"; allowRead works; buildSandboxFilesystem compiles correctly.
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        sandbox: {
+          filesystem: {
+            "src/*.secret": "deny",
+            "src": "allow",
+            "/": "ask",
+            "": "pass",
+          },
+        },
+      },
+    },
+  });
+  sandbox = loadPolicy(dirs.project, false).defaultSandbox();
+  assert.equal(sandbox.path([join(dirs.project, "src", "a.secret")], true, "read"), "deny");
+  assert.equal(sandbox.path([join(dirs.project, "src", "a.ts")], true, "write"), "allow");
+  assert.equal(sandbox.path(["/nonexistent-root-check"], false, "read"), "ask");
+
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        sandbox: {
+          filesystem: {
+            "/**": "allowRead",
+            "": "deny",
+          },
+        },
+      },
+    },
+  });
+  sandbox = loadPolicy(dirs.project, false).defaultSandbox();
+  assert.equal(sandbox.path(["/nonexistent-root-check"], false, "read"), "allow");
+  assert.equal(sandbox.path(["/nonexistent-root-check"], false, "write"), "deny");
+
+  // "" beats built-in "/" baseline.
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        tools: { bash: "overlay" },
+        sandbox: { filesystem: { "": "default" } },
+      },
+      overlay: {
+        tools: { bash: "allow" },
+        sandbox: { filesystem: { "": "deny" } },
+      },
+    },
+  });
+  sandbox = loadPolicy(dirs.project, false).sandbox("bash", { command: "ls /" });
+  assert.equal(sandbox.path(["/nonexistent-root-check"], false, "read"), "deny");
+
+  // "" as allowRead allows read and denies write, and compiles without denyRead:["/"] or allowWrite:["/"].
+  config("global", {
+    defaultGroup: "g",
+    groups: { g: { sandbox: { filesystem: { "": "allowRead" } } } },
+  });
+  sandbox = loadPolicy(dirs.project, false).defaultSandbox();
+  assert.equal(sandbox.path(["/nonexistent-root-check"], false, "read"), "allow");
+  assert.equal(sandbox.path(["/nonexistent-root-check"], false, "write"), "deny");
+  let compiled = buildSandboxFilesystem(sandbox, dirs.project, [], "linux");
+  assert.ok(!compiled.denyRead.includes("/"));
+  assert.ok(!compiled.allowWrite.includes("/"));
+
+  // "" as allow/pass compiles with allowWrite containing "/".
+  for (const action of ["allow", "pass"]) {
+    config("global", {
+      defaultGroup: "g",
+      groups: { g: { sandbox: { filesystem: { "": action } } } },
+    });
+    sandbox = loadPolicy(dirs.project, false).defaultSandbox();
+    compiled = buildSandboxFilesystem(sandbox, dirs.project, [], "linux");
+    assert.ok(compiled.allowWrite.includes("/"));
   }
+
+  // "" as deny compiles with denyRead containing "/".
+  config("global", {
+    defaultGroup: "g",
+    groups: { g: { sandbox: { filesystem: { "": "deny" } } } },
+  });
+  sandbox = loadPolicy(dirs.project, false).defaultSandbox();
+  compiled = buildSandboxFilesystem(sandbox, dirs.project, [], "linux");
+  assert.ok(compiled.denyRead.includes("/"));
+
+  // Parent glob delegating to a group with filesystem: { "": "deny" } compiles the glob.
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: { sandbox: { filesystem: { "src/*.secret": "block" } } },
+      block: { sandbox: { filesystem: { "": "deny" } } },
+    },
+  });
+  sandbox = loadPolicy(dirs.project, false).defaultSandbox();
+  assert.ok(sandbox.filesystemGlobRules().some((r) => r.pattern === join(dirs.project, "src/*.secret") && r.read === "deny" && r.write === "deny"));
+
+  // sandbox.unixSockets: literal/subtree beat "", "" allow/pass sets allowAll: true, "" deny sets allowAll: false, overlap throws, allowRead throws PolicyConfigurationError.
+  for (const action of ["allow", "pass"]) {
+    config("global", {
+      defaultGroup: "g",
+      groups: { g: { sandbox: { unixSockets: { "": action } } } },
+    });
+    assert.equal(loadPolicy(dirs.project, false).defaultSandbox().unixSocketPaths().allowAll, true);
+  }
+  config("global", {
+    defaultGroup: "g",
+    groups: { g: { sandbox: { unixSockets: { "": "deny" } } } },
+  });
+  assert.equal(loadPolicy(dirs.project, false).defaultSandbox().unixSocketPaths().allowAll, false);
+
+  const socketDir = join(dirs.project, "sockets");
+  mkdirSync(socketDir, { recursive: true });
+  const socketPath = join(socketDir, "agent.sock");
+  if (process.platform === "darwin") {
+    config("global", {
+      defaultGroup: "g",
+      groups: {
+        g: {
+          sandbox: {
+            unixSockets: {
+              [socketPath]: "allow",
+              [`${socketDir}/**`]: "allow",
+              "": "deny",
+            },
+          },
+        },
+      },
+    });
+    const sockets = loadPolicy(dirs.project, false).defaultSandbox().unixSocketPaths();
+    assert.equal(sockets.allowAll, false);
+    assert.ok(sockets.literal.includes(socketPath));
+    assert.ok(sockets.subtree.includes(socketDir));
+  }
+
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        sandbox: {
+          unixSockets: {
+            [socketPath]: "deny",
+            "": "allow",
+          },
+        },
+      },
+    },
+  });
+  assert.throws(() => loadPolicy(dirs.project, false).defaultSandbox().unixSocketPaths(), /Cannot enforce overlapping sandbox Unix socket policy/);
+
+  config("global", {
+    defaultGroup: "g",
+    groups: { g: { sandbox: { unixSockets: { "": "allowRead" } } } },
+  });
+  assert.throws(() => loadPolicy(dirs.project, false).defaultSandbox().unixSocketPaths(), PolicyConfigurationError);
+
+  // sandbox.unauthenticatedSocksProxy: exact, runtime var, and 127.0.0.1:* beat ""; { "": "pass" } activates for includeShipped true & false; network 127.0.0.1 deny beats socks "" pass; allowRead throws only if resolved.
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        allowedEnvironmentVariables: ["PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT"],
+        sandbox: {
+          unauthenticatedSocksProxy: {
+            "127.0.0.1:45678": "allow",
+            "${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}": "deny",
+            "127.0.0.1:*": "ask",
+            "": "pass",
+          },
+        },
+      },
+    },
+  });
+  let decideSocks = loadPolicy(dirs.project, false).defaultSandbox().unauthenticatedSocksEndpointDecision(true);
+  assert.ok(decideSocks);
+  assert.equal(decideSocks("127.0.0.1:45678").action, "allow");
+  assert.equal(decideSocks("127.0.0.1:45679").action, "deny");
+
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        sandbox: {
+          unauthenticatedSocksProxy: {
+            "127.0.0.1:4567*": "deny",
+            "": "pass",
+          },
+        },
+      },
+    },
+  });
+  decideSocks = loadPolicy(dirs.project, false).defaultSandbox().unauthenticatedSocksEndpointDecision(false);
+  assert.ok(decideSocks);
+  assert.equal(decideSocks("127.0.0.1:45678").action, "deny");
+  assert.equal(decideSocks("127.0.0.1:50000").action, "pass");
+
+  // { "": "pass" } alone activates unauthenticatedSocksEndpointDecision for both includeShipped = true and false.
+  config("global", {
+    defaultGroup: "g",
+    groups: { g: { sandbox: { unauthenticatedSocksProxy: { "": "pass" } } } },
+  });
+  for (const includeShipped of [true, false]) {
+    decideSocks = loadPolicy(dirs.project, false).defaultSandbox().unauthenticatedSocksEndpointDecision(includeShipped);
+    assert.ok(decideSocks);
+    assert.equal(decideSocks("127.0.0.1:45678").action, "pass");
+  }
+
+  // network: { "127.0.0.1": "deny" } beats socks: { "": "pass" }.
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        sandbox: {
+          network: { "127.0.0.1": "deny" },
+          unauthenticatedSocksProxy: { "": "pass" },
+        },
+      },
+    },
+  });
+  decideSocks = loadPolicy(dirs.project, false).defaultSandbox().unauthenticatedSocksEndpointDecision(false);
+  assert.ok(decideSocks);
+  assert.equal(decideSocks("127.0.0.1:45678").action, "deny");
+
+  // allowRead on sandbox.unauthenticatedSocksProxy "" throws PolicyConfigurationError only if resolved.
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        sandbox: {
+          unauthenticatedSocksProxy: {
+            "127.0.0.1:45678": "pass",
+            "": "allowRead",
+          },
+        },
+      },
+    },
+  });
+  decideSocks = loadPolicy(dirs.project, false).defaultSandbox().unauthenticatedSocksEndpointDecision(false);
+  assert.ok(decideSocks);
+  assert.equal(decideSocks("127.0.0.1:45678").action, "pass");
+  assert.throws(() => decideSocks("127.0.0.1:45679"), PolicyConfigurationError);
+
   for (const bad of [
     { "": "default" },
     { groups: { "": {} } },
@@ -7076,6 +7594,191 @@ test("sandbox network, unixSockets, unauthenticatedSocksProxy, and filesystem al
   config("global", { defaultGroup: "g", groups: { g: { sandbox: { filesystem: { "": "default", "src/*/**": "deny" } } } } });
   const fsPolicy = loadPolicy(dirs.project, false).defaultSandbox();
   assert.equal(fsPolicy.path([join(dirs.project, "src/pkg/nested/file.ts")], true, "read"), "deny");
-  assert.equal(fsPolicy.path([join(dirs.project, "other/file.ts")], true, "read"), "allow");
+  assert.equal(fsPolicy.path([join(dirs.project, "other/file.ts")], true, "read"), "pass");
   assert.ok(fsPolicy.filesystemGlobRules().some((r) => r.pattern === join(dirs.project, "src/*/**") && r.read === "deny" && r.write === "deny"));
+});
+
+test('shipped default includes "/tmp": "pass" and handles macOS symlink exemption without weakening user symlink checks', () => {
+  mkdirSync(dirs.project, { recursive: true });
+  config("global", {});
+  config("project", {});
+  const sandbox = loadPolicy(dirs.project, false).defaultSandbox();
+  const tmpFile = filesystemPaths(dirs.project, "/tmp/pi-test-file.txt");
+  assert.equal(sandbox.path(tmpFile, true, "read"), "pass");
+  assert.equal(sandbox.path(tmpFile, true, "write"), "pass");
+  assert.doesNotThrow(() => sandbox.assertUnaliasedFilesystemRules());
+
+  const expectedTmp = filesystemPaths(dirs.project, "/tmp");
+  for (const platform of ["linux", "darwin", "android"]) {
+    const compiled = buildSandboxFilesystem(sandbox, dirs.project, [], platform);
+    for (const path of expectedTmp) {
+      assert.ok(compiled.allowRead.includes(path), `${platform}: allowRead should include ${path}`);
+      assert.ok(compiled.allowWrite.includes(path), `${platform}: allowWrite should include ${path}`);
+    }
+  }
+  if (process.platform === "darwin") {
+    const exact = buildSandboxFilesystem(sandbox, dirs.project, [], "darwin", true);
+    assert.ok(exact.allowRead.includes("/private/tmp"));
+    assert.ok(exact.allowWrite.includes("/private/tmp"));
+    assert.ok(!exact.allowRead.includes("/tmp"));
+    assert.ok(!exact.allowWrite.includes("/tmp"));
+
+    // User-configured "/tmp" rule on macOS is NOT exempt from assertUnaliasedFilesystemRules().
+    config("global", { defaultGroup: "userTmp", groups: { userTmp: { sandbox: { filesystem: { "/tmp": "pass" } } } } });
+    assert.throws(() => loadPolicy(dirs.project, false).defaultSandbox().assertUnaliasedFilesystemRules(), /use an unaliased path/);
+  }
+  // User-created symlink rules remain rejected on all platforms.
+  const targetDir = join(dirs.project, "real-dir");
+  const linkDir = join(dirs.project, "link-dir");
+  mkdirSync(targetDir, { recursive: true });
+  symlinkSync(targetDir, linkDir);
+  config("global", { defaultGroup: "userLink", groups: { userLink: { sandbox: { filesystem: { "./link-dir": "pass" } } } } });
+  assert.throws(() => loadPolicy(dirs.project, false).defaultSandbox().assertUnaliasedFilesystemRules(), /use an unaliased path/);
+});
+
+test("passRead is a reserved filesystem read-only pass action across config, tie-breaking, compilation, session rules, and completions", () => {
+  mkdirSync(dirs.project, { recursive: true });
+  config("project", {});
+
+  // 1. Parse-time reserved name rejections.
+  for (const [bad, pattern] of [
+    [{ groups: { passRead: {} } }, /passRead is a reserved filesystem action/],
+    [{ defaultGroup: "passRead" }, /passRead is a reserved filesystem action/],
+    [{ defaultGroup: "g", groups: { g: { sandbox: "passRead" } } }, /passRead is a reserved filesystem action/],
+    [{ defaultGroup: "g", groups: { g: { sandbox: { network: "passRead" } } } }, /passRead is a reserved filesystem action/],
+    [{ defaultGroup: "g", groups: { g: { sandbox: { unixSockets: "passRead" } } } }, /passRead is a reserved filesystem action/],
+    [{ defaultGroup: "g", groups: { g: { sandbox: { unauthenticatedSocksProxy: "passRead" } } } }, /passRead is a reserved filesystem action/],
+  ]) {
+    config("global", bad);
+    assert.throws(() => loadPolicy(dirs.project, false), pattern);
+  }
+
+  // 2. Runtime PolicyConfigurationError on non-filesystem targets only when resolved (not when shadowed).
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        tools: {
+          read: { "ok.txt": "allow", "": "passRead" },
+          write: "passRead",
+        },
+        userShell: "passRead",
+        sandbox: {
+          network: { "ok.example": "allow", "": "passRead" },
+          unixSockets: { "": "passRead" },
+          unauthenticatedSocksProxy: { "127.0.0.1:45678": "pass", "": "passRead" },
+        },
+      },
+    },
+  });
+  let policy = loadPolicy(dirs.project, false);
+  assert.equal(policy("read", { path: "ok.txt" }), "allow");
+  assert.throws(() => policy("read", { path: "other.txt" }), (err) => err instanceof PolicyConfigurationError && /passRead is only valid in sandbox filesystem rules/.test(err.message));
+  assert.throws(() => policy("write", { path: "a.txt" }), (err) => err instanceof PolicyConfigurationError && /passRead is only valid in sandbox filesystem rules/.test(err.message));
+  let sandbox = policy.defaultSandbox();
+  assert.throws(() => sandbox.userShell, (err) => err instanceof PolicyConfigurationError && /passRead is only valid in sandbox filesystem rules/.test(err.message));
+  assert.equal(sandbox.domain("ok.example"), "allow");
+  assert.throws(() => sandbox.domain("other.example"), (err) => err instanceof PolicyConfigurationError && /passRead is only valid in sandbox filesystem rules/.test(err.message));
+  assert.throws(() => sandbox.unixSocketPaths(), (err) => err instanceof PolicyConfigurationError && /passRead is only valid in sandbox filesystem rules/.test(err.message));
+  const decideSocks = sandbox.unauthenticatedSocksEndpointDecision(false);
+  assert.ok(decideSocks);
+  assert.equal(decideSocks("127.0.0.1:45678").action, "pass");
+  assert.throws(() => decideSocks("127.0.0.1:45679"), (err) => err instanceof PolicyConfigurationError && /passRead is only valid in sandbox filesystem rules/.test(err.message));
+
+  // Shadowed passRead in unixSockets per-entry and socks network check.
+  const sockPath = join(dirs.project, "test.sock");
+  config("global", {
+    defaultGroup: "g",
+    groups: { g: { sandbox: { unixSockets: { [sockPath]: "passRead" } } } },
+  });
+  assert.throws(() => loadPolicy(dirs.project, false).defaultSandbox().unixSocketPaths(), (err) => err instanceof PolicyConfigurationError && /passRead is only valid in sandbox filesystem rules/.test(err.message));
+
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        sandbox: {
+          network: { "127.0.0.1": "passRead" },
+          unauthenticatedSocksProxy: { "127.0.0.1:45678": "pass" },
+        },
+      },
+    },
+  });
+  const socksNetErr = loadPolicy(dirs.project, false).defaultSandbox().unauthenticatedSocksEndpointDecision(false);
+  assert.throws(() => socksNetErr("127.0.0.1:45678"), (err) => err instanceof PolicyConfigurationError && /passRead is only valid in sandbox filesystem rules/.test(err.message));
+
+  // 3. sandbox.filesystem semantics: read -> "pass", write -> "deny", and tie-breaking.
+  config("global", {
+    defaultGroup: "entry",
+    groups: {
+      a: { sandbox: { filesystem: { "./tie-allowRead": "allowRead", "./tie-allow": "allow", "./tie-ask": "ask", "./tie-deny": "deny" } } },
+      b: { sandbox: { filesystem: { "./tie-allowRead": "passRead", "./tie-allow": "passRead", "./tie-ask": "passRead", "./tie-deny": "passRead" } } },
+      entry: {
+        tools: { read: "a", "*": "b" },
+        sandbox: { filesystem: { "./docs": "passRead", "./globs/*.md": "passRead" } },
+      },
+    },
+  });
+  sandbox = loadPolicy(dirs.project, false).sandbox("read", { path: "any" });
+  // Direct literal & glob rules.
+  assert.equal(sandbox.path([join(dirs.project, "docs/guide.md")], true, "read"), "pass");
+  assert.equal(sandbox.path([join(dirs.project, "docs/guide.md")], true, "write"), "deny");
+  assert.equal(sandbox.path([join(dirs.project, "globs/readme.md")], true, "read"), "pass");
+  assert.equal(sandbox.path([join(dirs.project, "globs/readme.md")], true, "write"), "deny");
+  // Tie-breaking on equal specificity: passRead beats allowRead and allow for read; deny and ask beat passRead for read.
+  assert.equal(sandbox.path([join(dirs.project, "tie-allowRead")], true, "read"), "pass");
+  assert.equal(sandbox.path([join(dirs.project, "tie-allow")], true, "read"), "pass");
+  assert.equal(sandbox.path([join(dirs.project, "tie-ask")], true, "read"), "ask");
+  assert.equal(sandbox.path([join(dirs.project, "tie-deny")], true, "read"), "deny");
+  // For write, passRead resolves to deny and beats ask/allow/allowRead.
+  assert.equal(sandbox.path([join(dirs.project, "tie-allowRead")], true, "write"), "deny");
+  assert.equal(sandbox.path([join(dirs.project, "tie-allow")], true, "write"), "deny");
+  assert.equal(sandbox.path([join(dirs.project, "tie-ask")], true, "write"), "deny");
+  assert.equal(sandbox.path([join(dirs.project, "tie-deny")], true, "write"), "deny");
+
+  // 4. Shorthand, "" fallback, and buildSandboxFilesystem compilation.
+  for (const fsRule of ["passRead", { "": "passRead" }, { "/**": "passRead" }]) {
+    config("global", { defaultGroup: "g", groups: { g: { sandbox: { filesystem: fsRule } } } });
+    const rootSandbox = loadPolicy(dirs.project, false).defaultSandbox();
+    assert.equal(rootSandbox.path(["/outside/file.txt"], true, "read"), "pass");
+    assert.equal(rootSandbox.path(["/outside/file.txt"], true, "write"), "deny");
+    const compiled = buildSandboxFilesystem(rootSandbox, dirs.project, [], "linux");
+    assert.ok(!compiled.denyRead.includes("/"));
+    assert.ok(!compiled.allowWrite.includes("/"));
+  }
+  config("global", {
+    defaultGroup: "g",
+    groups: { g: { sandbox: { filesystem: { "./docs": "passRead", "src/*.md": "passRead" } } } },
+  });
+  const compiledMixed = buildSandboxFilesystem(loadPolicy(dirs.project, false).defaultSandbox(), dirs.project, [], "linux");
+  assert.ok(compiledMixed.allowRead.includes(join(dirs.project, "docs")));
+  assert.ok(compiledMixed.denyWrite.includes(join(dirs.project, "docs")));
+  assert.ok(!compiledMixed.allowWrite.includes(join(dirs.project, "docs")));
+  assert.ok(compiledMixed.allowRead.includes(join(dirs.project, "src/*.md")));
+  assert.ok(compiledMixed.denyWrite.includes(join(dirs.project, "src/*.md")));
+  assert.ok(!compiledMixed.allowWrite.includes(join(dirs.project, "src/*.md")));
+
+  // 5. Session rules & command completions.
+  const empty = emptySessionRules(dirs.project);
+  const updated = updateSessionRules(empty, ["sandbox", "filesystem", "passRead", "docs", "notes/**"]);
+  assert.deepEqual(updated.filesystem, [["docs", "passRead"], ["notes", "passRead"]]);
+  assert.deepEqual(updated.filesystemSubtrees, ["notes"]);
+  assert.equal(isSessionRules(updated), true);
+  assert.equal(isSessionRules({ ...empty, network: [["example.com", "passRead"]] }), false);
+  assert.equal(isSessionRules({ ...empty, unixSockets: [[sockPath, "passRead"]] }), false);
+  assert.equal(isSessionRules({ ...empty, unauthenticatedSocksProxy: [["127.0.0.1:45678", "passRead"]] }), false);
+  assert.throws(() => updateSessionRules(empty, ["sandbox", "unixSockets", "passRead", sockPath]), /passRead is only valid for sandbox filesystem rules/);
+  assert.throws(() => updateSessionRules(empty, ["sandbox", "network", "passRead", "example.com"]), /allow\|allowRead\|deny\|pass\|passRead/);
+  assert.throws(() => updateSessionRules(empty, ["tool", "passRead", "read"]), /allow\|allowRead\|deny\|pass\|passRead/);
+  // Session passRead override applies at runtime.
+  config("global", { defaultGroup: "g", groups: { g: { sandbox: { filesystem: { "./docs": "allow" } } } } });
+  const sessionSandbox = loadPolicy(dirs.project, false).defaultSandbox(updated);
+  assert.equal(sessionSandbox.path([join(dirs.project, "docs/a.md")], true, "read"), "pass");
+  assert.equal(sessionSandbox.path([join(dirs.project, "docs/a.md")], true, "write"), "deny");
+
+  // Direct permissionCommandCompletions check.
+  assert.deepEqual(
+    permissionCommandCompletions("sandbox filesystem ")?.map(({ label }) => label),
+    ["allow", "allowRead", "deny", "pass", "passRead", "yolo", "enforce"],
+  );
 });
