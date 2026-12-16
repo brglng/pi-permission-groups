@@ -1,29 +1,21 @@
 {
-  "defaultGroup": "permission-groups-project",
+  "defaultGroup": "pi-permission-groups",
   "groups": {
-    "permission-groups-project": {
+    "pi-permission-groups": {
       "tools": {
-        "bash": "pass",
-        "powershell": "pass",
         "grep": "pass",
         "find": "pass",
         "ls": "pass",
         "fffind": "pass",
         "ffgrep": "pass",
-        "fff-multi-grep": "pass",
-        "read": "pass",
-        "write": "pass",
-        "edit": "pass",
-        "**": "allow"
+        "fff_multi_grep": "pass",
+        "read": "pass"
       },
+      "userShell": "pass",
       "sandbox": {
-        "userShell": "default",
-        "network": { "*": "default" },
-        "unixSockets": { "**": "default" },
-        "unauthenticatedSocksProxy": { "*": "default" },
         "filesystem": {
           "~/github/brglng/sandbox-runtime": "pass",
-          "**": "default"
+          "./**": "pass"
         }
       }
     }
