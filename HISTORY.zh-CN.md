@@ -2,6 +2,10 @@
 
 每一条记录都汇总了对应版本的需求与设计要点。新版本添加在最上方。
 
+## 0.15.1
+
+- 恢复 `fff-multi-grep` 工具名（撤回误改的 `fff_multi_grep`），并对所有 FFF 工具（`fffind`、`ffgrep`、`fff-multi-grep`）按工具注册表存在性进行检查：仅当对应工具实际注册在 Pi 工具注册表中时才提供支持、别名与受限路由。
+
 ## 0.15.0
 
 - 支持字符串形式的 `sandbox` 终端动作（`allow`、`ask`、`deny`、`pass`）与组引用，将 `userShell` 移至权限组顶层，省略的资源键默认回落到 `ask`（省略的项目沙箱键回落到全局 `defaultGroup`），使用 `/` 或 `/**` 表示全文件系统委派，并将 `allowProjectPolicyLooserThanGlobal` 重命名为 `allowProjectPolicyLooseningGlobal`。

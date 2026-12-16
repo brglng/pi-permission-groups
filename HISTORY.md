@@ -3,6 +3,10 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.15.1
+
+- Restore `fff-multi-grep` (reverting the erroneous `fff_multi_grep` rename) and gate all FFF tools (`fffind`, `ffgrep`, `fff-multi-grep`) so each is supported, aliased, and treated as a confined FFF tool only when registered in Pi's tool registry.
+
 ## 0.15.0
 
 - Support string-valued `sandbox` terminal actions (`allow`, `ask`, `deny`, `pass`) and group references, move `userShell` to the group top level, fall back omitted resource keys to `ask` (and omitted project sandbox keys to the global `defaultGroup`), use `/` or `/**` for whole-filesystem delegation, and rename `allowProjectPolicyLooserThanGlobal` to `allowProjectPolicyLooseningGlobal`.
