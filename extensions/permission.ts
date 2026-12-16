@@ -1032,7 +1032,7 @@ function missingWriteParents(target: string, rules: SandboxPolicy | undefined, a
 
 function nativeSubject(tool: string, input: Record<string, unknown>, enforceFilesystem: boolean): string | undefined {
   const { path } = input;
-  if (tool === "fff_multi_grep") return ".";
+  if (tool === "fff-multi-grep") return ".";
   if (tool === "read" || tool === "edit" || tool === "write") return typeof path === "string" ? path : undefined;
   if (path !== undefined && typeof path !== "string") return;
   if (enforceFilesystem && (tool === "ffgrep" || tool === "fffind") && typeof path === "string" && !/^(?:[A-Za-z0-9_./-]+)?$/.test(path)) return;
@@ -2379,7 +2379,9 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
   async function decide(event: ToolCallEvent, ctx: ExtensionContext) {
     const { toolName: calledName, toolCallId } = event;
     const aliasTool = confinedTools.find((name) => sandboxAlias(name) === calledName);
-    const confinedOriginal = confinedTools.find((name) => name === calledName);
+    const matchedOriginal = confinedTools.find((name) => name === calledName);
+    const confinedOriginal = matchedOriginal && (!isFffTool(matchedOriginal) || toolInfo(matchedOriginal) !== undefined)
+      ? matchedOriginal : undefined;
     const leasedOriginal = isLeasedOriginal(calledName);
     const toolName = aliasTool ?? calledName;
     const isFileTool = toolName === "edit" || toolName === "write";

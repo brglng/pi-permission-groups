@@ -8,7 +8,7 @@
         "ls": "pass",
         "fffind": "pass",
         "ffgrep": "pass",
-        "fff_multi_grep": "pass",
+        "fff-multi-grep": "pass",
         "read": "pass"
       },
       "userShell": "pass",

@@ -65,7 +65,7 @@ export type SessionRules = {
 };
 
 const fileTools = new Set(["read", "write", "edit"]);
-const searchTools = new Set(["grep", "find", "fffind", "ffgrep", "fff_multi_grep", "ls"]);
+const searchTools = new Set(["grep", "find", "fffind", "ffgrep", "fff-multi-grep", "ls"]);
 const commandTools = new Set(["bash", "powershell"]);
 const environmentName = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const configPath = ["extensions", "pi-permission-groups", "config.json"];
@@ -642,7 +642,7 @@ export function supportsPathRules(tool: string): boolean {
 
 export function pathSubject(tool: string, input: Record<string, unknown>): string | undefined {
   const { path } = input;
-  if (tool === "fff_multi_grep") return ".";
+  if (tool === "fff-multi-grep") return ".";
   if (searchTools.has(tool) && (path === undefined || path === "")) return ".";
   return typeof path === "string" ? path : undefined;
 }

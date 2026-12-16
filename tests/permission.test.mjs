@@ -852,11 +852,11 @@ test("sandbox resource YOLO modes retain tool policy, file validation, and saved
 
 test("filesystem YOLO allows ordinary external search paths while retaining tool policy and path validation", { timeout: 2000 }, async (t) => {
   const { call, command, dialogs, nextDialog, workspace } = setup({ defaultGroup: "globalEntry", groups: { globalEntry: {
-    tools: { ffgrep: { "fixture directory": "ask" }, fffind: { "fixture directory": "ask" }, "fff_multi_grep": "allow" },
-  } } });
+    tools: { ffgrep: { "fixture directory": "ask" }, fffind: { "fixture directory": "ask" }, "fff-multi-grep": "allow" },
+  } } }, "rpc", true, { foreignTools: [{ name: "ffgrep" }, { name: "fffind" }, { name: "fff-multi-grep" }] });
   mkdirSync(join(workspace, "fixture directory"), { recursive: true });
   const input = { path: "fixture directory", pattern: "fixture" };
-  const names = ["ffgrep", "fffind", "fff_multi_grep"];
+  const names = ["ffgrep", "fffind", "fff-multi-grep"];
   const rejection = ["darwin", "linux"].includes(process.platform) ? /Cannot use canonical .*No sandbox alias is available/
     : /Cannot use canonical .*No supported confined route is available on this backend/;
   for (const tool of names) assert.match((await call(tool, input)).reason, rejection);
@@ -864,7 +864,7 @@ test("filesystem YOLO allows ordinary external search paths while retaining tool
   for (const tool of names) assert.match((await call(tool, input)).reason, rejection);
   await command("tool enforce");
   await command("sandbox filesystem yolo");
-  assert.equal(await call("fff_multi_grep", input), undefined);
+  assert.equal(await call("fff-multi-grep", input), undefined);
   assert.equal(dialogs.length, 0);
   for (const tool of ["ffgrep", "fffind"]) {
     for (const path of [42, "invalid\0path"]) {
@@ -1841,7 +1841,7 @@ test("search path rules match scopes, not discovered files", () => {
   const search = ["grep", "find", "fffind", "ffgrep", "ls"];
   const rules = { ".": "deny", "docs/**": "allow", "docs/private/*": "deny" };
   const tools = Object.fromEntries(search.map((tool) => [tool, rules]));
-  tools["fff_multi_grep"] = "deny";
+  tools["fff-multi-grep"] = "deny";
   config("global", { defaultGroup: "globalEntry", groups: { globalEntry: { tools } } });
   const policy = loadPolicy(dirs.project, true);
   for (const tool of search) {
@@ -1851,10 +1851,10 @@ test("search path rules match scopes, not discovered files", () => {
     assert.equal(policy(tool, { path: "./docs/file" }), "allow", tool);
   }
   assert.equal(policy("ls", { path: "" }), "deny");
-  assert.equal(policy("fff_multi_grep", { constraints: "docs/**" }), "deny");
-  config("global", { defaultGroup: "globalEntry", groups: { globalEntry: { tools: { "fff_multi_grep": rules } } } });
+  assert.equal(policy("fff-multi-grep", { constraints: "docs/**" }), "deny");
+  config("global", { defaultGroup: "globalEntry", groups: { globalEntry: { tools: { "fff-multi-grep": rules } } } });
   const workspacePolicy = loadPolicy(dirs.project, true);
-  assert.equal(workspacePolicy("fff_multi_grep", { constraints: "docs/**", path: "docs/a" }), "deny");
+  assert.equal(workspacePolicy("fff-multi-grep", { constraints: "docs/**", path: "docs/a" }), "deny");
 });
 
 test("the most specific matching glob wins in every rule map", async () => {
@@ -1997,7 +1997,7 @@ test("shipped tool defaults pass only the supported in-project scopes", () => {
       assert.equal(policy(tool, {}), tool === "read" ? "ask" : "pass", tool);
     }
     assert.equal(policy("codemode", { code: "text(1);" }), "allow");
-    for (const tool of ["read_file", "Read", "bash", "powershell", "write", "edit", "fff_multi_grep",
+    for (const tool of ["read_file", "Read", "bash", "powershell", "write", "edit", "fff-multi-grep",
       "sandbox_ls", "sandbox_fffind", "other/tool"]) {
       assert.equal(policy(tool, { path: "." }), "ask", tool);
     }
@@ -4837,7 +4837,7 @@ test("confined FFF keeps query policy independent of exact read declarations and
   mkdirSync(dirs.project);
   writeFileSync(entry, `import { readFileSync } from 'node:fs';
     export default (pi) => {
-      for (const name of ['fffind', 'ffgrep', 'fff_multi_grep']) pi.registerTool({
+      for (const name of ['fffind', 'ffgrep', 'fff-multi-grep']) pi.registerTool({
         name, label: name, description: 'Confined test reader',
         parameters: { type: 'object', properties: { path: { type: 'string' }, cursor: { type: 'string' } } },
         async execute() {
@@ -4853,8 +4853,8 @@ test("confined FFF keeps query policy independent of exact read declarations and
   writeFileSync(join(dirs.project, "ordinary.txt"), "already authorized fixture");
   writeFileSync(join(dirs.project, ".env"), "denied fixture");
   const policy = { defaultGroup: "entry", groups: { entry: {
-    tools: { "*": "default", fffind: "allow", ffgrep: { "restricted-query": "deny", "**": "pass" }, "fff_multi_grep": "pass",
-      sandbox_fffind: "deny", sandbox_ffgrep: "allow", "sandbox_fff_multi_grep": "deny" },
+    tools: { "*": "default", fffind: "allow", ffgrep: { "restricted-query": "deny", "**": "pass" }, "fff-multi-grep": "pass",
+      sandbox_fffind: "deny", sandbox_ffgrep: "allow", "sandbox_fff-multi-grep": "deny" },
     sandbox: { filesystem: { "/**": "allowRead", "./review.txt": "ask", "./review": "ask" } },
   } } };
   config("global", policy);
@@ -4869,7 +4869,7 @@ test("confined FFF keeps query policy independent of exact read declarations and
     import * as runtime from '@brglng/sandbox-runtime';
     import { checkLiveSandboxBackend } from ${JSON.stringify(new URL("./live-sandbox.mjs", import.meta.url).href)};
     const handlers = new Map();
-    const names = ['fffind', 'ffgrep', 'fff_multi_grep'];
+    const names = ['fffind', 'ffgrep', 'fff-multi-grep'];
     const parameters = { type: 'object', properties: {} };
     const tools = new Map(names.map(name => [name, { name, description: name, parameters,
       sourceInfo: { path: ${JSON.stringify(entry)}, source: 'npm:@ff-labs/pi-fff', scope: 'user', origin: 'package' } }]));
@@ -4884,7 +4884,7 @@ test("confined FFF keeps query policy independent of exact read declarations and
     const call = async (name, path, kind = 'read', filter = 'docs', execute = false, beforeExecute) => {
       const toolName = 'sandbox_' + name;
       const toolCallId = randomUUID();
-      const input = { ...(name === 'fff_multi_grep' ? {} : { path: filter }),
+      const input = { ...(name === 'fff-multi-grep' ? {} : { path: filter }),
         ...(path === undefined ? {} : { filesystemAccess: [{ path, kind, reason: 'Index fixture' }] }) };
       const decision = await handlers.get('tool_call')({ toolName, toolCallId, input }, ctx);
       if (decision || !execute) return decision;
@@ -4972,6 +4972,62 @@ test("confined FFF keeps query policy independent of exact read declarations and
     assert.equal(prompts, 0);`;
   const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" });
   assert.equal(result.status, 0, result.stderr);
+});
+
+test("FFF tools (fffind, ffgrep, fff-multi-grep) are supported and aliased only when registered in pi.getAllTools()", () => {
+  const directory = join(dirs.agent, "npm", "node_modules", "@ff-labs", "pi-fff");
+  const entry = join(directory, "src", "index.ts");
+  mkdirSync(dirname(entry), { recursive: true });
+  mkdirSync(dirs.project);
+  writeFileSync(entry, "export default () => {};");
+  writeFileSync(join(directory, "package.json"), JSON.stringify({ name: "@ff-labs/pi-fff", pi: { extensions: ["./src/index.ts"] } }));
+  config("global", { defaultGroup: "entry", groups: { entry: {
+    tools: { fffind: "allow", ffgrep: "allow", "fff-multi-grep": "allow" },
+    sandbox: { filesystem: { "/**": "allowRead" } },
+  } } });
+  const permissionUrl = new URL("../extensions/permission.ts", import.meta.url);
+  const runCase = (registeredNames) => {
+    const script = `import assert from 'node:assert/strict';
+      import { fileURLToPath } from 'node:url';
+      import { randomUUID } from 'node:crypto';
+      import permission from ${JSON.stringify(permissionUrl.href)};
+      const handlers = new Map();
+      const allFff = ['fffind', 'ffgrep', 'fff-multi-grep'];
+      const registered = ${JSON.stringify(registeredNames)};
+      const parameters = { type: 'object', properties: {} };
+      const tools = new Map(registered.map(name => [name, { name, description: name, parameters,
+        sourceInfo: { path: ${JSON.stringify(entry)}, source: 'npm:@ff-labs/pi-fff', scope: 'user', origin: 'package' } }]));
+      let active = [...registered];
+      permission({ on: (name, handler) => handlers.set(name, handler), registerCommand() {}, registerToolRenderer() {},
+        registerTool: def => tools.set(def.name, { ...def, sourceInfo: { path: fileURLToPath(${JSON.stringify(permissionUrl.href)}) } }),
+        getAllTools: () => [...tools.values()], getActiveTools: () => active, setActiveTools: names => { active = names; },
+      });
+      const ctx = { cwd: ${JSON.stringify(dirs.project)}, hasUI: true, mode: 'rpc', ui: { select() { return undefined; } } };
+      handlers.get('session_start')({ reason: 'startup' }, ctx);
+      handlers.get('before_agent_start')();
+      for (const name of allFff) {
+        const present = registered.includes(name);
+        const alias = 'sandbox_' + name;
+        assert.equal(tools.has(alias), present);
+        assert.equal(active.includes(alias), present);
+        const input = name === 'fff-multi-grep' ? {} : { path: 'docs' };
+        const origDecision = await handlers.get('tool_call')({ toolName: name, toolCallId: randomUUID(), input }, ctx);
+        const aliasDecision = await handlers.get('tool_call')({ toolName: alias, toolCallId: randomUUID(), input }, ctx);
+        if (present) {
+          assert.match(origDecision.reason, new RegExp('Cannot use canonical ' + name));
+          if (['darwin', 'linux'].includes(process.platform)) assert.equal(aliasDecision, undefined);
+        } else {
+          assert.equal(origDecision, undefined);
+          assert.match(aliasDecision.reason, new RegExp(alias + ' is not available'));
+        }
+      }`;
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  runCase([]);
+  runCase(["fffind"]);
+  runCase(["fffind", "ffgrep"]);
+  runCase(["fffind", "ffgrep", "fff-multi-grep"]);
 });
 
 test("sandbox_bash prompts before execution for unrepresentable ask filesystemAccess and returns retry guidance on failure", { skip: process.platform === "win32" }, async (t) => {
