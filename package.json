@@ -1,6 +1,6 @@
 {
   "name": "@brglng/pi-permission-groups",
-  "version": "0.14.1",
+  "version": "0.15.0",
   "description": "Tool-call permission rules and approvals for Pi, with Pi2.nvim diff review",
   "type": "module",
   "license": "MPL-2.0",
@@ -42,6 +42,6 @@
     ]
   },
   "dependencies": {
-    "@brglng/sandbox-runtime": "0.0.89"
+    "@brglng/sandbox-runtime": "0.0.90"
   }
 }
