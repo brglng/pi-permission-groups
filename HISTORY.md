@@ -3,6 +3,10 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.17.0
+
+- Allow each sandbox resource (`network`, `filesystem`, `unixSockets`, `unauthenticatedSocksProxy`) inside an object-valued `sandbox` to be configured as a shorthand string (`allow`, `deny`, `ask`, `pass`, or a visible group name, plus `allowRead` for `filesystem`) behaving like a catch-all rule or named fallback key, rejecting `allowRead` at parse time on non-filesystem resources.
+
 ## 0.16.0
 
 - Remove the `trustedPi2Installation` top-level `config.json` setting and eager startup pinning. Lazily discover and pin companion search extension entries (`grep`, `find`, `fffind`, `ffgrep`, `fff-multi-grep`) from `info.sourceInfo.path` outside the current workspace (with canonical regular-file checks, tamper revocation, and global `@ff-labs/pi-fff` fallback), so companion extensions loaded after `pi-permission-groups` or registering tools dynamically are discovered automatically.

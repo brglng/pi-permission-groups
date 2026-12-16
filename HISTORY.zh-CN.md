@@ -2,6 +2,10 @@
 
 每一条记录都汇总了对应版本的需求与设计要点。新版本添加在最上方。
 
+## 0.17.0
+
+- 支持在对象形式的 `sandbox` 中为各个资源（`network`、`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`）单独配置简写字符串（`allow`、`deny`、`ask`、`pass` 或可见的权限组名；`filesystem` 同时接受 `allowRead`），语义等同于对应资源的兜底键或具名回退键，并在解析阶段拒绝非文件系统资源上的 `allowRead`。
+
 ## 0.16.0
 
 - 移除全局 `config.json` 顶层的 `trustedPi2Installation` 配置项与启动时预固定逻辑，改为按需从 `info.sourceInfo.path` 自动发现并固定位于工作区之外的配套搜索扩展入口（`grep`、`find`、`fffind`、`ffgrep`、`fff-multi-grep`），校验规范路径普通文件并在篡改时撤销信任（缺失 `sourceInfo.path` 时回退到全局 `@ff-labs/pi-fff`），自动支持晚于 `pi-permission-groups` 加载或动态注册工具的配套扩展。
