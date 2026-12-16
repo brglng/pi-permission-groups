@@ -3,6 +3,11 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.18.0
+
+- Use `""` as the universal group fallback key across all four `sandbox` resource maps (`network`, `filesystem`, `unixSockets`, `unauthenticatedSocksProxy`) and all `tools.<tool>` argument maps (path tools, command tools, and `codemode`), allowing group fallback to coexist with catch-all rules (such as `"filesystem": { "": "default", "/**": "allowRead" }`). In top-level `tools`, `""` behaves as an alias for `"**"`. Remove the old overloaded `"*"`/`"**"` named-fallback special cases.
+- Align `*` and `**` syntax in `sandbox` resources with `@brglng/sandbox-runtime`: restrict bare `"*"` in object-valued `sandbox.network` (and `sandbox network` session rules) to `"deny"` only, switch `default-config.json`’s `sandbox.network` to string shorthand `"pass"`, accept backend filesystem globs ending in `/**` (such as `src/*/**`) without parse-time Linux glob rejection, reject bare `*`/`**` in `unixSockets` and `unauthenticatedSocksProxy`, and document per-platform (macOS, Linux/Android, Windows) key semantics.
+
 ## 0.17.0
 
 - Allow each sandbox resource (`network`, `filesystem`, `unixSockets`, `unauthenticatedSocksProxy`) inside an object-valued `sandbox` to be configured as a shorthand string (`allow`, `deny`, `ask`, `pass`, or a visible group name, plus `allowRead` for `filesystem`) behaving like a catch-all rule or named fallback key, rejecting `allowRead` at parse time on non-filesystem resources.

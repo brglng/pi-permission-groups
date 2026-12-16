@@ -2,6 +2,11 @@
 
 每一条记录都汇总了对应版本的需求与设计要点。新版本添加在最上方。
 
+## 0.18.0
+
+- 将 `""` 作为通用权限组回退键，适用于全部四个 `sandbox` 资源映射（`network`、`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`）及所有 `tools.<tool>` 参数映射（路径工具、命令工具与 `codemode`），支持组回退与兜底规则在同一对象中共存（例如 `"filesystem": { "": "default", "/**": "allowRead" }`）；在顶层 `tools` 中 `""` 等价于 `"**"`；移除旧版重载在 `"*"`／`"**"` 上的具名回退特例。
+- 将 `sandbox` 资源中的 `*` 与 `**` 语法与 `@brglng/sandbox-runtime` 对齐：对象形式的 `sandbox.network`（以及 `sandbox network` 会话规则）仅允许将裸 `"*"` 用于 `"deny"`，并将 `default-config.json` 中的 `sandbox.network` 改为字符串简写 `"pass"`；支持以 `/**` 结尾的后端文件系统 glob（如 `src/*/**`）并移除解析阶段的 Linux 富 glob 拒绝检查；拒绝 `unixSockets` 与 `unauthenticatedSocksProxy` 中的裸 `*`／`**`，并补充各平台（macOS、Linux/Android、Windows）键语义文档。
+
 ## 0.17.0
 
 - 支持在对象形式的 `sandbox` 中为各个资源（`network`、`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`）单独配置简写字符串（`allow`、`deny`、`ask`、`pass` 或可见的权限组名；`filesystem` 同时接受 `allowRead`），语义等同于对应资源的兜底键或具名回退键，并在解析阶段拒绝非文件系统资源上的 `allowRead`。
