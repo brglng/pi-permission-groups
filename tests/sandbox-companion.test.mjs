@@ -197,8 +197,14 @@ test('compileCompanionFilesystem rechecks restrictive paths and rejects mutable 
   const agent = join(root, 'agent');
   const config = join(agent, 'extensions', 'pi-permission-groups');
   mkdirSync(config, { recursive: true });
-  writeFileSync(join(config, 'config.json'), JSON.stringify({ defaultGroup: 'custom', groups: { custom: { sandbox: { filesystem: { '**': 'default', '/**': 'allowRead', './restricted': 'deny' } } } } }));
+  const home = join(root, 'home');
+  const azureTarget = join(root, 'azure-real');
+  mkdirSync(home, { recursive: true });
+  mkdirSync(azureTarget, { recursive: true });
+  symlinkSync(azureTarget, join(home, '.azure'));
+  writeFileSync(join(config, 'config.json'), JSON.stringify({ defaultGroup: 'custom', groups: { custom: { tools: { '*': 'default' }, sandbox: { filesystem: { '/**': 'allowRead', './restricted': 'deny' } } } } }));
   environment(t, 'PI_CODING_AGENT_DIR', agent);
+  environment(t, 'HOME', home);
   const policy = loadPolicy(cwd, false);
   const first = policy.sandbox('grep', {});
   const filesystem = compileCompanionFilesystem(first, cwd, [], undefined, 'darwin');
@@ -207,6 +213,9 @@ test('compileCompanionFilesystem rechecks restrictive paths and rejects mutable 
   assert.ok(filesystem.allowWrite.includes(cwd));
   assert.ok(filesystem.denyRead.includes(join(cwd, 'restricted')));
   assert.ok(filesystem.denyWrite.includes(join(cwd, 'restricted')));
+  assert.ok(filesystem.denyRead.includes(azureTarget));
+  assert.ok(filesystem.denyWrite.includes(azureTarget));
+  assert.equal(filesystem.denyRead.includes(join(home, '.azure')), false);
   mkdirSync(join(cwd, 'fixture'));
   symlinkSync('fixture', join(cwd, 'restricted'));
   assert.throws(() => compileCompanionFilesystem(first, cwd, [], undefined, 'darwin'), /cannot enforce mutable filesystem rule/);
@@ -232,7 +241,8 @@ test('compileFffFilesystem replaces only an exact file ask without widening its 
   const readonly = join(cwd, 'read-only.txt');
   writeFileSync(readonly, 'fixture');
   writeFileSync(join(config, 'config.json'), JSON.stringify({ defaultGroup: 'custom', groups: { custom: {
-    sandbox: { filesystem: { '**': 'default', '/**': 'allowRead', './notes.txt': 'ask', './review': 'ask', './read-only.txt': 'allowRead' } },
+    tools: { '*': 'default' },
+    sandbox: { filesystem: { '/**': 'allowRead', './notes.txt': 'ask', './review': 'ask', './read-only.txt': 'allowRead' } },
   } } }));
   environment(t, 'PI_CODING_AGENT_DIR', agent);
   environment(t, 'HOME', home);
@@ -318,7 +328,7 @@ test('compileFffFilesystem requires literal ask provenance across config layers 
   global({ './notes.txt/**': 'ask' });
   writeFileSync(localFile, JSON.stringify(config({ './notes.txt': 'ask' }, undefined, 'project')));
   assert.deepEqual(compile(true).macOSExactFilesystem.regularFileReadGrants, [candidate]);
-  writeFileSync(localFile, JSON.stringify(config({ '**': 'entry' }, undefined, 'project')));
+  writeFileSync(localFile, JSON.stringify(config({ '/**': 'entry' }, undefined, 'project')));
   assert.throws(() => compile(true), refused);
   global({ './notes.txt': 'ask' });
   assert.throws(() => compile(true), refused); // A universal nonliteral gate is not exact provenance.
@@ -340,7 +350,7 @@ test('compileCompanionFilesystem rejects a deny glob instead of sending it as a 
   const agent = join(root, 'agent');
   const config = join(agent, 'extensions', 'pi-permission-groups');
   mkdirSync(config, { recursive: true });
-  writeFileSync(join(config, 'config.json'), JSON.stringify({ defaultGroup: 'custom', groups: { custom: { sandbox: { filesystem: { '**': 'default', '/**': 'allowRead' } } } } }));
+  writeFileSync(join(config, 'config.json'), JSON.stringify({ defaultGroup: 'custom', groups: { custom: { tools: { '*': 'default' }, sandbox: { filesystem: { '/**': 'allowRead' } } } } }));
   environment(t, 'PI_CODING_AGENT_DIR', agent);
   const policy = loadPolicy(cwd, false).sandbox('grep', {});
   const pattern = join(cwd, '*.fixture');

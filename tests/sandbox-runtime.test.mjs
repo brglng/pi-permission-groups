@@ -773,7 +773,7 @@ test("buildSandboxFilesystem only restores verified public SSH files under the h
   linkSync(privateKey, hardlink);
   writeFileSync(unlisted, "unlisted fixture");
   for (const project of [cwd, home]) {
-    const rules = loadPolicy(project, false).defaultSandbox();
+    const rules = loadPolicy(project, false).sandbox("bash", {});
     assert.equal(rules.path([key], true, "read"), "allow");
     assert.equal(rules.path([key], true, "write"), "deny");
     for (const path of [privateKey, directory, alias, hardlink, unlisted, join(ssh, "id_dsa.pub")]) assert.equal(rules.path([path], true, "read"), "deny");
@@ -790,7 +790,7 @@ test("buildSandboxFilesystem only restores verified public SSH files under the h
   const workspaceSsh = join(cwd, ".ssh");
   for (const [target, aliasPath] of [[ssh, join(workspaceSsh, "id_ed25519.pub")], [home, join(workspaceSsh, ".ssh", "id_ed25519.pub")]]) {
     symlinkSync(target, workspaceSsh, "dir");
-    const aliased = loadPolicy(cwd, false).defaultSandbox();
+    const aliased = loadPolicy(cwd, false).sandbox("bash", {});
     assert.equal(aliased.path([key], true, "read"), "deny");
     assert.equal(aliased.path([aliasPath, key], true, "read"), "deny");
     const linux = buildSandboxFilesystem(aliased, cwd, [], "linux");
@@ -1036,7 +1036,7 @@ test("buildSandboxNetwork treats the shipped agent socket as an optional exact e
   assert.deepEqual(omittedSandbox.unixSocketPaths(process.env).literal, []);
   assert.equal(omittedSandbox.unauthenticatedSocksEndpointDecision(), undefined);
   const delegates = fixture(t, { custom: { sandbox: {
-    filesystem: { "/**": "default" }, unixSockets: { "**": "default" }, unauthenticatedSocksProxy: { "*": "default" },
+    filesystem: { "/**": "default", [endpoint]: "allowRead" }, unixSockets: { "**": "default" }, unauthenticatedSocksProxy: { "*": "default" },
   } } }, false).rules;
   assert.deepEqual(delegates.unixSocketPaths(process.env).literal, [endpoint]);
   assert.equal(delegates.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, "pass");

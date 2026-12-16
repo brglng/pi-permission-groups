@@ -38,7 +38,7 @@ export type SandboxPolicy = {
   literalPath(paths: string[], native?: boolean, access?: "read" | "write"): Action;
   hasExactLiteralReadAsk(path: string): boolean;
   assertUnaliasedFilesystemRules(): void;
-  filesystemRoots(): string[];
+  filesystemRoots(exactMacOS?: boolean): string[];
   filesystemCredentialRoots(): string[];
   verifiedFilesystemReadException(path: string, restrictions: string[]): boolean;
   filesystemGlobRules(): { pattern: string; read: Action; write: Action }[];
@@ -842,12 +842,16 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
       builtinRoots?.get(posix.dirname(pattern)) === "deny")
     .map(([pattern]) => [expandHome(pattern), pattern]));
   const readException = (pattern: string) => credentialReadExceptions.get(expandHome(pattern)) === pattern;
-  const literalRoots = () => [...new Set(resourcePatterns("filesystem").flatMap(([pattern, group]) => {
+  const builtinHomeDeny = (pattern: string, rules: Rules<string>) =>
+    rules === builtinRoots && pattern.startsWith("~/") && rules.get(pattern) === "deny";
+  const literalRoots = (exactMacOS = false) => [...new Set(resourcePatterns("filesystem").flatMap(([pattern, group]) => {
     const rules = group.sandbox.filesystem;
     const destination = rules.get(pattern)!;
-    return isSandboxGlob(pattern) ||
-      (pattern === "/" && (destination === "allowRead" || !isTerminalAction(destination))) ||
-      (rules === builtinRoots && readException(pattern) && !unaliasedRegularFile(expandHome(pattern))) ? [] : rulePaths(pattern, rules);
+    if (isSandboxGlob(pattern) ||
+        (pattern === "/" && (destination === "allowRead" || !isTerminalAction(destination))) ||
+        (rules === builtinRoots && readException(pattern) && !unaliasedRegularFile(expandHome(pattern)))) return [];
+    const resolved = rulePaths(pattern, rules);
+    return exactMacOS && builtinHomeDeny(pattern, rules) ? resolved.filter((path) => unaliasedPath(path)) : resolved;
   }))];
   const blocksReadException = (pattern: string, root: string, path: string) =>
     isWithin(path, root) && (root !== dirname(path) || resolvePath(cwd, expandHome(pattern)) !== root);
@@ -870,14 +874,6 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
           const denySubtreeMatch = !exactMatch && !symbolic && process.platform === "darwin" &&
             sandboxGlobMatcher(root, { denySubtree: true }).test(path);
           if (!exactMatch && !denySubtreeMatch) return [];
-          if (!symbolic && (process.platform === "linux" || process.platform === "android")) {
-            const base = sandboxGlobBase(root);
-            if (pathDecision(root, false, "read", true) !== "allow" || pathDecision(root, false, "write", true) !== "deny" ||
-                !unaliasedRegularFile(path) || credentialRoots().some((protectedRoot) => isWithin(path, protectedRoot)) ||
-                !literalRoots().some((deny) => isWithin(base, deny) && pathDecision(deny, true, "read", false, true) === "deny")) {
-              return [{ name: "deny", specificity: [-1] }];
-            }
-          }
           return [{ name, ...(denySubtreeMatch ? { uncertain: true as const } : {}), specificity: [0, ...globRank(root)] }];
         }
         // An alias of a workspace credential directory does not get to reuse
@@ -1104,6 +1100,7 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
       for (const [pattern, group] of resourcePatterns("filesystem")) {
         const rules = group.sandbox.filesystem;
         if (rules === builtinRoots && readException(pattern) && !unaliasedRegularFile(expandHome(pattern))) continue;
+        if (builtinHomeDeny(pattern, rules)) continue;
         const base = rules === sessionFilesystem ? session!.cwd : cwd;
         const absolute = resolvePath(base, expandHome(pattern));
         const root = isSandboxGlob(pattern) ? sandboxGlobBase(absolute) : absolute;

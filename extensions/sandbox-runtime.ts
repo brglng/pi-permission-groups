@@ -76,7 +76,7 @@ export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grant
     if (write === "allow" || write === "pass" || (write === "ask" && matching.some(({ kind }) => kind === "write"))) return "write";
     return read !== "ask" || matching.some(({ kind }) => kind === "read") ? "read" : "ask";
   };
-  const roots = new Map([...new Set([...policy.filesystemRoots(), ...grants.map(({ path }) => path)])]
+  const roots = new Map([...new Set([...policy.filesystemRoots(exactMacOS), ...grants.map(({ path }) => path)])]
     .map((path) => [path, permission(path)] as const)
     .filter(([path, mode]) => !(path === "/" && mode === "read")));
   const restrict = [...roots].filter(([, mode]) => mode === "ask" || mode === "deny").map(([path]) => path);

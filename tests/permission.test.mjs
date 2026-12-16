@@ -2692,7 +2692,7 @@ test("sandbox ranks terminal rules from every matching tool overlay and resource
   check(true);
 });
 
-test("filesystem compiler rejects unrepresentable overlaps with the global opt-in", () => {
+test("filesystem compiler compiles overlapping subtrees with the global opt-in", () => {
   config("global", { allowProjectPolicyLooseningGlobal: true, defaultGroup: "shared", groups: {
     shared: { sandbox: { filesystem: { "/**": "allowRead", "restricted": "deny" } } },
   } });
@@ -2701,7 +2701,10 @@ test("filesystem compiler rejects unrepresentable overlaps with the global opt-i
   } } } } });
   const sandbox = loadPolicy(dirs.project, true).defaultSandbox();
   assert.equal(sandbox.path([join(dirs.project, "restricted", "fixture")]), "pass");
-  assert.throws(() => buildSandboxFilesystem(sandbox, dirs.project, [], "linux"), /grant inside an explicit ask or deny subtree/);
+  const compiled = buildSandboxFilesystem(sandbox, dirs.project, [], "linux");
+  assert.ok(compiled.denyRead.includes(join(dirs.project, "restricted")));
+  assert.ok(compiled.allowRead.includes(join(dirs.project, "restricted", "fixture")));
+  assert.ok(compiled.allowWrite.includes(join(dirs.project, "restricted", "fixture")));
 });
 
 test("built-in credential rules defeat broad grants and the opt-in leaves global versus built-in ties strict", () => {
@@ -3094,17 +3097,20 @@ test("shellFilesystemRetryGuidance only offers representable literal asks from k
   const rules = { ...baseline, literalPath: (paths, native, access) =>
     paths.length === 1 && paths[0] === "/" ? "allow" : baseline.literalPath(paths, native, access) };
   const kernelDenial = (name, access = "read") => ({ path: join(cwd, name), access, quality: "kernel-denial" });
-  const diagnostics = [kernelDenial("question.txt"), kernelDenial(".env"), kernelDenial("allowed.txt"),
-    kernelDenial("read-only.txt", "write"), kernelDenial("restricted/nested.txt"), kernelDenial("link.txt"),
+  const diagnostics = [kernelDenial("question.txt"), kernelDenial("restricted/nested.txt"), kernelDenial(".env"),
+    kernelDenial("allowed.txt"), kernelDenial("read-only.txt", "write"), kernelDenial("link.txt"),
     kernelDenial("*.txt"), { ...kernelDenial("other.txt", "write"), quality: "possible-blocked-write" }];
-  assert.deepEqual(shellFilesystemRetryGuidance(cwd, rules, [], diagnostics.slice(1)), []);
-  const alreadyGranted = [{ kind: "read", path: join(cwd, "question.txt"), directory: false }];
+  assert.deepEqual(shellFilesystemRetryGuidance(cwd, rules, [], diagnostics.slice(2)), []);
+  const alreadyGranted = [
+    { kind: "read", path: join(cwd, "question.txt"), directory: false },
+    { kind: "read", path: join(cwd, "restricted", "nested.txt"), directory: false },
+  ];
   assert.deepEqual(shellFilesystemRetryGuidance(cwd, rules, alreadyGranted, diagnostics), []);
   const entries = shellFilesystemRetryGuidance(cwd, rules, [], diagnostics);
-  assert.equal(entries.length, 1);
-  assert.deepEqual(JSON.parse(entries[0].slice(2)), {
-    path: join(cwd, "question.txt"), kind: "read", reason: "<why this access is needed>",
-  });
+  assert.deepEqual(entries.map((entry) => JSON.parse(entry.slice(2))), [
+    { path: join(cwd, "question.txt"), kind: "read", reason: "<why this access is needed>" },
+    { path: join(cwd, "restricted", "nested.txt"), kind: "read", reason: "<why this access is needed>" },
+  ]);
 });
 
 for (const owned of [true, false]) {
@@ -3142,7 +3148,7 @@ for (const owned of [true, false]) {
     const approval = await Promise.race([shown, pending.then(() => assert.fail("Shell launched before filesystem approval"))]);
     assert.match(approval.title, /Read approved fixture/);
     assert.equal(readFileSync(attempts, "utf8"), "run\n");
-    approval.resolve("Allow");
+    approval.resolve(firstAllow(approval));
     const retry = await pending;
     assert.equal(retry.structuredContent.exit_code, 0);
     assert.equal(retry.structuredContent.output.trim(), "approved content");
@@ -4790,7 +4796,7 @@ test("verified Pi2 find alias keeps the companion schema and never falls back to
   if (["darwin", "linux"].includes(process.platform)) {
     assert.ok(canonical.reason.includes(`Registered parameter schema for ${alias}: ${JSON.stringify(tools.get(alias).parameters)}`));
     await assert.rejects(executeApproved(alias, input), ({ message }) => {
-      assert.match(message, /backend cannot restrict reads at the filesystem root|OS sandbox unavailable:|exact filesystem snapshot/);
+      assert.match(message, /Overlapping exact macOS filesystem rules are not representable|Confined search worker stopped before returning a result|OS sandbox unavailable:|exact filesystem snapshot/);
       assertRetryContract(message, alias, tools.get(alias).parameters);
       return true;
     });
