@@ -5,10 +5,11 @@ import { join } from "node:path";
 import { isRecord } from "./policy.ts";
 import { isApprovalScope, isSessionState, type ApprovalScope, type SessionState } from "./session-state.ts";
 
+export type FilesystemPromptCapabilities = { writeTarget: boolean; dirRead: boolean; dirWrite: boolean };
 export type ApprovalRequest = { cwd: string; tool: string; input: Record<string, unknown>; sessionDescription: string; reviewTarget?: string;
-  route?: string[]; scope?: ApprovalScope; version?: string };
-export type ApprovalReply = "Allow" | "Allow in this session" | { denialReason: string } | undefined;
-export type ScopedApprovalReply = ApprovalReply | { commit: () => Promise<boolean> };
+  route?: string[]; scope?: ApprovalScope; version?: string; filesystemCapabilities?: FilesystemPromptCapabilities };
+export type ApprovalReply = "Allow" | "Allow read/write" | "Allow in this session" | { denialReason: string } | undefined;
+export type ScopedApprovalReply = ApprovalReply | { commit: () => Promise<boolean>; readWrite?: true };
 export type CanonicalLeaseRequest = { type: "canonical-acquire" | "canonical-release"; token: string; version: string };
 const leaseToken = /^[0-9a-f-]{36}$/;
 const maxBytes = 1024 * 1024;
@@ -60,13 +61,20 @@ function routeValid(value: unknown, aliases: string[]): value is string[] {
     value.every((id) => typeof id === "string" && Boolean(id) && !aliases.includes(id));
 }
 
+function validFilesystemCapabilities(value: unknown): value is FilesystemPromptCapabilities {
+  return isRecord(value) && typeof value.writeTarget === "boolean" &&
+    typeof value.dirRead === "boolean" && typeof value.dirWrite === "boolean";
+}
+
 function validApproval(value: Record<string, unknown>, aliases: string[]): value is ApprovalRequest & Record<string, unknown> {
   return typeof value.cwd === "string" && value.cwd.startsWith("/") && !value.cwd.includes("\0") &&
     typeof value.tool === "string" && Boolean(value.tool.trim()) && isRecord(value.input) && typeof value.sessionDescription === "string" &&
     (value.reviewTarget === undefined || typeof value.reviewTarget === "string") &&
     !("unconfinedOwner" in value) &&
     (value.route === undefined || routeValid(value.route, aliases)) &&
-    (value.scope === undefined ? value.version === undefined : isApprovalScope(value.scope) && typeof value.version === "string");
+    (value.scope === undefined ? value.version === undefined : isApprovalScope(value.scope) && typeof value.version === "string") &&
+    (value.filesystemCapabilities === undefined ||
+      (isRecord(value.scope) && value.scope.kind === "filesystem" && validFilesystemCapabilities(value.filesystemCapabilities)));
 }
 
 export function serveApprovals(aliases: string[], timeoutMs: number,
@@ -123,7 +131,7 @@ export function serveApprovals(aliases: string[], timeoutMs: number,
           pending = { token: randomUUID(), commit: reply.commit };
           clearTimeout(timer);
           timer = startTimer(() => socket.destroy(), commitTimeoutMs);
-          socket.write(payload({ token: pending.token })!);
+          socket.write(payload({ token: pending.token, ...(reply.readWrite ? { readWrite: true } : {}) })!);
         }, () => socket.destroy());
       });
     });
@@ -198,14 +206,15 @@ export function requestScopedApproval(parent: string, request: ApprovalRequest, 
         confirm?.(value === true);
       } else if (request.scope && isRecord(value) && typeof value.token === "string") {
         const token = value.token;
+        const readWrite = value.readWrite === true ? true as const : undefined;
         offered = true;
         connection.resetTimer();
         resolve({ commit: () => {
           if (confirm || socket.destroyed || signal?.aborted) return Promise.resolve(false);
           return new Promise((done) => { confirm = done; socket.write(payload({ commit: token })!); });
-        } });
+        }, ...(readWrite ? { readWrite } : {}) });
         return;
-      } else if (value === "Allow" || (!request.scope && value === "Allow in this session")) resolve(value);
+      } else if (value === "Allow" || value === "Allow read/write" || (!request.scope && value === "Allow in this session")) resolve(value);
       else if (isRecord(value) && typeof value.denialReason === "string") resolve({ denialReason: value.denialReason });
       socket.destroy();
     });

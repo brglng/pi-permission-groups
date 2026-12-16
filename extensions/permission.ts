@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { closeSync, constants, createReadStream, fstatSync, mkdirSync, mkdtempSync, openSync, readSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { access, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import { isKeyRepeat, matchesKey, Text, truncateToWidth, visibleWidth, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
@@ -10,9 +10,9 @@ import { Type, type TSchema } from "typebox";
 import { createBashToolDefinition, createPowerShellToolDefinition, SettingsManager, createEditToolDefinition, createWriteToolDefinition, createReadToolDefinition, createFindToolDefinition, createGrepToolDefinition, createLsToolDefinition, detectSupportedImageMimeTypeFromFile, formatReadLineRange, ToolExecutionComponent, type ExtensionAPI, type ExtensionContext, type MessageUpdateEvent, type ToolCallEvent, type ToolCallEventResult, type ToolDefinition, type ToolInfo, type ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { emptySessionRules, isRecord, loadPolicy, pathSubject, PolicyConfigurationError, supportsPathRules, updateSessionRules, type Policy, type SandboxPolicy } from "./policy.ts";
 
-import { requestCanonicalLease, requestScopedApproval, requestSessionState, serveApprovals, type ApprovalRequest, type CanonicalLeaseRequest, type ScopedApprovalReply } from "./approval-relay.ts";
+import { requestCanonicalLease, requestScopedApproval, requestSessionState, serveApprovals, type ApprovalRequest, type CanonicalLeaseRequest, type FilesystemPromptCapabilities, type ScopedApprovalReply } from "./approval-relay.ts";
 import { domainHost, filesystemPattern, filesystemPaths, isWithin, nativeAbsolutePath, nativeFilesystemPaths, nativePathVariants } from "./sandbox-policy.ts";
-import { filesystemGrantKey, socksListenerGrantKey, permissionCommandCompletions, sessionCommandWords, updateEnforcement, type ApprovalScope, type FilesystemApprovalScope, type SessionGrant, type SessionState, type SocksListenerApprovalScope, type ToolGrant } from "./session-state.ts";
+import { filesystemGrantKey, matchesFilesystemGrant, matchesToolGrant, socksListenerGrantKey, permissionCommandCompletions, sessionCommandWords, updateEnforcement, type ApprovalScope, type FilesystemApprovalScope, type SessionGrant, type SessionState, type SocksListenerApprovalScope, type ToolGrant } from "./session-state.ts";
 import { buildSandboxFilesystem, findSandboxPowerShell, requireExactMacOSFilesystem, sandboxedBash, sandboxPowerShellCommand, sandboxFailureDiagnostic, SandboxBackendError, SandboxExecutorError, SandboxFilesystemGrantError, SandboxFilesystemPolicyError, shellGrantTarget, type ExactMacOSFilesystem, type FilesystemGrant, type SandboxFilesystemDiagnostic, type SandboxProcessStatus } from "./sandbox-runtime.ts";
 import { runSandboxSearch, validateSearchInput } from "./sandbox-search.ts";
 import { companionRequest, compileCompanionFilesystem, compileFffFilesystem, fffTools, isFffTool, requireCompanionBackend, requireFffWorkspace, startCompanionWorker, supportsCompanionBackend,
@@ -114,19 +114,161 @@ const sessionChoice = "Allow in this session";
 const missingPathDescription = "No valid path is available; approve this call once.";
 const missingExecutionDescription = "No valid command or source code is available; approve this call once.";
 const toolSessionDescription = "Approve all calls to this tool for this session, regardless of arguments.";
-const permissionOptions = [
-  { label: "Allow", description: "Approve this call once." },
-  { label: "Deny", description: "Block this call." },
-  { label: sessionChoice, description: toolSessionDescription },
-];
-const pi2PermissionOptions = [permissionOptions[0], permissionOptions[2], permissionOptions[1]];
 const denyWithReason = "Deny with Reason";
-const tuiChoices = [
-  { key: "a", label: "Allow" },
-  { key: "s", label: sessionChoice },
-  { key: "d", label: "Deny" },
-  { key: "r", label: denyWithReason },
-] as const;
+
+type PromptChoiceAction =
+  | { kind: "allow"; readWrite?: true }
+  | { kind: "session"; mode: "exact" | "children" | "subtree"; readWrite?: true }
+  | { kind: "deny" }
+  | { kind: "denyWithReason" };
+
+type PromptHotkey = "a" | "w" | "s" | "e" | "f" | "c" | "t" | "b" | "d" | "r";
+
+type PromptChoice = {
+  key: PromptHotkey;
+  label: string;
+  description: string;
+  action: PromptChoiceAction;
+};
+
+function stripTrailingSep(path: string): string {
+  let result = path;
+  while (result.length > 1 && (result.endsWith("/") || result.endsWith(sep))) result = result.slice(0, -1);
+  return result;
+}
+
+function formatDirGlob(dir: string, suffix: "*" | "**"): string {
+  const clean = stripTrailingSep(dir);
+  return clean === "/" ? `/${suffix}` : `${clean}/${suffix}`;
+}
+
+function isDirLikePath(path: string, resolved: string): boolean {
+  return path.endsWith("/") || path.endsWith(sep) || statSync(resolved, { throwIfNoEntry: false })?.isDirectory() === true;
+}
+
+function toolBaseDir(path: string, cwd: string): { display: string; resolved: string } | undefined {
+  const resolved = nativeAbsolutePath(cwd, path);
+  if (isDirLikePath(path, resolved)) {
+    return { display: stripTrailingSep(path), resolved };
+  }
+  const dir = dirname(path);
+  return dir !== path ? { display: dir, resolved: dirname(resolved) } : undefined;
+}
+
+function filesystemBaseDir(target: string): string | undefined {
+  if (isDirLikePath(target, target)) return stripTrailingSep(target);
+  const dir = dirname(target);
+  return dir !== target ? dir : undefined;
+}
+
+function computeFilesystemCapabilities(
+  cwd: string,
+  target: string,
+  targetPaths: string[],
+  rules: SandboxPolicy,
+  isFff: boolean,
+): FilesystemPromptCapabilities {
+  const writeTarget = !isFff && rules.path(targetPaths, true, "write") !== "deny";
+  const baseDir = filesystemBaseDir(target);
+  if (!baseDir) return { writeTarget, dirRead: false, dirWrite: false };
+  const dirPaths = filesystemPaths(cwd, baseDir);
+  const dirRead = rules.path(dirPaths, true, "read") !== "deny";
+  const dirWrite = !isFff && rules.path(dirPaths, true, "write") !== "deny";
+  return { writeTarget, dirRead, dirWrite };
+}
+
+function genericPromptChoices(sessionDescription: string): PromptChoice[] {
+  return [
+    { key: "a", label: "Allow", description: "Approve this call once.", action: { kind: "allow" } },
+    { key: "s", label: sessionChoice, description: sessionDescription, action: { kind: "session", mode: "exact" } },
+    { key: "d", label: "Deny", description: "Block this call.", action: { kind: "deny" } },
+    { key: "r", label: denyWithReason, description: "Block this call with a reason.", action: { kind: "denyWithReason" } },
+  ];
+}
+
+function toolPromptChoices(toolName: string, cwd: string, path: string | undefined, sessionDescription: string): PromptChoice[] {
+  if (path === undefined) return genericPromptChoices(sessionDescription);
+  const displayPath = singleLine(path);
+  const choices: PromptChoice[] = [
+    { key: "a", label: "Allow", description: "Approve this call once.", action: { kind: "allow" } },
+    { key: "s", label: `Allow ${toolName} in ${displayPath} in this session`, description: sessionDescription,
+      action: { kind: "session", mode: "exact" } },
+  ];
+  const baseDir = toolBaseDir(path, cwd);
+  if (baseDir) {
+    const dir = singleLine(baseDir.display);
+    choices.push(
+      { key: "f", label: `Allow ${toolName} in ${formatDirGlob(dir, "*")} in this session`,
+        description: "Approve this tool for direct children in this directory for this session.",
+        action: { kind: "session", mode: "children" } },
+      { key: "t", label: `Allow ${toolName} in ${formatDirGlob(dir, "**")} in this session`,
+        description: "Approve this tool for this directory and its subtree for this session.",
+        action: { kind: "session", mode: "subtree" } },
+    );
+  }
+  choices.push(
+    { key: "d", label: "Deny", description: "Block this call.", action: { kind: "deny" } },
+    { key: "r", label: denyWithReason, description: "Block this call with a reason.", action: { kind: "denyWithReason" } },
+  );
+  return choices;
+}
+
+function sandboxFilesystemPromptChoices(
+  kind: "read" | "write",
+  target: string,
+  scope: FilesystemApprovalScope,
+  capabilities: FilesystemPromptCapabilities,
+): PromptChoice[] {
+  const displayPath = singleLine(target);
+  const isWrite = kind === "write";
+  const choices: PromptChoice[] = [];
+  if (!isWrite) {
+    choices.push({ key: "a", label: `Allow read from ${displayPath}`, description: "Approve read access to this path once.",
+      action: { kind: "allow" } });
+  }
+  if (capabilities.writeTarget) {
+    choices.push({ key: "w", label: `Allow read and write for ${displayPath}`, description: "Approve read and write access to this path once.",
+      action: { kind: "allow", readWrite: true } });
+  }
+  if (!isWrite) {
+    choices.push({ key: "s", label: `Allow read from ${displayPath} in this session`, description: "Approve read access to this path in this session.",
+      action: { kind: "session", mode: "exact" } });
+  }
+  if (capabilities.writeTarget) {
+    choices.push({ key: "e", label: `Allow read and write for ${displayPath} in this session`,
+      description: "Approve read and write access to this path in this session.",
+      action: { kind: "session", mode: "exact", readWrite: true } });
+  }
+  const baseDir = scope.fffAccess === "index" ? undefined : filesystemBaseDir(target);
+  if (baseDir !== undefined) {
+    const dir = singleLine(baseDir);
+    if (!isWrite && capabilities.dirRead) {
+      choices.push({ key: "f", label: `Allow read in ${formatDirGlob(dir, "*")} in this session`,
+        description: "Approve read access to direct file children in this directory in this session.",
+        action: { kind: "session", mode: "children" } });
+    }
+    if (capabilities.dirWrite) {
+      choices.push({ key: "c", label: `Allow read and write in ${formatDirGlob(dir, "*")} in this session`,
+        description: "Approve read and write access to direct file children in this directory in this session.",
+        action: { kind: "session", mode: "children", readWrite: true } });
+    }
+    if (!isWrite && capabilities.dirRead) {
+      choices.push({ key: "t", label: `Allow read in ${formatDirGlob(dir, "**")} in this session`,
+        description: "Approve read access to this directory and its subtree in this session.",
+        action: { kind: "session", mode: "subtree" } });
+    }
+    if (capabilities.dirWrite) {
+      choices.push({ key: "b", label: `Allow read and write in ${formatDirGlob(dir, "**")} in this session`,
+        description: "Approve read and write access to this directory and its subtree in this session.",
+        action: { kind: "session", mode: "subtree", readWrite: true } });
+    }
+  }
+  choices.push(
+    { key: "d", label: "Deny", description: "Block this access.", action: { kind: "deny" } },
+    { key: "r", label: denyWithReason, description: "Block this access with a reason.", action: { kind: "denyWithReason" } },
+  );
+  return choices;
+}
 
 // Make terminal controls visible without interpreting them as part of the UI.
 function displayText(text: string): string {
@@ -213,7 +355,7 @@ function cropPreviewLines(
 }
 
 function selectTuiPermission(ctx: ExtensionContext, event: PermissionCall, sessionDescription: string,
-  source: FilePreviewSource | undefined, cwd: string, signal?: AbortSignal) {
+  promptChoices: readonly PromptChoice[], source: FilePreviewSource | undefined, cwd: string, signal?: AbortSignal) {
   const { toolName, input } = event;
   const title = `Allow ${singleLine(toolName)}?`;
   const isFileCall = toolName === "edit" || toolName === "write";
@@ -350,7 +492,7 @@ function selectTuiPermission(ctx: ExtensionContext, event: PermissionCall, sessi
     }
     const choices = new Text("", 1, 0);
     function refresh() {
-      const lines = tuiChoices.map(({ key, label }, index) =>
+      const lines = promptChoices.map(({ key, label }, index) =>
         theme.fg(index === selected ? "accent" : "text", `${index === selected ? "→" : " "} [${key}] ${label}`)
       );
       choices.setText(lines.join("\n"));
@@ -434,15 +576,15 @@ function selectTuiPermission(ctx: ExtensionContext, event: PermissionCall, sessi
         } else if (kb.matches(data, "tui.select.cancel")) {
           finish();
         } else if (kb.matches(data, "tui.select.confirm") || data === "\n") {
-          if (!isKeyRepeat(data)) finish(tuiChoices[selected]?.label);
+          if (!isKeyRepeat(data)) finish(promptChoices[selected]?.label);
         } else if (kb.matches(data, "tui.select.up") || matchesKey(data, "k")) {
           selected = Math.max(0, selected - 1);
           refresh();
         } else if (kb.matches(data, "tui.select.down") || matchesKey(data, "j")) {
-          selected = Math.min(tuiChoices.length - 1, selected + 1);
+          selected = Math.min(promptChoices.length - 1, selected + 1);
           refresh();
         } else {
-          const choice = tuiChoices.find(({ key }) => matchesKey(data, key));
+          const choice = promptChoices.find(({ key }) => matchesKey(data, key));
           if (choice && !isKeyRepeat(data)) finish(choice.label);
         }
       },
@@ -451,7 +593,8 @@ function selectTuiPermission(ctx: ExtensionContext, event: PermissionCall, sessi
 }
 
 async function selectPermission(ctx: ExtensionContext, event: PermissionCall,
-  isPi2Rpc: boolean, sessionDescription: string, source?: FilePreviewSource, forwarded?: ForwardedPrompt): Promise<string | { denialReason: string } | undefined> {
+  isPi2Rpc: boolean, sessionDescription: string, promptChoices: readonly PromptChoice[],
+  source?: FilePreviewSource, forwarded?: ForwardedPrompt): Promise<PromptChoice | { denialReason: string } | undefined> {
   const { toolName, input } = event;
   if (forwarded?.signal.aborted) return;
   if (forwarded && forwarded.cwd !== ctx.cwd) {
@@ -459,14 +602,15 @@ async function selectPermission(ctx: ExtensionContext, event: PermissionCall,
       `\\u{${char.codePointAt(0)!.toString(16)}}`);
     ctx.ui.notify(`Subagent working directory: ${cwd}`, "info");
   }
+  const matchChoice = (label: string | undefined) => label === undefined ? undefined
+    : promptChoices.find((choice) => choice.label === label);
   if (ctx.mode === "tui") {
-    return selectTuiPermission(ctx, event, sessionDescription, source, forwarded?.cwd ?? ctx.cwd, forwarded?.signal);
+    return matchChoice(await selectTuiPermission(ctx, event, sessionDescription, promptChoices, source, forwarded?.cwd ?? ctx.cwd, forwarded?.signal));
   }
   const optionsForUI = forwarded && { signal: forwarded.signal, timeout: forwarded.timeout };
   if (isPi2Rpc) {
-    const options = pi2PermissionOptions.map((option) => option.label === sessionChoice
-      ? { ...option, description: sessionDescription }
-      : option);
+    const options = promptChoices.filter(({ action }) => action.kind !== "denyWithReason")
+      .map(({ label, description }) => ({ label, description }));
     const id = "permission";
     const raw = await ctx.ui.select("__pi_ask__", [JSON.stringify({
       v: 1,
@@ -500,11 +644,13 @@ async function selectPermission(ctx: ExtensionContext, event: PermissionCall,
     if (typeof index !== "number" || !Number.isInteger(index) ||
       index < 1 || index > options.length) return;
     const label = options[index - 1]?.label;
-    return answer.labels[0] === label ? label : undefined;
+    return answer.labels[0] === label ? matchChoice(label) : undefined;
   }
 
   const prompt = `Allow ${singleLine(toolName)}?\n\n${JSON.stringify(input, null, 2)}\n\n${sessionChoice}: ${sessionDescription}`;
-  return ctx.ui.select(prompt, [...permissionOptions.map(({ label }) => label), denyWithReason], optionsForUI);
+  const isGeneric = promptChoices.length === 4 && promptChoices[0].label === "Allow" && promptChoices[1].label === sessionChoice;
+  const labels = isGeneric ? ["Allow", "Deny", sessionChoice, denyWithReason] : promptChoices.map(({ label }) => label);
+  return matchChoice(await ctx.ui.select(prompt, labels, optionsForUI));
 }
 
 type DiffTool = "edit" | "write";
@@ -911,7 +1057,19 @@ function toolGrant(tool: string, input: Record<string, unknown>, cwd: string): {
   return { key: { tool, subject: null }, description: toolSessionDescription };
 }
 
-function scopedGrant(request: ApprovalRequest): { grant: SessionGrant; description: string } | undefined {
+function toolSessionGrants(tool: string, key: ToolGrant, cwd: string, action: Extract<PromptChoiceAction, { kind: "session" }>): SessionGrant[] | undefined {
+  if (action.mode === "exact") return [{ kind: "tool", key }];
+  if (!supportsPathRules(tool) || typeof key.subject !== "string") return;
+  const baseDir = toolBaseDir(key.subject, cwd);
+  if (!baseDir) return;
+  return [{ kind: "tool", key: { tool, subject: baseDir.resolved, glob: action.mode === "children" ? "*" : "**" } }];
+}
+
+function scopedGrantInfo(request: ApprovalRequest): {
+  description: string;
+  choices: PromptChoice[];
+  grantsFor: (action: Extract<PromptChoiceAction, { kind: "session" }>) => SessionGrant[] | undefined;
+} | undefined {
   const { scope, tool, input, cwd } = request;
   if (!scope) return;
   if (scope.kind === "tool") {
@@ -920,12 +1078,23 @@ function scopedGrant(request: ApprovalRequest): { grant: SessionGrant; descripti
       nativeAbsolutePath(cwd, scope.path) !== request.reviewTarget)) return;
     if (request.reviewTarget !== undefined && scope.path === undefined) return;
     const { key, description } = toolGrant(tool, scope.path === undefined ? input : { ...input, path: scope.path }, cwd);
-    return key && { grant: { kind: "tool", key }, description };
+    if (!key) return;
+    const path = supportsPathRules(tool) && typeof key.subject === "string" ? key.subject : undefined;
+    return {
+      description,
+      choices: toolPromptChoices(tool, cwd, path, description),
+      grantsFor: (action) => toolSessionGrants(tool, key, cwd, action),
+    };
   }
   if (scope.kind === "network") {
     const host = typeof input.target === "string" ? domainHost(input.target) : undefined;
     if (tool === "sandbox network" && host === input.target && host !== undefined) {
-      return { grant: { kind: "network", key: host }, description: "Approve this exact host for this session." };
+      const description = "Approve this exact host for this session.";
+      return {
+        description,
+        choices: genericPromptChoices(description),
+        grantsFor: (action) => action.mode === "exact" ? [{ kind: "network", key: host }] : undefined,
+      };
     }
     return;
   }
@@ -940,11 +1109,42 @@ function scopedGrant(request: ApprovalRequest): { grant: SessionGrant; descripti
   const paths = executorPaths || fff ? filesystemPaths(cwd, scope.path) : nativeFilesystemPaths(cwd, scope.path, original === "read" && kind === "read");
   const canonical = canonicalCwd(cwd);
   const target = executorPaths || fff ? shellGrantTarget(cwd, scope.path, kind) : undefined;
-  if ((target?.path ?? paths[0]) !== input.target) return;
-  return { grant: { kind: "filesystem", key: filesystemGrantKey(scope, canonical, kind, paths, target?.directory) },
-    description: scope.fffAccess === "index" ? "Approve FFF's workspace indexing access for this tool in this session."
-      : target?.directory ? "Approve this directory and its subtree for this tool in this session, when declared again."
-        : "Approve this exact tool, path, and access type in this session." };
+  const targetPath = target?.path ?? paths[0];
+  if (targetPath !== input.target) return;
+  const capabilities: FilesystemPromptCapabilities = request.filesystemCapabilities ?? {
+    writeTarget: !fff,
+    dirRead: true,
+    dirWrite: !fff,
+  };
+  const description = scope.fffAccess === "index" ? "Approve FFF's workspace indexing access for this tool in this session."
+    : target?.directory ? "Approve this directory and its subtree for this tool in this session, when declared again."
+      : "Approve this exact tool, path, and access type in this session.";
+  return {
+    description,
+    choices: sandboxFilesystemPromptChoices(kind, targetPath, scope, capabilities),
+    grantsFor: (action) => {
+      if (action.readWrite && fff) return;
+      if (!action.readWrite && kind === "write") return;
+      const kinds: ("read" | "write")[] = action.readWrite ? ["read", "write"] : [kind];
+      if (action.mode === "exact") {
+        return kinds.map((grantKind) => {
+          const grantPaths = executorPaths || fff ? filesystemPaths(cwd, scope.path)
+            : nativeFilesystemPaths(cwd, scope.path, original === "read" && grantKind === "read");
+          const grantTarget = executorPaths || fff ? shellGrantTarget(cwd, scope.path, grantKind) : undefined;
+          return { kind: "filesystem", key: filesystemGrantKey(scope, canonical, grantKind, grantPaths, grantTarget?.directory) };
+        });
+      }
+      if (scope.fffAccess === "index") return;
+      const baseDir = filesystemBaseDir(targetPath);
+      if (!baseDir) return;
+      const dirPaths = filesystemPaths(cwd, baseDir);
+      const glob = action.mode === "children" ? "*" : "**";
+      return kinds.map((grantKind) => ({
+        kind: "filesystem",
+        key: filesystemGrantKey(scope, canonical, grantKind, dirPaths, glob),
+      }));
+    },
+  };
 }
 
 function guardedWrite(cwd: string, guard: NativeGuard) {
@@ -1167,36 +1367,54 @@ export default function permission(pi: ExtensionAPI) {
     return true;
   }
 
+  function addGrants(version: string, grants: readonly SessionGrant[]) {
+    return grants.length > 0 && grants.every((grant) => addGrant(version, grant));
+  }
+
   async function sandboxApproval(ctx: ExtensionContext, state: SessionState, kind: "read" | "write" | "network", target: string,
-    scope: ApprovalScope, signal: AbortSignal, validate: () => Promise<boolean>, context?: { reason: string; command?: string }) {
+    scope: ApprovalScope, signal: AbortSignal, validate: () => Promise<boolean>, context?: { reason: string; command?: string },
+    filesystemCapabilities?: FilesystemPromptCapabilities): Promise<{ approved: "once" | "session"; readWrite?: true } | { denialReason: string } | undefined> {
     if (signal.aborted) return;
     const current = policy;
     const event: PermissionCall = { toolName: `sandbox ${kind}`,
       input: { ...(scope.kind === "filesystem" ? { tool: scope.tool } : {}), target, ...context }, toolCallId: randomUUID() };
-    const request = { cwd: ctx.cwd, tool: event.toolName, input: event.input, scope, version: state.version, sessionDescription: "" };
-    const candidate = scopedGrant(request);
+    const request: ApprovalRequest = { cwd: ctx.cwd, tool: event.toolName, input: event.input, scope, version: state.version, sessionDescription: "",
+      ...(filesystemCapabilities ? { filesystemCapabilities } : {}) };
+    const candidate = scopedGrantInfo(request);
     if (!candidate) return;
     const isPi2 = ctx.mode === "rpc" && Boolean(process.env.PI_NVIM_SCOPE_FILE);
-    const choice = isChild ? parent && await requestScopedApproval(parent, { ...request, route: route() }, approvalTimeoutMs, signal)
-      : ctx.hasUI ? await selectPermission(ctx, event, isPi2, candidate.description, undefined,
-          { cwd: ctx.cwd, signal, timeout: approvalTimeoutMs || undefined }) : undefined;
-    if (typeof choice === "object" && "denialReason" in choice) return choice;
-    if (!isChild && choice === denyWithReason && !signal.aborted) {
+    if (isChild) {
+      const reply = parent && await requestScopedApproval(parent, { ...request, route: route() }, approvalTimeoutMs, signal);
+      if (typeof reply === "object" && "denialReason" in reply) return reply;
+      const commit = typeof reply === "object" && "commit" in reply ? reply.commit : undefined;
+      const readWrite = (reply === "Allow read/write" || (typeof reply === "object" && "readWrite" in reply && reply.readWrite === true))
+        ? true as const : undefined;
+      if ((reply !== "Allow" && reply !== "Allow read/write" && !commit) || signal.aborted || !await validate() || signal.aborted) return;
+      if (reply === "Allow" || reply === "Allow read/write") return { approved: "once", ...(readWrite ? { readWrite } : {}) };
+      if (commit) {
+        if (!await commit() || signal.aborted) return;
+        // A successful relay acknowledgment can arrive after the authority has changed.
+        const latest = await liveState(signal);
+        if (latest?.version === state.version && policy === current && !signal.aborted) {
+          return { approved: "session", ...(readWrite ? { readWrite } : {}) };
+        }
+      }
+      return;
+    }
+    const choice = ctx.hasUI ? await selectPermission(ctx, event, isPi2, candidate.description, candidate.choices, undefined,
+      { cwd: ctx.cwd, signal, timeout: approvalTimeoutMs || undefined }) : undefined;
+    if (choice && "denialReason" in choice) return choice;
+    if (choice?.action.kind === "denyWithReason" && !signal.aborted) {
       const reason = (await ctx.ui.input(`Reason for denying ${singleLine(event.toolName)}`, undefined,
         { signal, timeout: approvalTimeoutMs || undefined }))?.trim();
       if (reason && !signal.aborted) return { denialReason: reason };
       return;
     }
-    const commit = typeof choice === "object" && "commit" in choice ? choice.commit : undefined;
-    if ((choice !== "Allow" && choice !== sessionChoice && !commit) || signal.aborted || !await validate() || signal.aborted) return;
-    if (choice === "Allow") return choice;
-    if (commit) {
-      if (!await commit() || signal.aborted) return;
-      // A successful relay acknowledgment can arrive after the authority has changed.
-      const latest = await liveState(signal);
-      if (latest?.version === state.version && policy === current && !signal.aborted) return sessionChoice;
-    }
-    if (!isChild && choice === sessionChoice && addGrant(state.version, candidate.grant)) return sessionChoice;
+    if (!choice || (choice.action.kind !== "allow" && choice.action.kind !== "session") || signal.aborted || !await validate() || signal.aborted) return;
+    const readWrite = choice.action.readWrite ? true as const : undefined;
+    if (choice.action.kind === "allow") return { approved: "once", ...(readWrite ? { readWrite } : {}) };
+    const grants = candidate.grantsFor(choice.action);
+    if (grants && addGrants(state.version, grants)) return { approved: "session", ...(readWrite ? { readWrite } : {}) };
   }
 
   function takeCallVersion(id: string, state: SessionState, calledName: string, input: Record<string, unknown>) {
@@ -1695,19 +1913,26 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
         if (decision === "deny") throw new Error(`Sandbox denied ${kind} access to requested path ${formatSandboxPath(paths[0])}. This access cannot be approved.`);
         const grant = shellGrantTarget(ctx.cwd, path, kind);
         const scope = filesystemScope(calledName, path, liveRules.selection, current!);
-        return { grant, scope, decision, reason, key: filesystemGrantKey(scope, cwd, kind, paths, grant.directory) };
+        return { grant, paths, scope, decision, reason, key: filesystemGrantKey(scope, cwd, kind, paths, grant.directory) };
       });
     }
     const rethrowRequestError = (error: unknown): never => {
       appendFilesystemRetryGuidance(error, shellTool, calledName, state, ctx);
       throw error;
     };
-    const { checked, filesystemGrants } = (() => {
+    const { checked, filesystemGrants, grantIndices } = (() => {
       try {
         const checked = checkRequests(state);
         if (new Set(checked.map(({ key }) => key)).size !== checked.length) throw new Error("Duplicate sandbox filesystemAccess request.");
-        const filesystemGrants = checked.flatMap(({ decision, grant }) => decision === "ask" ? [grant] : []);
-        return { checked, filesystemGrants };
+        const filesystemGrants: FilesystemGrant[] = [];
+        const grantIndices = new Map<string, number>();
+        for (const { decision, grant, key } of checked) {
+          if (decision === "ask") {
+            grantIndices.set(key, filesystemGrants.length);
+            filesystemGrants.push({ ...grant });
+          }
+        }
+        return { checked, filesystemGrants, grantIndices };
       } catch (error) { return rethrowRequestError(error); }
     })();
     const beforeLaunch = async (actualCwd?: string) => {
@@ -1720,19 +1945,31 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
       if (powerShell && findSandboxPowerShell() !== powerShell) throw new Error("PowerShell executable changed before sandbox launch.");
       launchCwd = actualCwd;
     };
+    const once = new Set<string>();
     if (checked.length) await queue(async () => {
       await beforeLaunch();
-      for (const { decision, grant, scope, reason, key } of checked) {
+      for (const { decision, grant, paths, scope, reason, key } of checked) {
         if (decision !== "ask") continue;
         const now = await requireState(active);
         await beforeLaunch();
-        if (now.grants.some((entry) => entry.kind === "filesystem" && entry.key === key)) continue;
+        if (once.has(key) || matchesFilesystemGrant(now.grants, scope, cwd, grant.kind, paths, grant.directory)) continue;
+        const liveRules = current!.sandbox(shellTool, stockInput, now.rules);
+        const capabilities = computeFilesystemCapabilities(ctx.cwd, grant.path, paths, liveRules, false);
         const choice = await sandboxApproval(ctx, state, grant.kind, grant.path, scope, active, async () => {
           await beforeLaunch();
           return true;
-        }, { reason, command: params.command });
-        if (typeof choice === "object" && "denialReason" in choice) throw new Error(choice.denialReason);
+        }, { reason, command: params.command }, capabilities);
+        if (choice && "denialReason" in choice) throw new Error(choice.denialReason);
         if (!choice) throw new Error(`Sandbox ${grant.kind} access not granted for ${formatSandboxPath(grant.path)}. No command was started.`);
+        once.add(key);
+        if (choice.readWrite) {
+          const index = grantIndices.get(key);
+          if (index !== undefined) filesystemGrants[index].kind = "write";
+          if (grant.kind === "read") {
+            const writeTarget = shellGrantTarget(ctx.cwd, scope.path, "write");
+            once.add(filesystemGrantKey(scope, cwd, "write", paths, writeTarget.directory));
+          }
+        }
       }
       await beforeLaunch();
     }).catch(rethrowRequestError);
@@ -1757,7 +1994,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
             const now = await liveState(active);
             return now?.version === latest.version && policy === current && launchCwdUnchanged();
           });
-          return choice === "Allow" || choice === sessionChoice;
+          return Boolean(choice && "approved" in choice);
         });
       } catch { return false; }
     }, sessionSignal, shellPath, process.platform, {
@@ -2068,7 +2305,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
           }
           const layer = request.scope?.kind ?? "tool";
           if (!enforcement[layer] || (request.scope && version !== request.version)) return;
-          const candidate = scopedGrant(request);
+          const candidate = scopedGrantInfo(request);
           if (request.scope && !candidate) return;
           const isPi2 = ctx.mode === "rpc" && Boolean(process.env.PI_NVIM_SCOPE_FILE);
           const fileReview = request.tool === "write" || request.tool === "edit";
@@ -2090,15 +2327,26 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
             input: request.reviewTarget === undefined ? request.input : { ...request.input, path: request.reviewTarget },
             previewInput: request.reviewTarget === undefined ? undefined : request.input };
           const description = candidate?.description ?? request.sessionDescription;
-          const choice = await selectPermission(ctx, event, isPi2, description, undefined, { cwd: request.cwd, signal, timeout });
+          const choices = candidate?.choices ?? genericPromptChoices(description);
+          const choice = await selectPermission(ctx, event, isPi2, description, choices, undefined, { cwd: request.cwd, signal, timeout });
           if (signal.aborted || version !== sessionState.version || (fileReview && transitionClosed)) return;
-          if (isPi2 && fileReview && choice === sessionChoice) return;
-          if (choice === sessionChoice && candidate) {
-            return { commit: async () => !signal.aborted &&
-              JSON.stringify(scopedGrant(request)) === JSON.stringify(candidate) && addGrant(version, candidate.grant) };
+          if (!choice) return;
+          if ("denialReason" in choice) return choice;
+          if (isPi2 && fileReview && choice.action.kind === "session") return;
+          if (choice.action.kind === "session" && candidate) {
+            const action = choice.action;
+            const grants = candidate.grantsFor(action);
+            if (!grants) return;
+            return {
+              commit: async () => !signal.aborted &&
+                JSON.stringify(scopedGrantInfo(request)?.grantsFor(action)) === JSON.stringify(grants) &&
+                addGrants(version, grants),
+              ...(action.readWrite ? { readWrite: true as const } : {}),
+            };
           }
-          if (choice === "Allow" || (choice === sessionChoice && !request.scope) || typeof choice === "object") return choice;
-          if (choice === denyWithReason) {
+          if (choice.action.kind === "allow") return choice.action.readWrite ? "Allow read/write" : "Allow";
+          if (choice.action.kind === "session" && !request.scope) return sessionChoice;
+          if (choice.action.kind === "denyWithReason") {
             const reason = (await ctx.ui.input(`Reason for denying ${singleLine(request.tool)}`, undefined, { signal, timeout }))?.trim();
             if (reason && !signal.aborted && version === sessionState.version) return { denialReason: reason };
           }
@@ -2298,13 +2546,15 @@ Registered parameter schema for ${alias}: ${schema}`;
         };
         if (profile.grants.length && stockInput.cursor !== undefined) return rejected(`Confined search cursor cannot be used with temporary filesystem grants. Restart without a cursor.`);
         const once = new Set<string>();
-        for (const { grant, scope, reason, key } of profile.needingApproval) {
+        for (const { grant, paths, scope, reason, key } of profile.needingApproval) {
           const latest = await validate();
-          if (latest.grants.some((entry) => entry.kind === "filesystem" && entry.key === key)) continue;
-          const choice = await sandboxApproval(ctx, state, "read", grant.path, scope, active, async () => Boolean(await validate()), { reason });
-          if (typeof choice === "object" && "denialReason" in choice) return rejected(choice.denialReason);
+          if (once.has(key) || matchesFilesystemGrant(latest.grants, scope, canonical, "read", paths, grant.directory)) continue;
+          const liveRules = loaded!.sandbox(toolName, stockInput, latest.rules);
+          const capabilities = computeFilesystemCapabilities(cwd, grant.path, paths, liveRules, true);
+          const choice = await sandboxApproval(ctx, state, "read", grant.path, scope, active, async () => Boolean(await validate()), { reason }, capabilities);
+          if (choice && "denialReason" in choice) return rejected(choice.denialReason);
           if (!choice) return rejected(`Sandbox read access not granted for ${formatSandboxPath(grant.path)}. The operation was not started.`);
-          if (choice === "Allow") once.add(key);
+          once.add(key);
         }
         guard = {
           subject: ".", target: canonical, cwd: canonical, input: inputSnapshot,
@@ -2314,8 +2564,8 @@ Registered parameter schema for ${alias}: ${schema}`;
           } },
           async check() {
             const latest = await validate();
-            for (const { key, grant } of profile.needingApproval) {
-              if (!once.has(key) && !latest.grants.some((entry) => entry.kind === "filesystem" && entry.key === key)) {
+            for (const { key, grant, scope, paths } of profile.needingApproval) {
+              if (!once.has(key) && !matchesFilesystemGrant(latest.grants, scope, canonical, "read", paths, grant.directory)) {
                 throw new Error(`Sandbox read access not granted for ${formatSandboxPath(grant.path)}.`);
               }
             }
@@ -2356,8 +2606,18 @@ Registered parameter schema for ${alias}: ${schema}`;
         const checked = getAccess(rules);
         const accessSnapshot = JSON.stringify(checked);
         const asking = checked.filter(({ decision }) => decision === "ask");
+        const searchGrants: FilesystemGrant[] = [];
+        const searchGrantIndices = new Map<string, number>();
+        for (const { grant, key } of asking) {
+          if (grant) {
+            searchGrantIndices.set(key, searchGrants.length);
+            searchGrants.push({ ...grant });
+          }
+        }
         const once = new Set<string>();
-        const hasGrant = (latest: SessionState, key: string) => once.has(key) || latest.grants.some((grant) => grant.kind === "filesystem" && grant.key === key);
+        const hasGrant = (latest: SessionState, scope: FilesystemApprovalScope, kind: "read" | "write", entryPaths: string[], directory?: boolean) =>
+          once.has(filesystemGrantKey(scope, canonical, kind, entryPaths, directory)) ||
+          matchesFilesystemGrant(latest.grants, scope, canonical, kind, entryPaths, directory);
         const validate = async (actualPath?: string) => {
           const latest = await requireState(active);
           if (latest.version !== version) throw new Error(`Permission state changed for ${toolName}.`);
@@ -2377,32 +2637,44 @@ Registered parameter schema for ${alias}: ${schema}`;
           }
           return { latest, liveRules };
         };
-        const parentApproved = (paths: string[], latest: SessionState, pending: boolean) => rules !== undefined &&
-          (hasGrant(latest, filesystemGrantKey(filesystemScope(calledName, paths[0], rules.selection, loaded!), canonical, "write", paths)) ||
-            (pending && asking.some((entry) => entry.kind === "write" && JSON.stringify(entry.paths) === JSON.stringify(paths))));
-        if (createsParents) missingWriteParents(target, rules, (paths) => parentApproved(paths, state, true));
+        const parentApproved = (parentPaths: string[], latest: SessionState, pending: boolean) => rules !== undefined &&
+          (hasGrant(latest, filesystemScope(calledName, parentPaths[0], rules.selection, loaded!), "write", parentPaths) ||
+            (pending && asking.some((entry) => entry.kind === "write" && JSON.stringify(entry.paths) === JSON.stringify(parentPaths))));
+        if (createsParents) missingWriteParents(target, rules, (parentPaths) => parentApproved(parentPaths, state, true));
         guard = {
           subject, target, cwd: canonical,
           input: declared || asking.length ? inputSnapshot : undefined,
-          searchGrants: asking.flatMap(({ grant }) => grant ? [grant] : []),
+          searchGrants,
           companion: owner && { owner: owner.identity, cwd, input: inputSnapshot },
           async check(actualPath, createParents = createsParents) {
             const { latest, liveRules } = await validate(actualPath);
-            for (const { key, kind, paths } of asking) {
-              if (!hasGrant(latest, key)) throw new Error(`Sandbox ${kind} access not granted for ${formatSandboxPath(paths[0])}.`);
+            for (const { scope, kind, paths: entryPaths, grant } of asking) {
+              if (!hasGrant(latest, scope, kind, entryPaths, grant?.directory)) {
+                throw new Error(`Sandbox ${kind} access not granted for ${formatSandboxPath(entryPaths[0])}.`);
+              }
             }
-            return createParents ? missingWriteParents(target, liveRules, (paths) => parentApproved(paths, latest, false)) : [];
+            return createParents ? missingWriteParents(target, liveRules, (parentPaths) => parentApproved(parentPaths, latest, false)) : [];
           },
         };
-        for (const { kind, paths, scope, key, grant, reason } of asking) {
-          const { latest } = await validate();
-          if (hasGrant(latest, key)) continue;
-          const requestedPath = grant?.path ?? paths[0];
+        for (const { kind, paths: entryPaths, scope, key, grant, reason } of asking) {
+          const { latest, liveRules } = await validate();
+          if (hasGrant(latest, scope, kind, entryPaths, grant?.directory)) continue;
+          const requestedPath = grant?.path ?? entryPaths[0];
           if (!canRequestApproval(ctx, state)) return rejected(`An interactive UI is required to approve sandbox access for ${toolName}: ${kind} access to requested path ${formatSandboxPath(requestedPath)}.`, isFileTool);
-          const choice = await sandboxApproval(ctx, state, kind, requestedPath, scope, active, async () => Boolean(await validate()), reason ? { reason } : undefined);
-          if (typeof choice === "object" && "denialReason" in choice) return rejected(choice.denialReason, isFileTool);
+          const capabilities = computeFilesystemCapabilities(cwd, requestedPath, entryPaths, liveRules!, false);
+          const choice = await sandboxApproval(ctx, state, kind, requestedPath, scope, active, async () => Boolean(await validate()), reason ? { reason } : undefined, capabilities);
+          if (choice && "denialReason" in choice) return rejected(choice.denialReason, isFileTool);
           if (!choice) return rejected(`Sandbox access not granted for ${toolName}: ${kind} access to requested path ${formatSandboxPath(requestedPath)}. The operation was not started.`, isFileTool);
-          if (choice === "Allow") once.add(key);
+          once.add(key);
+          if (choice.readWrite) {
+            const index = searchGrantIndices.get(key);
+            if (index !== undefined) searchGrants[index].kind = "write";
+            if (kind === "read") {
+              const writePaths = search ? filesystemPaths(cwd, scope.path) : nativeFilesystemPaths(cwd, scope.path, false);
+              const writeGrant = search ? shellGrantTarget(cwd, scope.path, "write") : undefined;
+              once.add(filesystemGrantKey(scope, canonical, "write", writePaths, writeGrant?.directory));
+            }
+          }
         }
       }
       if (action === "pass" || action === "allow") {
@@ -2489,8 +2761,7 @@ Registered parameter schema for ${alias}: ${schema}`;
       const grant = toolGrant(toolName, stockInput, ctx.cwd);
       const key = replacementOwner === undefined ? grant.key : undefined;
       const sessionDescription = replacementOwner === undefined ? grant.description : "Session approval is unavailable for an overridden tool.";
-      if (key && state.grants.some((grant) => grant.kind === "tool" && grant.key.tool === key.tool &&
-          grant.key.subject === key.subject && grant.key.cwd === key.cwd)) {
+      if (key && matchesToolGrant(state.grants, key, ctx.cwd, toolName === "read")) {
         await guard?.check();
         await checkVersion();
         return permit(true);
@@ -2498,18 +2769,25 @@ Registered parameter schema for ${alias}: ${schema}`;
       const preview = guard && (toolName === "edit" || (toolName === "write" && isChild)) ? await disposablePreview(guard) : undefined;
       const reviewedInput = isChild && preview ? JSON.stringify(input) : undefined;
       const previewInput = preview ? { ...stockInput, path: preview.path } : stockInput;
-      let choice: string | Exclude<ScopedApprovalReply, string>;
+      const toolPath = replacementOwner === undefined && supportsPathRules(toolName) && typeof key?.subject === "string"
+        ? key.subject : undefined;
+      const promptChoices = toolPromptChoices(toolName, ctx.cwd, toolPath, sessionDescription);
+      let choice: PromptChoice | ScopedApprovalReply;
       try {
         const scope = key && { kind: "tool" as const, path: preview ? path : undefined };
         choice = isChild
           ? await requestScopedApproval(parent!, { cwd: ctx.cwd, tool: toolName, input: previewInput, sessionDescription,
               reviewTarget: preview && guard?.target, route: route(), ...(scope ? { scope, version: state.version } : {}) }, approvalTimeoutMs, active)
           : await selectPermission(ctx, { ...event, toolName, input: stockInput, previewInput: preview ? previewInput : undefined },
-              isPi2Rpc, sessionDescription, replacementOwner === undefined ? previews.source(event) : undefined, { cwd: ctx.cwd, signal: active });
-        if (choice === sessionChoice && replacementOwner !== undefined) {
+              isPi2Rpc, sessionDescription, promptChoices, replacementOwner === undefined ? previews.source(event) : undefined, { cwd: ctx.cwd, signal: active });
+        const promptChoice = typeof choice === "object" && choice !== null && "action" in choice ? choice : undefined;
+        const isSession = choice === sessionChoice || promptChoice?.action.kind === "session";
+        if (isSession && replacementOwner !== undefined) {
           return rejected(`Only a one-time approval is supported for overridden ${calledName}.`, isFileTool);
         }
-        if (choice === "Allow" || choice === sessionChoice || (typeof choice === "object" && "commit" in choice)) {
+        const isAllowed = choice === "Allow" || isSession || (typeof choice === "object" && choice !== null && "commit" in choice) ||
+          promptChoice?.action.kind === "allow";
+        if (isAllowed) {
           const latest = await liveState(active);
           if (latest?.version !== state.version) return rejected(`Permission state changed for ${toolName}.`, isFileTool);
           await guard?.check();
@@ -2523,16 +2801,21 @@ Registered parameter schema for ${alias}: ${schema}`;
           if (!originalUnchanged() || !replacementInputUnchanged()) {
             return rejected(`Tool ownership or arguments changed during approval for ${calledName}.`, isFileTool);
           }
-          if (typeof choice === "object" && !await choice.commit()) return rejected(`Permission state changed for ${toolName}.`, isFileTool);
-          if (choice === sessionChoice && !isChild && key && !addGrant(state.version, { kind: "tool", key })) {
+          if (typeof choice === "object" && choice !== null && "commit" in choice && !await choice.commit()) {
             return rejected(`Permission state changed for ${toolName}.`, isFileTool);
+          }
+          if (promptChoice?.action.kind === "session" && !isChild && key) {
+            const grants = toolSessionGrants(toolName, key, ctx.cwd, promptChoice.action);
+            if (!grants || !addGrants(state.version, grants)) {
+              return rejected(`Permission state changed for ${toolName}.`, isFileTool);
+            }
           }
           await checkVersion();
           return permit(true, reviewedInput);
         }
       } finally { preview?.cleanup(); }
-      if (typeof choice === "object" && "denialReason" in choice) return rejected(choice.denialReason);
-      if (choice === denyWithReason) {
+      if (typeof choice === "object" && choice !== null && "denialReason" in choice) return rejected(choice.denialReason);
+      if (typeof choice === "object" && choice !== null && "action" in choice && choice.action.kind === "denyWithReason") {
         const answer = await ctx.ui.input(`Reason for denying ${toolName}`);
         const reason = typeof answer === "string" ? answer.trim() : "";
         if (reason) return rejected(reason);

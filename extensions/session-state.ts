@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
+import { statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { isRecord, isSessionRules, isSocksListenerEndpoint, type SessionRules } from "./policy.ts";
-import { domainHost } from "./sandbox-policy.ts";
+import { ancestorDistance, domainHost, filesystemPaths, isWithin, nativeFilesystemPaths } from "./sandbox-policy.ts";
 
-export type ToolGrant = { tool: string; subject: string | null; cwd?: string };
+export type ToolGrant = { tool: string; subject: string | null; cwd?: string; glob?: "*" | "**" };
 export type SessionGrant = { kind: "tool"; key: ToolGrant } | { kind: "filesystem" | "network" | "socksListener"; key: string };
 export type Enforcement = { tool: boolean; filesystem: boolean; network: boolean; userShell?: boolean };
 export type SessionState = { enforcement: Enforcement; epoch: string; version: string; rules: SessionRules; grants: SessionGrant[];
@@ -57,10 +58,69 @@ export function socksListenerGrantKey(scope: SocksListenerApprovalScope, cwd: st
   return createHash("sha256").update(JSON.stringify([scope.policy, cwd, scope.tool, scope.selection, scope.rules])).digest("hex");
 }
 
-export function filesystemGrantKey(scope: FilesystemApprovalScope, cwd: string, kind: "read" | "write", paths: string[], directory?: boolean): string {
+export function filesystemGrantKey(scope: FilesystemApprovalScope, cwd: string, kind: "read" | "write", paths: string[], directory?: boolean | "*" | "**"): string {
   const key = [scope.tool, scope.selection, cwd, kind, paths, directory ?? null, scope.policy];
   // Legacy FFF keys carry neither scope and cannot match a new approval.
   return JSON.stringify(scope.fffAccess === undefined ? key : [...key, scope.fffAccess]);
+}
+
+export function matchesFilesystemGrant(
+  grants: readonly SessionGrant[],
+  scope: FilesystemApprovalScope,
+  cwd: string,
+  kind: "read" | "write",
+  paths: string[],
+  directory?: boolean,
+): boolean {
+  const exact = filesystemGrantKey(scope, cwd, kind, paths, directory);
+  let isDir: boolean | undefined = directory;
+  for (const entry of grants) {
+    if (entry.kind !== "filesystem") continue;
+    if (entry.key === exact) return true;
+    let items: unknown;
+    try { items = JSON.parse(entry.key); } catch { continue; }
+    if (!Array.isArray(items)) continue;
+    const mode = items[5];
+    if (mode !== "*" && mode !== "**") continue;
+    if (items[0] !== scope.tool || items[1] !== scope.selection || items[2] !== cwd ||
+        items[3] !== kind || items[6] !== scope.policy || items[7] !== scope.fffAccess) continue;
+    const dirPaths = items[4] as string[];
+    if (mode === "*") {
+      if (isDir === undefined) {
+        isDir = paths.some((path) => statSync(path, { throwIfNoEntry: false })?.isDirectory() === true);
+      }
+      if (isDir) continue;
+      if (paths.every((path) => dirPaths.some((dir) => ancestorDistance(path, dir) === 1))) return true;
+    } else if (paths.every((path) => dirPaths.some((dir) => isWithin(path, dir)))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function matchesToolGrant(
+  grants: readonly SessionGrant[],
+  key: ToolGrant,
+  targetCwd: string,
+  isRead = false,
+): boolean {
+  let targetPaths: string[] | undefined;
+  for (const entry of grants) {
+    if (entry.kind !== "tool" || entry.key.tool !== key.tool) continue;
+    if (entry.key.glob === undefined) {
+      if (entry.key.subject === key.subject && entry.key.cwd === key.cwd) return true;
+      continue;
+    }
+    if (typeof key.subject !== "string" || typeof entry.key.subject !== "string") continue;
+    targetPaths ??= nativeFilesystemPaths(targetCwd, key.subject, isRead);
+    const dirPaths = filesystemPaths(targetCwd, entry.key.subject);
+    if (entry.key.glob === "*") {
+      if (targetPaths.every((path) => dirPaths.some((dir) => ancestorDistance(path, dir) === 1))) return true;
+    } else if (targetPaths.every((path) => dirPaths.some((dir) => isWithin(path, dir)))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isFffAccess(value: unknown): value is NonNullable<FilesystemApprovalScope["fffAccess"]> {
@@ -110,13 +170,15 @@ function isSessionGrant(value: unknown): value is SessionGrant {
       if (typeof key !== "string") return false;
       try {
         const items: unknown = JSON.parse(key);
+        const glob = Array.isArray(items) && (items[5] === "*" || items[5] === "**");
         return Array.isArray(items) && (items.length === 7 || (items.length === 8 && isFffAccess(items[7]))) && pathText(items[0]) && selectionKey(items[1]) && absolutePath(items[2]) &&
           (items[3] === "read" || items[3] === "write") && Array.isArray(items[4]) && items[4].length > 0 && items[4].every(absolutePath) &&
-          (items[5] === null || typeof items[5] === "boolean") && policyDigest(items[6]);
+          (items[5] === null || typeof items[5] === "boolean" || (glob && items[7] !== "index")) && policyDigest(items[6]);
       } catch { return false; }
     }
     case "tool": return isRecord(key) && pathText(key.tool) &&
       (key.subject === null || typeof key.subject === "string") && (key.cwd === undefined || absolutePath(key.cwd)) &&
+      (key.glob === undefined || ((key.glob === "*" || key.glob === "**") && absolutePath(key.subject) && key.cwd === undefined)) &&
       !("unconfinedOwner" in key);
     default: return false;
   }

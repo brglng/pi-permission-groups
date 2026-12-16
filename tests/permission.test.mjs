@@ -63,8 +63,14 @@ function assertFilesystemAccessSchema(actual, stock) {
   assert.deepEqual({ ...actual, properties }, stock);
 }
 
-const ordinaryOptions = ["Allow", "Deny", sessionChoice, "Deny with Reason"];
 const pi2Options = ["Allow", sessionChoice, "Deny"];
+const firstAllow = (dialog) => dialog.options[0];
+const exactSession = (dialog) => dialog.options.find((opt) =>
+  opt === sessionChoice || (opt.includes(" in this session") && !opt.includes("/*") && !opt.includes("/**")));
+const askOption = (dialog, index) => {
+  const label = JSON.parse(dialog.options[0]).questions[0].options[index - 1]?.label;
+  return askAnswer(index, { labels: [label] });
+};
 
 initTheme("dark", false);
 
@@ -462,7 +468,7 @@ test("parent UI persists child tool and native session approvals only at their o
   assert.match((await approve(sibling, "sandbox_bash", once, "Deny")).reason, /Permission not granted/);
   assert.equal(await approve(root, "sandbox_bash", { command: "printf root-fixture" }, sessionChoice), undefined);
   assert.equal(await nested.call("sandbox_bash", { command: "printf root-fixture" }), undefined);
-  assert.equal(await approve(child, "sandbox_ls", { path: outside }, sessionChoice), undefined);
+  assert.equal(await approve(child, "sandbox_ls", { path: outside }, `Allow read from ${outside} in this session`), undefined);
   assert.equal(await root.call("sandbox_ls", { path: outside }), undefined);
   assert.equal(await sibling.call("sandbox_ls", { path: outside }), undefined);
   assert.match((await approve(sibling, "sandbox_ls", { path: outside + ".other" }, "Deny")).reason, /Sandbox access not granted/);
@@ -596,7 +602,7 @@ test("a child shell filesystemAccess session grant requires a repeated declarati
   const pending = child.execute("sandbox_bash", request, t.signal, id);
   const filesystemDialog = await filesystemShown;
   assert.match(filesystemDialog.title, /Review fixture/);
-  filesystemDialog.resolve(sessionChoice);
+  filesystemDialog.resolve(exactSession(filesystemDialog));
   assert.equal((await pending).structuredContent.exit_code, 0);
   const sibling = localChild(alias);
   assertBashFailure(await sibling.executeApproved("sandbox_bash", { command }));
@@ -887,7 +893,7 @@ test("tool and filesystem session grants survive a YOLO and enforce round trip",
     const shown = nextDialog(t.signal);
     const pending = run();
     const dialog = await Promise.race([shown, pending.then((result) => assert.fail(JSON.stringify(result)))]);
-    dialog.resolve(sessionChoice);
+    dialog.resolve(exactSession(dialog));
     assert.equal(await pending, undefined);
   }
   await command("yolo");
@@ -1140,13 +1146,22 @@ for (const mode of ["tui", "rpc"]) {
       if (mode === "tui") {
         assert.equal(dialogs[index].kind, "custom");
         assert.doesNotMatch(dialogs[index].render(), /Approve this tool for the same path/);
-        assert.match(dialogs[index].render(), /\[s\] Allow in this session/);
+        assert.match(dialogs[index].render(), new RegExp(`\\[s\\] Allow ${tool} in a\\.txt in this session`));
+        assert.match(dialogs[index].render(), new RegExp(`\\[f\\] Allow ${tool} in \\./\\* in this session`));
+        assert.match(dialogs[index].render(), new RegExp(`\\[t\\] Allow ${tool} in \\./\\*\\* in this session`));
         dialogs[index].key("s");
       } else {
-        assert.deepEqual(dialogs[index].options, ordinaryOptions);
+        assert.deepEqual(dialogs[index].options, [
+          "Allow",
+          `Allow ${tool} in a.txt in this session`,
+          `Allow ${tool} in ./* in this session`,
+          `Allow ${tool} in ./** in this session`,
+          "Deny",
+          "Deny with Reason",
+        ]);
         assert.equal(dialogs[index].title, `Allow ${tool}?\n\n${JSON.stringify(input, null, 2)}\n\n` +
           `${sessionChoice}: Approve this tool for the same path, regardless of other arguments.`);
-        dialogs[index].resolve(sessionChoice);
+        dialogs[index].resolve(`Allow ${tool} in a.txt in this session`);
       }
       assert.equal(await first, undefined);
       assert.equal(await call(tool, changed), undefined);
@@ -1588,7 +1603,7 @@ test("Pi2 session grants for reads and searches match only the path", { timeout:
     assert.equal(dialogs.length, index + 1); // Previous tools cannot grant this call.
     assert.equal(dialogs[index].title, "__pi_ask__");
     assert.match(JSON.parse(dialogs[index].options[0]).questions[0].options[1].description, /same path, /);
-    dialogs[index].resolve(askAnswer(2));
+    dialogs[index].resolve(askOption(dialogs[index], 2));
     assert.equal(await pending, undefined);
     const same = tool === "read" ? { path: "file.txt", offset: 5 }
       : { ...input, path: ".", limit: 5 };
@@ -1599,7 +1614,7 @@ test("Pi2 session grants for reads and searches match only the path", { timeout:
     const changed = call(name, { ...same, path: "elsewhere" });
     await setImmediate();
     assert.equal(dialogs.length, index + 2);
-    dialogs[index + 1].resolve(askAnswer(3));
+    dialogs[index + 1].resolve(askOption(dialogs[index + 1], JSON.parse(dialogs[index + 1].options[0]).questions[0].options.length));
     assert.equal((await changed).block, true);
   }
   await command("sandbox filesystem yolo");
@@ -2038,7 +2053,7 @@ test("sandbox_ls ignores alias-key rules and uses original approvals through dis
   const pending = call("sandbox_ls", {}, { toolCallId: id });
   const dialog = await shown;
   assert.match(dialog.title, /Allow ls\?/);
-  dialog.resolve(sessionChoice);
+  dialog.resolve(exactSession(dialog));
   assert.equal(await pending, undefined);
   await execute("sandbox_ls", {}, undefined, id);
   const staleId = randomUUID();
@@ -2464,13 +2479,14 @@ test("command globs match the raw line, including whitespace and slashes", async
 });
 
 test("nested calls can request approval through their RPC UI", { timeout: 2000 }, async () => {
+  const target = join(dirs.project, "..", "child.txt");
   const { call, dialogs } = setup({ defaultGroup: "globalEntry", groups: { globalEntry: { tools: { ls: "pass" }, sandbox: { filesystem: {
-    [join(dirs.project, "..", "child.txt")]: "ask",
+    [target]: "ask",
   } } } } });
   const child = call("sandbox_ls", { path: "../child.txt" }, { parentToolCallId: "subagent" });
   await setImmediate();
-  assert.deepEqual(dialogs[0].options, ordinaryOptions);
-  dialogs[0].resolve("Allow");
+  assert.equal(dialogs[0].options[0], `Allow read from ${target}`);
+  dialogs[0].resolve(firstAllow(dialogs[0]));
   assert.equal(await child, undefined);
 });
 
@@ -2772,7 +2788,8 @@ test("guarded read, write and edit obey configured pass, allow, ask and deny", {
     const id = randomUUID();
     const shown = nextDialog(t.signal);
     const pending = call(name, input("asked.txt"), { toolCallId: id });
-    (await shown).resolve(sessionChoice);
+    const dialog = await shown;
+    dialog.resolve(exactSession(dialog));
     assert.equal(await pending, undefined);
     await execute(name, input("asked.txt"), undefined, id);
     await emit("tool_execution_end", { toolName: name, toolCallId: id });
@@ -2793,7 +2810,7 @@ test("native sandbox approval is exact, session-only, and never offered on expli
   const first = call("sandbox_ls", { path: "../outside" });
   const dialog = await shown;
   assert.match(dialog.title, /sandbox read/);
-  dialog.resolve(sessionChoice);
+  dialog.resolve(exactSession(dialog));
   assert.equal(await first, undefined);
   assert.equal(await call("sandbox_ls", { path: "../outside" }), undefined);
   assert.match((await call("sandbox_ls", { path: "../other" }, {}, { hasUI: false })).reason, /interactive UI/);
@@ -2804,7 +2821,7 @@ test("native sandbox approval is exact, session-only, and never offered on expli
   const secondDialog = await secondShown;
   shutdown();
   assert.equal(secondDialog.uiOptions.signal.aborted, true);
-  secondDialog.resolve(sessionChoice);
+  secondDialog.resolve(exactSession(secondDialog));
   assert.match((await second).reason, /Sandbox access not granted/);
 });
 
@@ -2946,7 +2963,7 @@ test("executeShell asks before compilation and preserves the full failure afterw
     const dialog = await Promise.race([shown, failure.then(() => assert.fail("approval dialog was not shown"))]);
     assert.match(dialog.title, /Read fixture/);
     assert.equal(calls.length, dialogs.length - 1);
-    dialog.resolve("Allow");
+    dialog.resolve(firstAllow(dialog));
     await failure;
   }
   assert.equal(existsSync(join(workspace, "marker")), false);
@@ -2983,10 +3000,10 @@ test("executeSearch approves multiple filesystemAccess paths distinct from an op
     const read = await prompt(first);
     assert.match(read.title, /Read another path/);
     const second = nextDialog(t.signal);
-    read.resolve("Allow");
+    read.resolve(firstAllow(read));
     const write = await prompt(second);
     assert.match(write.title, /Write another path/);
-    write.resolve("Allow");
+    write.resolve(firstAllow(write));
     await failure;
     assert.match((await call(name, { ...input, filesystemAccess: [...filesystemAccess,
       { path: "denied.txt", kind: "read", reason: "Denied path" }] })).reason, /Sandbox policy denied.*denied.txt/);
@@ -3245,8 +3262,9 @@ test("inline native requests enforce each entry and bind approval to the exact c
     const id = randomUUID();
     const shown = nextDialog(t.signal);
     const allowed = call("read", input, { toolCallId: id });
-    assert.match((await shown).title, /Inline fixture/);
-    dialogs.at(-1).resolve("Allow");
+    const dialog = await shown;
+    assert.match(dialog.title, /Inline fixture/);
+    dialog.resolve(firstAllow(dialog));
     assert.equal(await allowed, undefined);
     if (changeInput) await assert.rejects(execute("read", { path: input.path }, t.signal, id), /Tool arguments changed/);
     else assert.match((await execute("read", input, t.signal, id)).content[0].text, /fixture/);
@@ -3274,11 +3292,11 @@ test("tool and filesystem approvals are separate for a checked read", { timeout:
   const filesystem = await first;
   assert.match(filesystem.title, /Inline fixture/);
   const second = nextDialog(t.signal);
-  filesystem.resolve("Allow");
+  filesystem.resolve(firstAllow(filesystem));
   const tool = await second;
   assert.match(tool.title, /review\.txt/);
   assert.doesNotMatch(tool.title, /filesystemAccess|Inline fixture/);
-  tool.resolve(sessionChoice);
+  tool.resolve(exactSession(tool));
   assert.match((await run).content[0].text, /fixture/);
   const askedAgain = nextDialog(t.signal);
   const deniedByFilesystem = call("read", input);
@@ -3319,7 +3337,7 @@ test("inline Bash approves each distinct asked path, skips allowed paths, and ne
       assert.doesNotMatch(dialog.title, /Already allowed fixture/);
       assert.equal(existsSync(join(workspace, "attempts.txt")), dialogs.length > 2);
       if (i + 1 < choices.length) shown = nextDialog(t.signal);
-      dialog.resolve(choice);
+      dialog.resolve(choice === "Allow" ? firstAllow(dialog) : choice);
     }
     return pending;
   }
@@ -3342,7 +3360,7 @@ test("native sandbox approval refuses a path retargeted while the prompt is open
   const dialog = await shown;
   rmSync(alias);
   symlinkSync(".env", alias);
-  dialog.resolve("Allow");
+  dialog.resolve(firstAllow(dialog));
   assert.match((await pending).reason, /path changed during approval/);
   assert.match((await call("sandbox_ls", { path: "review.txt" })).reason, /Sandbox policy denied/);
 });
@@ -4638,7 +4656,10 @@ test("sandbox_read, sandbox_write and sandbox_edit keep the stock schema and exe
       }
       const shown = input.filesystemAccess && nextDialog(t.signal);
       const execution = executeApproved(alias, input);
-      if (shown) (await Promise.race([shown, execution.then(() => assert.fail("approval dialog was not shown"))])).resolve(sessionChoice);
+      if (shown) {
+        const dialog = await Promise.race([shown, execution.then(() => assert.fail("approval dialog was not shown"))]);
+        dialog.resolve(exactSession(dialog));
+      }
       const result = await execution;
       if (name === "read") {
         assert.match(result.content[0].text, /read fixture/);
@@ -4901,7 +4922,7 @@ test("confined FFF keeps query policy independent of exact read declarations and
         assert.match((await call(name, 'review.txt')).reason, /access not granted/);
         assert.equal(prompts, 1);
         if (fileCapable && name === 'ffgrep') {
-          ctx.ui.select = () => { prompts++; return 'Allow'; };
+          ctx.ui.select = (_title, options) => { prompts++; return options[0]; };
           const approved = await call(name, 'review.txt', 'read', 'docs', true);
           assert.match(approved.content[0].text, /blocked\\/blocked\\/file ask fixture/);
           const file = ${JSON.stringify(join(dirs.project, 'review.txt'))};
@@ -4918,14 +4939,14 @@ test("confined FFF keeps query policy independent of exact read declarations and
       }
       if (capable) {
         assert.equal(await call(name, 'ordinary.txt'), undefined);
-        ctx.ui.select = (title) => { prompts++; assert.match(title, /review/); return 'Allow'; };
+        ctx.ui.select = (title, options) => { prompts++; assert.match(title, /review/); return options[0]; };
         assert.equal(await call(name, 'review'), undefined);
         // The one-call grant must not authorize another declaration.
         ctx.ui.select = (title) => { prompts++; assert.match(title, /review/); return 'Deny'; };
         assert.match((await call(name, 'review')).reason, /access not granted/);
         assert.equal(prompts, 2);
         if (name === 'ffgrep') {
-          ctx.ui.select = () => { prompts++; return 'Allow in this session'; };
+          ctx.ui.select = (_title, options) => { prompts++; return options.find((opt) => opt.includes(' in this session') && !opt.includes('/*') && !opt.includes('/**')); };
           const approved = await call(name, 'review', 'read', 'docs', true);
           assert.ok(approved.content[0].text.startsWith('fixture/blocked'));
           assert.match(approved.content[0].text, /not reusable/);
@@ -4965,7 +4986,7 @@ test("sandbox_bash prompts before execution for unrepresentable ask filesystemAc
   });
   const prompt = await Promise.race([dialog, failure.then(() => assert.fail("approval dialog was not shown before execution"))]);
   assert.match(prompt.title, /Read character device fixture/);
-  prompt.resolve("Allow");
+  prompt.resolve(firstAllow(prompt));
   await failure;
   assert.equal(dialogs.length, 1);
 });
@@ -5004,7 +5025,7 @@ test("sandbox_fffind prompts before execution for unrepresentable ask filesystem
     });
     let prompts = 0;
     const ctx = { cwd: ${JSON.stringify(dirs.project)}, hasUI: true, mode: 'rpc',
-      ui: { select() { prompts++; return 'Allow'; } } };
+      ui: { select(_title, options) { prompts++; return options[0]; } } };
     handlers.get('session_start')({ reason: 'startup' }, ctx);
     handlers.get('before_agent_start')();
     const schema = JSON.stringify(tools.get('sandbox_fffind').parameters);
@@ -5065,7 +5086,7 @@ test("ls and sandbox_ls approve filesystemAccess without an explicit path", { ti
     const pending = executeApproved(name, input);
     const prompt = await Promise.race([shown, pending.then(() => assert.fail("approval dialog was not shown"))]);
     assert.match(prompt.title, /Explicit approval required/);
-    prompt.resolve("Allow");
+    prompt.resolve(firstAllow(prompt));
     await pending;
     const denied = await call(name, { filesystemAccess: [{ path: "denied.txt", kind: "read", reason: "Blocked" }] });
     assert.match(denied.reason, /Sandbox policy denied ls.*denied.txt/);
@@ -5095,7 +5116,7 @@ test("sandbox_find uses named sandbox rules and the original path approval scope
   const pending = call("sandbox_find", input);
   const dialog = await shown;
   assert.match(dialog.title, /sandbox read.*review\.txt/s);
-  dialog.resolve("Allow in this session");
+  dialog.resolve(exactSession(dialog));
   assert.equal(await pending, undefined);
   assert.equal(await call("sandbox_find", { ...input, pattern: "review*" }, {}, { hasUI: false }), undefined);
   assert.match((await call("find", input, {}, { hasUI: false })).reason, /An interactive UI is required to approve sandbox access for find/);
@@ -5524,7 +5545,7 @@ test("owned canonical and alias tools prompt only on unapproved ask and apply no
   const shown = nextDialog(t.signal);
   const pending = call("read", { path: "asked.txt" });
   const dialog = await shown;
-  dialog.resolve(sessionChoice);
+  dialog.resolve(exactSession(dialog));
   assert.equal(await pending, undefined);
   assert.equal(dialogs.length, 1);
   // Session approval applies directly to subsequent canonical and alias calls without prompting again.
@@ -5650,11 +5671,6 @@ test("pi2.nvim asks once per ask rule and uses diff review for edit and sandbox_
   writeFileSync(target, "hello\n");
   writeFileSync(extra, "extra\n");
 
-  const allowPi2 = JSON.stringify({
-    v: 1, cancelled: false,
-    answers: [{ id: "permission", answered: true, selected: [1], labels: ["Allow"] }],
-  });
-
   // 1. sandbox_edit hits filesystem ask (__pi_ask__) then tool edit ask (pi2.nvim diff review).
   const editFsShown = nextDialog(t.signal);
   const editPending = call("sandbox_edit", { path: "note.txt", edits: [{ oldText: "hello", newText: "world" }] });
@@ -5662,7 +5678,7 @@ test("pi2.nvim asks once per ask rule and uses diff review for edit and sandbox_
   assert.equal(editFsDialog.title, "__pi_ask__");
   assert.match(editFsDialog.options[0], /sandbox write/);
   const diffShown = nextDialog(t.signal);
-  editFsDialog.resolve(allowPi2);
+  editFsDialog.resolve(askOption(editFsDialog, 1));
   const diffDialog = await Promise.race([diffShown, editPending.then((r) => { throw new Error(`editPending resolved before diff dialog: ${JSON.stringify(r)}`); })]);
   assert.deepEqual(diffDialog.options, ["Accept", "Reject"]);
   const diffPayload = JSON.parse(diffDialog.title);
@@ -5684,16 +5700,16 @@ test("pi2.nvim asks once per ask rule and uses diff review for edit and sandbox_
   assert.equal(r1.title, "__pi_ask__");
   assert.match(r1.options[0], /sandbox read/);
   const r2Shown = nextDialog(t.signal);
-  r1.resolve(allowPi2);
+  r1.resolve(askOption(r1, 1));
   const r2 = await Promise.race([r2Shown, readPending.then((r) => { throw new Error(`readPending resolved before r2: ${JSON.stringify(r)}`); })]);
   assert.equal(r2.title, "__pi_ask__");
   assert.match(r2.options[0], /sandbox read/);
   const r3Shown = nextDialog(t.signal);
-  r2.resolve(allowPi2);
+  r2.resolve(askOption(r2, 1));
   const r3 = await Promise.race([r3Shown, readPending.then((r) => { throw new Error(`readPending resolved before r3: ${JSON.stringify(r)}`); })]);
   assert.equal(r3.title, "__pi_ask__");
   assert.match(r3.options[0], /Allow read\?/);
-  r3.resolve(allowPi2);
+  r3.resolve(askOption(r3, 1));
   assert.equal(await readPending, undefined);
   assert.equal(dialogs.length, 5);
 });
@@ -6068,4 +6084,499 @@ test("shipped default denies common agent auth files and secret files without co
     assert.ok(compiled.denyRead.includes(join(home, ".claude/.credentials.json")), platform);
     assert.ok(compiled.denyWrite.includes(join(home, ".codex/auth.json")), platform);
   }
+});
+
+test("path tool prompts render exact, /*, and /** choices for files, directories, and root across TUI, Pi2 RPC, and select", { timeout: 4000 }, async () => {
+  mkdirSync(join(dirs.project, "src", "nested"), { recursive: true });
+  writeFileSync(join(dirs.project, "src", "a.ts"), "a");
+  const askAll = { ".": "ask", "./**": "ask", "/": "ask", "/**": "ask" };
+  const policy = { defaultGroup: "entry", groups: { entry: {
+    tools: { read: askAll, ls: askAll, bash: "ask" },
+    sandbox: { filesystem: { "/": "allow" } },
+  } } };
+  const opts = { installed: ["read", "ls", "bash"] };
+
+  // TUI: file-like path, root dirname, dir-like path (existing dir, trailing slash, root), and generic bash.
+  {
+    const { call, dialogs } = setup(policy, "tui", true, opts);
+    const fileCall = call("read", { path: "src/a.ts" });
+    await setImmediate();
+    assert.deepEqual([...dialogs[0].render().matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
+      ["a", "Allow"],
+      ["s", "Allow read in src/a.ts in this session"],
+      ["f", "Allow read in src/* in this session"],
+      ["t", "Allow read in src/** in this session"],
+      ["d", "Deny"],
+      ["r", "Deny with Reason"],
+    ]);
+    dialogs[0].key("d");
+    assert.equal((await fileCall).block, true);
+
+    const rootFileCall = call("read", { path: "/top.txt" });
+    await setImmediate();
+    assert.deepEqual([...dialogs[1].render().matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
+      ["a", "Allow"],
+      ["s", "Allow read in /top.txt in this session"],
+      ["f", "Allow read in /* in this session"],
+      ["t", "Allow read in /** in this session"],
+      ["d", "Deny"],
+      ["r", "Deny with Reason"],
+    ]);
+    dialogs[1].key("d");
+    assert.equal((await rootFileCall).block, true);
+
+    for (const [path, expectedExact, expectedChildren, expectedSubtree] of [
+      ["src", "Allow ls in src in this session", "Allow ls in src/* in this session", "Allow ls in src/** in this session"],
+      ["src/", "Allow ls in src/ in this session", "Allow ls in src/* in this session", "Allow ls in src/** in this session"],
+      ["/", "Allow ls in / in this session", "Allow ls in /* in this session", "Allow ls in /** in this session"],
+    ]) {
+      const idx = dialogs.length;
+      const dirCall = call("ls", { path });
+      await setImmediate();
+      assert.deepEqual([...dialogs[idx].render().matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
+        ["a", "Allow"],
+        ["s", expectedExact],
+        ["f", expectedChildren],
+        ["t", expectedSubtree],
+        ["d", "Deny"],
+        ["r", "Deny with Reason"],
+      ]);
+      dialogs[idx].key("d");
+      assert.equal((await dirCall).block, true);
+    }
+
+    const bashIdx = dialogs.length;
+    const bashCall = call("sandbox_bash", { command: "echo hi" });
+    await setImmediate();
+    assert.deepEqual([...dialogs[bashIdx].render().matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
+      ["a", "Allow"],
+      ["s", sessionChoice],
+      ["d", "Deny"],
+      ["r", "Deny with Reason"],
+    ]);
+    dialogs[bashIdx].key("d");
+    assert.equal((await bashCall).block, true);
+  }
+
+  // Pi2 RPC (__pi_ask__) and non-TUI select render the same dynamic labels.
+  {
+    process.env[scopeKey] = "/mock/pi2-scope.json";
+    const { call, dialogs } = setup(policy, "rpc", true, opts);
+    const pending = call("read", { path: "src/a.ts" });
+    await setImmediate();
+    assert.equal(dialogs[0].title, "__pi_ask__");
+    assert.deepEqual(JSON.parse(dialogs[0].options[0]).questions[0].options.map((o) => o.label), [
+      "Allow",
+      "Allow read in src/a.ts in this session",
+      "Allow read in src/* in this session",
+      "Allow read in src/** in this session",
+      "Deny",
+    ]);
+    dialogs[0].resolve(askOption(dialogs[0], 5));
+    assert.equal((await pending).block, true);
+  }
+  {
+    delete process.env[scopeKey];
+    const { call, dialogs } = setup(policy, "rpc", true, opts);
+    const pending = call("ls", { path: "src/" });
+    await setImmediate();
+    assert.deepEqual(dialogs[0].options, [
+      "Allow",
+      "Allow ls in src/ in this session",
+      "Allow ls in src/* in this session",
+      "Allow ls in src/** in this session",
+      "Deny",
+      "Deny with Reason",
+    ]);
+    dialogs[0].resolve("Deny");
+    assert.equal((await pending).block, true);
+  }
+});
+
+test("path tool /* and /** session grants scope direct children vs subtrees and respect explicit deny", { timeout: 4000 }, async () => {
+  mkdirSync(join(dirs.project, "src", "sub", "deep"), { recursive: true });
+  writeFileSync(join(dirs.project, "src", "a.ts"), "a");
+  writeFileSync(join(dirs.project, "src", "b.ts"), "b");
+  writeFileSync(join(dirs.project, "src", "secret.ts"), "secret");
+  writeFileSync(join(dirs.project, "src", "sub", "c.ts"), "c");
+  writeFileSync(join(dirs.project, "src", "sub", "secret.ts"), "secret");
+  const policy = { defaultGroup: "entry", groups: { entry: {
+    tools: {
+      read: { "src/secret.ts": "deny", "src/sub/secret.ts": "deny", "./**": "ask" },
+      ls: { "src/sub/secret": "deny", ".": "ask", "./**": "ask" },
+    },
+    sandbox: { filesystem: { "/": "allow" } },
+  } } };
+  const opts = { installed: ["read", "ls"] };
+
+  // File-like /* grant: matches direct sibling, NOT nested child; explicit deny still wins.
+  {
+    const { call, dialogs } = setup(policy, "tui", true, opts);
+    const first = call("read", { path: "src/a.ts" });
+    await setImmediate();
+    dialogs[0].key("f");
+    assert.equal(await first, undefined);
+    assert.equal(await call("read", { path: "src/b.ts" }), undefined);
+    assert.equal(dialogs.length, 1);
+    assert.match((await call("read", { path: "src/secret.ts" })).reason, /Permission policy denied read/);
+
+    const nested = call("read", { path: "src/sub/c.ts" });
+    await setImmediate();
+    assert.equal(dialogs.length, 2);
+    dialogs[1].key("d");
+    assert.equal((await nested).block, true);
+  }
+
+  // File-like /** grant: matches nested child; explicit deny still wins.
+  {
+    const { call, dialogs } = setup(policy, "tui", true, opts);
+    const first = call("read", { path: "src/a.ts" });
+    await setImmediate();
+    dialogs[0].key("t");
+    assert.equal(await first, undefined);
+    assert.equal(await call("read", { path: "src/b.ts" }), undefined);
+    assert.equal(await call("read", { path: "src/sub/c.ts" }), undefined);
+    assert.equal(dialogs.length, 1);
+    assert.match((await call("read", { path: "src/sub/secret.ts" })).reason, /Permission policy denied read/);
+  }
+
+  // Dir-like /* and /** grants on ls.
+  {
+    const { call, dialogs } = setup(policy, "tui", true, opts);
+    const first = call("ls", { path: "src/" });
+    await setImmediate();
+    dialogs[0].key("f");
+    assert.equal(await first, undefined);
+    assert.equal(await call("ls", { path: "src/sub" }), undefined);
+    assert.equal(dialogs.length, 1);
+    const deep = call("ls", { path: "src/sub/deep" });
+    await setImmediate();
+    assert.equal(dialogs.length, 2);
+    dialogs[1].key("d");
+    assert.equal((await deep).block, true);
+  }
+  {
+    const { call, dialogs } = setup(policy, "tui", true, opts);
+    const first = call("ls", { path: "src" });
+    await setImmediate();
+    dialogs[0].key("t");
+    assert.equal(await first, undefined);
+    assert.equal(await call("ls", { path: "src/sub/deep" }), undefined);
+    assert.equal(dialogs.length, 1);
+    assert.match((await call("ls", { path: "src/sub/secret" })).reason, /Permission policy denied ls/);
+  }
+});
+
+test("sandbox filesystem prompts filter impossible and policy-denied choices and support lowercase hotkeys", { timeout: 4000 }, async () => {
+  mkdirSync(join(dirs.project, "work", "sub"), { recursive: true });
+  mkdirSync(join(dirs.project, "ro-dir"), { recursive: true });
+  mkdirSync(join(dirs.project, "denied-dir"), { recursive: true });
+  const workDir = join(dirs.project, "work");
+  const workFile = join(workDir, "a.txt");
+  const roDir = join(dirs.project, "ro-dir");
+  const roFile = join(roDir, "a.txt");
+  const deniedDir = join(dirs.project, "denied-dir");
+  const deniedDirFile = join(deniedDir, "a.txt");
+  writeFileSync(workFile, "work");
+  writeFileSync(roFile, "ro");
+  writeFileSync(deniedDirFile, "denied-dir");
+
+  const { call, dialogs } = setup({ defaultGroup: "entry", groups: { entry: {
+    tools: { read: "pass", write: "pass", ls: "pass" },
+    sandbox: { filesystem: {
+      "/": "ask",
+      "work": "ask",
+      "ro-dir": "allowRead",
+      "ro-dir/a.txt": "ask",
+      "denied-dir": "deny",
+      "denied-dir/a.txt": "ask",
+    } },
+  } } }, "tui", true, { installed: ["read", "write", "ls"] });
+
+  // 1. Read on file where read/write on target and dirname are ask -> all 10 choices.
+  const r1 = call("read", { path: "work/a.txt" });
+  await setImmediate();
+  assert.deepEqual([...dialogs[0].render(300).matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
+    ["a", `Allow read from ${workFile}`],
+    ["w", `Allow read and write for ${workFile}`],
+    ["s", `Allow read from ${workFile} in this session`],
+    ["e", `Allow read and write for ${workFile} in this session`],
+    ["f", `Allow read in ${workDir}/* in this session`],
+    ["c", `Allow read and write in ${workDir}/* in this session`],
+    ["t", `Allow read in ${workDir}/** in this session`],
+    ["b", `Allow read and write in ${workDir}/** in this session`],
+    ["d", "Deny"],
+    ["r", "Deny with Reason"],
+  ]);
+  dialogs[0].key("d");
+  assert.equal((await r1).block, true);
+
+  // 2. Write on file -> omits all read-only choices.
+  const w1 = call("write", { path: "work/a.txt", content: "updated" });
+  await setImmediate();
+  assert.deepEqual([...dialogs[1].render(300).matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
+    ["w", `Allow read and write for ${workFile}`],
+    ["e", `Allow read and write for ${workFile} in this session`],
+    ["c", `Allow read and write in ${workDir}/* in this session`],
+    ["b", `Allow read and write in ${workDir}/** in this session`],
+    ["d", "Deny"],
+    ["r", "Deny with Reason"],
+  ]);
+  dialogs[1].key("d");
+  assert.equal((await w1).block, true);
+
+  // 3. Read on dir-like path -> uses <path> as base directory for /* and /**.
+  const d1 = call("ls", { path: "work" });
+  await setImmediate();
+  assert.deepEqual([...dialogs[2].render(300).matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
+    ["a", `Allow read from ${workDir}`],
+    ["w", `Allow read and write for ${workDir}`],
+    ["s", `Allow read from ${workDir} in this session`],
+    ["e", `Allow read and write for ${workDir} in this session`],
+    ["f", `Allow read in ${workDir}/* in this session`],
+    ["c", `Allow read and write in ${workDir}/* in this session`],
+    ["t", `Allow read in ${workDir}/** in this session`],
+    ["b", `Allow read and write in ${workDir}/** in this session`],
+    ["d", "Deny"],
+    ["r", "Deny with Reason"],
+  ]);
+  dialogs[2].key("d");
+  assert.equal((await d1).block, true);
+
+  // 4. Read on file whose dirname denies write (allowRead) -> omits c/b, keeps f/t.
+  const r2 = call("read", { path: "ro-dir/a.txt" });
+  await setImmediate();
+  assert.deepEqual([...dialogs[3].render(300).matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
+    ["a", `Allow read from ${roFile}`],
+    ["w", `Allow read and write for ${roFile}`],
+    ["s", `Allow read from ${roFile} in this session`],
+    ["e", `Allow read and write for ${roFile} in this session`],
+    ["f", `Allow read in ${roDir}/* in this session`],
+    ["t", `Allow read in ${roDir}/** in this session`],
+    ["d", "Deny"],
+    ["r", "Deny with Reason"],
+  ]);
+  dialogs[3].key("d");
+  assert.equal((await r2).block, true);
+
+  // 5. Read on file whose dirname is denied -> omits f/c/t/b.
+  const r3 = call("read", { path: "denied-dir/a.txt" });
+  await setImmediate();
+  assert.deepEqual([...dialogs[4].render(300).matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
+    ["a", `Allow read from ${deniedDirFile}`],
+    ["w", `Allow read and write for ${deniedDirFile}`],
+    ["s", `Allow read from ${deniedDirFile} in this session`],
+    ["e", `Allow read and write for ${deniedDirFile} in this session`],
+    ["d", "Deny"],
+    ["r", "Deny with Reason"],
+  ]);
+  dialogs[4].key("d");
+  assert.equal((await r3).block, true);
+
+  // 6. Lowercase hotkey "e" selects read/write session grant (not "s" read-only).
+  const r4 = call("read", { path: "work/a.txt" });
+  await setImmediate();
+  dialogs[5].key("e");
+  assert.equal(await r4, undefined);
+  assert.equal(await call("read", { path: "work/a.txt" }), undefined);
+  assert.equal(await call("read", { path: "work/a.txt", filesystemAccess: [{ path: "work/a.txt", kind: "write", reason: "rw check" }] }), undefined);
+  assert.equal(dialogs.length, 6);
+});
+
+test("sandbox filesystem read/write upgrades shell grants and /* vs /** match direct files vs subtrees and missing parents", { timeout: 5000 }, async (t) => {
+  mkdirSync(join(dirs.project, "box", "sub"), { recursive: true });
+  writeFileSync(join(dirs.project, "box", "a.txt"), "a");
+  writeFileSync(join(dirs.project, "box", "b.txt"), "b");
+  writeFileSync(join(dirs.project, "box", "secret.txt"), "secret");
+  writeFileSync(join(dirs.project, "box", "sub", "c.txt"), "c");
+
+  // 1. One-time [w] and session [e] on sandbox_bash read prompt upgrade FilesystemGrant to write.
+  const calls = [];
+  const initialize = await permissionWithSandboxedBash((grants) => {
+    calls.push(grants.map((g) => ({ ...g })));
+    throw testExecutorError();
+  });
+  {
+    const { executeApproved, nextDialog } = setup({ defaultGroup: "entry", groups: { entry: {
+      tools: { bash: "pass" },
+      sandbox: { filesystem: { "box": "ask" } },
+    } } }, "tui", true, { initialize });
+    const readInput = { command: "true", filesystemAccess: [{ path: "box/a.txt", kind: "read", reason: "Read a" }] };
+    const firstDialog = nextDialog(t.signal);
+    const firstFail = assert.rejects(executeApproved("sandbox_bash", readInput), /fixture permissions/);
+    (await firstDialog).key("w");
+    await firstFail;
+    assert.deepEqual(calls.at(-1), [{ kind: "write", path: join(dirs.project, "box", "a.txt"), directory: false }]);
+
+    const secondDialog = nextDialog(t.signal);
+    const secondFail = assert.rejects(executeApproved("sandbox_bash", readInput), /fixture permissions/);
+    (await secondDialog).key("e");
+    await secondFail;
+    assert.deepEqual(calls.at(-1), [{ kind: "write", path: join(dirs.project, "box", "a.txt"), directory: false }]);
+
+    // Subsequent write request on the same path uses the recorded write session grant without prompting.
+    const writeInput = { command: "true", filesystemAccess: [{ path: "box/a.txt", kind: "write", reason: "Write a" }] };
+    await assert.rejects(executeApproved("sandbox_bash", writeInput), /fixture permissions/);
+    assert.deepEqual(calls.at(-1), [{ kind: "write", path: join(dirs.project, "box", "a.txt"), directory: false }]);
+  }
+
+  // 2. Sandbox /* matches direct file children (NOT subdirectories, NOT nested files) and respects explicit deny.
+  {
+    const { call, dialogs } = setup({ defaultGroup: "entry", groups: { entry: {
+      tools: { read: "pass", ls: "pass" },
+      sandbox: { filesystem: { "box": "ask", "box/secret.txt": "deny" } },
+    } } }, "tui", true, { installed: ["read", "ls"] });
+    const first = call("read", { path: "box/a.txt" });
+    await setImmediate();
+    dialogs[0].key("f");
+    assert.equal(await first, undefined);
+    assert.equal(await call("read", { path: "box/b.txt" }), undefined);
+    assert.equal(dialogs.length, 1);
+    assert.match((await call("read", { path: "box/secret.txt" })).reason, /Sandbox policy denied read/);
+
+    // Subdirectory at distance 1 does NOT match /*.
+    const dirCall = call("read", { path: "box/sub" });
+    await setImmediate();
+    assert.equal(dialogs.length, 2);
+    dialogs[1].key("d");
+    assert.equal((await dirCall).block, true);
+
+    // Nested file at distance 2 does NOT match /*.
+    const nestedCall = call("read", { path: "box/sub/c.txt" });
+    await setImmediate();
+    assert.equal(dialogs.length, 3);
+    dialogs[2].key("d");
+    assert.equal((await nestedCall).block, true);
+
+    // Dir-like /* on ls allows current call and matches direct file children of box.
+    const lsDir = call("ls", { path: "box" });
+    await setImmediate();
+    assert.equal(dialogs.length, 4);
+    dialogs[3].key("f");
+    assert.equal(await lsDir, undefined);
+    assert.equal(await call("ls", { path: "box/a.txt" }), undefined);
+    assert.equal(dialogs.length, 4);
+  }
+
+  // 3. Sandbox /** matches nested files AND missing write parents for write.
+  {
+    const { executeApproved, nextDialog, dialogs } = setup({ defaultGroup: "entry", groups: { entry: {
+      tools: { write: { "./**": "pass" } },
+      sandbox: { filesystem: { "box": "ask" } },
+    } } }, "tui", true, { installed: ["write"] });
+    const shown = nextDialog(t.signal);
+    const first = executeApproved("write", { path: "box/a.txt", content: "first" });
+    (await shown).key("b");
+    await first;
+    // Nested file inside new missing parent directories succeeds without prompting.
+    await executeApproved("write", { path: "box/new-parent/deep/created.txt", content: "nested" });
+    assert.equal(readFileSync(join(dirs.project, "box", "new-parent", "deep", "created.txt"), "utf8"), "nested");
+    assert.equal(dialogs.length, 1);
+  }
+});
+
+test("subagent relay forwards path tool /* and sandbox read/write and /** session grants", { ...relayTestOptions, timeout: 6000 }, async (t) => {
+  mkdirSync(join(dirs.project, "shared", "sub"), { recursive: true });
+  writeFileSync(join(dirs.project, "shared", "a.txt"), "a");
+  writeFileSync(join(dirs.project, "shared", "b.txt"), "b");
+  writeFileSync(join(dirs.project, "shared", "sub", "c.txt"), "c");
+
+  const root = setup({ defaultGroup: "entry", groups: { entry: {
+    tools: { read: { "./**": "ask" }, write: { "./**": "pass" } },
+    sandbox: { filesystem: { "shared": "ask" } },
+  } } }, "tui", true, { installed: ["read", "write"] });
+  const rootId = root.startRelay(t);
+  const child = localChild(rootId, { installed: ["read", "write"] });
+  const sibling = localChild(rootId, { installed: ["read", "write"] });
+
+  // 1. Child read triggers sandbox filesystem prompt then tool prompt on root TUI.
+  const fsShown = root.nextDialog(t.signal);
+  const childRead = child.call("read", { path: "shared/a.txt" });
+  const fsDialog = await fsShown;
+  const toolShown = root.nextDialog(t.signal);
+  // Choose [b] Allow read/write in <shared>/** in this session.
+  fsDialog.key("b");
+  const toolDialog = await toolShown;
+  // Choose [f] Allow read in shared/* in this session.
+  toolDialog.key("f");
+  assert.equal(await childRead, undefined);
+
+  // 2. Sibling inherits both: direct child read succeeds without any prompt.
+  assert.equal(await sibling.call("read", { path: "shared/b.txt" }), undefined);
+  assert.equal(root.dialogs.length, 2);
+
+  // 3. Sibling nested read inherits sandbox /** grant, so only tool prompt appears (because tool grant was /*).
+  const nestedToolShown = root.nextDialog(t.signal);
+  const nestedRead = sibling.call("read", { path: "shared/sub/c.txt" });
+  const nestedToolDialog = await nestedToolShown;
+  assert.match(nestedToolDialog.render(300), /Allow read in shared\/sub\/c\.txt in this session/);
+  nestedToolDialog.key("a");
+  assert.equal(await nestedRead, undefined);
+  assert.equal(root.dialogs.length, 3);
+
+  // 4. Child read with write filesystemAccess succeeds without a sandbox prompt because [b] recorded both read and write /** grants for read.
+  assert.equal(await sibling.call("read", {
+    path: "shared/b.txt",
+    filesystemAccess: [{ path: "shared/sub/new.txt", kind: "write", reason: "verify rw grant" }],
+  }), undefined);
+  assert.equal(root.dialogs.length, 3);
+});
+
+test("FFF sandbox prompts omit read/write and omit /* /** for index access", { ...relayTestOptions, timeout: 4000 }, async (t) => {
+  mkdirSync(join(dirs.project, "docs"), { recursive: true });
+  writeFileSync(join(dirs.project, "docs", "guide.md"), "guide");
+  const root = setup({ defaultGroup: "entry", groups: { entry: {
+    tools: { read: "pass" },
+    sandbox: { filesystem: { ".": "ask" } },
+  } } }, "tui");
+  const rootId = root.startRelay(t);
+  const state = await requestSessionState(rootId, [], t.signal);
+  const policy = loadPolicy(dirs.project, true);
+  const selection = policy.sandbox("fffind", {}, state.rules).selection;
+
+  // FFF index access: read-only, no /* or /** choices.
+  const indexShown = root.nextDialog(t.signal);
+  const indexReq = requestScopedApproval(rootId, {
+    cwd: dirs.project,
+    tool: "sandbox read",
+    input: { tool: "sandbox_fffind", target: dirs.project, reason: "Index workspace" },
+    sessionDescription: "",
+    scope: { kind: "filesystem", tool: "sandbox_fffind", path: ".", selection, policy: policy.grantPolicy, fffAccess: "index" },
+    version: state.version,
+    filesystemCapabilities: { writeTarget: false, dirRead: true, dirWrite: false },
+  }, 0, t.signal);
+  const indexDialog = await indexShown;
+  assert.deepEqual([...indexDialog.render(300).matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
+    ["a", `Allow read from ${dirs.project}`],
+    ["s", `Allow read from ${dirs.project} in this session`],
+    ["d", "Deny"],
+    ["r", "Deny with Reason"],
+  ]);
+  indexDialog.key("d");
+  assert.equal(await indexReq, undefined);
+
+  // FFF explicit file access: read-only, WITH read-only /* and /** choices (no read/write).
+  const guide = join(dirs.project, "docs", "guide.md");
+  const docsDir = join(dirs.project, "docs");
+  const explicitShown = root.nextDialog(t.signal);
+  const explicitReq = requestScopedApproval(rootId, {
+    cwd: dirs.project,
+    tool: "sandbox read",
+    input: { tool: "sandbox_fffind", target: guide, reason: "Read guide" },
+    sessionDescription: "",
+    scope: { kind: "filesystem", tool: "sandbox_fffind", path: "docs/guide.md", selection, policy: policy.grantPolicy, fffAccess: "explicit" },
+    version: state.version,
+    filesystemCapabilities: { writeTarget: false, dirRead: true, dirWrite: false },
+  }, 0, t.signal);
+  const explicitDialog = await explicitShown;
+  assert.deepEqual([...explicitDialog.render(300).matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
+    ["a", `Allow read from ${guide}`],
+    ["s", `Allow read from ${guide} in this session`],
+    ["f", `Allow read in ${docsDir}/* in this session`],
+    ["t", `Allow read in ${docsDir}/** in this session`],
+    ["d", "Deny"],
+    ["r", "Deny with Reason"],
+  ]);
+  explicitDialog.key("d");
+  assert.equal(await explicitReq, undefined);
 });
