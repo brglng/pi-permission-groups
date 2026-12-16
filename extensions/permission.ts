@@ -2421,7 +2421,7 @@ Registered parameter schema for ${alias}: ${schema}`;
         ? " No supported confined route is available on this backend."
         : pi2Search && !companionOwner(confinedOriginal)
           ? " The Pi2 search companion could not be verified; no stock replacement was run." : aliasGuidance();
-      return rejected(`Cannot use canonical ${calledName} with sandbox enforcement active.${guidance}`, isFileTool);
+      return rejected(`Cannot use canonical ${calledName} with sandbox enforcement active.${guidance}`);
     }
     const stock = original?.sourceInfo?.source === "builtin";
     const replacementOwner = foreignToolOwner(original);

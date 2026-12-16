@@ -3421,8 +3421,16 @@ test("headless Pi2 replacement write uses generic one-time approval only with fi
   const root = setup(reviewPolicy);
   const parent = root.startRelay(t);
   const input = { path: "custom target", payload: "custom write schema" };
-  const child = localChild(parent, { hasUI: false, activeTools: ["write"], foreignTools: [{ name: "write", execute: (_id, args) => args }] });
-  assert.match((await child.call("write", input)).reason, /Cannot use canonical write.*Use sandbox_write/);
+  const child = localChild(parent, { hasUI: false, activeTools: ["write", "edit"], foreignTools: [
+    { name: "write", execute: (_id, args) => args },
+    { name: "edit", execute: (_id, args) => args },
+  ] });
+  const writeRedirect = await child.call("write", input);
+  assert.match(writeRedirect.reason, /Cannot use canonical write.*Use sandbox_write/);
+  assert.equal(writeRedirect.terminate, undefined);
+  const editRedirect = await child.call("edit", { path: "custom target", edits: [{ oldText: "a", newText: "b" }] });
+  assert.match(editRedirect.reason, /Cannot use canonical edit.*Use sandbox_edit/);
+  assert.equal(editRedirect.terminate, undefined);
   assert.equal(root.dialogs.length, 0);
   await root.command("sandbox filesystem yolo");
   for (const [choice, run] of [[2, () => child.call("write", input)], [3, () => child.call("write", input)],
@@ -5427,6 +5435,7 @@ for (const foreignFirst of [true, false]) {
     await run("permission-groups", "tool allow write");
     const write = await decision("write", { path: "fixture.txt", content: "fixture" });
     assert.match(write.reason, /Cannot use canonical write.*Use sandbox_write/);
+    assert.equal(write.terminate, undefined);
     const selected = (await prompt()).systemPromptOptions.selectedTools;
     assert.ok(selected.includes("sandbox_bash") && selected.includes("sandbox_grep"));
     assert.ok(!selected.includes("sandbox_find"));
