@@ -484,7 +484,13 @@ macOS 内核记录可能不可用或不完整。Linux 写入尝试记录仅供�
 
 ### TUI 审批选项与预览
 
-在 Pi 的 TUI 中，`ask` 按顺序提供以下选项：**`[a] Allow`**、**`[s] Allow in this session`**、**`[d] Deny`** 和 **`[r] Deny with Reason`**。也可使用方向键和 Enter 键操作；Esc 键用于取消。
+在 Pi 的 TUI 中，`ask` 提供助记快捷键（也可使用方向键、`j`/`k` 和 Enter 键操作；Esc 键用于取消）：
+
+- **通用工具规则**（`bash`、`powershell`、`codemode`、MCP 工具、被覆盖的工具）和**沙箱网络规则**：**`[a] Allow`**、**`[s] Allow in this session`**、**`[d] Deny`** 和 **`[r] Deny with Reason`**。
+- **基于路径的工具规则**（`read`、`write`、`edit`、`grep`、`find`、`ls`、FFF 工具）：**`[a] Allow`**、**`[s] Allow <tool> in <path> in this session`**、**`[f] Allow <tool> in <dir>/* in this session`**（仅直接子项）、**`[t] Allow <tool> in <dir>/** in this session`**（目录及其整个子树）、**`[d] Deny`** 和 **`[r] Deny with Reason`**。对于类文件路径，`<dir>` 是其父目录；对于类目录路径，`<dir>` 是 `<path>` 本身。
+- **沙箱文件系统规则**（`sandbox read` / `sandbox write`）：**`[a] Allow read from <path>`**、**`[w] Allow read and write for <path>`**、**`[s] Allow read from <path> in this session`**、**`[e] Allow read and write for <path> in this session`**、**`[f] Allow read in <dir>/* in this session`**、**`[c] Allow read and write in <dir>/* in this session`**、**`[t] Allow read in <dir>/** in this session`**、**`[b] Allow read and write in <dir>/** in this session`**、**`[d] Deny`** 和 **`[r] Deny with Reason`**。无法满足当前请求的选项（例如写请求上的只读选项）或被策略拒绝的选项（例如 FFF 工具上的 `read and write` 或策略拒绝的目录）会自动隐藏；FFF 内部工作区索引提示不会显示 `<dir>/*` 和 `<dir>/**`。
+
+已授权目录 `<dir>` 内针对单个路径的显式 `deny` 规则始终优先于 `<dir>/*` 和 `<dir>/**` 会话授权。
 
 | 工具 | 审批提示显示的内容 |
 | --- | --- |

@@ -929,9 +929,32 @@ still apply.
 
 ### TUI Choices and Previews
 
-In Pi's TUI, `ask` offers these choices in order: **[a] Allow**, **[s] Allow in
-this session**, **[d] Deny**, and **[r] Deny with Reason**. Arrow keys and Enter
-also work; Esc cancels.
+In Pi's TUI, `ask` offers mnemonic hotkeys (arrow keys, `j`/`k`, and Enter also
+work; Esc cancels):
+
+- **Generic tool rules** (`bash`, `powershell`, `codemode`, MCP tools,
+  overridden tools) and **sandbox network**: **[a] Allow**, **[s] Allow in this
+  session**, **[d] Deny**, and **[r] Deny with Reason**.
+- **Path-based tool rules** (`read`, `write`, `edit`, `grep`, `find`, `ls`, FFF
+  tools): **[a] Allow**, **[s] Allow `<tool>` in `<path>` in this session**,
+  **[f] Allow `<tool>` in `<dir>/*` in this session** (direct children only),
+  **[t] Allow `<tool>` in `<dir>/**` in this session** (directory and subtree),
+  **[d] Deny**, and **[r] Deny with Reason**. Here `<dir>` is the parent
+  directory for file-like paths or `<path>` itself for directory-like paths.
+- **Sandbox filesystem rules** (`sandbox read` / `sandbox write`):
+  **[a] Allow read from `<path>`**, **[w] Allow read and write for `<path>`**,
+  **[s] Allow read from `<path>` in this session**, **[e] Allow read and write for
+  `<path>` in this session**, **[f] Allow read in `<dir>/*` in this session**,
+  **[c] Allow read and write in `<dir>/*` in this session**, **[t] Allow read in
+  `<dir>/**` in this session**, **[b] Allow read and write in `<dir>/**` in this
+  session**, **[d] Deny**, and **[r] Deny with Reason**. Choices that cannot
+  satisfy the request (read-only choices on `write` requests) or are denied by
+  policy (such as `read/write` on FFF tools or policy-denied directories) are
+  omitted, and internal FFF workspace-index prompts omit `<dir>/*` and
+  `<dir>/**`.
+
+Explicit `deny` rules on individual paths inside a granted `<dir>` always take
+precedence over `<dir>/*` and `<dir>/**` session grants.
 
 | Tool | What the prompt shows |
 | --- | --- |
