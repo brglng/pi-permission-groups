@@ -201,7 +201,7 @@
 | `sandbox.filesystem` | `"/"` 或 `"/**"` |
 | `sandbox.network`、`sandbox.unauthenticatedSocksProxy` | `"*"` |
 
-`"*"` 和 `"**"` 不能用作组名。回退分支在对应范围内始终可达，其终止规则与本组匹配的规则一起比较，并非仅在未匹配时使用。例如，`"filesystem": {"/**": "default"}` 保留内置文件系统基线和凭据保护，而 `sandbox.filesystem` 中的 `"**"` 保持沙箱运行时的原始 glob 语义（仅匹配当前工作目录下的文件）。若要复用全局规则，请显式指定其组名。通配符作为终止规则时保持原有含义；在支持路径 glob 的位置，`*` 只匹配一个路径分量。`codemode` 的源码键始终按字面值匹配（包括 `"*"`）；请通过工具名委托。顶层 `userShell` 或字符串形式的 `sandbox` 直接使用组名，例如 `"userShell": "default"` 或 `"sandbox": "default"`（委托全部四项沙箱资源，不影响 `userShell`）。
+`"*"` 和 `"**"` 不能用作组名。回退分支在对应范围内始终可达，其终止规则与本组匹配的规则一起比较，并非仅在未匹配时使用。例如，`"filesystem": {"/**": "default"}` 保留内置文件系统基线和凭据保护，而 `sandbox.filesystem` 中的 `"**"` 保持沙箱运行时的原始 glob 语义（仅匹配当前工作目录下的文件）。若要复用全局规则，请显式指定其组名。通配符作为终止规则时保持原有含义；在支持路径 glob 的位置，`*` 只匹配一个路径分量。`codemode` 的源码键始终按字面值匹配（包括 `"*"`）；请通过工具名委托。顶层 `userShell`、字符串形式的 `sandbox` 或字符串形式的 `sandbox.<resource>` 直接使用组名，例如 `"userShell": "default"`、`"sandbox": "default"`（委托全部四项沙箱资源，不影响 `userShell`），或在 `sandbox` 内写 `"network": "default"`。
 
 例如，将以下内容放入全局文件，并假定没有项目策略或符号链接：
 
@@ -317,12 +317,17 @@ Pi 的操作者 shell 默认使用操作系统沙箱。它采用已启用的沙�
 
 #### 沙箱资源规则
 
-在 `groups.<name>` 中，`sandbox` 可以是包含资源映射的对象（`network`、`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`），也可以是简写字符串：
+在 `groups.<name>` 中，`sandbox` 可以是包含各项资源配置的对象（`network`、`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`），也可以是简写字符串：
 
 - **终止动作（`allow`、`deny`、`ask`、`pass`）：** 作为最宽泛的兜底规则应用于全部四项沙箱资源（`network: "*"`、`filesystem: "/"`、`unauthenticatedSocksProxy: "127.0.0.1:*"` 以及 `unixSockets` 兜底通配），不影响顶层 `userShell`。`sandbox` 不接受 `allowRead`。
 - **可见的组名：** 通过各资源对应的命名回退键将全部四项沙箱资源委托给该组，不影响 `userShell`。
 
-在对象形式的 `sandbox` 中，任何省略的资源键（`network`、`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`）都**不会**自动回退到 `"default"` 或上一层的活动组——未匹配的判定统一回退到 `ask`（Unix 套接字与未认证 SOCKS 在未显式允许时不授予权限）。如需将某项资源委派给其他组，请显式写出对应的命名组回退（例如 `"network": { "*": "default" }`、`"filesystem": { "/**": "default" }`，或 `"sandbox": "default"`）。以下资源映射接受 `pass`、`allow`、`deny`、`ask` 或该文件中可见的其他组名。
+在对象形式的 `sandbox` 中，每个资源键（`network`、`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`）既可以是模式到目标的映射对象，也可以是简写字符串：
+
+- **终止动作（`allow`、`deny`、`ask`、`pass`，以及仅限 `filesystem` 的 `allowRead`）：** 作为该资源最宽泛的兜底规则（`network: "*"`、`filesystem: "/"`、`unauthenticatedSocksProxy: "127.0.0.1:*"` 或 `unixSockets` 兜底通配）。`sandbox.filesystem` 接受 `allowRead`，而 `network`、`unixSockets` 和 `unauthenticatedSocksProxy` 在解析配置时会拒绝 `allowRead`。
+- **可见的组名：** 通过该资源对应的回退键将此资源委托给指定组，不影响 `userShell`（例如 `"network": "default"` 或 `"filesystem": "default"`）。
+
+任何省略的资源键（`network`、`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`）都**不会**自动回退到 `"default"` 或上一层的活动组——未匹配的判定统一回退到 `ask`（Unix 套接字与未认证 SOCKS 在未显式允许时不授予权限）。如需将某项资源委派给其他组，请显式写出简写组名或对应的命名组回退（例如 `"network": "default"`、`"network": { "*": "default" }`、`"filesystem": { "/**": "default" }`，或 `"sandbox": "default"`）。以下资源映射接受 `pass`、`allow`、`deny`、`ask` 或该文件中可见的其他组名。
 
 - **范围：** 在所有规则类型中，`pass` 均表示「放行当前规则并继续检查其他规则」（无沙箱工具除外：无沙箱工具最终解析为 `pass` 属于配置错误）。沙箱规则中的 `pass` 和 `allow` 只放行匹配的资源检查；对于文件系统规则，两者均允许读写。`allowRead` 允许读取、拒绝写入，并且不会提示申请授权。`allowRead` 是保留动作名（不能用作组名），仅在最终解析于 `sandbox.filesystem` 时有效；在 `tools`、`userShell` 或其他沙箱资源（`network`、`unixSockets`、`unauthenticatedSocksProxy`）中配置 `allowRead`，或在无沙箱工具上配置 `pass`，只有当判定**最终解析**为 `allowRead` 或 `pass` 时才报错，若被遮蔽或不可达则不报错。
 - **权限组叠加：** 所有匹配工具分支可达且具有沙箱规则的组都与选定的入口组一起参与比较，即使该分支未赢得工具判定。资源规则中的组引用只决定能否到达，具体程度由实际判定的资源模式决定。工具审批与沙箱审批仍相互独立。
@@ -348,7 +353,7 @@ Pi 的操作者 shell 默认使用操作系统沙箱。它采用已启用的沙�
 
 - **macOS：** 运行时具备相应能力时，字面路径可以放行一个套接字路径；固定版本的运行时也支持用 `/**` 显式指定子树。相对路径以项目为基准，`~/` 以主目录为基准。经由别名的路径、复杂的套接字 glob，以及含有后端无法表达的受限子路径的子树授权都会被拒绝。字面套接字路径优先于子树，较窄的匹配子树先于较宽的子树。
 - **Linux 和 Android：** 无法按路径授予 Unix 套接字访问权限。
-- **全部放行（`allowAllUnixSockets`）：** 当字符串形式的 `sandbox` 将 Unix 套接字解析为 `allow` 或 `pass` 时，运行时会在 macOS 和 Linux 上启用 `allowAllUnixSockets`。若存在与之重叠的显式 `deny` 或 `ask` Unix 套接字规则，配置会被拒绝，因为后端白名单无法在全放行规则中挖出拒绝例外。
+- **全部放行（`allowAllUnixSockets`）：** 当字符串形式的 `sandbox` 或 `sandbox.unixSockets` 将 Unix 套接字解析为 `allow` 或 `pass` 时，运行时会在 macOS 和 Linux 上启用 `allowAllUnixSockets`。若存在与之重叠的显式 `deny` 或 `ask` Unix 套接字规则，配置会被拒绝，因为后端白名单无法在全放行规则中挖出拒绝例外。
 - **规则：** `allowRead` 仅对文件系统规则有效（Unix 套接字规则最终解析为 `allowRead` 属于配置错误；放行套接字并不会让其协议变为只读）。用户配置的规则不支持环境变量模式，也不会被悄悄忽略。
 
 **随扩展提供的 SSH 代理例外。** 宿主 Pi 进程的 `SSH_AUTH_SOCK` 已明确列在随扩展提供的权限组的 `allowedEnvironmentVariables` 中。其值必须是某个现有套接字的绝对路径，且不能经由别名。变量未设置或不可用、策略禁止访问，或者后端不支持精确的套接字规则时，只会省略这一条随附的例外。该规则不会将变量注入隔离的工具环境。

@@ -2538,7 +2538,7 @@ test("dialog errors and rejected turns do not strand later calls", { timeout: 20
 
 test("sandbox validates resource maps, portable patterns, reserved actions, and named groups", () => {
   for (const [sandbox, expected] of [
-    [{ filesystem: [{ "./**": "allow" }] }, /expected an object/],
+    [{ filesystem: [{ "./**": "allow" }] }, /expected a group name/],
     [{ filesystem: { "src/{a,b}.pem": "deny" } }, /unsupported filesystem pattern/],
     [{ filesystem: { "${HOME}/secret": "deny" } }, /unsupported filesystem pattern/],
     [{ network: { "https://example.com/": "allow" } }, /unsupported network pattern/],
@@ -5926,6 +5926,212 @@ test("string-valued sandbox respects overlay precedence and rejects overlapping 
       defaultGroup: "entry",
       groups: {
         entry: { tools: { bash: "sockGrant" }, sandbox: "deny" },
+        sockGrant: { sandbox: { unixSockets: { "allowed.sock": "allow" } } },
+      },
+    });
+    const granted = loadPolicy(dirs.project, false).sandbox("bash", {}).unixSocketPaths();
+    assert.equal(granted.allowAll, false);
+    assert.deepEqual(granted.literal, [join(dirs.project, "allowed.sock")]);
+    assert.deepEqual(granted.subtree, []);
+  }
+});
+
+test("string-valued sandbox resource entries apply terminal actions per resource and allowRead on filesystem", () => {
+  for (const action of ["allow", "deny", "ask", "pass"]) {
+    config("global", { defaultGroup: "entry", groups: { entry: { sandbox: { network: action } } } });
+    let sandbox = loadPolicy(dirs.project, false).defaultSandbox();
+    assert.equal(sandbox.domain("example.com"), action);
+    assert.equal(sandbox.path([join(dirs.project, ".env")], false, "read"), "ask");
+    assert.equal(sandbox.unixSocketPaths().allowAll, false);
+    assert.equal(sandbox.unauthenticatedSocksEndpointDecision(), undefined);
+    assert.equal(sandbox.userShell, "ask");
+
+    config("global", { defaultGroup: "entry", groups: { entry: { sandbox: { filesystem: action } } } });
+    sandbox = loadPolicy(dirs.project, false).defaultSandbox();
+    assert.equal(sandbox.path([join(dirs.project, ".env")], false, "read"), action);
+    assert.equal(sandbox.path([join(dirs.project, ".env")], false, "write"), action);
+    assert.deepEqual(sandbox.filesystemRoots(), ["/"]);
+    assert.equal(sandbox.domain("example.com"), "ask");
+    assert.equal(sandbox.unixSocketPaths().allowAll, false);
+    assert.equal(sandbox.unauthenticatedSocksEndpointDecision(), undefined);
+    assert.equal(sandbox.userShell, "ask");
+
+    config("global", { defaultGroup: "entry", groups: { entry: { sandbox: { unixSockets: action } } } });
+    sandbox = loadPolicy(dirs.project, false).defaultSandbox();
+    assert.deepEqual(sandbox.unixSocketPaths(), {
+      literal: [],
+      subtree: [],
+      allowAll: action === "allow" || action === "pass",
+    });
+    assert.equal(sandbox.domain("example.com"), "ask");
+    assert.equal(sandbox.path([join(dirs.project, ".env")], false, "read"), "ask");
+    assert.equal(sandbox.unauthenticatedSocksEndpointDecision(), undefined);
+    assert.equal(sandbox.userShell, "ask");
+
+    config("global", { defaultGroup: "entry", groups: { entry: { sandbox: { unauthenticatedSocksProxy: action } } } });
+    sandbox = loadPolicy(dirs.project, false).defaultSandbox();
+    assert.equal(sandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action,
+      action === "allow" || action === "pass" ? action : "deny");
+    assert.equal(sandbox.domain("example.com"), "ask");
+    assert.equal(sandbox.path([join(dirs.project, ".env")], false, "read"), "ask");
+    assert.equal(sandbox.unixSocketPaths().allowAll, false);
+    assert.equal(sandbox.userShell, "ask");
+  }
+
+  config("global", { defaultGroup: "entry", groups: { entry: { sandbox: { filesystem: "allowRead" } } } });
+  const readOnly = loadPolicy(dirs.project, false).defaultSandbox();
+  assert.equal(readOnly.path([join(dirs.project, ".env")], false, "read"), "allow");
+  assert.equal(readOnly.path([join(dirs.project, ".env")], false, "write"), "deny");
+  assert.deepEqual(readOnly.filesystemRoots(), []);
+  assert.equal(readOnly.domain("example.com"), "ask");
+  assert.equal(readOnly.userShell, "ask");
+});
+
+test("string-valued sandbox resource entries delegate to named groups without userShell", () => {
+  config("global", {
+    defaultGroup: "entry",
+    groups: {
+      base: {
+        userShell: "allow",
+        sandbox: {
+          network: { "base.example": "pass" },
+          filesystem: { "./notes.txt": "allow" },
+          unixSockets: "allow",
+          unauthenticatedSocksProxy: { "127.0.0.1:4100": "pass" },
+        },
+      },
+      entry: {
+        sandbox: {
+          network: "base",
+          filesystem: "base",
+          unixSockets: "base",
+          unauthenticatedSocksProxy: "base",
+        },
+      },
+    },
+  });
+  let sandbox = loadPolicy(dirs.project, false).defaultSandbox();
+  assert.equal(sandbox.domain("base.example"), "pass");
+  assert.equal(sandbox.path([join(dirs.project, "notes.txt")], false, "write"), "allow");
+  assert.equal(sandbox.unixSocketPaths().allowAll, true);
+  assert.equal(sandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:4100").action, "pass");
+  assert.equal(sandbox.userShell, "ask");
+
+  // Delegating each resource to built-in default retains shipped rules and includeShipped semantics, without userShell.
+  config("global", {
+    defaultGroup: "entry",
+    groups: {
+      entry: {
+        sandbox: {
+          network: "default",
+          filesystem: "default",
+          unixSockets: "default",
+          unauthenticatedSocksProxy: "default",
+        },
+      },
+    },
+  });
+  sandbox = loadPolicy(dirs.project, false).defaultSandbox();
+  assert.equal(sandbox.domain("example.com"), "pass");
+  assert.equal(sandbox.path([join(dirs.project, ".env")], false, "read"), "deny");
+  assert.equal(sandbox.unixSocketPaths().allowAll, false);
+  assert.equal(sandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, "pass");
+  assert.equal(sandbox.unauthenticatedSocksEndpointDecision(false), undefined);
+  assert.equal(sandbox.userShell, "ask");
+});
+
+test("string-valued sandbox resource entries reject allowRead on non-filesystem, invalid types, unknown groups, and cycles", () => {
+  for (const kind of ["network", "unixSockets", "unauthenticatedSocksProxy"]) {
+    config("global", { defaultGroup: "entry", groups: { entry: { sandbox: { [kind]: "allowRead" } } } });
+    assert.throws(() => loadPolicy(dirs.project, false), /allowRead is a reserved filesystem action/, kind);
+  }
+  for (const kind of ["network", "filesystem", "unixSockets", "unauthenticatedSocksProxy"]) {
+    for (const [value, error] of [
+      ["", /expected a group name/],
+      ["   ", /expected a group name/],
+      [true, /expected a group name/],
+      [123, /expected a group name/],
+      [[], /expected a group name/],
+      [null, /expected a group name/],
+      ["missing", /unknown group "missing"/],
+      ["entry", /cycle involving "entry"/],
+    ]) {
+      config("global", { defaultGroup: "entry", groups: { entry: { sandbox: { [kind]: value } } } });
+      assert.throws(() => loadPolicy(dirs.project, false), error, kind + "=" + JSON.stringify(value));
+    }
+    config("global", { defaultGroup: "a", groups: { a: { sandbox: { [kind]: "b" } }, b: { sandbox: { [kind]: "a" } } } });
+    assert.throws(() => loadPolicy(dirs.project, false), /cycle/, "mutual cycle on " + kind);
+  }
+});
+
+test("string-valued sandbox resource entries respect overlay precedence and reject overlapping unix socket denials", () => {
+  config("global", {
+    defaultGroup: "entry",
+    groups: {
+      entry: {
+        tools: { bash: "narrow", edit: "denyOverlay" },
+        sandbox: {
+          network: "allow",
+          filesystem: "allow",
+          unixSockets: "allow",
+          unauthenticatedSocksProxy: "allow",
+        },
+      },
+      narrow: {
+        sandbox: {
+          network: { "blocked.example": "deny" },
+          filesystem: { "./.env": "deny" },
+          unauthenticatedSocksProxy: { "127.0.0.1:4100": "deny" },
+        },
+      },
+      denyOverlay: {
+        sandbox: {
+          network: "deny",
+          filesystem: "deny",
+          unixSockets: "deny",
+          unauthenticatedSocksProxy: "deny",
+        },
+      },
+    },
+  });
+  const policy = loadPolicy(dirs.project, false);
+  const bashSandbox = policy.sandbox("bash", {});
+  assert.equal(bashSandbox.domain("allowed.example"), "allow");
+  assert.equal(bashSandbox.domain("blocked.example"), "deny");
+  assert.equal(bashSandbox.path([join(dirs.project, "ok.txt")], false, "write"), "allow");
+  assert.equal(bashSandbox.path([join(dirs.project, ".env")], false, "read"), "deny");
+  assert.equal(bashSandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:4200").action, "allow");
+  assert.equal(bashSandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:4100").action, "deny");
+  assert.equal(bashSandbox.unixSocketPaths().allowAll, true);
+
+  // Equal-specificity per-resource string "deny" beats "allow" by actionPriority.
+  const editSandbox = policy.sandbox("edit", {});
+  assert.equal(editSandbox.domain("allowed.example"), "deny");
+  assert.equal(editSandbox.path([join(dirs.project, "ok.txt")], false, "read"), "deny");
+  assert.equal(editSandbox.unixSocketPaths().allowAll, false);
+  assert.equal(editSandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:4200").action, "deny");
+
+  // Overlapping explicit unixSockets deny or ask under unixSockets: "allow" or "pass" is rejected.
+  for (const wildcard of ["allow", "pass"]) {
+    for (const action of ["deny", "ask"]) {
+      config("global", {
+        defaultGroup: "entry",
+        groups: {
+          entry: { tools: { bash: "sockOverlay" }, sandbox: { unixSockets: wildcard } },
+          sockOverlay: { sandbox: { unixSockets: { "blocked.sock": action } } },
+        },
+      });
+      const conflict = loadPolicy(dirs.project, false).sandbox("bash", {});
+      assert.throws(() => conflict.unixSocketPaths(), /Cannot enforce overlapping sandbox Unix socket policy/);
+    }
+  }
+
+  // Narrower unix socket grant inside unixSockets: "deny" is representable on macOS.
+  if (process.platform === "darwin") {
+    config("global", {
+      defaultGroup: "entry",
+      groups: {
+        entry: { tools: { bash: "sockGrant" }, sandbox: { unixSockets: "deny" } },
         sockGrant: { sandbox: { unixSockets: { "allowed.sock": "allow" } } },
       },
     });

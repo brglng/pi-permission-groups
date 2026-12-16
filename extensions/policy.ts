@@ -368,45 +368,54 @@ function parseConfig(value: unknown, global: boolean, inherited?: Config["groups
     if (group.has("sandbox")) {
       const sandboxLocation = `${location}.sandbox`;
       const sandboxValue = group.get("sandbox");
+      const applySandboxString = (kind: Resource, destination: string, at: string) => {
+        if (destination === "allowRead") {
+          if (kind !== "filesystem") invalid(at, "allowRead is a reserved filesystem action");
+          sandbox.filesystem.set("/", destination);
+        } else if (isAction(destination)) {
+          if (kind === "network") sandbox.network.set("*", destination);
+          else if (kind === "filesystem") sandbox.filesystem.set("/", destination);
+          else if (kind === "unauthenticatedSocksProxy") sandbox.unauthenticatedSocksProxy.set("127.0.0.1:*", destination);
+          else unixSocketsWildcard = destination;
+        } else {
+          sandbox[kind].set(kind === "filesystem" ? "/" : kind === "unixSockets" ? "**" : "*", destination);
+        }
+      };
       if (isRecord(sandboxValue)) {
         const sections = new Map(entries(sandboxValue, sandboxLocation, [...resources]));
         for (const kind of resources) {
           if (!sections.has(kind)) continue;
           const at = `${sandboxLocation}.${kind}`;
-          for (const [pattern, destination] of targets(sections.get(kind), at)) {
-            const variable = environmentVariablePattern.exec(pattern)?.[1];
-            const socketVariable = shipped && name === "default" && kind === "unixSockets" ? variable : undefined;
-            const socksVariable = kind === "unauthenticatedSocksProxy" ? variable : undefined;
-            if (socketVariable && !allowedEnvironmentVariables.has(socketVariable)) {
-              invalid(at, `environment variable ${socketVariable} is not allowed for optional socket rules`);
+          const sectionValue = sections.get(kind);
+          if (isRecord(sectionValue)) {
+            for (const [pattern, destination] of targets(sectionValue, at)) {
+              const variable = environmentVariablePattern.exec(pattern)?.[1];
+              const socketVariable = shipped && name === "default" && kind === "unixSockets" ? variable : undefined;
+              const socksVariable = kind === "unauthenticatedSocksProxy" ? variable : undefined;
+              if (socketVariable && !allowedEnvironmentVariables.has(socketVariable)) {
+                invalid(at, `environment variable ${socketVariable} is not allowed for optional socket rules`);
+              }
+              if (socksVariable && (socksVariable !== socksEndpointVariable || !allowedEnvironmentVariables.has(socksVariable))) {
+                invalid(at, `runtime endpoint variable ${socksVariable} is not allowed for unauthenticatedSocksProxy rules`);
+              }
+              const optionalSocket = socketVariable !== undefined;
+              const fallback = resourceFallback(kind, pattern, destination);
+              const normalized = optionalSocket || socksVariable || fallback ? pattern : resourcePattern(kind, pattern);
+              if (normalized === undefined) invalid(at, resourcePatternError(kind, pattern));
+              const error = optionalSocket ? undefined : resourceActionError(kind, normalized, destination);
+              if (error) invalid(at, error);
+              if (sandbox[kind].has(normalized)) invalid(at, `duplicate pattern ${JSON.stringify(pattern)}`);
+              sandbox[kind].set(normalized, destination);
+              if (kind === "filesystem" && pattern.endsWith("/**")) filesystemSubtrees.add(normalized);
             }
-            if (socksVariable && (socksVariable !== socksEndpointVariable || !allowedEnvironmentVariables.has(socksVariable))) {
-              invalid(at, `runtime endpoint variable ${socksVariable} is not allowed for unauthenticatedSocksProxy rules`);
-            }
-            const optionalSocket = socketVariable !== undefined;
-            const fallback = resourceFallback(kind, pattern, destination);
-            const normalized = optionalSocket || socksVariable || fallback ? pattern : resourcePattern(kind, pattern);
-            if (normalized === undefined) invalid(at, resourcePatternError(kind, pattern));
-            const error = optionalSocket ? undefined : resourceActionError(kind, normalized, destination);
-            if (error) invalid(at, error);
-            if (sandbox[kind].has(normalized)) invalid(at, `duplicate pattern ${JSON.stringify(pattern)}`);
-            sandbox[kind].set(normalized, destination);
-            if (kind === "filesystem" && pattern.endsWith("/**")) filesystemSubtrees.add(normalized);
+          } else {
+            applySandboxString(kind, target(sectionValue, at), at);
           }
         }
       } else {
         const destination = target(sandboxValue, sandboxLocation);
         if (destination === "allowRead") invalid(sandboxLocation, "allowRead is a reserved filesystem action");
-        if (isAction(destination)) {
-          sandbox.network.set("*", destination);
-          sandbox.filesystem.set("/", destination);
-          sandbox.unauthenticatedSocksProxy.set("127.0.0.1:*", destination);
-          unixSocketsWildcard = destination;
-        } else {
-          for (const kind of resources) {
-            sandbox[kind].set(kind === "filesystem" ? "/" : kind === "unixSockets" ? "**" : "*", destination);
-          }
-        }
+        for (const kind of resources) applySandboxString(kind, destination, sandboxLocation);
       }
     }
     groups.set(name, { tools, sandbox, userShell, unixSocketsWildcard, filesystemSubtrees });

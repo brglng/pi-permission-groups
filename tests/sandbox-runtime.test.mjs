@@ -1200,30 +1200,32 @@ test("buildSandboxNetwork checks the owned SOCKS listener independently of desti
   assert.deepEqual(prompts, Array(3).fill(`127.0.0.1:${port}`));
 });
 
-test("buildSandboxNetwork emits allowAllUnixSockets on darwin and linux for string-valued sandbox allow/pass", (t) => {
-  for (const action of ["allow", "pass"]) {
-    const { rules } = fixture(t, { custom: { sandbox: action } }, false);
-    for (const platform of ["darwin", "linux"]) {
-      const network = buildSandboxNetwork(rules, platform);
-      assert.equal(network.allowAllUnixSockets, true, action + " on " + platform);
-      assert.deepEqual(network.allowUnixSockets, []);
-      assert.equal("allowUnixSocketPaths" in network, false);
+test("buildSandboxNetwork emits allowAllUnixSockets on darwin and linux for string-valued sandbox and unixSockets allow/pass", (t) => {
+  for (const sandboxFor of [(action) => action, (action) => ({ unixSockets: action })]) {
+    for (const action of ["allow", "pass"]) {
+      const { rules } = fixture(t, { custom: { sandbox: sandboxFor(action) } }, false);
+      for (const platform of ["darwin", "linux"]) {
+        const network = buildSandboxNetwork(rules, platform);
+        assert.equal(network.allowAllUnixSockets, true, JSON.stringify(sandboxFor(action)) + " on " + platform);
+        assert.deepEqual(network.allowUnixSockets, []);
+        assert.equal("allowUnixSocketPaths" in network, false);
+      }
     }
-  }
-  for (const action of ["deny", "ask"]) {
-    const { rules } = fixture(t, { custom: { sandbox: action } }, false);
-    for (const platform of ["darwin", "linux"]) {
-      const network = buildSandboxNetwork(rules, platform);
-      assert.equal("allowAllUnixSockets" in network, false, action + " on " + platform);
-      assert.deepEqual(network.allowUnixSockets, []);
-      assert.equal("allowUnixSocketPaths" in network, false);
+    for (const action of ["deny", "ask"]) {
+      const { rules } = fixture(t, { custom: { sandbox: sandboxFor(action) } }, false);
+      for (const platform of ["darwin", "linux"]) {
+        const network = buildSandboxNetwork(rules, platform);
+        assert.equal("allowAllUnixSockets" in network, false, JSON.stringify(sandboxFor(action)) + " on " + platform);
+        assert.deepEqual(network.allowUnixSockets, []);
+        assert.equal("allowUnixSocketPaths" in network, false);
+      }
     }
+    const conflict = fixture(t, {
+      custom: { tools: { bash: "sockDeny" }, sandbox: sandboxFor("allow") },
+      sockDeny: { sandbox: { unixSockets: { "blocked.sock": "deny" } } },
+    }, false);
+    const bashRules = conflict.policy.sandbox("bash", {});
+    assert.throws(() => buildSandboxNetwork(bashRules, "darwin"), /overlapping sandbox Unix socket policy/);
+    assert.throws(() => buildSandboxNetwork(bashRules, "linux"), /overlapping sandbox Unix socket policy/);
   }
-  const conflict = fixture(t, {
-    custom: { tools: { bash: "sockDeny" }, sandbox: "allow" },
-    sockDeny: { sandbox: { unixSockets: { "blocked.sock": "deny" } } },
-  }, false);
-  const bashRules = conflict.policy.sandbox("bash", {});
-  assert.throws(() => buildSandboxNetwork(bashRules, "darwin"), /overlapping sandbox Unix socket policy/);
-  assert.throws(() => buildSandboxNetwork(bashRules, "linux"), /overlapping sandbox Unix socket policy/);
 });

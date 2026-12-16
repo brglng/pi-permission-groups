@@ -300,10 +300,10 @@ retains the built-in filesystem baseline and credential protections, whereas
 reuse a global policy, name its group explicitly. Terminal wildcard rules
 keep their normal meaning; a path `*` matches only one component where
 supported. `codemode` source keys are always literal (even `"*"`); delegate
-at the tool-name level instead. For top-level `userShell` or shorthand
-`sandbox`, use the group name directly, for example `"userShell": "default"`
-or `"sandbox": "default"` (delegating all four sandbox resources without
-`userShell`).
+at the tool-name level instead. For top-level `userShell`, shorthand `sandbox`, or shorthand
+`sandbox.<resource>`, use the group name directly—for example
+`"userShell": "default"`, `"sandbox": "default"` (delegating all four sandbox
+resources without `userShell`), or `"network": "default"` inside `sandbox`.
 
 For example, put this in the global file and assume no project policy and no
 symlinks:
@@ -533,7 +533,7 @@ approval. `!!` still excludes output from agent context.
 
 #### Sandbox Resource Rules
 
-In `groups.<name>`, `sandbox` can be either an object of resource maps
+In `groups.<name>`, `sandbox` can be either an object of per-resource entries
 (`network`, `filesystem`, `unixSockets`, `unauthenticatedSocksProxy`) or a
 shorthand string:
 
@@ -545,12 +545,27 @@ shorthand string:
 - **Visible group name:** Delegates all four sandbox resources to that group
   via each resource's named fallback key without affecting `userShell`.
 
-Inside an object-valued `sandbox`, any omitted resource key (`network`,
+Inside an object-valued `sandbox`, each resource key (`network`, `filesystem`,
+`unixSockets`, `unauthenticatedSocksProxy`) can itself be either a
+pattern-to-target map or a shorthand string:
+
+- **Terminal action (`allow`, `deny`, `ask`, `pass`, plus `allowRead` on
+  `filesystem`):** Applies as the broadest catch-all rule for that resource
+  (`network: "*"`, `filesystem: "/"`, `unauthenticatedSocksProxy: "127.0.0.1:*"`,
+  or a catch-all `unixSockets` wildcard). `allowRead` is accepted on
+  `sandbox.filesystem` and rejected at parse time on `network`, `unixSockets`,
+  and `unauthenticatedSocksProxy`.
+- **Visible group name:** Delegates that resource to the named group via its
+  fallback key without affecting `userShell` (for example,
+  `"network": "default"` or `"filesystem": "default"`).
+
+Any omitted resource key (`network`,
 `filesystem`, `unixSockets`, `unauthenticatedSocksProxy`) does **not** fall
 back to `"default"` or the active global group—unmatched lookups fall back to
 `ask` (and Unix sockets or unauthenticated SOCKS are not permitted unless
-explicitly allowed). To delegate a resource to another group, write its named
-fallback key explicitly (for example, `"network": { "*": "default" }`,
+explicitly allowed). To delegate a resource to another group, write a
+shorthand group name or its named fallback key explicitly (for example,
+`"network": "default"`, `"network": { "*": "default" }`,
 `"filesystem": { "/**": "default" }`, or `"sandbox": "default"`).
 The resource maps below accept `pass`, `allow`, `deny`, `ask`, or another group
 visible to that file.
@@ -612,11 +627,11 @@ access.
   represent are rejected. Literal sockets outrank subtrees; narrower matching
   subtrees outrank broader ones.
 - **Linux and Android:** Unix sockets cannot be granted by path.
-- **Catch-all (`allowAllUnixSockets`):** When a string-valued `sandbox`
-  resolves Unix sockets to `allow` or `pass`, the runtime enables
-  `allowAllUnixSockets` on both macOS and Linux. Any overlapping explicit
-  `deny` or `ask` Unix socket rule is rejected because the backend allowlist
-  cannot carve out a denial inside an all-sockets grant.
+- **Catch-all (`allowAllUnixSockets`):** When a string-valued `sandbox` or
+  `sandbox.unixSockets` resolves Unix sockets to `allow` or `pass`, the
+  runtime enables `allowAllUnixSockets` on both macOS and Linux. Any
+  overlapping explicit `deny` or `ask` Unix socket rule is rejected because
+  the backend allowlist cannot carve out a denial inside an all-sockets grant.
 - **Rules:** `allowRead` is only valid for filesystem rules (resolving a Unix
   socket rule to `allowRead` is a configuration error; allowing a socket does
   not make its protocol read-only). User-configured rules do not support
