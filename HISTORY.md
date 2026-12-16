@@ -3,6 +3,10 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.18.1
+
+- Stop setting `terminate: true` when redirecting an unowned canonical `edit` or `write` tool call to `sandbox_edit` or `sandbox_write` under active sandbox enforcement, so the model can immediately retry via the sandbox alias instead of stalling the turn.
+
 ## 0.18.0
 
 - Use `""` as the universal group fallback key across all four `sandbox` resource maps (`network`, `filesystem`, `unixSockets`, `unauthenticatedSocksProxy`) and all `tools.<tool>` argument maps (path tools, command tools, and `codemode`), allowing group fallback to coexist with catch-all rules (such as `"filesystem": { "": "default", "/**": "allowRead" }`). In top-level `tools`, `""` behaves as an alias for `"**"`. Remove the old overloaded `"*"`/`"**"` named-fallback special cases.

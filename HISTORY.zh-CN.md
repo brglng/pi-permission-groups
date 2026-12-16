@@ -2,6 +2,10 @@
 
 每一条记录都汇总了对应版本的需求与设计要点。新版本添加在最上方。
 
+## 0.18.1
+
+- 在沙箱启用且未接管原名 `edit`／`write` 工具时，重定向至 `sandbox_edit`／`sandbox_write` 不再设置 `terminate: true`，避免终止当前轮次导致模型无法自动改用沙箱别名继续执行。
+
 ## 0.18.0
 
 - 将 `""` 作为通用权限组回退键，适用于全部四个 `sandbox` 资源映射（`network`、`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`）及所有 `tools.<tool>` 参数映射（路径工具、命令工具与 `codemode`），支持组回退与兜底规则在同一对象中共存（例如 `"filesystem": { "": "default", "/**": "allowRead" }`）；在顶层 `tools` 中 `""` 等价于 `"**"`；移除旧版重载在 `"*"`／`"**"` 上的具名回退特例。
