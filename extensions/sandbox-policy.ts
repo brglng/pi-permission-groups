@@ -60,10 +60,8 @@ export function sandboxFilesystemPattern(pattern: string, platform: NodeJS.Platf
     const normalized = posix.normalize(path);
     return normalized === "/" ? normalized : normalized.replace(/\/$/, "");
   }
-  if (pattern.endsWith("/**")) return;
   const normalized = posix.normalize(pattern).replace(/\/$/, "");
-  if (!normalized || normalized.endsWith("/**")) return;
-  return normalized;
+  return normalized || undefined;
 }
 
 export function sandboxGlobBase(pattern: string, platform: NodeJS.Platform = process.platform): string {

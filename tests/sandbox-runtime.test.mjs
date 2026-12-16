@@ -29,9 +29,9 @@ function fixture(t, groups, delegateDefaults = true) {
       const custom = groups.custom;
       const sandbox = custom.sandbox ?? {};
       const hasRoot = Boolean(sandbox.filesystem && ("/" in sandbox.filesystem || "/**" in sandbox.filesystem));
-      groups = { ...groups, custom: { ...custom, tools: { "*": "default", ...custom.tools }, sandbox: {
-        ...sandbox, filesystem: { ...(!hasRoot && { "/**": "allowRead" }), ...sandbox.filesystem }, network: { "*": "default", ...sandbox.network },
-        unixSockets: { "**": "default", ...sandbox.unixSockets }, unauthenticatedSocksProxy: { "*": "default", ...sandbox.unauthenticatedSocksProxy },
+      groups = { ...groups, custom: { ...custom, tools: { "": "default", ...custom.tools }, sandbox: {
+        ...sandbox, filesystem: { ...(!hasRoot && { "/**": "allowRead" }), ...sandbox.filesystem }, network: { "": "default", ...sandbox.network },
+        unixSockets: { "": "default", ...sandbox.unixSockets }, unauthenticatedSocksProxy: { "": "default", ...sandbox.unauthenticatedSocksProxy },
       } } };
     }
     const config = join(process.env.PI_CODING_AGENT_DIR, "extensions", "pi-permission-groups");
@@ -1036,7 +1036,7 @@ test("buildSandboxNetwork treats the shipped agent socket as an optional exact e
   assert.deepEqual(omittedSandbox.unixSocketPaths(process.env).literal, []);
   assert.equal(omittedSandbox.unauthenticatedSocksEndpointDecision(), undefined);
   const delegates = fixture(t, { custom: { sandbox: {
-    filesystem: { "/**": "default", [endpoint]: "allowRead" }, unixSockets: { "**": "default" }, unauthenticatedSocksProxy: { "*": "default" },
+    filesystem: { "": "default", [endpoint]: "allowRead" }, unixSockets: { "": "default" }, unauthenticatedSocksProxy: { "": "default" },
   } } }, false).rules;
   assert.deepEqual(delegates.unixSocketPaths(process.env).literal, [endpoint]);
   assert.equal(delegates.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, "pass");

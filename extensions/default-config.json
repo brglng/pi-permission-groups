@@ -19,7 +19,7 @@
       },
       "userShell": "pass",
       "sandbox": {
-        "network": { "*": "pass" },
+        "network": "pass",
         "unauthenticatedSocksProxy": { "${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}": "pass" },
         "unixSockets": { "${SSH_AUTH_SOCK}": "pass" },
         "filesystem": {

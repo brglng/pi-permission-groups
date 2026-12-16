@@ -280,30 +280,36 @@ explicit deciding rule contributes nothing, even if it has sandbox rules.
 Only a miss across the entire applicable tree yields `ask`. The symlink and
 invalid-path protections above still apply.
 
-To delegate regardless of the selector, use these keys **with a group name as
-the value**:
+Use the empty string key `""` as the universal group fallback key:
 
-| Scope | Named fallback key |
+| Scope | `""` behavior |
 | --- | --- |
-| `tools` (tool name, including names containing `/`) | `"*"` |
-| `bash` and `powershell` command arguments | `"*"` |
-| Path tool arguments, `sandbox.unixSockets` | `"**"` |
-| `sandbox.filesystem` | `"/"` or `"/**"` |
-| `sandbox.network`, `sandbox.unauthenticatedSocksProxy` | `"*"` |
+| `groups.<name>.tools` (top-level tool map) | Alias for `"**"` (matches any tool name including names with `/`, same specificity `[1, 1, 0, 0]`, accepts group names, terminal actions, or object argument rules). |
+| `tools.<tool>` argument maps (path tools, `bash`/`powershell`, `codemode`) | Universal group fallback. Value **must** be a group name (terminal actions are rejected at parse time). |
+| `sandbox.network`, `sandbox.filesystem`, `sandbox.unixSockets`, `sandbox.unauthenticatedSocksProxy` | Universal group fallback. Value **must** be a group name (terminal actions are rejected at parse time). |
 
-`"*"` and `"**"` are not group names. A fallback is always reachable in its
-scope and its terminal rules compete with matching local rules; it is not
-tried only after a miss. For example, `"filesystem": {"/**": "default"}`
-retains the built-in filesystem baseline and credential protections, whereas
-`"**"` in `sandbox.filesystem` keeps its sandbox-runtime glob meaning
-(matching files under the current working directory). To
-reuse a global policy, name its group explicitly. Terminal wildcard rules
-keep their normal meaning; a path `*` matches only one component where
-supported. `codemode` source keys are always literal (even `"*"`); delegate
-at the tool-name level instead. For top-level `userShell`, shorthand `sandbox`, or shorthand
-`sandbox.<resource>`, use the group name directly—for example
-`"userShell": "default"`, `"sandbox": "default"` (delegating all four sandbox
-resources without `userShell`), or `"network": "default"` inside `sandbox`.
+`""`, `"*"`, and `"**"` are not valid group names, and whitespace-only keys
+(such as `"   "`) remain rejected everywhere. A `""` fallback is always
+reachable in its scope and its terminal rules compete with matching local
+rules; it is not tried only after a miss. Because `""` is separate from path
+patterns, you can combine delegation with a root rule in the same map—for
+example, `"filesystem": { "": "default", "/**": "allowRead" }` retains the
+built-in filesystem baseline and credential protections while making
+otherwise-unmatched paths read-only.
+
+`*` and `**` always follow pure pattern syntax rather than acting as special
+named-fallback keys:
+- In `tools` and command arguments, `*` does not span `/` (use `""` or `"**"`
+  for names containing `/`).
+- In `sandbox.filesystem`, `"**"` keeps its sandbox-runtime glob meaning
+  (matching files under the current working directory).
+- In `codemode`, source keys other than `""` are always literal (even `"*"`).
+
+To reuse a global policy, name its group explicitly. For top-level `userShell`,
+shorthand `sandbox`, or shorthand `sandbox.<resource>`, use the group name
+directly—for example `"userShell": "default"`, `"sandbox": "default"`
+(delegating all four sandbox resources via `""` without affecting `userShell`),
+or `"network": "default"` inside `sandbox`.
 
 For example, put this in the global file and assume no project policy and no
 symlinks:
@@ -543,7 +549,7 @@ shorthand string:
   catch-all `unixSockets` wildcard). It does not affect top-level `userShell`.
   `allowRead` is rejected on `sandbox`.
 - **Visible group name:** Delegates all four sandbox resources to that group
-  via each resource's named fallback key without affecting `userShell`.
+  via `""` without affecting `userShell`.
 
 Inside an object-valued `sandbox`, each resource key (`network`, `filesystem`,
 `unixSockets`, `unauthenticatedSocksProxy`) can itself be either a
@@ -551,22 +557,22 @@ pattern-to-target map or a shorthand string:
 
 - **Terminal action (`allow`, `deny`, `ask`, `pass`, plus `allowRead` on
   `filesystem`):** Applies as the broadest catch-all rule for that resource
-  (`network: "*"`, `filesystem: "/"`, `unauthenticatedSocksProxy: "127.0.0.1:*"`,
+  (`network` catch-all, `filesystem: "/"`, `unauthenticatedSocksProxy: "127.0.0.1:*"`,
   or a catch-all `unixSockets` wildcard). `allowRead` is accepted on
   `sandbox.filesystem` and rejected at parse time on `network`, `unixSockets`,
   and `unauthenticatedSocksProxy`.
-- **Visible group name:** Delegates that resource to the named group via its
-  fallback key without affecting `userShell` (for example,
-  `"network": "default"` or `"filesystem": "default"`).
+- **Visible group name:** Delegates that resource to the named group via `""`
+  without affecting `userShell` (for example, `"network": "default"` or
+  `"filesystem": "default"`).
 
 Any omitted resource key (`network`,
 `filesystem`, `unixSockets`, `unauthenticatedSocksProxy`) does **not** fall
 back to `"default"` or the active global group—unmatched lookups fall back to
 `ask` (and Unix sockets or unauthenticated SOCKS are not permitted unless
 explicitly allowed). To delegate a resource to another group, write a
-shorthand group name or its named fallback key explicitly (for example,
-`"network": "default"`, `"network": { "*": "default" }`,
-`"filesystem": { "/**": "default" }`, or `"sandbox": "default"`).
+shorthand group name or `""` explicitly (for example,
+`"network": "default"`, `"network": { "": "default" }`,
+`"filesystem": { "": "default", "/**": "allowRead" }`, or `"sandbox": "default"`).
 The resource maps below accept `pass`, `allow`, `deny`, `ask`, or another group
 visible to that file.
 
@@ -589,21 +595,30 @@ visible to that file.
 ##### Network (`sandbox.network`)
 
 - **Patterns:** Use an exact hostname/address, `*.example.com` (subdomains at
-  any depth, not the apex), or `*` (any valid host or address). Exact matches
-  come first, then longer suffixes, then `*`.
+  any depth, not the apex; requires at least two labels after `*.`), or `""`
+  for group fallback. In object maps (and session rules), bare `"*"` is
+  accepted **only** for `"deny"`—mirroring `@brglng/sandbox-runtime`'s
+  `deniedDomains` vs `allowedDomains` schema—and is rejected for `allow`,
+  `pass`, `ask`, or group names. Bare `"**"` is always rejected. Use string
+  shorthand (`"network": "pass"`, `"allow"`, `"ask"`, or `"deny"`) for
+  catch-all actions. Exact matches come first, then longer suffixes, then the
+  catch-all.
 - **Syntax:** Use ASCII hostnames (punycode for internationalized names).
   Ports, URL schemes and paths, and other wildcard syntax are not supported.
-- **Built-in:** The shipped `*` rule allows otherwise-unmatched valid
-  destinations through the runtime's proxies, not direct outbound connections.
+- **Built-in:** The shipped `"network": "pass"` rule allows otherwise-unmatched
+  valid destinations through the runtime's proxies, not direct outbound
+  connections.
 - **Approval:** Configured `ask` rules still require approval. An unavailable
   approval route means denial. A session grant covers only the exact host.
 
 ##### Filesystem (`sandbox.filesystem`)
 
-- **Paths:** Use literal paths (a directory covers its subtree) or append `/**`
-  to name a subtree explicitly. Paths can be absolute, project-relative, or
-  start with `~/`. Variable substitution and `..` are not supported. These
-  restrictions do not change `tools` argument globs.
+- **Paths:** Use literal paths (a directory covers its subtree), append `/**`
+  to name a subtree explicitly, use glob patterns (`*`, `**`, `?`, `[...]`,
+  including globs with trailing `/**` such as `src/*/**`), or use `""` for
+  group fallback. Paths can be absolute, project-relative, or start with `~/`.
+  Variable substitution and `..` are not supported. These restrictions do not
+  change `tools` argument globs.
 - **Precedence:** For literal rules the closest matching ancestor wins, and the
   built-in root catch-all ranks last. Supported rich globs outrank literal
   ancestors and are ranked by glob specificity. A denial on any resolved
@@ -612,26 +627,32 @@ visible to that file.
   including existing parents of new paths, and conservatively honor
   restrictions when an unresolved spelling may be an alias.
 
-See [filesystem support by platform](#filesystem-support-by-platform) for OS
-confinement limits.
+See [sandbox key semantics by platform](#filesystem-support-by-platform) for OS
+confinement behavior across macOS, Linux, and Windows.
 
 ##### Unix Sockets (`sandbox.unixSockets`)
 
 With the network layer active, Unix sockets are blocked unless a rule permits
 access.
 
+- **Patterns:** Use a concrete socket path, an explicit subtree ending in `/**`
+  (such as `/path/to/dir/**`), or `""` for group fallback. Bare `"*"`, bare
+  `"**"`, `"/**"`, and other glob patterns are rejected in object maps; use
+  string shorthand (`"unixSockets": "allow"|"deny"|"ask"|"pass"`) for
+  catch-all rules.
 - **macOS:** With a capable runtime, a literal allows one socket path; the
   pinned runtime also supports explicit `/**` subtrees. Relative paths are
-  resolved against the project, `~/` against home. Aliased paths, rich socket
-  globs, and subtree grants with denied descendants that the backend cannot
-  represent are rejected. Literal sockets outrank subtrees; narrower matching
-  subtrees outrank broader ones.
-- **Linux and Android:** Unix sockets cannot be granted by path.
+  resolved against the project, `~/` against home. Aliased paths and subtree
+  grants with denied descendants that the backend cannot represent are
+  rejected. Literal sockets outrank subtrees; narrower matching subtrees
+  outrank broader ones.
+- **Linux, Android, and Windows:** Unix sockets cannot be granted by path.
 - **Catch-all (`allowAllUnixSockets`):** When a string-valued `sandbox` or
   `sandbox.unixSockets` resolves Unix sockets to `allow` or `pass`, the
-  runtime enables `allowAllUnixSockets` on both macOS and Linux. Any
-  overlapping explicit `deny` or `ask` Unix socket rule is rejected because
-  the backend allowlist cannot carve out a denial inside an all-sockets grant.
+  runtime enables `allowAllUnixSockets` on both macOS and Linux (on Linux this
+  also unblocks `AF_VSOCK`). Any overlapping explicit `deny` or `ask` Unix
+  socket rule is rejected because the backend allowlist cannot carve out a
+  denial inside an all-sockets grant.
 - **Rules:** `allowRead` is only valid for filesystem rules (resolving a Unix
   socket rule to `allowRead` is a configuration error; allowing a socket does
   not make its protocol read-only). User-configured rules do not support
@@ -655,10 +676,12 @@ in the permitted `known_hosts` file).
 These rules match the runtime-owned host listener `127.0.0.1:<assigned-port>`,
 not the requested destination.
 
-- **Endpoints:** Use a literal such as `127.0.0.1:45678` or a glob such as
-  `127.0.0.1:*` or `127.0.0.1:45[0-9]??`. The supported operators are `*`, `?`,
-  and simple digit classes. `localhost:` normalizes to `127.0.0.1:` without
-  a DNS lookup. Both host and port are required.
+- **Endpoints:** Use a literal such as `127.0.0.1:45678`, a loopback listener
+  glob such as `127.0.0.1:*` or `127.0.0.1:45[0-9]??`, or `""` for group
+  fallback. The supported operators are `*`, `?`, and simple digit classes.
+  `localhost:` normalizes to `127.0.0.1:` without a DNS lookup. Both host and
+  port are required; bare `"*"` and bare `"**"` are rejected in object maps
+  (use string shorthand for a catch-all `127.0.0.1:*` rule).
 - **Migration:** Destination-only patterns such as `*.example.com` are
   rejected. Move them to `sandbox.network` and add a separate listener rule
   only if you intend to permit no-auth access.
@@ -707,29 +730,35 @@ authentication path. Linux cannot use the macOS SSH-agent socket grant.
 
 #### Filesystem Support by Platform
 
-| Path pattern | macOS | Linux / Android |
-| --- | --- | --- |
-| Literal path or trailing `/**` | Native subtree rules | Native mounts for writes and existing denied paths |
-| Interior `*`, `**`, `?`, and simple bracket classes (e.g. `[a-z]`) | Live OS patterns when representable | Supported `allowRead` snapshots only |
+Sandbox key syntax and platform semantics align with `@brglng/sandbox-runtime`:
+
+| Resource / key pattern | macOS (Seatbelt) | Linux / Android (bubblewrap) | Windows (`srt-win` / `mxc`) |
+| --- | --- | --- | --- |
+| `sandbox.filesystem` literal path or trailing `/**` | Native Seatbelt `subpath` rules (covers path and subtree) | Native bind mounts (`--bind`/`--ro-bind`) and `tmpfs`/`/dev/null` masks | Concrete normalized paths with ACL / sandbox rules |
+| `sandbox.filesystem` `*`, `**`, `?`, `[...]` (including globs with trailing `/**` such as `src/*/**`) | Live Seatbelt `regex` rules (dynamically matches new files); `deny`/`ask` globs also cover their subtrees | Expanded at launch time by walking the static base directory into existing concrete paths (launch-time snapshot) | Only `*` and `?` are glob metacharacters (`[` and `]` are literal filename characters); expanded case-insensitively at launch time |
+| `sandbox.network` exact host, `*.example.com`, bare `*` (`deny` only), string shorthand | Proxy-based host filtering (`*` is `deniedDomains`-only; `**` rejected) | Proxy-based host filtering (`*` is `deniedDomains`-only; `**` rejected) | Proxy-based host filtering (`*` is `deniedDomains`-only; `**` rejected) |
+| `sandbox.unixSockets` literal path, `/dir/**`, string shorthand | Literal (`allowUnixSocketPaths`), subtree (`allowUnixSockets`), or catch-all (`allowAllUnixSockets`); bare `*`/`**` rejected | Per-path grants rejected (`seccomp` cannot filter by path); string shorthand `allow`/`pass` enables `allowAllUnixSockets` (also unblocks `AF_VSOCK`); bare `*`/`**` rejected | Per-path grants rejected; bare `*`/`**` rejected |
+| `sandbox.unauthenticatedSocksProxy` `127.0.0.1:<port>`, `127.0.0.1:*`, string shorthand | Matches host loopback listener (`*`, `?`, digit classes); bare `*`/`**` rejected | Matches assigned host loopback listener behind namespace bridge; bare `*`/`**` rejected | Not used (no scoped unauthenticated SOCKS listener path); bare `*`/`**` rejected |
+| `""` in any sandbox resource map | Universal group fallback (group names only) | Universal group fallback (group names only) | Universal group fallback (group names only) |
 
 - **Platform glob semantics:** Sandbox filesystem glob resolution follows the
   running platform’s sandbox backend rules. On POSIX platforms (macOS, Linux,
-  Android), `*`, `**`, `?`, and `[...]` character classes match backend parsing
-  (`^`, `!`, `*`, and `?` are literal members inside `[...]`, and invalid or
-  unclosed brackets are treated as literal text), and on macOS `deny`/`ask`
-  globs cover their subtrees without widening `allow`/`pass`/`allowRead` read
-  grants. On Windows, `[` and `]` are treated as literal characters.
+  Android), `*` matches within one path segment, `**` spans path segments
+  (`**/` matches zero or more directories), `?` matches one non-separator
+  character, and `[...]` matches a character set (`^`, `!`, `*`, and `?` are
+  literal members inside `[...]`, and invalid or unclosed brackets are treated
+  as literal text). On macOS, `deny`/`ask` globs cover their subtrees without
+  widening `allow`/`pass`/`allowRead` read grants. On Windows, `[` and `]` are
+  treated as literal characters and only `*` and `?` trigger glob expansion.
 - **macOS globs:** The runtime rejects conflicting glob overlap, grants that
   may intersect a deny, and read-only rules that conflict with narrower write
   grants.
-- **Linux / Android mounts:** New host paths outside a mounted denial are
-  not continuously monitored. Snapshots cover existing unaliased regular files
-  below an existing literal read-denied directory. Future matches stay hidden
-  by that denial until a new launch. The runtime rejects additional nested
-  denials that may overlap the glob, rich write rules, and rich read denials.
-  Verified SSH files and supported snapshots are mounted read-only without
-  exposing the rest of the directory.
-- **Both:** A named rule involving a rich glob must have a representable
+- **Linux / Android mounts:** Because bubblewrap cannot evaluate regexes at
+  runtime, globs are expanded against the filesystem at launch time. New host
+  paths outside a mounted denial are not continuously monitored until a new
+  launch. Verified SSH files and supported read-only snapshots are mounted
+  read-only without exposing the rest of the directory.
+- **All backends:** A named rule involving a rich glob must have a representable
   intersection with its gates. An identical glob or an enclosing literal gate
   is supported; ambiguous overlaps are rejected at compilation. An allow
   inside a literal denied subtree is rejected where

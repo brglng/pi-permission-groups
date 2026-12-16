@@ -102,14 +102,6 @@ function socksEndpointPattern(pattern: string): string | undefined {
   } catch { return; }
 }
 
-function namedFallback(pattern: string, destination: string, key: "*" | "**"): boolean {
-  return pattern === key && !isTerminalAction(destination);
-}
-
-function resourceFallback(kind: Resource, pattern: string, destination: string): boolean {
-  return kind !== "filesystem" && namedFallback(pattern, destination, kind === "unixSockets" ? "**" : "*");
-}
-
 function resourcePattern(kind: Resource, pattern: string) {
   if (kind === "network") return pattern === "*" ? pattern : domainPattern(pattern);
   if (kind === "unauthenticatedSocksProxy") return socksEndpointPattern(pattern);
@@ -127,12 +119,11 @@ function resourcePatternError(kind: Resource, pattern: string): string {
 }
 
 function resourceActionError(kind: Resource, pattern: string, action: string): string | undefined {
+  if (kind === "network" && pattern === "*" && action !== "deny") {
+    return 'network wildcard "*" is only valid for "deny"; use string shorthand (e.g. "network": "pass") or "" for group fallback';
+  }
   if (kind === "unixSockets" && process.platform !== "darwin" && (action === "allow" || action === "pass")) {
     return "Unix socket path grants are only supported on macOS";
-  }
-  if (kind === "filesystem" && (process.platform === "linux" || process.platform === "android") &&
-      isSandboxGlob(pattern) && isAction(action)) {
-    return "Linux rich filesystem globs support only verified allowRead snapshots under a literal read denial";
   }
 }
 
@@ -155,11 +146,13 @@ function invalid(location: string, message: string): never {
   throw new Error(`${location}: ${message}`);
 }
 
-function entries(value: unknown, location: string, allowedKeys?: string[]) {
+function entries(value: unknown, location: string, allowedKeys?: string[], allowEmptyKey = false) {
   if (!isRecord(value)) invalid(location, "expected an object");
   const result = Object.entries(value);
   for (const [key] of result) {
-    if (!key.trim() || key.includes("\0")) invalid(location, "invalid empty or NUL-containing key");
+    if ((allowEmptyKey ? key !== "" && !key.trim() : !key.trim()) || key.includes("\0")) {
+      invalid(location, "invalid empty or NUL-containing key");
+    }
     if (allowedKeys && !allowedKeys.includes(key)) invalid(location, `unknown key ${JSON.stringify(key)}`);
   }
   return result;
@@ -170,8 +163,8 @@ function target(value: unknown, location: string): string {
   return value;
 }
 
-function targets(value: unknown, location: string): Rules<string> {
-  return new Map(entries(value, location).map(([pattern, name]) => [pattern, target(name, `${location}.${pattern}`)]));
+function targets(value: unknown, location: string, allowEmptyKey = false): Rules<string> {
+  return new Map(entries(value, location, undefined, allowEmptyKey).map(([pattern, name]) => [pattern, target(name, `${location}.${pattern}`)]));
 }
 
 function pathGlobSubstitution(value: string, location: string, source: string): string {
@@ -195,21 +188,28 @@ function expandPathGlob(pattern: string, location: string, allowedEnvironmentVar
   return home.endsWith("/") && suffix.startsWith("/") ? home + suffix.slice(1) : home + suffix;
 }
 
+function matchesToolSelector(tool: string, pattern: string): boolean {
+  return pattern === "" || posix.matchesGlob(tool, pattern);
+}
+
 function hasPathSelector(pattern: string) {
-  return [...fileTools, ...searchTools].some((tool) => posix.matchesGlob(tool, pattern));
+  return [...fileTools, ...searchTools].some((tool) => matchesToolSelector(tool, pattern));
 }
 
 function toolValue(value: unknown, pattern: string, location: string, allowedEnvironmentVariables: ReadonlySet<string>): ToolRule {
   if (!isRecord(value)) return target(value, location);
   const hasPaths = hasPathSelector(pattern);
-  const hasCommands = [...commandTools].some((tool) => posix.matchesGlob(tool, pattern));
-  const hasSource = posix.matchesGlob("codemode", pattern);
+  const hasCommands = [...commandTools].some((tool) => matchesToolSelector(tool, pattern));
+  const hasSource = matchesToolSelector("codemode", pattern);
   if (!hasPaths && !hasCommands && !hasSource) {
     invalid(location, "object rules must match at least one path, command, or source tool");
   }
-  const raw = targets(value, location);
+  const raw = targets(value, location, true);
+  if (raw.has("") && isTerminalAction(raw.get("")!)) {
+    invalid(location, 'group fallback key "" must reference a group name');
+  }
   const paths = hasPaths ? [...raw].map(([glob, name]): [string, string] =>
-    [expandPathGlob(glob, location, allowedEnvironmentVariables), name]) : undefined;
+    [glob === "" ? "" : expandPathGlob(glob, location, allowedEnvironmentVariables), name]) : undefined;
   return { raw, paths };
 }
 
@@ -232,7 +232,7 @@ function validSessionPathGlob(pattern: unknown, expanded: unknown): boolean {
 }
 
 function supportsArgumentSelector(pattern: string): boolean {
-  return hasPathSelector(pattern) || [...commandTools, "codemode"].some((tool) => posix.matchesGlob(tool, pattern));
+  return hasPathSelector(pattern) || [...commandTools, "codemode"].some((tool) => matchesToolSelector(tool, pattern));
 }
 
 function uniqueEntries(value: unknown, valid: (entry: unknown[]) => boolean): boolean {
@@ -289,7 +289,7 @@ export function updateSessionRules(current: SessionRules, [kind, second, third, 
       const error = resourceActionError("filesystem", normalized, action);
       if (error) invalid(at, error);
       rules.set(normalized, action);
-      if (pattern.endsWith("/**")) subtrees.add(normalized);
+      if (!isSandboxGlob(normalized) && pattern.endsWith("/**")) subtrees.add(normalized);
       else subtrees.delete(normalized);
     }
     return { ...current, filesystem: [...rules], filesystemSubtrees: [...subtrees] };
@@ -359,7 +359,7 @@ function parseConfig(value: unknown, global: boolean, inherited?: Config["groups
     }
     const value = group.get("tools");
     const toolsLocation = `${location}.tools`;
-    const tools = new Map<string, ToolRule>(group.has("tools") ? entries(value, toolsLocation).map(([pattern, rule]) =>
+    const tools = new Map<string, ToolRule>(group.has("tools") ? entries(value, toolsLocation, undefined, true).map(([pattern, rule]) =>
       [pattern, toolValue(rule, pattern, `${toolsLocation}.${pattern}`, allowedEnvironmentVariables)]) : []);
     const userShell = group.has("userShell") ? target(group.get("userShell"), `${location}.userShell`) : undefined;
     const sandbox = emptySandbox();
@@ -378,7 +378,7 @@ function parseConfig(value: unknown, global: boolean, inherited?: Config["groups
           else if (kind === "unauthenticatedSocksProxy") sandbox.unauthenticatedSocksProxy.set("127.0.0.1:*", destination);
           else unixSocketsWildcard = destination;
         } else {
-          sandbox[kind].set(kind === "filesystem" ? "/" : kind === "unixSockets" ? "**" : "*", destination);
+          sandbox[kind].set("", destination);
         }
       };
       if (isRecord(sandboxValue)) {
@@ -388,7 +388,12 @@ function parseConfig(value: unknown, global: boolean, inherited?: Config["groups
           const at = `${sandboxLocation}.${kind}`;
           const sectionValue = sections.get(kind);
           if (isRecord(sectionValue)) {
-            for (const [pattern, destination] of targets(sectionValue, at)) {
+            for (const [pattern, destination] of targets(sectionValue, at, true)) {
+              if (pattern === "") {
+                if (isTerminalAction(destination)) invalid(at, 'group fallback key "" must reference a group name');
+                sandbox[kind].set("", destination);
+                continue;
+              }
               const variable = environmentVariablePattern.exec(pattern)?.[1];
               const socketVariable = shipped && name === "default" && kind === "unixSockets" ? variable : undefined;
               const socksVariable = kind === "unauthenticatedSocksProxy" ? variable : undefined;
@@ -399,14 +404,13 @@ function parseConfig(value: unknown, global: boolean, inherited?: Config["groups
                 invalid(at, `runtime endpoint variable ${socksVariable} is not allowed for unauthenticatedSocksProxy rules`);
               }
               const optionalSocket = socketVariable !== undefined;
-              const fallback = resourceFallback(kind, pattern, destination);
-              const normalized = optionalSocket || socksVariable || fallback ? pattern : resourcePattern(kind, pattern);
+              const normalized = optionalSocket || socksVariable ? pattern : resourcePattern(kind, pattern);
               if (normalized === undefined) invalid(at, resourcePatternError(kind, pattern));
               const error = optionalSocket ? undefined : resourceActionError(kind, normalized, destination);
               if (error) invalid(at, error);
               if (sandbox[kind].has(normalized)) invalid(at, `duplicate pattern ${JSON.stringify(pattern)}`);
               sandbox[kind].set(normalized, destination);
-              if (kind === "filesystem" && pattern.endsWith("/**")) filesystemSubtrees.add(normalized);
+              if (kind === "filesystem" && !isSandboxGlob(normalized) && pattern.endsWith("/**")) filesystemSubtrees.add(normalized);
             }
           } else {
             applySandboxString(kind, target(sectionValue, at), at);
@@ -502,8 +506,9 @@ function matches<T>(rules: Rules<T>, value: string, applicable: (rule: T) => boo
   fallback: (pattern: string, rule: T) => boolean = () => false) {
   return [...rules].flatMap(([pattern, rule]) => {
     if (!applicable(rule)) return [];
+    if (fallback(pattern, rule)) return [{ rule, specificity: globSpecificity("**") }];
     if (pattern === value) return [{ rule, specificity: exactSpecificity }];
-    return fallback(pattern, rule) || posix.matchesGlob(value, pattern) ? [{ rule, specificity: globSpecificity(pattern) }] : [];
+    return posix.matchesGlob(value, pattern) ? [{ rule, specificity: globSpecificity(pattern) }] : [];
   }).sort((a, b) => compareSpecificity(a.specificity, b.specificity));
 }
 
@@ -547,18 +552,28 @@ function resolveTools(config: Pick<Config, "groups" | "defaultGroup"> | undefine
     return matcher ??= pathGlobMatcher(cwd, subject);
   }
   const toolRules = (group: Group) => matches(group.tools, tool, (rule) => hasSubject || typeof rule === "string",
-    (pattern, rule) => typeof rule === "string" && namedFallback(pattern, rule, "*"));
+    (pattern) => pattern === "");
   let safetyDeny = false;
   type Target = { name: string; specificity: Specificity; alias?: boolean };
   function toolTargets(group: Group, rule: ToolRule): Target[] {
     if (typeof rule === "string") return [{ name: rule, specificity: unconditionalSpecificity }];
     if (hasSource) {
-      const name = typeof subject === "string" ? rule.raw.get(subject) : undefined;
-      return name === undefined ? [] : [{ name, specificity: exactSpecificity }];
+      const matched: Target[] = [];
+      if (typeof subject === "string" && subject !== "") {
+        const name = rule.raw.get(subject);
+        if (name !== undefined) matched.push({ name, specificity: exactSpecificity });
+      }
+      const fallback = rule.raw.get("");
+      if (fallback !== undefined) matched.push({ name: fallback, specificity: [] });
+      return matched;
     }
     if (!hasPath) {
-      return typeof subject === "string" ? matches(rule.raw, subject, undefined, (pattern, name) => namedFallback(pattern, name, "*"))
-        .map(({ rule, specificity }) => ({ name: rule, specificity })) : [];
+      if (typeof subject !== "string") {
+        const fallback = rule.raw.get("");
+        return fallback === undefined ? [] : [{ name: fallback, specificity: [] }];
+      }
+      return matches(rule.raw, subject, undefined, (pattern) => pattern === "")
+        .map(({ rule, specificity }) => ({ name: rule, specificity }));
     }
     if (!rule.paths?.length) return [];
     const matcher = matcherFor(group);
@@ -568,7 +583,7 @@ function resolveTools(config: Pick<Config, "groups" | "defaultGroup"> | undefine
       return [];
     }
     return [...rule.paths].flatMap(([pattern, name]) => {
-      if (namedFallback(pattern, name, "**")) return [{ name, alias: false, specificity: globSpecificity(pattern) }];
+      if (pattern === "") return [{ name, alias: false, specificity: [] }];
       const { direct, linked } = matcher.match(pattern, session?.cwd);
       const exact = session ? pattern === subject && (session.cwd === cwd || isAbsolute(pattern)) :
         !/[*?\[\]{}()]/.test(pattern) || pattern === subject;
@@ -798,8 +813,13 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
     return result;
   }
   function hostCandidates(host: string): ResourceCandidates {
-    return (rules) => [...rules].flatMap(([pattern, name]) => pattern === "*" || matchesDomain(host, pattern)
-      ? [{ name, pattern, specificity: pattern === host ? exactSpecificity : pattern === "*" ? [2] : [1, -pattern.length] }] : []);
+    return (rules) => [...rules].flatMap(([pattern, name]) => {
+      if (pattern === "") return [{ name, pattern, specificity: [] }];
+      if (pattern === "*" || matchesDomain(host, pattern)) {
+        return [{ name, pattern, specificity: pattern === host ? exactSpecificity : pattern === "*" ? [2] : [1, -pattern.length] }];
+      }
+      return [];
+    });
   }
   function resolveUserShell(group: Group): RankedDecision | undefined {
     const name = group.userShell;
@@ -846,7 +866,7 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
   const literalRoots = (exactMacOS = false) => [...new Set(resourcePatterns("filesystem").flatMap(([pattern, group]) => {
     const rules = group.sandbox.filesystem;
     const destination = rules.get(pattern)!;
-    if (isSandboxGlob(pattern) ||
+    if (pattern === "" || isSandboxGlob(pattern) ||
         (pattern === "/" && (destination === "allowRead" || !isTerminalAction(destination))) ||
         (rules === builtinRoots && readException(pattern) && !unaliasedRegularFile(expandHome(pattern)))) return [];
     const resolved = rulePaths(pattern, rules);
@@ -863,6 +883,7 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
       return distance === undefined ? undefined : { distance };
     };
     return (rules, subtrees) => [...rules].flatMap<ResourceCandidate>(([pattern, name]) => {
+      if (pattern === "") return [{ name, specificity: [] }];
       if (rules === builtinRoots && pattern === "/") return [{ name, specificity: [3] }];
       if (rules === builtinRoots && readException(pattern) &&
           (symbolic || path !== expandHome(pattern) || !unaliasedRegularFile(path))) return [];
@@ -914,6 +935,11 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
     function visit(group: Group, scopes: Scope[]) {
       const rules = group.sandbox.filesystem;
       for (const [pattern, name] of rules) {
+        if (pattern === "") {
+          const target = groups.get(name);
+          if (target) visit(target, scopes);
+          continue;
+        }
         const glob = isSandboxGlob(pattern);
         for (const path of rulePaths(pattern, rules)) {
           const scope = { path, glob, base: glob ? sandboxGlobBase(path) : path };
@@ -956,13 +982,13 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
       const optionalRule = (pattern: string, rules: Rules<string>) => rules === shippedRules && environmentVariablePattern.test(pattern);
       const entries = resourcePatterns(kind).flatMap(([pattern, group]) => {
         const rules = group.sandbox[kind];
-        return optionalRule(pattern, rules) || resourceFallback(kind, pattern, rules.get(pattern)!) ? [] : [socketRule(pattern, rules)];
+        return pattern === "" || optionalRule(pattern, rules) ? [] : [socketRule(pattern, rules)];
       });
       const candidates = (path: string, subtree: boolean, optionalPattern?: string): ResourceCandidates => (rules, _subtrees, wildcard) => {
         const match = nativePathMatcher(path);
         const matched: ResourceCandidate[] = [...rules].flatMap(([pattern, name]) => {
           if (optionalRule(pattern, rules)) return pattern === optionalPattern ? [{ name, specificity: exactSpecificity }] : [];
-          if (resourceFallback(kind, pattern, name)) return [{ name, specificity: [] }];
+          if (pattern === "") return [{ name, specificity: [] }];
           const root = socketRule(pattern, rules);
           const result = match(root.path);
           return result && (root.subtree || (!subtree && result.distance === 0))
@@ -973,7 +999,7 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
       };
       const wildcardCandidates: ResourceCandidates = (rules, _subtrees, wildcard) => {
         const matched: ResourceCandidate[] = [...rules].flatMap(([pattern, name]) =>
-          resourceFallback(kind, pattern, name) ? [{ name, specificity: [] }] : []);
+          pattern === "" ? [{ name, specificity: [] }] : []);
         if (wildcard !== undefined) matched.push({ name: wildcard, specificity: [2] });
         return matched;
       };
@@ -1025,7 +1051,7 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
     unauthenticatedSocksEndpointDecision(includeShipped = true) {
       if (!resourcePatterns(socksKind).some(([pattern, group]) => {
         const rules = group.sandbox[socksKind];
-        return !resourceFallback(socksKind, pattern, rules.get(pattern)!) && (includeShipped || rules !== shippedSocks);
+        return pattern !== "" && (includeShipped || rules !== shippedSocks);
       })) return;
       return (endpoint) => {
         if (!isSocksListenerEndpoint(endpoint)) return { action: "deny" };
@@ -1033,7 +1059,7 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
           if (!includeShipped && rules === shippedSocks) return [];
           return [...rules].flatMap(([pattern, name]) => {
             // The variable stands for this verified endpoint, not process.env.
-            if (resourceFallback(socksKind, pattern, name)) return [{ name, pattern, specificity: [] }];
+            if (pattern === "") return [{ name, pattern, specificity: [] }];
             if (pattern === socksEndpointVariablePattern) return [{ name, pattern, specificity: [1] }];
             if (pattern === endpoint) return [{ name, pattern, specificity: exactSpecificity }];
             if (!sandboxGlobMatcher(pattern, { platform: "linux" }).test(endpoint)) return [];
@@ -1075,7 +1101,7 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
       const candidates = filesystemCandidates(path, true, false, true);
       const matches = nativePathMatcher(path);
       const mayReach = (pattern: string, rules: Rules<string>) => {
-        if (isSandboxGlob(pattern)) return true;
+        if (pattern === "" || isSandboxGlob(pattern)) return true;
         // The compiled restriction covers descendants too. Only prune a named
         // edge if every spelling is disjoint in both directions.
         return rulePaths(pattern, rules).some((root) => {
@@ -1088,7 +1114,7 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
       return !resourcePatterns("filesystem", mayReach).some(([pattern, group, subtree]) => {
         const rules = group.sandbox.filesystem;
         const target = rules.get(pattern)!;
-        if (!subtree || (pattern === "/" && (target === "allowRead" || !isTerminalAction(target))) || !rulePaths(pattern, rules).some((root) => matches(root))) return false;
+        if (pattern === "" || !subtree || (pattern === "/" && (target === "allowRead" || !isTerminalAction(target))) || !rulePaths(pattern, rules).some((root) => matches(root))) return false;
         const destination = { name: target, specificity: [] };
         const read = resourceResolver("filesystem", candidates, "read").target(group, destination)?.action;
         const write = resourceResolver("filesystem", candidates, "write").target(group, destination)?.action;
@@ -1097,6 +1123,7 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
     },
     assertUnaliasedFilesystemRules() {
       for (const [pattern, group] of resourcePatterns("filesystem")) {
+        if (pattern === "") continue;
         const rules = group.sandbox.filesystem;
         if (rules === builtinRoots && readException(pattern) && !unaliasedRegularFile(expandHome(pattern))) continue;
         if (builtinHomeDeny(pattern, rules)) continue;
