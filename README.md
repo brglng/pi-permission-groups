@@ -447,40 +447,39 @@ Commands are never retried automatically.
 
 #### Pi2 and FFF Companion Search
 
-To enable Pi2 companion search, set `"trustedPi2Installation": "/absolute/path/to/pi2.nvim"`
-at the top level of your global permission-groups `config.json` before launching
-Pi. The setting is optional and has no default. Use a literal absolute path,
-or a literal path starting with `~/` (`~` alone means the current user's home).
-Other users' home shortcuts such as `~otheruser` are not supported. The setting
-is not allowed in project configuration, even for trusted projects. The
-user config must be a regular file at its canonical path, and neither the
-config nor the installation may be inside the workspace.
+Companion search extensions are discovered lazily from the tool registry
+(`sourceInfo.path`) when `grep`, `find`, `fffind`, `ffgrep`, or `fff-multi-grep`
+is encountered—no `config.json` path setting is required, and extensions loaded
+after `pi-permission-groups` or registering tools dynamically are discovered
+automatically.
 
-`sandbox_grep` and `sandbox_find` reuse Pi2's options and implementation if the
-corresponding effective tool comes from that installation's CLI-loaded
-`extensions/search-tools.ts`. With filesystem
-confinement required, use these aliases for Pi2 search. If the Pi2 CLI search
-owner cannot be verified, the extension will not substitute stock search.
-With filesystem confinement off, canonical Pi2 searches follow ordinary tool
-policy. Pi2 does not replace the built-in `ls` tool.
+For any discovered companion entry, `sourceInfo.path` must be an absolute path
+to a canonical regular file outside the current workspace. Its file identity
+(`realpath`, device, inode, size, and ctime) is pinned on first discovery; if
+the file is modified, replaced, symlinked, or falls inside the workspace, trust
+is rejected or revoked and the worker will not run it.
 
-For FFF tools, the extension does not check which extension provides `fffind`,
-`ffgrep`, or `fff-multi-grep`. Whenever those tools exist in the tool registry
-(and `@ff-labs/pi-fff` is installed by Pi in its global npm directory outside
-the workspace), the extension assumes they are provided by `@ff-labs/pi-fff`,
-provides the corresponding `sandbox_fffind`, `sandbox_ffgrep`, and
+`sandbox_grep` and `sandbox_find` reuse a foreign search tool's options and
+implementation (such as Pi2's `extensions/search-tools.ts`) inside the confined
+worker when its entry is verified. With filesystem confinement required, use
+these aliases for companion search. If a Pi2 search owner cannot be verified,
+the extension will not substitute stock search. With filesystem confinement off,
+canonical searches follow ordinary tool policy. Pi2 does not replace the
+built-in `ls` tool.
+
+For FFF tools (`fffind`, `ffgrep`, `fff-multi-grep`), the extension discovers
+and pins the entry from `sourceInfo.path` (validating `package.json` when loaded
+from `@ff-labs/pi-fff`, and falling back to Pi's global `@ff-labs/pi-fff`
+installation outside the workspace when `sourceInfo.path` is omitted), provides
+the corresponding `sandbox_fffind`, `sandbox_ffgrep`, and
 `sandbox_fff-multi-grep` aliases for whichever of those tools exist in the tool
-registry, and
-runs `@ff-labs/pi-fff`'s implementation inside the confined worker. Project
-installations and lookalike files are not loaded by the worker.
+registry, and runs the pinned implementation inside the confined worker.
+Project-local installations and lookalike files inside the workspace are never
+loaded by the worker.
 Companion searches return only their per-call framed result or error. Worker
 stdout carries the protocol, stderr can contain private or unrelated runtime
 output, and a retained worker's exit status is not a per-call exit code. Those
 process streams and worker exit statuses are not shown.
-
-The trust setting and installation identities are pinned when the extension
-first starts in a Pi process. `/reload` does not add or change trust. Restart Pi
-after changing the setting or moving or updating a trusted installation.
 
 - **Platform and privacy:** Companion workers (`pi2.nvim`
   `sandbox_find`/`sandbox_grep` and `sandbox_ff*`) are supported on **both

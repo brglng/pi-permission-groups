@@ -15,8 +15,8 @@ import { domainHost, filesystemPattern, filesystemPaths, isWithin, nativeAbsolut
 import { filesystemGrantKey, matchesFilesystemGrant, matchesToolGrant, socksListenerGrantKey, permissionCommandCompletions, sessionCommandWords, updateEnforcement, type ApprovalScope, type FilesystemApprovalScope, type SessionGrant, type SessionState, type SocksListenerApprovalScope, type ToolGrant } from "./session-state.ts";
 import { buildSandboxFilesystem, findSandboxPowerShell, requireExactMacOSFilesystem, sandboxedBash, sandboxPowerShellCommand, sandboxFailureDiagnostic, SandboxBackendError, SandboxExecutorError, SandboxFilesystemGrantError, SandboxFilesystemPolicyError, shellGrantTarget, type ExactMacOSFilesystem, type FilesystemGrant, type SandboxFilesystemDiagnostic, type SandboxProcessStatus } from "./sandbox-runtime.ts";
 import { runSandboxSearch, validateSearchInput } from "./sandbox-search.ts";
-import { companionRequest, compileCompanionFilesystem, compileFffFilesystem, fffTools, isFffTool, requireCompanionBackend, requireFffWorkspace, startCompanionWorker, supportsCompanionBackend,
-  startupSearchTrust, validateCompanionInput,
+import { captureSearchTrust, companionRequest, compileCompanionFilesystem, compileFffFilesystem, fffTools, isFffTool, requireCompanionBackend, requireFffWorkspace, startCompanionWorker, supportsCompanionBackend,
+  validateCompanionInput,
   type SearchOwner, type SearchTool } from "./sandbox-companion.ts";
 
 type ShellTool = "bash" | "powershell";
@@ -1227,7 +1227,7 @@ export async function authorizeSocksListener(endpoint: string, tool: string, cwd
 }
 
 export default function permission(pi: ExtensionAPI) {
-  const trustedSearchOwner = startupSearchTrust();
+  const trustedSearchOwner = captureSearchTrust();
   const nativeCalls = new Map<string, NativeGuard>();
   const callVersions = new Map<string, { version: string; calledName: string; input?: string }>();
   const previews = deferToolPreviews(pi, (id) => { nativeCalls.delete(id); shellApprovals.delete(id); callVersions.delete(id); });
@@ -1491,9 +1491,12 @@ export default function permission(pi: ExtensionAPI) {
   const stockLs = createLsToolDefinition(process.cwd());
   registerCheckedTool({ ...stockLs, execute: (id, params, signal, update, ctx) => executeLs("ls", id, params, signal, update, ctx) });
   const registeredAliases = new Map<string, { parameters: ToolInfo["parameters"]; sourceParameters: ToolInfo["parameters"]; owner?: string }>();
-  const companionOwner = (tool: ConfinedTool, registry = pi.getAllTools()) =>
-    tool === "grep" || tool === "find" || isFffTool(tool)
-      ? trustedSearchOwner(tool, registry.find(({ name }) => name === tool), sessionState.rules.cwd) : undefined;
+  const companionOwner = (tool: ConfinedTool, registry = pi.getAllTools()) => {
+    if (tool !== "grep" && tool !== "find" && !isFffTool(tool)) return;
+    const info = registry.find(({ name }) => name === tool);
+    if (!info || info.sourceInfo?.source === "builtin" || ownsTool(info, checkedToolParameters.get(tool))) return;
+    return trustedSearchOwner(tool, info, sessionState.rules.cwd);
+  };
   let pi2RpcSession = false;
   const omittedRunAliases = new Set<string>();
   function needsPi2Companion(tool: ConfinedTool, registry: ToolInfo[]): boolean {

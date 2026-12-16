@@ -8,7 +8,7 @@ import { connect, createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import { setImmediate, setTimeout } from "node:timers/promises";
-import test, { after, before, beforeEach } from "node:test";
+import test, { after, beforeEach } from "node:test";
 import { stripVTControlCharacters } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, getCurrentTools } from "@earendil-works/pi-ai";
@@ -17,7 +17,6 @@ import { visibleWidth } from "@earendil-works/pi-tui";
 import { requestApproval, requestCanonicalLease, requestScopedApproval, requestSessionState, serveApprovals } from "../extensions/approval-relay.ts";
 import permission, { authorizeSocksListener, shellFilesystemRetryGuidance } from "../extensions/permission.ts";
 import { buildSandboxFilesystem, findSandboxPowerShell, SandboxExecutorError, sandboxedBash, sandboxPowerShellCommand } from "../extensions/sandbox-runtime.ts";
-import { startupSearchTrust } from "../extensions/sandbox-companion.ts";
 import { isSandboxGlob, nativeFilesystemPaths, sandboxFilesystemPattern, sandboxGlobBase, sandboxGlobMatcher } from "../extensions/sandbox-policy.ts";
 import { emptySessionRules, isSessionRules, loadPolicy, PolicyConfigurationError, updateSessionRules } from "../extensions/policy.ts";
 import { filesystemGrantKey, isApprovalScope, isSessionState, socksListenerGrantKey } from "../extensions/session-state.ts";
@@ -73,22 +72,6 @@ const askOption = (dialog, index) => {
 };
 
 initTheme("dark", false);
-
-before(() => {
-  // Simulate one process startup, before the per-session agent fixtures below.
-  const agent = join(pi2Install, "agent");
-  const path = join(agent, "extensions", "pi-permission-groups", "config.json");
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, JSON.stringify({ trustedPi2Installation: pi2Install }));
-  const previous = process.env[agentDirKey];
-  try {
-    process.env[agentDirKey] = agent;
-    startupSearchTrust();
-  } finally {
-    if (previous === undefined) delete process.env[agentDirKey];
-    else process.env[agentDirKey] = previous;
-  }
-});
 
 beforeEach((t) => {
   for (const key of [scopeKey, pickerKey, agentDirKey, "PI_SUBAGENT_CHILD", "PI_SUBAGENT_PARENT_SESSION"]) {
@@ -4707,8 +4690,8 @@ test("Pi2 search never substitutes stock aliases for an unverified CLI owner", a
 test("sandbox_grep and sandbox_find withhold native replacements for a lost Pi2 source outside RPC", async () => {
   const { workspace, call, foreign, emit, pi, tools } = setup(aliasPolicy, "tui");
   mkdirSync(workspace);
-  const path = join(dirname(workspace), "pi2-search-link.ts");
-  symlinkSync(pi2Search, path);
+  const path = join(dirname(workspace), "pi2-search-copy.ts");
+  writeFileSync(path, readFileSync(pi2Search));
   const names = ["grep", "find"];
   const stock = names.map((name) => tools.get(`sandbox_${name}`));
   const sourceInfo = { path, source: "cli", scope: "temporary", origin: "top-level" };
@@ -4725,12 +4708,46 @@ test("sandbox_grep and sandbox_find withhold native replacements for a lost Pi2 
     assert.match((await call(alias, { pattern: "fixture" })).reason, /Pi2 search companion could not be verified/);
     assert.doesNotMatch((await call(name, { pattern: "fixture" })).reason, new RegExp(`Use ${alias}`));
   }
-  // A different, unrelated CLI tool must not inherit the Pi2 classification.
+  // A different, unrelated CLI tool inside the workspace must not inherit the Pi2 classification.
   foreign.set("grep", { name: "grep", sourceInfo: { ...sourceInfo, path: join(workspace, "extensions/search-tools.ts") } });
   emit("turn_end");
   assert.ok(pi.getActiveTools().includes("sandbox_grep"));
   assert.deepEqual(tools.get("sandbox_grep").parameters, stock[0].parameters);
   assert.equal(await call("sandbox_grep", { pattern: "fixture" }), undefined);
+});
+
+test("companion search tools registered after startup are discovered lazily without config", async () => {
+  const { workspace, call, foreign, emit, pi, tools } = setup(aliasPolicy, "tui");
+  mkdirSync(workspace);
+  const lateSearch = join(dirname(workspace), "late-search-tools.ts");
+  writeFileSync(lateSearch, readFileSync(pi2Search));
+  const lateFff = join(dirname(workspace), "late-fff-index.ts");
+  writeFileSync(lateFff, "export default () => {};");
+  const stockGrep = tools.get("sandbox_grep");
+  assert.ok(!tools.has("sandbox_fffind"));
+  foreign.set("grep", {
+    name: "grep",
+    description: "Late companion grep",
+    parameters: pi2GrepFixtureParameters,
+    sourceInfo: { path: lateSearch, source: "cli", scope: "user", origin: "top-level" },
+  });
+  foreign.set("fffind", {
+    name: "fffind",
+    description: "Late companion fffind",
+    parameters: { type: "object", properties: { query: { type: "string" } } },
+    sourceInfo: { path: lateFff, source: "cli", scope: "user", origin: "top-level" },
+  });
+  pi.setActiveTools([...pi.getActiveTools(), "fffind"]);
+  emit("before_agent_start");
+  assert.notEqual(tools.get("sandbox_grep"), stockGrep);
+  assertFilesystemAccessSchema(tools.get("sandbox_grep").parameters, pi2GrepFixtureParameters);
+  assert.ok(tools.has("sandbox_fffind"));
+  assert.ok(pi.getActiveTools().includes("sandbox_fffind"));
+  // Tampering with the lazily pinned file revokes trust.
+  writeFileSync(lateFff, "export default () => { /* tampered */ };");
+  emit("turn_end");
+  assert.ok(!pi.getActiveTools().includes("sandbox_fffind"));
+  assert.match((await call("sandbox_fffind", { query: "test" })).reason, /FFF search companion could not be verified/);
 });
 
 test("sandbox_grep tracks a late effective trusted Pi2 owner without importing it in the parent", async (t) => {

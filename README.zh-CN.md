@@ -283,11 +283,13 @@ Pi 可以在任何工具开始执行之前批准整批调用。
 
 #### Pi2 和 FFF 配套搜索
 
-要启用 Pi2 伴随搜索，请在启动 Pi 前，将 `"trustedPi2Installation": "/absolute/path/to/pi2.nvim"` 添加到全局权限组 `config.json` 的顶层。该选项可省略，没有默认值。可使用字面绝对路径或以 `~/` 开头的字面路径（单独的 `~` 表示当前用户的主目录），不支持 `~otheruser` 等其他用户的主目录缩写。项目配置不能设置此选项，即使 Pi 信任该项目。全局配置必须是规范路径上的普通文件，且配置文件和安装目录都必须位于工作区之外。
+当工具注册表中出现 `grep`、`find`、`fffind`、`ffgrep` 或 `fff-multi-grep` 时，扩展会按需从 `sourceInfo.path` 自动发现并固定配套搜索扩展入口，无需在 `config.json` 中手动配置安装路径；在 `pi-permission-groups` 之后加载或动态注册工具的扩展也会被自动发现。
 
-如果实际生效的对应工具来自该安装中由命令行加载的 `extensions/search-tools.ts`，则 `sandbox_grep` 和 `sandbox_find` 会复用 Pi2 的选项和实现。要求文件系统隔离时，请通过这些别名使用 Pi2 搜索。如果无法验证 Pi2 命令行加载的搜索工具，扩展不会改用 Pi 内置搜索。关闭文件系统隔离时，Pi2 原名搜索工具仍遵循常规工具策略。Pi2 不会替换内置的 `ls` 工具。
+任何自动发现的配套入口都必须是位于当前工作区之外、规范路径上的绝对路径普通文件。扩展在首次发现时会固定其文件身份（`realpath`、设备号、inode、大小与 ctime）；如果文件位于工作区内，或之后被修改、替换、改为符号链接，信任会被拒绝或撤销，工作者进程不会加载它。
 
-对于 FFF 工具，本扩展不检查 `fffind`、`ffgrep` 或 `fff-multi-grep` 是由哪个扩展注册的。只要这些工具存在于工具注册表中（且 `@ff-labs/pi-fff` 已由 Pi 安装在工作区之外的全局 npm 目录中），扩展即假定它们由 `@ff-labs/pi-fff` 提供，提供工具注册表中实际存在工具对应的 `sandbox_fffind`、`sandbox_ffgrep` 和 `sandbox_fff-multi-grep`，并在受限工作者进程中运行 `@ff-labs/pi-fff` 的实现。项目内的安装和仿冒文件不会被工作者进程加载。扩展在 Pi 进程中首次启动时会固定此信任设置和安装身份；`/reload` 不会新增或更改信任。修改设置、移动或更新受信任的安装后，请重启 Pi。
+当外部搜索工具（例如 Pi2 的 `extensions/search-tools.ts`）的入口通过验证时，`sandbox_grep` 和 `sandbox_find` 会在受限工作者进程中复用该工具的选项与实现。要求文件系统隔离时，请通过这些别名使用配套搜索。如果无法验证 Pi2 搜索工具，扩展不会改用 Pi 内置搜索。关闭文件系统隔离时，原名搜索工具仍遵循常规工具策略。Pi2 不会替换内置的 `ls` 工具。
+
+对于 FFF 工具（`fffind`、`ffgrep`、`fff-multi-grep`），扩展会从 `sourceInfo.path` 自动发现并固定入口（若来自 `@ff-labs/pi-fff` 包则同时校验并固定 `package.json`；当缺少 `sourceInfo.path` 时回退到工作区之外 Pi 全局 npm 目录中的 `@ff-labs/pi-fff`），为工具注册表中实际存在的工具提供对应的 `sandbox_fffind`、`sandbox_ffgrep` 和 `sandbox_fff-multi-grep`，并在受限工作者进程中运行固定后的实现。项目工作区内的安装和仿冒文件不会被工作者进程加载。
 
 配套搜索只返回本次调用的协议结果或错误。工作进程的 stdout 用于传输协议帧，stderr 可能包含私有运行时输出或其他调用的输出；常驻工作进程的退出状态也不是单次调用的退出码。因此不会展示这些进程流或退出状态。
 

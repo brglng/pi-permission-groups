@@ -1,10 +1,10 @@
-import { accessSync, constants, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { delimiter, isAbsolute, join, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import type { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { getAgentDir, type ToolInfo } from "@earendil-works/pi-coding-agent";
-import { isRecord, readUserPi2Installation, type SandboxPolicy } from "./policy.ts";
+import { isRecord, type SandboxPolicy } from "./policy.ts";
 import { filesystemPattern, isWithin, unaliasedPath, unaliasedRegularFile } from "./sandbox-policy.ts";
 import { buildSandboxFilesystem, sandboxedBash, SandboxBackendError, SandboxExecutorError, SandboxFilesystemGrantError, SandboxFilesystemPolicyError, type ExactMacOSFilesystem, type FilesystemGrant } from "./sandbox-runtime.ts";
 
@@ -21,83 +21,156 @@ function pathIdentity(path: string, directory: boolean): string {
   return (directory ? [stat.dev, stat.ino] : [stat.dev, stat.ino, stat.size, stat.ctimeNs]).join(":");
 }
 
-function pinInstallation(configured: string | undefined, kind: SearchOwner["kind"]) {
-  if (!configured || !isAbsolute(configured)) return;
+type PinnedOwner = {
+  entry: string;
+  owner: SearchOwner;
+  unchanged(): boolean;
+};
+
+function pinEntryFile(configured: string, kind: SearchOwner["kind"]): PinnedOwner | undefined {
+  if (!isAbsolute(configured)) return;
   try {
-    const realpath = kind === "pi2" ? realpathSync.native : realpathSync;
-    const root = realpath(configured);
-    const directory = kind === "fff" ? join(root, "npm", "node_modules", fffPackage) : root;
-    const manifest = kind === "fff" ? join(directory, "package.json") : undefined;
-    const entry = join(directory, kind === "fff" ? "src/index.ts" : "extensions/search-tools.ts");
-    const readIdentity = () => JSON.stringify([root, pathIdentity(root, true), directory, pathIdentity(directory, true),
-      entry, pathIdentity(entry, false), manifest && pathIdentity(manifest, false)]);
-    const canonical = () => realpath(configured) === root && realpath(directory) === directory &&
-      realpath(entry) === entry && (!manifest || realpath(manifest) === manifest);
-    if (!canonical()) return;
-    if (manifest) {
-      if (statSync(manifest).size > 64 * 1024) return;
-      const metadata = JSON.parse(readFileSync(manifest, "utf8"));
-      if (metadata.name !== fffPackage || !Array.isArray(metadata.pi?.extensions) ||
-          !metadata.pi.extensions.includes("./src/index.ts")) return;
-    }
+    const resolved = resolve(configured);
+    const entry = realpathSync.native(resolved);
+    if (entry !== resolved) return;
+    const readIdentity = () => JSON.stringify([entry, pathIdentity(entry, false)]);
     const identity = readIdentity();
     let revoked = false;
-    return { root, owner: { kind, entry, identity }, unchanged(current: string | undefined) {
-      if (revoked) return false;
-      revoked = true;
-      if (current === configured && canonical() && readIdentity() === identity) revoked = false;
-      return !revoked;
-    } };
+    return {
+      entry,
+      owner: { kind, entry, identity },
+      unchanged() {
+        if (revoked) return false;
+        revoked = true;
+        try {
+          if (realpathSync.native(resolved) === entry && readIdentity() === identity) revoked = false;
+        } catch { /* stay revoked */ }
+        return !revoked;
+      },
+    };
   } catch { return; }
 }
 
-function pinPi2Installation(cwd: string) {
+function pinFffPackage(directory: string): PinnedOwner | undefined {
+  if (!isAbsolute(directory)) return;
   try {
-    const workspace = realpathSync.native(cwd);
-    const configured = readUserPi2Installation(workspace);
-    if (!configured) return;
-    const pinned = pinInstallation(configured.root, "pi2");
-    if (!pinned) return;
-    const paths = [configured.configPath, resolve(configured.root), pinned.root, pinned.owner.entry];
-    const outsideWorkspace = (workspace: string) => paths.every((path) => !isWithin(path, workspace));
-    if (outsideWorkspace(workspace)) return { pinned, outsideWorkspace, root: configured.root };
+    const resolvedDir = resolve(directory);
+    const canonicalDir = realpathSync.native(resolvedDir);
+    const manifest = join(canonicalDir, "package.json");
+    const entry = join(canonicalDir, "src", "index.ts");
+    const readIdentity = () => JSON.stringify([
+      canonicalDir, pathIdentity(canonicalDir, true),
+      entry, pathIdentity(entry, false),
+      pathIdentity(manifest, false),
+    ]);
+    const canonical = () =>
+      realpathSync.native(resolvedDir) === canonicalDir &&
+      realpathSync.native(entry) === entry &&
+      realpathSync.native(manifest) === manifest;
+    if (canonicalDir !== resolvedDir || !canonical()) return;
+    if (statSync(manifest).size > 64 * 1024) return;
+    const metadata = JSON.parse(readFileSync(manifest, "utf8"));
+    if (metadata.name !== fffPackage || !Array.isArray(metadata.pi?.extensions) ||
+        !metadata.pi.extensions.includes("./src/index.ts")) return;
+    const identity = readIdentity();
+    let revoked = false;
+    return {
+      entry,
+      owner: { kind: "fff", entry, identity },
+      unchanged() {
+        if (revoked) return false;
+        revoked = true;
+        try {
+          if (canonical() && readIdentity() === identity) revoked = false;
+        } catch { /* stay revoked */ }
+        return !revoked;
+      },
+    };
   } catch { return; }
 }
 
-export function captureSearchTrust(cwd = process.cwd()) {
-  const pi2 = pinPi2Installation(cwd);
-  const fff = pinInstallation(getAgentDir(), "fff");
-  const recognizedPi2Paths = new Set(pi2 ? [pi2.pinned.owner.entry, join(pi2.root, "extensions", "search-tools.ts")] : []);
+function isFffManifest(manifest: string): boolean {
+  try {
+    if (!existsSync(manifest) || statSync(manifest).size > 64 * 1024) return false;
+    const metadata = JSON.parse(readFileSync(manifest, "utf8"));
+    return metadata?.name === fffPackage;
+  } catch { return false; }
+}
+
+export function captureSearchTrust() {
+  const pinnedPi2 = new Map<string, PinnedOwner>();
+  const pinnedFff = new Map<string, PinnedOwner>();
+  const recognizedPi2Paths = new Set<string>();
+  let globalFff: { agentDir: string; root: string; pin: PinnedOwner } | undefined;
+
+  function resolveFff(info: ToolInfo, workspace: string): SearchOwner | undefined {
+    const source = info.sourceInfo;
+    if (source?.path !== undefined) {
+      if (!isAbsolute(source.path) || source.source === "builtin") return;
+      const resolved = resolve(source.path);
+      const existing = pinnedFff.get(resolved);
+      if (existing) {
+        return existing.unchanged() && !isWithin(existing.entry, workspace) ? existing.owner : undefined;
+      }
+      const entry = realpathSync.native(resolved);
+      if (entry !== resolved || isWithin(entry, workspace)) return;
+      let pin: PinnedOwner | undefined;
+      if (basename(entry) === "index.ts" && basename(dirname(entry)) === "src") {
+        const pkgDir = dirname(dirname(entry));
+        const manifest = join(pkgDir, "package.json");
+        pin = isFffManifest(manifest) ? pinFffPackage(pkgDir) : pinEntryFile(resolved, "fff");
+      } else {
+        pin = pinEntryFile(resolved, "fff");
+      }
+      if (!pin) return;
+      pinnedFff.set(resolved, pin);
+      return pin.owner;
+    }
+    // Fallback when sourceInfo.path is absent: lazily pin global @ff-labs/pi-fff outside the workspace.
+    const agentDir = getAgentDir();
+    if (!globalFff) {
+      try {
+        const root = realpathSync.native(agentDir);
+        const directory = join(root, "npm", "node_modules", fffPackage);
+        if (isWithin(root, workspace) || isWithin(directory, workspace)) return;
+        const pin = pinFffPackage(directory);
+        if (!pin || isWithin(pin.entry, workspace)) return;
+        globalFff = { agentDir, root, pin };
+      } catch { return; }
+    }
+    if (globalFff.agentDir !== agentDir) return;
+    return globalFff.pin.unchanged() && !isWithin(globalFff.root, workspace) && !isWithin(globalFff.pin.entry, workspace)
+      ? globalFff.pin.owner : undefined;
+  }
+
   const owner = (tool: SearchTool, info: ToolInfo | undefined, cwd: string): SearchOwner | undefined => {
     if (!info) return;
-    const fuzzy = isFffTool(tool);
     try {
-      if (fuzzy) {
-        if (fff?.unchanged(getAgentDir()) && !isWithin(fff.owner.entry, realpathSync(cwd))) return fff.owner;
-        return;
-      }
+      const workspace = realpathSync.native(cwd);
+      if (isFffTool(tool)) return resolveFff(info, workspace);
       const source = info.sourceInfo;
-      if (!source || !isAbsolute(source.path) || source.scope !== "temporary" || source.source !== "cli") return;
-      if (pi2?.pinned.unchanged(pi2.root) && realpathSync.native(source.path) === pi2.pinned.owner.entry &&
-          pi2.outsideWorkspace(realpathSync.native(cwd))) {
-        recognizedPi2Paths.add(resolve(source.path));
-        return pi2.pinned.owner;
+      if (!source || !isAbsolute(source.path) || source.source === "builtin") return;
+      const resolved = resolve(source.path);
+      const existing = pinnedPi2.get(resolved);
+      if (existing) {
+        return existing.unchanged() && !isWithin(existing.entry, workspace) ? existing.owner : undefined;
       }
+      const entry = realpathSync.native(resolved);
+      if (entry !== resolved || isWithin(entry, workspace)) return;
+      const pin = pinEntryFile(resolved, "pi2");
+      if (!pin) return;
+      pinnedPi2.set(resolved, pin);
+      recognizedPi2Paths.add(resolved);
+      return pin.owner;
     } catch { return; }
   };
   // Classification may survive revocation, but is never used to authorize a worker.
   return Object.assign(owner, { recognizesPi2(info: ToolInfo | undefined): boolean {
     const path = info?.sourceInfo?.path;
-    if (!pi2 || !path || !isAbsolute(path)) return false;
-    if (recognizedPi2Paths.has(resolve(path))) return true;
-    try { return realpathSync.native(path) === pi2.pinned.owner.entry; }
-    catch { return false; }
+    if (!path || !isAbsolute(path)) return false;
+    return recognizedPi2Paths.has(resolve(path));
   } });
 }
-
-const trustKey = Symbol.for(`${realpathSync(fileURLToPath(import.meta.url))}:search-trust`);
-const trustProcess = globalThis as typeof globalThis & { [trustKey]?: ReturnType<typeof captureSearchTrust> };
-export const startupSearchTrust = () => trustProcess[trustKey] ??= captureSearchTrust();
 
 export function validateCompanionInput(tool: SearchTool, input: Record<string, unknown>): void {
   const path = input.path;

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, posix, resolve as resolvePath, sep } from "node:path";
 import defaultConfig from "./default-config.json" with { type: "json" };
@@ -49,7 +49,6 @@ type Config = {
   groups: ReadonlyMap<string, Group>;
   allowProjectPolicyLooseningGlobal: boolean;
   approvalTimeoutMs: number;
-  trustedPi2Installation?: string;
   sourceDigest?: string;
 };
 type SessionAction = Exclude<Action, "ask">;
@@ -332,17 +331,8 @@ function sessionToolConfig(session: SessionRules): Pick<Config, "groups" | "defa
 function parseConfig(value: unknown, global: boolean, inherited?: Config["groups"]): Config {
   const shipped = value === defaultConfig;
   const keys = ["groups", "defaultGroup"];
-  if (global) keys.push("allowProjectPolicyLooseningGlobal", "approvalTimeoutMs", "trustedPi2Installation");
+  if (global) keys.push("allowProjectPolicyLooseningGlobal", "approvalTimeoutMs");
   const root = new Map(entries(value, "config", keys));
-  let trustedPi2Installation: string | undefined;
-  if (root.has("trustedPi2Installation")) {
-    const configured = root.get("trustedPi2Installation");
-    const path = typeof configured === "string" ? expandHome(configured) : undefined;
-    if (path === undefined || !isAbsolute(path) || !filesystemPattern(path) || path.endsWith("/**")) {
-      invalid("config.trustedPi2Installation", "expected a literal absolute path or a literal path starting with ~");
-    }
-    trustedPi2Installation = path;
-  }
   const timeout = root.has("approvalTimeoutMs") ? root.get("approvalTimeoutMs") : defaultConfig.approvalTimeoutMs;
   if (typeof timeout !== "number" || !Number.isInteger(timeout) || timeout < 0 || timeout > 2_147_483_647) {
     invalid("config.approvalTimeoutMs", "expected an integer from 0 to 2147483647");
@@ -445,7 +435,7 @@ function parseConfig(value: unknown, global: boolean, inherited?: Config["groups
   }
   for (const name of groups.keys()) visit(name);
   return { defaultGroup, groups, allowProjectPolicyLooseningGlobal: allowProjectPolicyLooseningGlobal === true,
-    approvalTimeoutMs: timeout, trustedPi2Installation };
+    approvalTimeoutMs: timeout };
 }
 
 function globRank(pattern: string): readonly [number, number, number] {
@@ -1139,30 +1129,6 @@ function userConfigPath(): string {
   if (envDir === "~") agentDir = homedir();
   else if (envDir?.startsWith("~/")) agentDir = join(homedir(), envDir.slice(2));
   return join(agentDir, ...configPath);
-}
-
-export function readUserPi2Installation(workspace: string): { root: string; configPath: string } | undefined {
-  const path = resolvePath(userConfigPath());
-  let file: number | undefined;
-  try {
-    if (isWithin(path, workspace) || !unaliasedRegularFile(path)) return;
-    // Match the opened file to the canonical path after reading; a path check
-    // alone would not detect an alias swapped in just for the open.
-    file = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
-    const before = fstatSync(file, { bigint: true });
-    if (!before.isFile() || before.nlink !== 1n) return;
-    const source = readFileSync(file, "utf8");
-    const after = lstatSync(path, { bigint: true });
-    if (before.dev !== after.dev || before.ino !== after.ino || before.ctimeNs !== after.ctimeNs ||
-        !after.isFile() || after.nlink !== 1n || realpathSync.native(path) !== path) return;
-    const { trustedPi2Installation: root } = parseConfigSource(source, true, builtinConfig.groups);
-    if (root !== undefined) return { root, configPath: path };
-  } catch {
-    // A missing, unsafe or invalid trust source never authorizes Pi2; ordinary
-    // configuration errors are reported by loadPolicy at session start.
-  } finally {
-    if (file !== undefined) closeSync(file);
-  }
 }
 
 export function loadPolicy(cwd: string, trusted: boolean): Policy & { approvalTimeoutMs: number } {

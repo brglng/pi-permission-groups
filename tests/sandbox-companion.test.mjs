@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -29,13 +29,6 @@ function environment(t, key, value) {
   });
 }
 
-const configPath = (...root) => join(...root, 'extensions', 'pi-permission-groups', 'config.json');
-
-function pi2Config(path, install) {
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, JSON.stringify({ trustedPi2Installation: install }));
-}
-
 const pi2Tool = (install) => ({ sourceInfo: { path: join(install, 'extensions', 'search-tools.ts'),
   source: 'cli', scope: 'temporary', origin: 'top-level' } });
 
@@ -46,27 +39,30 @@ function pi2Installation(install) {
   return path;
 }
 
-test('trustedSearchOwner requires exact effective Pi2 provenance, not a filename or a project path', (t) => {
+test('captureSearchTrust auto-discovers and pins canonical companion files outside the workspace', (t) => {
   const { root, cwd } = fixture(t);
   const install = join(root, 'pi2');
   const path = pi2Installation(install);
-  const agent = join(root, 'agent');
-  environment(t, 'PI_CODING_AGENT_DIR', agent);
-  pi2Config(configPath(agent), install);
-  const trustedSearchOwner = captureSearchTrust(cwd);
+  const trustedSearchOwner = captureSearchTrust();
   const { sourceInfo } = pi2Tool(install);
-  assert.equal(trustedSearchOwner('grep', { sourceInfo }, cwd).entry, path);
-  assert.equal(trustedSearchOwner('find', { sourceInfo: { ...sourceInfo, scope: 'project' } }, cwd), undefined);
+  assert.equal(trustedSearchOwner('grep', { sourceInfo }, cwd)?.entry, path);
+  assert.equal(trustedSearchOwner.recognizesPi2({ sourceInfo }), true);
   assert.equal(trustedSearchOwner('find', { sourceInfo }, root), undefined);
+  assert.equal(trustedSearchOwner('grep', { sourceInfo: { ...sourceInfo, source: 'builtin' } }, cwd), undefined);
+  assert.equal(trustedSearchOwner('grep', { sourceInfo: { ...sourceInfo, path: 'extensions/search-tools.ts' } }, cwd), undefined);
   const lookalike = join(cwd, 'search-tools.ts');
   writeFileSync(lookalike, 'export default () => {}');
   assert.equal(trustedSearchOwner('grep', { sourceInfo: { ...sourceInfo, path: lookalike } }, cwd), undefined);
+  const symlinked = join(root, 'symlink-search-tools.ts');
+  symlinkSync(path, symlinked);
+  assert.equal(trustedSearchOwner('grep', { sourceInfo: { ...sourceInfo, path: symlinked } }, cwd), undefined);
   rmSync(path);
   symlinkSync(lookalike, path);
   assert.equal(trustedSearchOwner('grep', { sourceInfo }, cwd), undefined);
+  assert.equal(trustedSearchOwner.recognizesPi2({ sourceInfo }), true);
 });
 
-test('trustedSearchOwner resolves FFF tools to @ff-labs/pi-fff without checking tool provenance', (t) => {
+test('captureSearchTrust auto-discovers and pins FFF tools from sourceInfo.path and global @ff-labs/pi-fff', (t) => {
   const { root, cwd } = fixture(t);
   environment(t, 'PI_CODING_AGENT_DIR', root);
   const directory = join(root, 'npm', 'node_modules', '@ff-labs', 'pi-fff');
@@ -77,119 +73,58 @@ test('trustedSearchOwner resolves FFF tools to @ff-labs/pi-fff without checking 
   const trustedSearchOwner = captureSearchTrust();
   const sourceInfo = { path, source: 'npm:@ff-labs/pi-fff@0.11.0', scope: 'user', origin: 'package' };
   assert.equal(trustedSearchOwner('fff-multi-grep', undefined, cwd), undefined);
-  assert.equal(trustedSearchOwner('fff-multi-grep', { sourceInfo }, cwd).entry, path);
-  assert.equal(trustedSearchOwner('ffgrep', { sourceInfo: { ...sourceInfo, scope: 'project' } }, cwd).entry, path);
-  assert.equal(trustedSearchOwner('fffind', { sourceInfo: { ...sourceInfo, source: 'cli' } }, cwd).entry, path);
-  assert.equal(trustedSearchOwner('fffind', { sourceInfo: { ...sourceInfo, path: join(cwd, 'index.ts') } }, cwd).entry, path);
-  assert.equal(trustedSearchOwner('fffind', {}, cwd).entry, path);
+  assert.equal(trustedSearchOwner('fff-multi-grep', { sourceInfo }, cwd)?.entry, path);
+  assert.equal(trustedSearchOwner('ffgrep', { sourceInfo: { ...sourceInfo, scope: 'project' } }, cwd)?.entry, path);
+  assert.equal(trustedSearchOwner('fffind', { sourceInfo: { ...sourceInfo, source: 'cli' } }, cwd)?.entry, path);
+  const localFff = join(cwd, 'index.ts');
+  writeFileSync(localFff, 'export default () => {}');
+  assert.equal(trustedSearchOwner('fffind', { sourceInfo: { ...sourceInfo, path: localFff } }, cwd), undefined);
+  assert.equal(trustedSearchOwner('fffind', {}, cwd)?.entry, path);
   writeFileSync(join(directory, 'package.json'), JSON.stringify({ name: '@ff-labs/pi-fff', pi: { extensions: ['./src/index.ts'] }, version: 'fixture' }));
   assert.equal(trustedSearchOwner('fffind', { sourceInfo }, cwd), undefined);
+  assert.equal(trustedSearchOwner('fffind', {}, cwd), undefined);
 });
 
-test('startupSearchTrust keeps the first configured Pi2 identity across activations and rejects replacements', (t) => {
+test('captureSearchTrust discovers companion files lazily after startup and revokes tampered identities', (t) => {
   const { root, cwd } = fixture(t);
-  const agent = join(root, 'agent');
-  const config = configPath(agent);
-  const install = join(root, 'first');
-  const other = join(root, 'second');
-  pi2Installation(install);
-  pi2Installation(other);
-  pi2Config(config, install);
-  const module = new URL('../extensions/sandbox-companion.ts', import.meta.url).href;
-  const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
-    import assert from 'node:assert/strict';
-    import { renameSync, writeFileSync } from 'node:fs';
-    import { startupSearchTrust } from ${JSON.stringify(module)};
-    const [cwd, config, install, retired, other, firstTool, otherTool] = ${JSON.stringify([
-      cwd, config, install, join(root, 'retired'), other, pi2Tool(install), pi2Tool(other),
-    ])};
-    const trusted = startupSearchTrust();
-    assert.equal(trusted('find', firstTool, cwd).entry, firstTool.sourceInfo.path);
-    writeFileSync(config, JSON.stringify({ trustedPi2Installation: other }));
-    assert.equal(startupSearchTrust(), trusted);
-    assert.equal(trusted.recognizesPi2(firstTool), true);
-    assert.equal(trusted.recognizesPi2(otherTool), false);
-    assert.equal(trusted('find', otherTool, cwd), undefined);
-    assert.equal(trusted('find', firstTool, cwd).entry, firstTool.sourceInfo.path);
-    renameSync(install, retired);
-    assert.equal(trusted.recognizesPi2(firstTool), true, 'missing pinned entry is still Pi2 for routing');
-    renameSync(other, install);
-    assert.equal(trusted.recognizesPi2(firstTool), true);
-    assert.equal(trusted('find', firstTool, cwd), undefined);
-  `], { cwd, env: { ...process.env, PI_CODING_AGENT_DIR: agent }, encoding: 'utf8' });
-  assert.equal(result.status, 0, result.stderr);
+  // Create trust before any companion extension files exist on disk.
+  const trusted = captureSearchTrust();
+  const install = join(root, 'late-pi2');
+  const entry = pi2Installation(install);
+  const tool = pi2Tool(install);
+  assert.equal(trusted('find', tool, cwd)?.entry, entry);
+  assert.equal(trusted.recognizesPi2(tool), true);
+  // Modifying the pinned file revokes trust permanently even if restored.
+  writeFileSync(entry, 'export default () => { /* tampered */ }');
+  assert.equal(trusted('find', tool, cwd), undefined);
+  assert.equal(trusted.recognizesPi2(tool), true);
+  writeFileSync(entry, 'export default () => {}');
+  assert.equal(trusted('find', tool, cwd), undefined);
+
+  // Late FFF installation created after captureSearchTrust() is also discovered lazily.
+  const fffEntry = join(root, 'late-fff', 'index.ts');
+  mkdirSync(dirname(fffEntry), { recursive: true });
+  writeFileSync(fffEntry, 'export default () => {}');
+  const fffInfo = { sourceInfo: { path: fffEntry, source: 'cli', scope: 'user', origin: 'top-level' } };
+  assert.equal(trusted('fffind', fffInfo, cwd)?.entry, fffEntry);
+  writeFileSync(fffEntry, 'export default () => { /* changed */ }');
+  assert.equal(trusted('fffind', fffInfo, cwd), undefined);
 });
 
-test('trustedPi2Installation rejects workspace settings and ignores the old environment setting', (t) => {
+test('trustedPi2Installation is rejected as an unknown key in both global and project configs', (t) => {
   const { root, cwd } = fixture(t);
   const install = join(root, 'pi2');
   pi2Installation(install);
   const agent = join(root, 'agent');
   environment(t, 'PI_CODING_AGENT_DIR', agent);
-  const projectConfig = configPath(cwd, '.pi');
-  pi2Config(projectConfig, install);
+  const writeCfg = (file) => {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify({ trustedPi2Installation: install }));
+  };
+  writeCfg(join(cwd, '.pi', 'extensions', 'pi-permission-groups', 'config.json'));
   assert.throws(() => loadPolicy(cwd, true), /unknown key "trustedPi2Installation"/);
-  assert.doesNotThrow(() => loadPolicy(cwd, false));
-  const owner = () => captureSearchTrust(cwd)('grep', pi2Tool(install), cwd);
-  assert.equal(owner(), undefined);
-  environment(t, 'PI_PERMISSION_GROUPS_PI2_ROOT', install);
-  assert.equal(owner(), undefined);
-
-  process.env.PI_CODING_AGENT_DIR = join(cwd, '.pi');
-  assert.equal(owner(), undefined);
-  process.env.PI_CODING_AGENT_DIR = agent;
-  const globalConfig = configPath(agent);
-  mkdirSync(dirname(globalConfig), { recursive: true });
-  symlinkSync(projectConfig, globalConfig);
-  assert.equal(owner(), undefined);
-  rmSync(globalConfig);
-  linkSync(projectConfig, globalConfig);
-  assert.equal(owner(), undefined);
-  rmSync(globalConfig);
-  for (const value of [null, 'relative/path', '~otheruser/pi2', '~/pi2/**', '~/pi2/*', '~/pi2/../pi2', `${install}\0`]) {
-    pi2Config(globalConfig, value);
-    assert.throws(() => loadPolicy(cwd, false), /trustedPi2Installation: expected a literal absolute path/);
-    assert.equal(owner(), undefined);
-  }
-});
-
-test('trustedPi2Installation expands leading tilde without bypassing workspace or identity checks', (t) => {
-  const { root, cwd } = fixture(t);
-  const home = join(root, 'home');
-  const agent = join(root, 'agent');
-  const config = configPath(agent);
-  const install = join(home, 'pi2');
-  environment(t, 'HOME', home);
-  environment(t, 'PI_CODING_AGENT_DIR', agent);
-  const entry = pi2Installation(install);
-  pi2Config(config, '~/pi2');
-  const trusted = captureSearchTrust(cwd);
-  assert.equal(trusted('grep', pi2Tool(install), cwd)?.entry, entry);
-  assert.equal(trusted('grep', pi2Tool(install), home), undefined);
-  assert.equal(captureSearchTrust(home)('grep', pi2Tool(install), cwd), undefined);
-  rmSync(entry);
-  pi2Installation(install);
-  assert.equal(trusted('grep', pi2Tool(install), cwd), undefined);
-
-  const homeEntry = pi2Installation(home);
-  pi2Config(config, '~');
-  assert.equal(captureSearchTrust(cwd)('grep', pi2Tool(home), cwd)?.entry, homeEntry);
-});
-
-test('trustedPi2Installation does not pin installations inside the workspace', (t) => {
-  const { root, cwd } = fixture(t);
-  const install = join(cwd, 'pi2');
-  pi2Installation(install);
-  const agent = join(root, 'agent');
-  const alias = join(root, 'aliased-install');
-  environment(t, 'PI_CODING_AGENT_DIR', agent);
-  symlinkSync(install, alias);
-  pi2Config(configPath(agent), alias);
-  // Startup rejection is retained even if a later session uses a different cwd.
-  const otherCwd = join(root, 'other-project');
-  mkdirSync(otherCwd);
-  assert.equal(captureSearchTrust(cwd)('grep', pi2Tool(install), otherCwd), undefined);
-  assert.equal(captureSearchTrust(otherCwd)('grep', pi2Tool(install), cwd), undefined);
+  writeCfg(join(agent, 'extensions', 'pi-permission-groups', 'config.json'));
+  assert.throws(() => loadPolicy(cwd, false), /unknown key "trustedPi2Installation"/);
 });
 
 test('compileCompanionFilesystem rechecks restrictive paths and rejects mutable aliases', { skip: process.platform !== 'darwin' }, (t) => {
