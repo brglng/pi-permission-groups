@@ -9,13 +9,15 @@
         "fffind": "pass",
         "ffgrep": "pass",
         "fff-multi-grep": "pass",
-        "read": "pass"
+        "read": "pass",
+        "": "ask"
       },
       "userShell": "pass",
       "sandbox": {
         "filesystem": {
           "~/github/brglng/sandbox-runtime": "pass",
-          "./**": "pass"
+          "./**": "pass",
+          "": "ask"
         }
       }
     }

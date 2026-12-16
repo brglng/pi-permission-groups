@@ -38,7 +38,7 @@ export function permissionCommandCompletions(prefix: string): { value: string; l
   const choices = scope === "" ? ["tool", "sandbox", "yolo", "enforce"]
     : scope === "tool" ? ["allow", "deny", "pass", "yolo", "enforce"]
     : scope === "sandbox" ? ["filesystem", "network", "unixSockets", "unauthenticatedSocksProxy", "userShell", "yolo", "enforce"]
-    : scope === "sandbox filesystem" ? ["allow", "allowRead", "deny", "pass", "yolo", "enforce"]
+    : scope === "sandbox filesystem" ? ["allow", "allowRead", "deny", "pass", "passRead", "yolo", "enforce"]
     : scope === "sandbox userShell" ? ["yolo", "enforce"]
     : scope === "sandbox unixSockets" ? process.platform === "darwin" ? ["allow", "deny", "pass"] : ["deny"]
     : scope === "sandbox unauthenticatedSocksProxy" ? ["allow", "deny", "pass"]

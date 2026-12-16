@@ -11,6 +11,7 @@ import { createBashToolDefinition } from "@earendil-works/pi-coding-agent";
 import * as runtime from "@brglng/sandbox-runtime";
 const { createSandboxManager, NetworkConfigSchema } = runtime;
 import { emptySessionRules, loadPolicy, updateSessionRules } from "../extensions/policy.ts";
+import { filesystemPaths } from "../extensions/sandbox-policy.ts";
 import { authorizeSocksListener } from "../extensions/permission.ts";
 import { buildSandboxFilesystem, buildSandboxNetwork, checkSandboxBackend, findSandboxPowerShell, matchesShellGrant, sandboxedBash, sandboxPowerShellCommand, sandboxNetworkFilter, shellGrantTarget, linuxWorkloadEnvironment, wrapSandboxCommand, finishFilesystemDiagnostics, drainFilesystemDiagnostics, runWrapped } from "../extensions/sandbox-runtime.ts";
 import { hasLiveSandbox, requireLiveSandbox } from "./live-sandbox.mjs";
@@ -416,7 +417,8 @@ test("buildSandboxFilesystem protects present and absent credential paths inside
   for (const platform of ["linux", "darwin", "android"]) {
     const filesystem = buildSandboxFilesystem(rules, cwd, [], platform);
     assert.ok(filesystem.allowRead.includes(cwd));
-    assert.deepEqual(filesystem.allowWrite, [cwd]);
+    for (const path of filesystemPaths(cwd, "/tmp")) assert.ok(filesystem.allowRead.includes(path));
+    assert.deepEqual(filesystem.allowWrite, [cwd, ...filesystemPaths(cwd, "/tmp")]);
     for (const paths of Object.values(filesystem)) assert.ok(!paths.includes("/"));
     for (const path of [".npm/_logs", ".claude/debug"]) {
       assert.ok(filesystem.denyWrite.includes(join(homedir(), path)));

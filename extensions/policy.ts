@@ -9,7 +9,7 @@ import { ancestorDistance, domainHost, domainPattern, expandHome, filesystemPath
 
 const actions = ["allow", "deny", "ask", "pass"] as const;
 export type Action = typeof actions[number];
-type ResolvedAction = Action | "allowRead";
+type ResolvedAction = Action | "allowRead" | "passRead";
 
 export class PolicyConfigurationError extends Error {
   constructor(message: string) {
@@ -56,7 +56,7 @@ type SessionArgument = [pattern: string, action: SessionAction, pathPattern?: st
 export type SessionRules = {
   cwd: string;
   tools: [pattern: string, rule: SessionAction | SessionArgument[]][];
-  filesystem: [pattern: string, action: SessionAction | "allowRead"][];
+  filesystem: [pattern: string, action: SessionAction | "allowRead" | "passRead"][];
   filesystemSubtrees?: string[];
   network: [pattern: string, action: SessionAction][];
   unixSockets: [pattern: string, action: SessionAction][];
@@ -120,7 +120,7 @@ function resourcePatternError(kind: Resource, pattern: string): string {
 
 function resourceActionError(kind: Resource, pattern: string, action: string): string | undefined {
   if (kind === "network" && pattern === "*" && action !== "deny") {
-    return 'network wildcard "*" is only valid for "deny"; use string shorthand (e.g. "network": "pass") or "" for group fallback';
+    return 'network wildcard "*" is only valid for "deny"; use string shorthand (e.g. "network": "pass") or "" for fallback';
   }
   if (kind === "unixSockets" && process.platform !== "darwin" && (action === "allow" || action === "pass")) {
     return "Unix socket path grants are only supported on macOS";
@@ -131,13 +131,17 @@ function isAction(name: string): name is Action {
   return actions.some((action) => action === name);
 }
 
+function isReadOnlyAction(name: unknown): name is "allowRead" | "passRead" {
+  return name === "allowRead" || name === "passRead";
+}
+
 function isTerminalAction(name: string): name is ResolvedAction {
-  return isAction(name) || name === "allowRead";
+  return isAction(name) || isReadOnlyAction(name);
 }
 
 function requireSupportedAction(action: ResolvedAction, targetDescription: string): Action {
-  if (action === "allowRead") {
-    throw new PolicyConfigurationError(`allowRead is only valid in sandbox filesystem rules, not ${targetDescription}.`);
+  if (isReadOnlyAction(action)) {
+    throw new PolicyConfigurationError(`${action} is only valid in sandbox filesystem rules, not ${targetDescription}.`);
   }
   return action;
 }
@@ -205,9 +209,6 @@ function toolValue(value: unknown, pattern: string, location: string, allowedEnv
     invalid(location, "object rules must match at least one path, command, or source tool");
   }
   const raw = targets(value, location, true);
-  if (raw.has("") && isTerminalAction(raw.get("")!)) {
-    invalid(location, 'group fallback key "" must reference a group name');
-  }
   const paths = hasPaths ? [...raw].map(([glob, name]): [string, string] =>
     [glob === "" ? "" : expandPathGlob(glob, location, allowedEnvironmentVariables), name]) : undefined;
   return { raw, paths };
@@ -252,7 +253,7 @@ export function isSessionRules(value: unknown): value is SessionRules {
         Array.isArray(rule) && rule.length > 0 && uniqueEntries(rule, ([argument, action, pathPattern, ...extra]) => !extra.length &&
           sessionAction(action) && (hasPathSelector(pattern) ? validSessionPathGlob(argument, pathPattern) : pathPattern === undefined))))) &&
     uniqueEntries(value.filesystem, ([pattern, action, ...rest]) => !rest.length && typeof pattern === "string" &&
-      sandboxFilesystemPattern(pattern) === pattern && (sessionAction(action) || action === "allowRead") &&
+      sandboxFilesystemPattern(pattern) === pattern && (sessionAction(action) || isReadOnlyAction(action)) &&
       !resourceActionError("filesystem", pattern, action)) &&
     (value.filesystemSubtrees === undefined || (Array.isArray(value.filesystemSubtrees) &&
       new Set(value.filesystemSubtrees).size === value.filesystemSubtrees.length &&
@@ -280,7 +281,7 @@ export function updateSessionRules(current: SessionRules, [kind, second, third, 
     }
     return { ...current, tools: [...tools] };
   }
-  if (kind === "sandbox" && patterns.length && selector === "filesystem" && (sessionAction(action) || action === "allowRead")) {
+  if (kind === "sandbox" && patterns.length && selector === "filesystem" && (sessionAction(action) || isReadOnlyAction(action))) {
     const rules = new Map(current.filesystem);
     const subtrees = new Set(current.filesystemSubtrees);
     for (const pattern of patterns) {
@@ -294,8 +295,8 @@ export function updateSessionRules(current: SessionRules, [kind, second, third, 
     }
     return { ...current, filesystem: [...rules], filesystemSubtrees: [...subtrees] };
   }
-  if (kind === "sandbox" && selector === "unixSockets" && action === "allowRead") {
-    invalid(at, "Unix socket access cannot be restricted to read-only; allowRead is only valid for sandbox filesystem rules");
+  if (kind === "sandbox" && selector === "unixSockets" && isReadOnlyAction(action)) {
+    invalid(at, `Unix socket access cannot be restricted to read-only; ${action} is only valid for sandbox filesystem rules`);
   }
   if (kind === "sandbox" && patterns.length &&
       (selector === "network" || selector === "unixSockets" || selector === "unauthenticatedSocksProxy") && sessionAction(action)) {
@@ -312,7 +313,7 @@ export function updateSessionRules(current: SessionRules, [kind, second, third, 
     }
     return { ...current, [selector]: [...rules] };
   }
-  invalid(at, "expected tool allow|deny|pass <tool-pattern> [<argument-pattern> ...], sandbox filesystem allow|allowRead|deny|pass <path-pattern> ..., or sandbox network|unixSockets|unauthenticatedSocksProxy allow|deny|pass <pattern> ...");
+  invalid(at, "expected tool allow|deny|pass <tool-pattern> [<argument-pattern> ...], sandbox filesystem allow|allowRead|deny|pass|passRead <path-pattern> ..., or sandbox network|unixSockets|unauthenticatedSocksProxy allow|deny|pass <pattern> ...");
 }
 
 function sessionToolConfig(session: SessionRules): Pick<Config, "groups" | "defaultGroup"> {
@@ -345,7 +346,7 @@ function parseConfig(value: unknown, global: boolean, inherited?: Config["groups
   for (const [name, definition] of root.has("groups") ? entries(root.get("groups"), "groups") : []) {
     const location = `groups.${name}`;
     if (name === "*" || name === "**") invalid(location, "wildcard fallback keys cannot be group names");
-    if (name === "allowRead") invalid(location, "allowRead is a reserved filesystem action");
+    if (isReadOnlyAction(name)) invalid(location, `${name} is a reserved filesystem action`);
     if (groups.has(name)) invalid(location, `cannot redefine group ${JSON.stringify(name)}`);
     if (isAction(name)) invalid(location, "built-in terminal actions cannot be declared as groups");
     const group = new Map(entries(definition, location, ["tools", "sandbox", "userShell", "allowedEnvironmentVariables"]));
@@ -369,8 +370,8 @@ function parseConfig(value: unknown, global: boolean, inherited?: Config["groups
       const sandboxLocation = `${location}.sandbox`;
       const sandboxValue = group.get("sandbox");
       const applySandboxString = (kind: Resource, destination: string, at: string) => {
-        if (destination === "allowRead") {
-          if (kind !== "filesystem") invalid(at, "allowRead is a reserved filesystem action");
+        if (isReadOnlyAction(destination)) {
+          if (kind !== "filesystem") invalid(at, `${destination} is a reserved filesystem action`);
           sandbox.filesystem.set("/", destination);
         } else if (isAction(destination)) {
           if (kind === "network") sandbox.network.set("*", destination);
@@ -390,7 +391,6 @@ function parseConfig(value: unknown, global: boolean, inherited?: Config["groups
           if (isRecord(sectionValue)) {
             for (const [pattern, destination] of targets(sectionValue, at, true)) {
               if (pattern === "") {
-                if (isTerminalAction(destination)) invalid(at, 'group fallback key "" must reference a group name');
                 sandbox[kind].set("", destination);
                 continue;
               }
@@ -418,7 +418,7 @@ function parseConfig(value: unknown, global: boolean, inherited?: Config["groups
         }
       } else {
         const destination = target(sandboxValue, sandboxLocation);
-        if (destination === "allowRead") invalid(sandboxLocation, "allowRead is a reserved filesystem action");
+        if (isReadOnlyAction(destination)) invalid(sandboxLocation, `${destination} is a reserved filesystem action`);
         for (const kind of resources) applySandboxString(kind, destination, sandboxLocation);
       }
     }
@@ -426,7 +426,7 @@ function parseConfig(value: unknown, global: boolean, inherited?: Config["groups
   }
 
   const defaultGroup = root.has("defaultGroup") ? target(root.get("defaultGroup"), "config.defaultGroup") : undefined;
-  if (defaultGroup === "allowRead") invalid("config.defaultGroup", "allowRead is a reserved filesystem action");
+  if (isReadOnlyAction(defaultGroup)) invalid("config.defaultGroup", `${defaultGroup} is a reserved filesystem action`);
   if (defaultGroup !== undefined && !groups.has(defaultGroup)) invalid("config.defaultGroup", `unknown group ${JSON.stringify(defaultGroup)}`);
 
   const visiting = new Set<string>();
@@ -483,7 +483,7 @@ const projectOrigin = 2;
 const sessionOrigin = 3;
 type Origin = typeof builtinOrigin | typeof globalOrigin | typeof projectOrigin | typeof sessionOrigin;
 type RankedDecision = { action: ResolvedAction; specificity: Specificity; origin: Origin };
-const actionPriority: Record<ResolvedAction, number> = { deny: 0, ask: 1, pass: 2, allowRead: 3, allow: 3 };
+const actionPriority: Record<ResolvedAction, number> = { deny: 0, ask: 1, pass: 2, passRead: 2, allowRead: 3, allow: 3 };
 
 function compareSpecificity(a: Specificity, b: Specificity): number {
   for (let i = 0; i < Math.max(a.length, b.length); i++) {
@@ -503,10 +503,11 @@ const exactSpecificity: Specificity = [0];
 const globSpecificity = (pattern: string): Specificity => [1, ...globRank(pattern)];
 const unconditionalSpecificity = [2] as const;
 function matches<T>(rules: Rules<T>, value: string, applicable: (rule: T) => boolean = () => true,
-  fallback: (pattern: string, rule: T) => boolean = () => false) {
+  fallback: (pattern: string, rule: T) => boolean = () => false,
+  fallbackSpecificity: Specificity = globSpecificity("**")) {
   return [...rules].flatMap(([pattern, rule]) => {
     if (!applicable(rule)) return [];
-    if (fallback(pattern, rule)) return [{ rule, specificity: globSpecificity("**") }];
+    if (fallback(pattern, rule)) return [{ rule, specificity: fallbackSpecificity }];
     if (pattern === value) return [{ rule, specificity: exactSpecificity }];
     return posix.matchesGlob(value, pattern) ? [{ rule, specificity: globSpecificity(pattern) }] : [];
   }).sort((a, b) => compareSpecificity(a.specificity, b.specificity));
@@ -564,15 +565,15 @@ function resolveTools(config: Pick<Config, "groups" | "defaultGroup"> | undefine
         if (name !== undefined) matched.push({ name, specificity: exactSpecificity });
       }
       const fallback = rule.raw.get("");
-      if (fallback !== undefined) matched.push({ name: fallback, specificity: [] });
+      if (fallback !== undefined) matched.push({ name: fallback, specificity: unconditionalSpecificity });
       return matched;
     }
     if (!hasPath) {
       if (typeof subject !== "string") {
         const fallback = rule.raw.get("");
-        return fallback === undefined ? [] : [{ name: fallback, specificity: [] }];
+        return fallback === undefined ? [] : [{ name: fallback, specificity: unconditionalSpecificity }];
       }
-      return matches(rule.raw, subject, undefined, (pattern) => pattern === "")
+      return matches(rule.raw, subject, undefined, (pattern) => pattern === "", unconditionalSpecificity)
         .map(({ rule, specificity }) => ({ name: rule, specificity }));
     }
     if (!rule.paths?.length) return [];
@@ -583,7 +584,7 @@ function resolveTools(config: Pick<Config, "groups" | "defaultGroup"> | undefine
       return [];
     }
     return [...rule.paths].flatMap(([pattern, name]) => {
-      if (pattern === "") return [{ name, alias: false, specificity: [] }];
+      if (pattern === "") return [{ name, alias: false, specificity: unconditionalSpecificity }];
       const { direct, linked } = matcher.match(pattern, session?.cwd);
       const exact = session ? pattern === subject && (session.cwd === cwd || isAbsolute(pattern)) :
         !/[*?\[\]{}()]/.test(pattern) || pattern === subject;
@@ -753,8 +754,8 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
       const { name, specificity, exactLiteral, pattern } = next;
       uncertain ||= next.uncertain === true;
       const origin = group === sessionGroup ? sessionOrigin : origins.get(group)!;
-      const action: ResolvedAction | undefined = kind === "filesystem" && name === "allowRead"
-        ? (access === "read" ? "allow" : "deny")
+      const action: ResolvedAction | undefined = kind === "filesystem" && isReadOnlyAction(name)
+        ? (access === "read" ? (name === "allowRead" ? "allow" : "pass") : "deny")
         : isTerminalAction(name) ? name : undefined;
       const selector: RuleSelector | undefined = pattern === undefined ? undefined : [groupNames.get(group) ?? null, pattern];
       if (action) return uncertain && permits(action) ? undefined : {
@@ -814,7 +815,7 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
   }
   function hostCandidates(host: string): ResourceCandidates {
     return (rules) => [...rules].flatMap(([pattern, name]) => {
-      if (pattern === "") return [{ name, pattern, specificity: [] }];
+      if (pattern === "") return [{ name, pattern, specificity: [2] }];
       if (pattern === "*" || matchesDomain(host, pattern)) {
         return [{ name, pattern, specificity: pattern === host ? exactSpecificity : pattern === "*" ? [2] : [1, -pattern.length] }];
       }
@@ -857,20 +858,24 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
   // Only shipped, literal read-only children of a shipped home denial can
   // be re-exposed as exact files by the sandbox compiler.
   const credentialReadExceptions = new Map([...(builtinRoots ?? [])]
-    .filter(([pattern, action]) => action === "allowRead" && pattern.startsWith("~/") && !isSandboxGlob(pattern) &&
+    .filter(([pattern, action]) => isReadOnlyAction(action) && pattern.startsWith("~/") && !isSandboxGlob(pattern) &&
       builtinRoots?.get(posix.dirname(pattern)) === "deny")
     .map(([pattern]) => [expandHome(pattern), pattern]));
   const readException = (pattern: string) => credentialReadExceptions.get(expandHome(pattern)) === pattern;
   const builtinHomeDeny = (pattern: string, rules: Rules<string>) =>
     rules === builtinRoots && pattern.startsWith("~/") && rules.get(pattern) === "deny";
+  const builtinDarwinTmp = (pattern: string, rules: Rules<string>) =>
+    rules === builtinRoots && pattern === "/tmp" && process.platform === "darwin" &&
+    filesystemPaths(cwd, "/tmp").includes("/private/tmp") && unaliasedPath("/private/tmp");
   const literalRoots = (exactMacOS = false) => [...new Set(resourcePatterns("filesystem").flatMap(([pattern, group]) => {
     const rules = group.sandbox.filesystem;
     const destination = rules.get(pattern)!;
-    if (pattern === "" || isSandboxGlob(pattern) ||
-        (pattern === "/" && (destination === "allowRead" || !isTerminalAction(destination))) ||
+    if (pattern === "") return isTerminalAction(destination) && !isReadOnlyAction(destination) ? ["/"] : [];
+    if (isSandboxGlob(pattern) ||
+        (pattern === "/" && (isReadOnlyAction(destination) || !isTerminalAction(destination))) ||
         (rules === builtinRoots && readException(pattern) && !unaliasedRegularFile(expandHome(pattern)))) return [];
     const resolved = rulePaths(pattern, rules);
-    return exactMacOS && builtinHomeDeny(pattern, rules) ? resolved.filter((path) => unaliasedPath(path)) : resolved;
+    return exactMacOS && (builtinHomeDeny(pattern, rules) || builtinDarwinTmp(pattern, rules)) ? resolved.filter((path) => unaliasedPath(path)) : resolved;
   }))];
   const blocksReadException = (pattern: string, root: string, path: string) =>
     isWithin(path, root) && (root !== dirname(path) || resolvePath(cwd, expandHome(pattern)) !== root);
@@ -883,7 +888,7 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
       return distance === undefined ? undefined : { distance };
     };
     return (rules, subtrees) => [...rules].flatMap<ResourceCandidate>(([pattern, name]) => {
-      if (pattern === "") return [{ name, specificity: [] }];
+      if (pattern === "") return [{ name, specificity: [2] }];
       if (rules === builtinRoots && pattern === "/") return [{ name, specificity: [3] }];
       if (rules === builtinRoots && readException(pattern) &&
           (symbolic || path !== expandHome(pattern) || !unaliasedRegularFile(path))) return [];
@@ -932,12 +937,24 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
       if (!nativePathMatcher(a.base)(b.base) && !nativePathMatcher(b.base)(a.base)) return "disjoint";
       return "unknown";
     }
+    function record(next: Scope[]) {
+      if (!next.some(({ glob }) => glob)) return;
+      // One backend pattern must describe the whole intersection.
+      const narrow = next.find((part) => next.every((other) => relation(part, other) === "a" || part.path === other.path));
+      if (!narrow) {
+        const overlap = next.find((part) => next.some((other) => relation(part, other) === "unknown"))!;
+        const other = next.find((part) => relation(overlap, part) === "unknown")!;
+        invalid("Sandbox filesystem", `cannot compile overlapping named rule patterns ${JSON.stringify(overlap.path)} and ${JSON.stringify(other.path)}`);
+      }
+      if (narrow.glob) patterns.add(narrow.path);
+    }
     function visit(group: Group, scopes: Scope[]) {
       const rules = group.sandbox.filesystem;
       for (const [pattern, name] of rules) {
         if (pattern === "") {
           const target = groups.get(name);
           if (target) visit(target, scopes);
+          else record(scopes);
           continue;
         }
         const glob = isSandboxGlob(pattern);
@@ -946,18 +963,8 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
           if (scopes.some((parent) => relation(scope, parent) === "disjoint")) continue;
           const next = [...scopes, scope];
           const target = groups.get(name);
-          if (target) {
-            visit(target, next);
-          } else if (next.some(({ glob }) => glob)) {
-            // One backend pattern must describe the whole intersection.
-            const narrow = next.find((part) => next.every((other) => relation(part, other) === "a" || part.path === other.path));
-            if (!narrow) {
-              const overlap = next.find((part) => next.some((other) => relation(part, other) === "unknown"))!;
-              const other = next.find((part) => relation(overlap, part) === "unknown")!;
-              invalid("Sandbox filesystem", `cannot compile overlapping named rule patterns ${JSON.stringify(overlap.path)} and ${JSON.stringify(other.path)}`);
-            }
-            if (narrow.glob) patterns.add(narrow.path);
-          }
+          if (target) visit(target, next);
+          else record(next);
         }
       }
     }
@@ -988,7 +995,7 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
         const match = nativePathMatcher(path);
         const matched: ResourceCandidate[] = [...rules].flatMap(([pattern, name]) => {
           if (optionalRule(pattern, rules)) return pattern === optionalPattern ? [{ name, specificity: exactSpecificity }] : [];
-          if (pattern === "") return [{ name, specificity: [] }];
+          if (pattern === "") return [{ name, specificity: [2] }];
           const root = socketRule(pattern, rules);
           const result = match(root.path);
           return result && (root.subtree || (!subtree && result.distance === 0))
@@ -999,15 +1006,19 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
       };
       const wildcardCandidates: ResourceCandidates = (rules, _subtrees, wildcard) => {
         const matched: ResourceCandidate[] = [...rules].flatMap(([pattern, name]) =>
-          pattern === "" ? [{ name, specificity: [] }] : []);
+          pattern === "" ? [{ name, specificity: [2] }] : []);
         if (wildcard !== undefined) matched.push({ name: wildcard, specificity: [2] });
         return matched;
       };
-      const allowAll = permits(decide(kind, wildcardCandidates));
+      const wildcardAction = decide(kind, wildcardCandidates);
+      if (isReadOnlyAction(wildcardAction)) {
+        throw new PolicyConfigurationError(`Unix socket access cannot be restricted to read-only; ${wildcardAction} is only valid in sandbox filesystem rules.`);
+      }
+      const allowAll = permits(wildcardAction);
       const decisions = entries.map(({ path, subtree }) => ({ path, subtree, action: decide(kind, candidates(path, subtree)) }));
       for (const { action, path } of decisions) {
-        if (action === "allowRead") {
-          throw new PolicyConfigurationError(`Unix socket access cannot be restricted to read-only; allowRead is only valid in sandbox filesystem rules (resolved for ${JSON.stringify(path)}).`);
+        if (isReadOnlyAction(action)) {
+          throw new PolicyConfigurationError(`Unix socket access cannot be restricted to read-only; ${action} is only valid in sandbox filesystem rules (resolved for ${JSON.stringify(path)}).`);
         }
       }
       if (allowAll) {
@@ -1037,8 +1048,8 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
         const matched = candidates(path, false, pattern);
         if (!reachesGroup(kind, builtinEntry, matched)) return [];
         const action = decide(kind, matched);
-        if (action === "allowRead") {
-          throw new PolicyConfigurationError(`Unix socket access cannot be restricted to read-only; allowRead is only valid in sandbox filesystem rules (resolved for ${JSON.stringify(path)}).`);
+        if (isReadOnlyAction(action)) {
+          throw new PolicyConfigurationError(`Unix socket access cannot be restricted to read-only; ${action} is only valid in sandbox filesystem rules (resolved for ${JSON.stringify(path)}).`);
         }
         return permits(action) ? [path] : [];
       });
@@ -1051,7 +1062,7 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
     unauthenticatedSocksEndpointDecision(includeShipped = true) {
       if (!resourcePatterns(socksKind).some(([pattern, group]) => {
         const rules = group.sandbox[socksKind];
-        return pattern !== "" && (includeShipped || rules !== shippedSocks);
+        return (pattern !== "" || isTerminalAction(rules.get(pattern)!)) && (includeShipped || rules !== shippedSocks);
       })) return;
       return (endpoint) => {
         if (!isSocksListenerEndpoint(endpoint)) return { action: "deny" };
@@ -1059,7 +1070,7 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
           if (!includeShipped && rules === shippedSocks) return [];
           return [...rules].flatMap(([pattern, name]) => {
             // The variable stands for this verified endpoint, not process.env.
-            if (pattern === "") return [{ name, pattern, specificity: [] }];
+            if (pattern === "") return [{ name, pattern, specificity: [2] }];
             if (pattern === socksEndpointVariablePattern) return [{ name, pattern, specificity: [1] }];
             if (pattern === endpoint) return [{ name, pattern, specificity: exactSpecificity }];
             if (!sandboxGlobMatcher(pattern, { platform: "linux" }).test(endpoint)) return [];
@@ -1068,15 +1079,15 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
           });
         };
         const socks = decideResource(socksKind, candidates, "read");
-        if (socks?.action === "allowRead") {
-          throw new PolicyConfigurationError(`allowRead is only valid in sandbox filesystem rules, not sandbox.unauthenticatedSocksProxy (${endpoint}).`);
+        if (socks && isReadOnlyAction(socks.action)) {
+          throw new PolicyConfigurationError(`${socks.action} is only valid in sandbox filesystem rules, not sandbox.unauthenticatedSocksProxy (${endpoint}).`);
         }
         if (!socks || (socks.action !== "allow" && socks.action !== "pass")) return { action: "deny" };
         // Compare only configured decisions for the listener, never the CONNECT destination.
         const network = decideResource("network", hostCandidates(socksLoopback), "read");
         if (!network || compareSpecificity(network.specificity, socks.specificity) > 0) return { action: socks.action };
-        if (network.action === "allowRead") {
-          throw new PolicyConfigurationError(`allowRead is only valid in sandbox filesystem rules, not sandbox.network (${socksLoopback}).`);
+        if (isReadOnlyAction(network.action)) {
+          throw new PolicyConfigurationError(`${network.action} is only valid in sandbox filesystem rules, not sandbox.network (${socksLoopback}).`);
         }
         if (network.action !== "ask") return { action: network.action };
         return { action: "ask", rules: JSON.stringify([socks.selectors, network.selectors]) };
@@ -1114,7 +1125,7 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
       return !resourcePatterns("filesystem", mayReach).some(([pattern, group, subtree]) => {
         const rules = group.sandbox.filesystem;
         const target = rules.get(pattern)!;
-        if (pattern === "" || !subtree || (pattern === "/" && (target === "allowRead" || !isTerminalAction(target))) || !rulePaths(pattern, rules).some((root) => matches(root))) return false;
+        if (pattern === "" || !subtree || (pattern === "/" && (isReadOnlyAction(target) || !isTerminalAction(target))) || !rulePaths(pattern, rules).some((root) => matches(root))) return false;
         const destination = { name: target, specificity: [] };
         const read = resourceResolver("filesystem", candidates, "read").target(group, destination)?.action;
         const write = resourceResolver("filesystem", candidates, "write").target(group, destination)?.action;
@@ -1126,7 +1137,7 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
         if (pattern === "") continue;
         const rules = group.sandbox.filesystem;
         if (rules === builtinRoots && readException(pattern) && !unaliasedRegularFile(expandHome(pattern))) continue;
-        if (builtinHomeDeny(pattern, rules)) continue;
+        if (builtinHomeDeny(pattern, rules) || builtinDarwinTmp(pattern, rules)) continue;
         const base = rules === sessionFilesystem ? session!.cwd : cwd;
         const absolute = resolvePath(base, expandHome(pattern));
         const root = isSandboxGlob(pattern) ? sandboxGlobBase(absolute) : absolute;
