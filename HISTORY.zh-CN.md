@@ -2,6 +2,10 @@
 
 每一条记录都汇总了对应版本的需求与设计要点。新版本添加在最上方。
 
+## 0.16.0
+
+- 移除全局 `config.json` 顶层的 `trustedPi2Installation` 配置项与启动时预固定逻辑，改为按需从 `info.sourceInfo.path` 自动发现并固定位于工作区之外的配套搜索扩展入口（`grep`、`find`、`fffind`、`ffgrep`、`fff-multi-grep`），校验规范路径普通文件并在篡改时撤销信任（缺失 `sourceInfo.path` 时回退到全局 `@ff-labs/pi-fff`），自动支持晚于 `pi-permission-groups` 加载或动态注册工具的配套扩展。
+
 ## 0.15.1
 
 - 恢复 `fff-multi-grep` 工具名（撤回误改的 `fff_multi_grep`），并对所有 FFF 工具（`fffind`、`ffgrep`、`fff-multi-grep`）按工具注册表存在性进行检查：仅当对应工具实际注册在 Pi 工具注册表中时才提供支持、别名与受限路由。
