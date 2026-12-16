@@ -3,6 +3,13 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.15.0
+
+- Support string-valued `sandbox` terminal actions (`allow`, `ask`, `deny`, `pass`) and group references, move `userShell` to the group top level, fall back omitted resource keys to `ask` (and omitted project sandbox keys to the global `defaultGroup`), use `/` or `/**` for whole-filesystem delegation, and rename `allowProjectPolicyLooserThanGlobal` to `allowProjectPolicyLooseningGlobal`.
+- Deny common agent auth files and secret paths by default in the built-in `default` group.
+- Improve permission prompt choices with path-aware session approvals (`Allow <tool> in <path> in this session`, `<dir>/*`, `<dir>/**`) and split sandbox filesystem approvals into read-only and read-and-write choices (`Allow read from <path>`, `Allow read and write for <path>`, and session / `<dir>/*` / `<dir>/**` variants) with automatic filtering of impossible or policy-denied options and lowercase mnemonic TUI hotkeys.
+- Keep TUI permission prompts visible with long command or file previews (cropping and mouse-wheel scrolling / click-to-expand), delegate filesystem enforcement directly to the sandbox backend without prechecks, rename `fff-multi-grep` to `fff_multi_grep`, and pin `@brglng/sandbox-runtime` `0.0.90`.
+
 ## 0.14.1
 
 - Ask the user in the extension for every `ask`-resolved `filesystemAccess`

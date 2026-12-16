@@ -2,6 +2,13 @@
 
 每一条记录都汇总了对应版本的需求与设计要点。新版本添加在最上方。
 
+## 0.15.0
+
+- 支持字符串形式的 `sandbox` 终端动作（`allow`、`ask`、`deny`、`pass`）与组引用，将 `userShell` 移至权限组顶层，省略的资源键默认回落到 `ask`（省略的项目沙箱键回落到全局 `defaultGroup`），使用 `/` 或 `/**` 表示全文件系统委派，并将 `allowProjectPolicyLooserThanGlobal` 重命名为 `allowProjectPolicyLooseningGlobal`。
+- 在内置 `default` 组中默认拒绝常见的代理认证文件与敏感凭据路径。
+- 改进权限提示选项：为基于路径的工具规则提供路径感知的会话授权（`Allow <tool> in <path> in this session`、`<dir>/*`、`<dir>/**`），并将沙箱文件系统审批拆分为只读与读写选项（`Allow read from <path>`、`Allow read and write for <path>` 及其会话和 `<dir>/*`、`<dir>/**` 变体），自动隐藏不可用或被策略拒绝的选项，并全部采用小写助记快捷键。
+- 在长命令或长文件预览时保持 TUI 权限提示可见（支持裁切、滚轮滚动与点击展开／折叠），将文件系统执行直接委派给沙箱后端而不做预检查，将 `fff-multi-grep` 重命名为 `fff_multi_grep`，并固定 `@brglng/sandbox-runtime` `0.0.90`。
+
 ## 0.14.1
 
 - 对所有策略解析为 `ask` 的 `filesystemAccess` 请求，先在扩展中向用户提示审批，再编译沙箱配置（包括 `{ path: "/", kind: "read" }` 根目录只读授权），并将可表达性检查延后至沙箱编译器／执行器阶段，使失败时返回完整的重试引导。
