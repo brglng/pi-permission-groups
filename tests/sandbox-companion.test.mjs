@@ -29,6 +29,7 @@ function environment(t, key, value) {
   });
 }
 
+const configPath = (agent) => join(agent, 'extensions', 'pi-permission-groups', 'config.json');
 const pi2Tool = (install) => ({ sourceInfo: { path: join(install, 'extensions', 'search-tools.ts'),
   source: 'cli', scope: 'temporary', origin: 'top-level' } });
 
