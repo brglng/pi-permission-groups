@@ -139,7 +139,7 @@
 | `grep`、`find`、`ffgrep`、`fffind`、`ls` | `path` 指定的范围与路径 glob 匹配；忽略搜索模式 | `path` 指定的范围必须完全相同；忽略搜索模式 |
 | `bash`、`powershell` | 原始 `command` 与 glob 匹配，不进行 shell 解析 | 完整的 `command` 必须完全相同，包括空白字符 |
 | `codemode` | 完整的 `code` 必须完全相同，包括空白字符和换行；源码键是字面值，不是 glob | 完整的 `code` 必须完全相同，包括空白字符和换行 |
-| `fff_multi_grep` | 当前工作区（`.`）与路径 glob 匹配 | 当前工作区；忽略模式和约束 |
+| `fff-multi-grep` | 当前工作区（`.`）与路径 glob 匹配 | 当前工作区；忽略模式和约束 |
 | 其他所有工具 | 不支持参数映射；请使用字符串值规则 | 只匹配工具名称；忽略参数 |
 
 搜索工具和 `ls` 省略 `path` 时，按 `.` 处理；`ls` 的空路径也按 `.` 处理。策略规则检查的是调用范围，而不是工具访问或返回的每个文件。
@@ -244,9 +244,9 @@
 | `bash`、`powershell` | `sandbox_bash`、`sandbox_powershell` | 文件系统和网络分别检查 |
 | `grep`、`find`、`ls` | `sandbox_grep`、`sandbox_find`、`sandbox_ls` | 文件系统 |
 | `read`、`write`、`edit` | `sandbox_read`、`sandbox_write`、`sandbox_edit` | 文件系统（原生路径检查；`allow` 跳过这些检查） |
-| `fffind`、`ffgrep`、`fff_multi_grep` | `sandbox_fffind`、`sandbox_ffgrep`、`sandbox_fff_multi_grep` | 没有受保护的原名入口；启用文件系统强制执行时请使用别名 |
+| `fffind`、`ffgrep`、`fff-multi-grep` | `sandbox_fffind`、`sandbox_ffgrep`、`sandbox_fff-multi-grep` | 没有受保护的原名入口；启用文件系统强制执行时请使用别名（每个 FFF 工具仅在工具注册表中存在时才受支持） |
 
-- 启动或重新加载后，本扩展仅在原名工具由 Pi 提供（`builtin`，未被第三方扩展覆盖）时接管它：该绑定在首次 `before_agent_start` 中完成，此时所有 `session_start` 和 `resources_discover` 处理程序均已执行完毕，而 Pi 尚未为该请求选定工具。接管后，原名工具直接提供 `filesystemAccess`，且不会重定向到 `sandbox_*`。未被接管时，只要相关沙箱层处于启用状态，原名调用一律被阻止（包括安装包装之前），不受工具策略影响，并附带对应 `sandbox_*` 别名及其注册参数结构引导改用别名（不会提示模型重试原名工具）。全部 11 个受支持的工具（`bash`、`powershell`、`grep`、`find`、`ls`、`read`、`write`、`edit`、`fffind`、`ffgrep`、`fff_multi_grep`）无论原名归属如何，都会始终提供对应的 `sandbox_*` 别名。相关层关闭后，归属明确的工具遵循常规工具策略。需要隔离但无法实现时，原名和别名调用均不会回退到沙箱外运行。
+- 启动或重新加载后，本扩展仅在原名工具由 Pi 提供（`builtin`，未被第三方扩展覆盖）时接管它：该绑定在首次 `before_agent_start` 中完成，此时所有 `session_start` 和 `resources_discover` 处理程序均已执行完毕，而 Pi 尚未为该请求选定工具。接管后，原名工具直接提供 `filesystemAccess`，且不会重定向到 `sandbox_*`。未被接管时，只要相关沙箱层处于启用状态，原名调用一律被阻止（包括安装包装之前），不受工具策略影响，并附带对应 `sandbox_*` 别名及其注册参数结构引导改用别名（不会提示模型重试原名工具）。全部 11 个受支持的工具（`bash`、`powershell`、`grep`、`find`、`ls`、`read`、`write`、`edit`、`fffind`、`ffgrep`、`fff-multi-grep`）无论原名归属如何，都会始终提供对应的 `sandbox_*` 别名（其中各 FFF 工具仅在该工具存在于工具注册表中时才受支持）。相关层关闭后，归属明确的工具遵循常规工具策略。需要隔离但无法实现时，原名和别名调用均不会回退到沙箱外运行。
 - 受保护的 shell 和搜索工具采用与其标准别名相同的检查，两种调用均使用原名工具的策略。`ls` 和文件工具使用原生路径检查，不使用操作系统进程隔离。这些检查并非原子操作，不能防止并发的文件系统变更。
 - **Pi 1.8.0 的归属限制：** SDK 可能将通过 `baseToolsOverride` 提供的自定义工具标为 `builtin`。本扩展无法将其与真正的内置工具区分开来，可能会替换它们。工具归属检查是尽力而为的：公开 API 无法核验 Pi 实际保留并用于分派调用的实现。模型运行必须等待启动绑定或重载完成；不支持在资源发现期间或等待绑定或重载完成之前启动模型。其他扩展必须在资源发现结束前完成对受保护的原名及 `sandbox_*` 名称的注册。不支持其他扩展在资源发现之后注册这些名称，包括在稍后执行的 `before_agent_start` 处理程序中注册。
 - `pass` 不会为以原名调用的 FFF 工具、`codemode` 或任意扩展工具提供沙箱执行路径。
@@ -262,7 +262,7 @@ Pi 可以在任何工具开始执行之前批准整批调用。
 #### 别名的可用性与选项
 
 - 别名沿用原名工具的策略和具名沙箱。通过别名获得的文件系统授权不能用于原名调用，反之亦然。原名工具的 `allow` 会跳过别名的工具审批提示，但不会跳过沙箱限制。
-- 全部 11 个受支持的工具（`bash`、`powershell`、`grep`、`find`、`ls`、`read`、`write`、`edit`、`fffind`、`ffgrep`、`fff_multi_grep`）无论原名工具归属如何，都会始终提供对应的 `sandbox_*` 别名。选中符合条件的原名工具时会同时提供其别名，也可单独选择别名，例如 `pi --tools read,sandbox_bash`。仍须遵守 Pi 的允许列表和排除规则。扩展不会启用已排除的原名工具，也不会覆盖已被占用的别名。强制执行未启用或后端不可用时会拒绝执行；伴随搜索别名还必须能验证原始实现。
+- 全部 11 个受支持的工具（`bash`、`powershell`、`grep`、`find`、`ls`、`read`、`write`、`edit`、`fffind`、`ffgrep`、`fff-multi-grep`）无论原名工具归属如何，都会始终提供对应的 `sandbox_*` 别名（其中各 FFF 工具仅在该工具存在于工具注册表中时才受支持）。选中符合条件的原名工具时会同时提供其别名，也可单独选择别名，例如 `pi --tools read,sandbox_bash`。仍须遵守 Pi 的允许列表和排除规则。扩展不会启用已排除的原名工具，也不会覆盖已被占用的别名。强制执行未启用或后端不可用时会拒绝执行；伴随搜索别名还必须能验证原始实现。
 
 | 别名 | 选项与行为 |
 | --- | --- |
@@ -287,7 +287,7 @@ Pi 可以在任何工具开始执行之前批准整批调用。
 
 如果实际生效的对应工具来自该安装中由命令行加载的 `extensions/search-tools.ts`，则 `sandbox_grep` 和 `sandbox_find` 会复用 Pi2 的选项和实现。要求文件系统隔离时，请通过这些别名使用 Pi2 搜索。如果无法验证 Pi2 命令行加载的搜索工具，扩展不会改用 Pi 内置搜索。关闭文件系统隔离时，Pi2 原名搜索工具仍遵循常规工具策略。Pi2 不会替换内置的 `ls` 工具。
 
-对于 FFF 工具，本扩展不检查 `fffind`、`ffgrep` 或 `fff_multi_grep` 是由哪个扩展注册的。只要这些工具存在于工具注册表中（且 `@ff-labs/pi-fff` 已由 Pi 安装在工作区之外的全局 npm 目录中），扩展即假定它们由 `@ff-labs/pi-fff` 提供，提供 `sandbox_fffind`、`sandbox_ffgrep` 和 `sandbox_fff_multi_grep`，并在受限工作者进程中运行 `@ff-labs/pi-fff` 的实现。项目内的安装和仿冒文件不会被工作者进程加载。扩展在 Pi 进程中首次启动时会固定此信任设置和安装身份；`/reload` 不会新增或更改信任。修改设置、移动或更新受信任的安装后，请重启 Pi。
+对于 FFF 工具，本扩展不检查 `fffind`、`ffgrep` 或 `fff-multi-grep` 是由哪个扩展注册的。只要这些工具存在于工具注册表中（且 `@ff-labs/pi-fff` 已由 Pi 安装在工作区之外的全局 npm 目录中），扩展即假定它们由 `@ff-labs/pi-fff` 提供，提供工具注册表中实际存在工具对应的 `sandbox_fffind`、`sandbox_ffgrep` 和 `sandbox_fff-multi-grep`，并在受限工作者进程中运行 `@ff-labs/pi-fff` 的实现。项目内的安装和仿冒文件不会被工作者进程加载。扩展在 Pi 进程中首次启动时会固定此信任设置和安装身份；`/reload` 不会新增或更改信任。修改设置、移动或更新受信任的安装后，请重启 Pi。
 
 配套搜索只返回本次调用的协议结果或错误。工作进程的 stdout 用于传输协议帧，stderr 可能包含私有运行时输出或其他调用的输出；常驻工作进程的退出状态也不是单次调用的退出码。因此不会展示这些进程流或退出状态。
 
@@ -465,7 +465,7 @@ macOS 内核记录可能不可用或不完整。Linux 写入尝试记录仅供�
 | --- | --- |
 | `read`、`grep`、`find`、`ls`、`ffgrep`、`fffind` | 项目根目录及其下级路径使用 `pass`；其他情况下，通过校验的调用使用 `ask`。 |
 | `codemode` | `allow`；本扩展不会为该调用本身提供沙箱隔离。 |
-| `write`、`edit`、`fff_multi_grep` 及其他原名工具 | `ask`。 |
+| `write`、`edit`、`fff-multi-grep` 及其他原名工具 | `ask`。 |
 
 沙箱别名继承对应原名工具的策略。
 
