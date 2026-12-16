@@ -943,7 +943,7 @@ test("Pi2 serializes ask floats and diff review without a second prompt for deni
   assert.notEqual(proposal.toolInput.path, join(dirs.project, "a.txt"));
 
   dialogs[1].resolve("Accept"); // A plain select response cannot approve a write.
-  assert.equal((await diff).terminate, true);
+  assert.equal((await diff).terminate, undefined);
   await setImmediate();
   assert.equal(dialogs.length, 3);
   dialogs[2].resolve(askAnswer(1));
@@ -1056,7 +1056,9 @@ test("Pi2 uses the ask float for ordinary approvals and keeps file diff review",
     assert.deepEqual(dialogs[index].options, ["Accept", "Reject"]);
     assert.equal(JSON.parse(dialogs[index].title).toolName, tool);
     dialogs[index].resolve(JSON.stringify({ result: "Rejected" }));
-    assert.equal((await diff).block, true);
+    const result = await diff;
+    assert.equal(result.block, true);
+    assert.equal(result.terminate, undefined);
   }
 });
 
@@ -1084,7 +1086,7 @@ test("Pi2 forwards the native stale-edit error without stopping the turn or writ
   await setImmediate();
   dialogs[1].resolve("Reject");
   assert.deepEqual(await denied, {
-    block: true, terminate: true, reason: "[rejected] No diff review approval for sample.txt.",
+    block: true, reason: "[rejected] No diff review approval for sample.txt.",
   });
   assert.equal(readFileSync(file, "utf8"), "current text\n");
 });
@@ -2506,12 +2508,12 @@ test("allow bypasses diff, but edit and write still validate inputs", { timeout:
   assert.equal(await call("write", write), undefined);
   assert.equal(await call("edit", { path: "trusted/a.txt", edits }), undefined);
   assert.deepEqual(await call("write", { ...write, path: "trusted/blocked.txt" }), {
-    block: true, terminate: true, reason: "[rejected] Permission policy denied write.",
+    block: true, reason: "[rejected] Permission policy denied write.",
   });
   for (const mode of ["rpc", "json", "print"]) {
     assert.equal(await call("write", write, {}, { hasUI: false, mode }), undefined);
     const denied = await call("write", { ...write, path: "trusted/blocked.txt" }, {}, { hasUI: false, mode });
-    assert.equal(denied.terminate, true);
+    assert.equal(denied.terminate, undefined);
     assert.match(denied.reason, /Permission policy denied/);
     const ask = await call("write", { ...write, path: "needs-review.txt" }, {}, { hasUI: false, mode });
     assert.match(ask.reason, /interactive UI/);
@@ -2535,7 +2537,7 @@ test("allow bypasses diff, but edit and write still validate inputs", { timeout:
     assert.equal(proposal.toolName, tool);
     assert.notEqual(proposal.toolInput.path, join(dirs.project, input.path));
     dialogs[dialogIndex].resolve(undefined);
-    assert.equal((await pending).terminate, true);
+    assert.equal((await pending).terminate, undefined);
   }
 });
 

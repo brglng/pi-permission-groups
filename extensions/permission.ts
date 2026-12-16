@@ -864,9 +864,8 @@ async function diagnoseRejectedEdit(ctx: ExtensionContext, toolCallId: string, p
   }
 }
 
-function rejected(reason: string, terminate = false) {
-  const result = { block: true, reason: `[rejected] ${reason}` };
-  return terminate ? { ...result, terminate: true } : result;
+function rejected(reason: string) {
+  return { block: true, reason: `[rejected] ${reason}` };
 }
 
 const snapshotLimit = 1024 * 1024;
@@ -2391,7 +2390,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     const active = AbortSignal.any([sandboxSession.signal, ...(ctx.signal ? [ctx.signal] : [])]);
     // Fetch after queueing so subsequent decisions cannot use a stale parent approval.
     const initialState = await liveState(active);
-    if (!initialState || active.aborted) return rejected(deferredCanonicalReset ? pendingCanonical : unavailableParent, isFileTool);
+    if (!initialState || active.aborted) return rejected(deferredCanonicalReset ? pendingCanonical : unavailableParent);
     const state = initialState;
     const { tool, filesystem, network } = state.enforcement;
     if (aliasTool) {
@@ -2426,7 +2425,7 @@ Registered parameter schema for ${alias}: ${schema}`;
     const stock = original?.sourceInfo?.source === "builtin";
     const replacementOwner = foreignToolOwner(original);
     if (leasedOriginal && !checked && !stock && replacementOwner === undefined) {
-      return rejected(`No effective owner is available for ${calledName}.`, isFileTool);
+      return rejected(`No effective owner is available for ${calledName}.`);
     }
     function originalUnchanged() {
       if (!leasedOriginal) return true;
@@ -2436,7 +2435,7 @@ Registered parameter schema for ${alias}: ${schema}`;
         : checked ? ownsTool(current, checkedToolParameters.get(calledName)) : current?.sourceInfo?.source === "builtin");
     }
     async function admitOriginal() {
-      const changed = () => rejected(`Tool ownership changed during approval for ${calledName}.`, isFileTool);
+      const changed = () => rejected(`Tool ownership changed during approval for ${calledName}.`);
       if (!originalUnchanged()) return changed();
       if (leasedOriginal && !await admitCanonical(event, state, active)) {
         return rejected(transitionClosed || state.canonicalAdmissionClosed ? transitionCanonical
@@ -2450,26 +2449,26 @@ Registered parameter schema for ${alias}: ${schema}`;
       : guardedRoute && originalUnchanged();
     const unavailablePass = () => rejected(`Cannot apply pass to ${calledName}: no supported sandbox route with the active enforcement layers.${aliasGuidance()} ` +
       (canRequestApproval(ctx, state) ? "Use ask for explicit approval or allow only if unsandboxed execution is intended."
-        : "Use allow only if unsandboxed execution is intended."), isFileTool);
+        : "Use allow only if unsandboxed execution is intended."));
     const isGuarded = aliasTool !== undefined || checked;
     const declared = isGuarded && isRecord(event.input) && "filesystemAccess" in event.input && event.input.filesystemAccess !== undefined;
-    if (declared && !filesystem) return rejected("Sandbox filesystem enforcement is not active.", isFileTool);
+    if (declared && !filesystem) return rejected("Sandbox filesystem enforcement is not active.");
     if (!tool && !filesystem && !network) {
       if (isGuarded && typeof toolCallId === "string") callVersions.set(toolCallId, { version: state.version, calledName, input: JSON.stringify(event.input) });
       previews.allowLiveEdit(event);
       return admitOriginal();
     }
     const input: unknown = event.input;
-    if (!isRecord(input)) return rejected(`Invalid ${toolName} input.`, isFileTool);
+    if (!isRecord(input)) return rejected(`Invalid ${toolName} input.`);
 
     const stockInput = isGuarded ? withoutFilesystemAccess(input) : input;
     const needsFileReview = isFileTool && replacementOwner === undefined;
     const path = needsFileReview ? reviewPath(toolName, input) : undefined;
-    if (needsFileReview && path === undefined) return rejected(`Invalid ${toolName} input.`, true);
+    if (needsFileReview && path === undefined) return rejected(`Invalid ${toolName} input.`);
 
     const loaded = policy;
     if (!loaded && (tool || (filesystem && supportsPathRules(toolName)) || (isShellTool(toolName) && (filesystem || network)))) {
-      return rejected(policyError ?? "Permission policy is unavailable.", isFileTool);
+      return rejected(policyError ?? "Permission policy is unavailable.");
     }
     let guard: NativeGuard | undefined;
     const { version } = state;
@@ -2490,14 +2489,14 @@ Registered parameter schema for ${alias}: ${schema}`;
       }
       const rejection = await admitOriginal();
       return rejection ?? (!replacementInputUnchanged() || (reviewedInput !== undefined && reviewedInput !== JSON.stringify(event.input))
-        ? rejected(`Tool arguments changed during approval for ${calledName}.`, isFileTool) : undefined);
+        ? rejected(`Tool arguments changed during approval for ${calledName}.`) : undefined);
     }
     try {
       const action = tool ? loaded!(toolName, stockInput, state.rules) : "pass";
-      if (action === "deny") return rejected(`Permission policy denied ${toolName}.`, isFileTool);
+      if (action === "deny") return rejected(`Permission policy denied ${toolName}.`);
       const requests = declared ? filesystemAccessRequests(input) : [];
       if (action === "allow" && !confined) {
-        if (declared) return rejected(`Cannot request filesystem access on an unsandboxed ${calledName} call.`, isFileTool);
+        if (declared) return rejected(`Cannot request filesystem access on an unsandboxed ${calledName} call.`);
         previews.allowLiveEdit(event);
         return permit();
       }
@@ -2510,7 +2509,7 @@ Registered parameter schema for ${alias}: ${schema}`;
       const pathTool = replacementOwner === undefined && supportsPathRules(toolName);
       const pathForApproval = () => nativeSubject(toolName, stockInput, filesystem);
       const subject = pathTool ? pathForApproval() : undefined;
-      if (pathTool && !workspaceIndex && (subject === undefined || subject.includes("\0"))) return rejected(`Invalid or unsupported ${toolName} path.`, isFileTool);
+      if (pathTool && !workspaceIndex && (subject === undefined || subject.includes("\0"))) return rejected(`Invalid or unsupported ${toolName} path.`);
       if (tool && action === "pass" && !supportsPass()) return unavailablePass();
       if (workspaceIndex && owner) {
         const cwd = ctx.cwd;
@@ -2665,11 +2664,11 @@ Registered parameter schema for ${alias}: ${schema}`;
           const { latest, liveRules } = await validate();
           if (hasGrant(latest, scope, kind, entryPaths, grant?.directory)) continue;
           const requestedPath = grant?.path ?? entryPaths[0];
-          if (!canRequestApproval(ctx, state)) return rejected(`An interactive UI is required to approve sandbox access for ${toolName}: ${kind} access to requested path ${formatSandboxPath(requestedPath)}.`, isFileTool);
+          if (!canRequestApproval(ctx, state)) return rejected(`An interactive UI is required to approve sandbox access for ${toolName}: ${kind} access to requested path ${formatSandboxPath(requestedPath)}.`);
           const capabilities = computeFilesystemCapabilities(cwd, requestedPath, entryPaths, liveRules!, false);
           const choice = await sandboxApproval(ctx, state, kind, requestedPath, scope, active, async () => Boolean(await validate()), reason ? { reason } : undefined, capabilities);
-          if (choice && "denialReason" in choice) return rejected(choice.denialReason, isFileTool);
-          if (!choice) return rejected(`Sandbox access not granted for ${toolName}: ${kind} access to requested path ${formatSandboxPath(requestedPath)}. The operation was not started.`, isFileTool);
+          if (choice && "denialReason" in choice) return rejected(choice.denialReason);
+          if (!choice) return rejected(`Sandbox access not granted for ${toolName}: ${kind} access to requested path ${formatSandboxPath(requestedPath)}. The operation was not started.`);
           once.add(key);
           if (choice.readWrite) {
             const index = searchGrantIndices.get(key);
@@ -2689,19 +2688,19 @@ Registered parameter schema for ${alias}: ${schema}`;
         return permit();
       }
     } catch (error) {
-      if (error instanceof PolicyConfigurationError) return rejected(error.message, isFileTool);
+      if (error instanceof PolicyConfigurationError) return rejected(error.message);
       if (error instanceof Error && (confined || error.message.startsWith("Sandbox filesystemAccess"))) {
         if (confined) appendFilesystemRetryGuidance(error, confined, calledName, state, ctx);
-        return rejected(error.message, isFileTool);
+        return rejected(error.message);
       }
-      return rejected(`Permission policy failed for ${toolName}.`, isFileTool);
+      return rejected(`Permission policy failed for ${toolName}.`);
     }
     if (!canRequestApproval(ctx, state)) {
-      return rejected(`An interactive UI is required to approve ${toolName}.`, isFileTool);
+      return rejected(`An interactive UI is required to approve ${toolName}.`);
     }
 
     if (!isChild && ctx.hasUI && isPi2Rpc && path !== undefined) {
-      const noApproval = rejected(`No diff review approval for ${path}.`, true);
+      const noApproval = rejected(`No diff review approval for ${path}.`);
       let preview: Awaited<ReturnType<typeof disposablePreview>> | undefined;
       try {
         if (!guard) return noApproval;
@@ -2725,9 +2724,7 @@ Registered parameter schema for ${alias}: ${schema}`;
 
         const { result, content } = response;
         if (result === "Rejected" && content === undefined) {
-          // Keep feedback actionable; on bare rejection use terminate (not abort,
-          // which would discard the blocked reason). Pi only stops an all-terminating batch.
-          return rejected(`User rejected ${toolName} to ${path}.${notes}`, !notes);
+          return rejected(`User rejected ${toolName} to ${path}.${notes}`);
         }
 
         let reason: string;
@@ -2788,31 +2785,31 @@ Registered parameter schema for ${alias}: ${schema}`;
         const promptChoice = typeof choice === "object" && choice !== null && "action" in choice ? choice : undefined;
         const isSession = choice === sessionChoice || promptChoice?.action.kind === "session";
         if (isSession && replacementOwner !== undefined) {
-          return rejected(`Only a one-time approval is supported for overridden ${calledName}.`, isFileTool);
+          return rejected(`Only a one-time approval is supported for overridden ${calledName}.`);
         }
         const isAllowed = choice === "Allow" || isSession || (typeof choice === "object" && choice !== null && "commit" in choice) ||
           promptChoice?.action.kind === "allow";
         if (isAllowed) {
           const latest = await liveState(active);
-          if (latest?.version !== state.version) return rejected(`Permission state changed for ${toolName}.`, isFileTool);
+          if (latest?.version !== state.version) return rejected(`Permission state changed for ${toolName}.`);
           await guard?.check();
           if (isChild && preview && guard) {
             const current = snapshotFile(guard.target);
             if (preview.before === undefined ? current !== undefined : !current?.equals(preview.before)) {
-              return rejected(`Sandbox review target changed for ${toolName}.`, isFileTool);
+              return rejected(`Sandbox review target changed for ${toolName}.`);
             }
           }
-          if (active.aborted) return rejected(`Permission request cancelled for ${toolName}.`, isFileTool);
+          if (active.aborted) return rejected(`Permission request cancelled for ${toolName}.`);
           if (!originalUnchanged() || !replacementInputUnchanged()) {
-            return rejected(`Tool ownership or arguments changed during approval for ${calledName}.`, isFileTool);
+            return rejected(`Tool ownership or arguments changed during approval for ${calledName}.`);
           }
           if (typeof choice === "object" && choice !== null && "commit" in choice && !await choice.commit()) {
-            return rejected(`Permission state changed for ${toolName}.`, isFileTool);
+            return rejected(`Permission state changed for ${toolName}.`);
           }
           if (promptChoice?.action.kind === "session" && !isChild && key) {
             const grants = toolSessionGrants(toolName, key, ctx.cwd, promptChoice.action);
             if (!grants || !addGrants(state.version, grants)) {
-              return rejected(`Permission state changed for ${toolName}.`, isFileTool);
+              return rejected(`Permission state changed for ${toolName}.`);
             }
           }
           await checkVersion();
@@ -2826,7 +2823,7 @@ Registered parameter schema for ${alias}: ${schema}`;
         if (reason) return rejected(reason);
       }
     } catch (error) {
-      if (error instanceof Error && error.message.startsWith("Sandbox ")) return rejected(error.message, isFileTool);
+      if (error instanceof Error && error.message.startsWith("Sandbox ")) return rejected(error.message);
       return rejected(`Permission dialog failed for ${toolName}.`);
     }
     return rejected(`Permission not granted for ${toolName}.`);
