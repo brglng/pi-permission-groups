@@ -108,6 +108,7 @@ export function matchesToolGrant(
   for (const entry of grants) {
     if (entry.kind !== "tool" || entry.key.tool !== key.tool) continue;
     if (entry.key.glob === undefined) {
+      if (entry.key.subject === null && entry.key.cwd === undefined) return true;
       if (entry.key.subject === key.subject && entry.key.cwd === key.cwd) return true;
       continue;
     }

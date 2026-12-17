@@ -118,11 +118,11 @@ const denyWithReason = "Deny with Reason";
 
 type PromptChoiceAction =
   | { kind: "allow"; readWrite?: true }
-  | { kind: "session"; mode: "exact" | "children" | "subtree"; readWrite?: true }
+  | { kind: "session"; mode: "exact" | "children" | "subtree" | "tool"; readWrite?: true }
   | { kind: "deny" }
   | { kind: "denyWithReason" };
 
-type PromptHotkey = "a" | "w" | "s" | "e" | "f" | "c" | "t" | "b" | "d" | "r";
+type PromptHotkey = "a" | "w" | "s" | "e" | "f" | "c" | "t" | "b" | "l" | "d" | "r";
 
 type PromptChoice = {
   key: PromptHotkey;
@@ -186,27 +186,59 @@ function genericPromptChoices(sessionDescription: string): PromptChoice[] {
   ];
 }
 
-function toolPromptChoices(toolName: string, cwd: string, path: string | undefined, sessionDescription: string): PromptChoice[] {
-  if (path === undefined) return genericPromptChoices(sessionDescription);
-  const displayPath = singleLine(path);
+function supportsParameterMatching(toolName: string): boolean {
+  return supportsPathRules(toolName) || toolName === "bash" || toolName === "powershell" || toolName === "codemode";
+}
+
+function toolSessionLabel(toolName: string): string {
+  return `Allow \`${singleLine(toolName)}\` in this session`;
+}
+
+function toolPromptChoices(
+  toolName: string,
+  cwd: string,
+  path: string | undefined,
+  sessionDescription: string,
+  key?: ToolGrant,
+): PromptChoice[] {
+  if (!key) return genericPromptChoices(sessionDescription);
+  const displayTool = singleLine(toolName);
+  if (!supportsParameterMatching(toolName)) {
+    return [
+      { key: "a", label: "Allow", description: "Approve this call once.", action: { kind: "allow" } },
+      { key: "s", label: toolSessionLabel(toolName), description: sessionDescription, action: { kind: "session", mode: "exact" } },
+      { key: "d", label: "Deny", description: "Block this call.", action: { kind: "deny" } },
+      { key: "r", label: denyWithReason, description: "Block this call with a reason.", action: { kind: "denyWithReason" } },
+    ];
+  }
   const choices: PromptChoice[] = [
     { key: "a", label: "Allow", description: "Approve this call once.", action: { kind: "allow" } },
-    { key: "s", label: `Allow ${toolName} in ${displayPath} in this session`, description: sessionDescription,
-      action: { kind: "session", mode: "exact" } },
   ];
-  const baseDir = toolBaseDir(path, cwd);
-  if (baseDir) {
-    const dir = singleLine(baseDir.display);
+  if (path !== undefined) {
+    const displayPath = singleLine(path);
     choices.push(
-      { key: "f", label: `Allow ${toolName} in ${formatDirGlob(dir, "*")} in this session`,
-        description: "Approve this tool for direct children in this directory for this session.",
-        action: { kind: "session", mode: "children" } },
-      { key: "t", label: `Allow ${toolName} in ${formatDirGlob(dir, "**")} in this session`,
-        description: "Approve this tool for this directory and its subtree for this session.",
-        action: { kind: "session", mode: "subtree" } },
+      { key: "s", label: `Allow \`${displayTool}\` in \`${displayPath}\` in this session`, description: sessionDescription,
+        action: { kind: "session", mode: "exact" } },
+    );
+    const baseDir = toolBaseDir(path, cwd);
+    if (baseDir) {
+      const dir = singleLine(baseDir.display);
+      choices.push(
+        { key: "f", label: `Allow \`${displayTool}\` in \`${formatDirGlob(dir, "*")}\` in this session`,
+          description: "Approve this tool for direct children in this directory for this session.",
+          action: { kind: "session", mode: "children" } },
+        { key: "t", label: `Allow \`${displayTool}\` in \`${formatDirGlob(dir, "**")}\` in this session`,
+          description: "Approve this tool for this directory and its subtree for this session.",
+          action: { kind: "session", mode: "subtree" } },
+      );
+    }
+  } else {
+    choices.push(
+      { key: "s", label: sessionChoice, description: sessionDescription, action: { kind: "session", mode: "exact" } },
     );
   }
   choices.push(
+    { key: "l", label: toolSessionLabel(toolName), description: toolSessionDescription, action: { kind: "session", mode: "tool" } },
     { key: "d", label: "Deny", description: "Block this call.", action: { kind: "deny" } },
     { key: "r", label: denyWithReason, description: "Block this call with a reason.", action: { kind: "denyWithReason" } },
   );
@@ -226,36 +258,36 @@ function sandboxFilesystemPromptChoices(
   if (kind === "write") {
     if (capabilities.writeTarget) {
       choices.push(
-        { key: "w", label: `Allow read and write for ${displayPath}`, description: "Approve read and write access to this path once.",
+        { key: "w", label: `Allow read and write for \`${displayPath}\``, description: "Approve read and write access to this path once.",
           action: { kind: "allow", readWrite: true } },
-        { key: "e", label: `Allow read and write for ${displayPath} in this session`,
+        { key: "e", label: `Allow read and write for \`${displayPath}\` in this session`,
           description: "Approve read and write access to this path in this session.",
           action: { kind: "session", mode: "exact", readWrite: true } },
       );
     }
     if (dir !== undefined && capabilities.dirWrite) {
       choices.push(
-        { key: "c", label: `Allow read and write in ${formatDirGlob(dir, "*")} in this session`,
+        { key: "c", label: `Allow read and write in \`${formatDirGlob(dir, "*")}\` in this session`,
           description: "Approve read and write access to direct file children in this directory in this session.",
           action: { kind: "session", mode: "children", readWrite: true } },
-        { key: "b", label: `Allow read and write in ${formatDirGlob(dir, "**")} in this session`,
+        { key: "b", label: `Allow read and write in \`${formatDirGlob(dir, "**")}\` in this session`,
           description: "Approve read and write access to this directory and its subtree in this session.",
           action: { kind: "session", mode: "subtree", readWrite: true } },
       );
     }
   } else {
     choices.push(
-      { key: "a", label: `Allow read from ${displayPath}`, description: "Approve read access to this path once.",
+      { key: "a", label: `Allow read from \`${displayPath}\``, description: "Approve read access to this path once.",
         action: { kind: "allow" } },
-      { key: "s", label: `Allow read from ${displayPath} in this session`, description: "Approve read access to this path in this session.",
+      { key: "s", label: `Allow read from \`${displayPath}\` in this session`, description: "Approve read access to this path in this session.",
         action: { kind: "session", mode: "exact" } },
     );
     if (dir !== undefined && capabilities.dirRead) {
       choices.push(
-        { key: "f", label: `Allow read in ${formatDirGlob(dir, "*")} in this session`,
+        { key: "f", label: `Allow read in \`${formatDirGlob(dir, "*")}\` in this session`,
           description: "Approve read access to direct file children in this directory in this session.",
           action: { kind: "session", mode: "children" } },
-        { key: "t", label: `Allow read in ${formatDirGlob(dir, "**")} in this session`,
+        { key: "t", label: `Allow read in \`${formatDirGlob(dir, "**")}\` in this session`,
           description: "Approve read access to this directory and its subtree in this session.",
           action: { kind: "session", mode: "subtree" } },
       );
@@ -355,7 +387,7 @@ function cropPreviewLines(
 function selectTuiPermission(ctx: ExtensionContext, event: PermissionCall, sessionDescription: string,
   promptChoices: readonly PromptChoice[], source: FilePreviewSource | undefined, cwd: string, signal?: AbortSignal) {
   const { toolName, input } = event;
-  const title = `Allow ${singleLine(toolName)}?`;
+  const title = `Allow \`${singleLine(toolName)}\`?`;
   const isFileCall = toolName === "edit" || toolName === "write";
   const command = (toolName === "bash" || toolName === "powershell") && typeof input.command === "string"
     ? displayText(input.command) : undefined;
@@ -378,9 +410,9 @@ function selectTuiPermission(ctx: ExtensionContext, event: PermissionCall, sessi
       key === "path" || key === "offset" || key === "limit");
     const readPath = compactRead && typeof input.path === "string" ? input.path : undefined;
     if (toolName === "read" && readPath !== undefined) {
-      question += ` ${singleLine(readPath)}${formatReadLineRange(typeof input.offset === "number" ? input.offset : undefined, typeof input.limit === "number" ? input.limit : undefined)}`;
+      question += ` \`${singleLine(readPath)}\`${formatReadLineRange(typeof input.offset === "number" ? input.offset : undefined, typeof input.limit === "number" ? input.limit : undefined)}`;
     }
-    if (event.previewInput && typeof input.path === "string") question += ` ${singleLine(input.path)}`;
+    if (event.previewInput && typeof input.path === "string") question += ` \`${singleLine(input.path)}\``;
     const heading = new Text(`${question}${scope}`, 1, 0);
     const hasBody = command !== undefined || (!isFileCall && readPath === undefined && Object.keys(input).length > 0);
     let previewText: string;
@@ -616,7 +648,7 @@ async function selectPermission(ctx: ExtensionContext, event: PermissionCall,
         id,
         header: "Permission",
         // The float renders the question as one wrapped Neovim buffer line.
-        question: `Allow ${singleLine(toolName, " ")}? ${
+        question: `Allow \`${singleLine(toolName, " ")}\`? ${
           (toolName === "bash" || toolName === "powershell") && typeof input.command === "string"
             ? singleLine(input.command, " ")
             : formatFields(input, (key) => key, true)
@@ -645,9 +677,13 @@ async function selectPermission(ctx: ExtensionContext, event: PermissionCall,
     return answer.labels[0] === label ? matchChoice(label) : undefined;
   }
 
-  const prompt = `Allow ${singleLine(toolName)}?\n\n${JSON.stringify(input, null, 2)}\n\n${sessionChoice}: ${sessionDescription}`;
-  const isGeneric = promptChoices.length === 4 && promptChoices[0].label === "Allow" && promptChoices[1].label === sessionChoice;
-  const labels = isGeneric ? ["Allow", "Deny", sessionChoice, denyWithReason] : promptChoices.map(({ label }) => label);
+  const sessionOption = promptChoices[1];
+  const isGeneric = promptChoices.length === 4 && promptChoices[0].label === "Allow" &&
+    sessionOption?.action.kind === "session" && sessionOption.action.mode === "exact" &&
+    (sessionOption.label === sessionChoice || sessionOption.label === toolSessionLabel(toolName));
+  const promptSessionLabel = isGeneric ? sessionOption.label : sessionChoice;
+  const prompt = `Allow \`${singleLine(toolName)}\`?\n\n${JSON.stringify(input, null, 2)}\n\n${promptSessionLabel}: ${sessionDescription}`;
+  const labels = isGeneric ? ["Allow", "Deny", sessionOption.label, denyWithReason] : promptChoices.map(({ label }) => label);
   return matchChoice(await ctx.ui.select(prompt, labels, optionsForUI));
 }
 
@@ -1057,6 +1093,7 @@ function toolGrant(tool: string, input: Record<string, unknown>, cwd: string): {
 
 function toolSessionGrants(tool: string, key: ToolGrant, cwd: string, action: Extract<PromptChoiceAction, { kind: "session" }>): SessionGrant[] | undefined {
   if (action.mode === "exact") return [{ kind: "tool", key }];
+  if (action.mode === "tool") return [{ kind: "tool", key: { tool, subject: null } }];
   if (!supportsPathRules(tool) || typeof key.subject !== "string") return;
   const baseDir = toolBaseDir(key.subject, cwd);
   if (!baseDir) return;
@@ -1080,7 +1117,7 @@ function scopedGrantInfo(request: ApprovalRequest): {
     const path = supportsPathRules(tool) && typeof key.subject === "string" ? key.subject : undefined;
     return {
       description,
-      choices: toolPromptChoices(tool, cwd, path, description),
+      choices: toolPromptChoices(tool, cwd, path, description, key),
       grantsFor: (action) => toolSessionGrants(tool, key, cwd, action),
     };
   }
@@ -1403,7 +1440,7 @@ export default function permission(pi: ExtensionAPI) {
       { cwd: ctx.cwd, signal, timeout: approvalTimeoutMs || undefined }) : undefined;
     if (choice && "denialReason" in choice) return choice;
     if (choice?.action.kind === "denyWithReason" && !signal.aborted) {
-      const reason = (await ctx.ui.input(`Reason for denying ${singleLine(event.toolName)}`, undefined,
+      const reason = (await ctx.ui.input(`Reason for denying \`${singleLine(event.toolName)}\``, undefined,
         { signal, timeout: approvalTimeoutMs || undefined }))?.trim();
       if (reason && !signal.aborted) return { denialReason: reason };
       return;
@@ -1721,7 +1758,7 @@ export default function permission(pi: ExtensionAPI) {
 
   const socksListenerTool = "sandbox SOCKS listener";
   function promptSocksListener(ctx: ExtensionContext, scope: SocksListenerApprovalScope, cwd: string, signal: AbortSignal) {
-    return ctx.ui.select(`Allow an unauthenticated SOCKS CONNECT through ${scope.endpoint} for ${JSON.stringify(scope.tool)} in ${JSON.stringify(cwd)}?
+    return ctx.ui.select(`Allow an unauthenticated SOCKS CONNECT through ${scope.endpoint} for \`${singleLine(scope.tool)}\` in \`${singleLine(cwd)}\`?
 ${sessionChoice}: Approve the same listener and network rules for this tool, on verified managed listeners only.`,
       ["Allow", "Deny", sessionChoice], { signal, timeout: approvalTimeoutMs || undefined });
   }
@@ -1773,12 +1810,6 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     const cwdUnchanged = () => canonicalCwd(ctx.cwd) === cwd && canonicalCwd(event.cwd) === cwd;
     const launchCwdUnchanged = () => launchCwd !== undefined && cwdUnchanged() && canonicalCwd(launchCwd) === cwd;
     if (!cwdUnchanged()) throw new Error("Working directory changed before operator shell approval.");
-    if (action === "ask") {
-      if (!ctx.hasUI) throw new Error("An interactive UI is required to approve the operator shell.");
-      const choice = await ctx.ui.select(`Run this operator shell command in the sandbox?\n${JSON.stringify(event.command)}`,
-        ["Allow", "Deny"], { signal, timeout: approvalTimeoutMs || undefined });
-      if (choice !== "Allow") throw new Error("Operator shell command was not approved.");
-    }
     signal.throwIfAborted();
     if ((await requireState(signal)).version !== state.version || policy !== current || !cwdUnchanged()) {
       throw new Error("Permission state or working directory changed before operator shell approval completed.");
@@ -1802,7 +1833,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     }, signal, settings.getShellPath(), process.platform, {
       filesystem, network, beforeLaunch, authorizeSocksListener: authorizeLiveSocksListener(ctx, current, "operator shell", cwd, launchCwdUnchanged, select, (latest) => {
         const next = select(latest).userShell;
-        return latest.enforcement.userShell !== false && next !== "deny" && (next !== "ask" || action === "ask");
+        return latest.enforcement.userShell !== false && next !== "deny";
       }),
     }) };
   });
@@ -2341,7 +2372,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
           if (choice.action.kind === "allow") return choice.action.readWrite ? "Allow read/write" : "Allow";
           if (choice.action.kind === "session" && !request.scope) return sessionChoice;
           if (choice.action.kind === "denyWithReason") {
-            const reason = (await ctx.ui.input(`Reason for denying ${singleLine(request.tool)}`, undefined, { signal, timeout }))?.trim();
+            const reason = (await ctx.ui.input(`Reason for denying \`${singleLine(request.tool)}\``, undefined, { signal, timeout }))?.trim();
             if (reason && !signal.aborted && version === sessionState.version) return { denialReason: reason };
           }
         });
@@ -2762,7 +2793,7 @@ Registered parameter schema for ${alias}: ${schema}`;
       const previewInput = preview ? { ...stockInput, path: preview.path } : stockInput;
       const toolPath = replacementOwner === undefined && supportsPathRules(toolName) && typeof key?.subject === "string"
         ? key.subject : undefined;
-      const promptChoices = toolPromptChoices(toolName, ctx.cwd, toolPath, sessionDescription);
+      const promptChoices = toolPromptChoices(toolName, ctx.cwd, toolPath, sessionDescription, key);
       let choice: PromptChoice | ScopedApprovalReply;
       try {
         const scope = key && { kind: "tool" as const, path: preview ? path : undefined };
@@ -2807,7 +2838,7 @@ Registered parameter schema for ${alias}: ${schema}`;
       } finally { preview?.cleanup(); }
       if (typeof choice === "object" && choice !== null && "denialReason" in choice) return rejected(choice.denialReason);
       if (typeof choice === "object" && choice !== null && "action" in choice && choice.action.kind === "denyWithReason") {
-        const answer = await ctx.ui.input(`Reason for denying ${toolName}`);
+        const answer = await ctx.ui.input(`Reason for denying \`${singleLine(toolName)}\``);
         const reason = typeof answer === "string" ? answer.trim() : "";
         if (reason) return rejected(reason);
       }

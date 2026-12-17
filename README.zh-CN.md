@@ -245,7 +245,7 @@
 - **仅工具层开启 YOLO：** 沙箱工具仍会在所选沙箱中运行，这不等同于配置中的 `pass` 规则。
 - **只关闭一个沙箱资源层：** 另一层若仍启用，就会继续约束沙箱内的 Shell 调用，且仍需要可用的操作系统后端；Shell 调用绝不会退回到无沙箱执行。文件系统层处于 YOLO 时，工具参数中的内联文件系统权限申请无法生效。
 - **关闭两个沙箱资源层：** 原始 Shell 和搜索工具回归普通工具策略，沙箱别名则停止运行。即便三层全部关闭，Pi 自身的工具校验以及其他扩展仍然照常生效。
-- **用户 Shell 覆盖开关：** `sandbox userShell enforce` 会把配置中的 `allow` 当作 `pass` 处理，但不会覆盖 `ask` 或 `deny`。`userShell` 的两种切换都不影响 Agent 的 `bash` 或 `powershell`，全局切换或 `sandbox` 联合切换也不会重置它。如果两层沙箱都已关闭，无论此开关如何设置，用户 Shell 都会在沙箱外运行。启动或重新加载会话后，`userShell` 恢复由配置文件决定。
+- **用户 Shell 覆盖开关：** `sandbox userShell enforce` 会把配置中的 `allow` 当作 `pass` 处理，但不会覆盖 `deny`。`userShell` 的两种切换都不影响 Agent 的 `bash` 或 `powershell`，全局切换或 `sandbox` 联合切换也不会重置它。如果两层沙箱都已关闭，无论此开关如何设置，用户 Shell 都会在沙箱外运行。启动或重新加载会话后，`userShell` 恢复由配置文件决定。
 
 ### 会话规则
 
@@ -339,13 +339,12 @@ Pi 中手动执行的 `!` / `!!` 命令默认在操作系统沙箱内运行。�
 
 | `userShell` 取值 | 效果 |
 | --- | --- |
-| `pass` | 不弹窗，直接在沙箱内运行。 |
-| `ask` | 对该命令请求交互式审批，通过后在沙箱内运行。 |
+| `pass` | 不弹窗，直接在沙箱内运行（省略时的默认行为）。 |
 | `deny` | 直接拦截。 |
 | `allow` | 在沙箱外运行。 |
 | 可见组名 | 解析该组的 `userShell` 规则，不引入它的沙箱资源规则。 |
 
-- **优先级：** 所有适用的 `userShell` 规则视为同等具体，按统一的动作优先级和层级优先级决胜。内置的 `pass` 只有在被触及时才参与竞争。会话级的用户 Shell 开关保持最高优先权。
+- **优先级：** 所有适用的 `userShell` 规则视为同等具体，按统一的动作优先级和层级优先级决胜。省略 `userShell` 时默认回退到 `pass`；将 `userShell` 解析为 `ask` 属于配置错误。会话级的用户 Shell 开关保持最高优先权。
 - **审批或沙箱不可用时：** 绝不会退回到无沙箱执行。需要额外审批的网络访问如果未被已有会话主机授权覆盖，会直接拒绝——不会弹第二次审批框。
 - **旧版布尔值迁移：** 用 `pass` 代替 `true`，用 `allow` 代替 `false`。
 
@@ -522,10 +521,12 @@ Pi 可能会在一批工具调用实际开始前就先把它们全部批准。
 
 | 提示类型 | 快捷键与选项 |
 | --- | --- |
-| **通用工具规则**（`bash`、`powershell`、`codemode`、MCP 工具、被覆盖的工具）与**沙箱网络** | `[a]` Allow · `[s]` Allow in this session · `[d]` Deny · `[r]` Deny with Reason |
-| **基于路径的工具规则**（`read`、`write`、`edit`、`grep`、`find`、`ls`、FFF 工具） | `[a]` Allow · `[s]` Allow `<tool>` in `<path>` in this session · `[f]` Allow `<tool>` in `<dir>/*` in this session（仅直接子项）· `[t]` Allow `<tool>` in `<dir>/**` in this session（目录及整个子树）· `[d]` Deny · `[r]` Deny with Reason |
-| **沙箱文件系统读取**（`sandbox read`） | `[a]` Allow read from `<path>` · `[s]` Allow read from `<path>` in this session · `[f]` Allow read in `<dir>/*` in this session · `[t]` Allow read in `<dir>/**` in this session · `[d]` Deny · `[r]` Deny with Reason |
-| **沙箱文件系统写入**（`sandbox write`） | `[w]` Allow read and write for `<path>` · `[e]` Allow read and write for `<path>` in this session · `[c]` Allow read and write in `<dir>/*` in this session · `[b]` Allow read and write in `<dir>/**` in this session · `[d]` Deny · `[r]` Deny with Reason |
+| **命令/代码类工具规则**（`bash`、`powershell`、`codemode`） | `[a]` Allow · `[s]` Allow in this session · `[l]` Allow `` `<tool>` `` in this session · `[d]` Deny · `[r]` Deny with Reason |
+| **基于路径的工具规则**（`read`、`write`、`edit`、`grep`、`find`、`ls`、FFF 工具） | `[a]` Allow · `[s]` Allow `` `<tool>` `` in `` `<path>` `` in this session · `[f]` Allow `` `<tool>` `` in `` `<dir>/*` `` in this session（仅直接子项）· `[t]` Allow `` `<tool>` `` in `` `<dir>/**` `` in this session（目录及整个子树）· `[l]` Allow `` `<tool>` `` in this session · `[d]` Deny · `[r]` Deny with Reason |
+| **其他工具规则**（MCP 工具、自定义工具） | `[a]` Allow · `[s]` Allow `` `<tool>` `` in this session · `[d]` Deny · `[r]` Deny with Reason |
+| **被覆盖的工具、缺少参数与沙箱网络** | `[a]` Allow · `[s]` Allow in this session · `[d]` Deny · `[r]` Deny with Reason |
+| **沙箱文件系统读取**（`sandbox read`） | `[a]` Allow read from `` `<path>` `` · `[s]` Allow read from `` `<path>` `` in this session · `[f]` Allow read in `` `<dir>/*` `` in this session · `[t]` Allow read in `` `<dir>/**` `` in this session · `[d]` Deny · `[r]` Deny with Reason |
+| **沙箱文件系统写入**（`sandbox write`） | `[w]` Allow read and write for `` `<path>` `` · `[e]` Allow read and write for `` `<path>` `` in this session · `[c]` Allow read and write in `` `<dir>/*` `` in this session · `[b]` Allow read and write in `` `<dir>/**` `` in this session · `[d]` Deny · `[r]` Deny with Reason |
 
 - 这里的 `<dir>` 对文件类路径指其父目录，对目录类路径指 `<path>` 本身。
 - 只读请求不会提供读写选项，写入请求不会提供只读选项；被策略禁止的选项（例如策略拒绝的目录）会自动隐藏；FFF 内部工作区索引提示也会隐藏 `<dir>/*` 和 `<dir>/**`。

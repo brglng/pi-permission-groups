@@ -452,7 +452,7 @@ test("parent UI persists child tool and native session approvals only at their o
   assert.match((await approve(sibling, "sandbox_bash", once, "Deny")).reason, /Permission not granted/);
   assert.equal(await approve(root, "sandbox_bash", { command: "printf root-fixture" }, sessionChoice), undefined);
   assert.equal(await nested.call("sandbox_bash", { command: "printf root-fixture" }), undefined);
-  assert.equal(await approve(child, "sandbox_ls", { path: outside }, `Allow read from ${outside} in this session`), undefined);
+  assert.equal(await approve(child, "sandbox_ls", { path: outside }, `Allow read from \`${outside}\` in this session`), undefined);
   assert.equal(await root.call("sandbox_ls", { path: outside }), undefined);
   assert.equal(await sibling.call("sandbox_ls", { path: outside }), undefined);
   assert.match((await approve(sibling, "sandbox_ls", { path: outside + ".other" }, "Deny")).reason, /Sandbox access not granted/);
@@ -574,7 +574,7 @@ test("a child shell filesystemAccess session grant requires a repeated declarati
   const toolShown = root.nextDialog(t.signal);
   const admission = child.call("sandbox_bash", request, { toolCallId: id });
   const toolDialog = await toolShown;
-  assert.match(toolDialog.title, /^Allow bash\?/);
+  assert.match(toolDialog.title, /^Allow `bash`\?/);
   assert.doesNotMatch(toolDialog.title, /filesystemAccess|Review fixture/);
   toolDialog.resolve(sessionChoice);
   assert.equal(await admission, undefined);
@@ -740,7 +740,7 @@ test("forwarded TUI edit preview uses the child cwd and needs no transcript row"
     await dialog.nextRender(t.signal);
     preview = stripVTControlCharacters(dialog.render());
   }
-  assert.match(preview, /edit sample\.txt[\s\S]*child base[\s\S]*proposed text[\s\S]*Allow edit\?/);
+  assert.match(preview, /edit sample\.txt[\s\S]*child base[\s\S]*proposed text[\s\S]*Allow `edit`\?/);
   assert.doesNotMatch(preview, /parent base/);
   dialog.key("a");
   assert.equal(await pending, "Allow");
@@ -1081,7 +1081,7 @@ test("Pi2 shell approvals show only the command in the preview", { timeout: 2000
     await setImmediate();
     const dialog = dialogs.at(-1);
     assert.equal(dialog.title, "__pi_ask__");
-    assert.equal(JSON.parse(dialog.options[0]).questions[0].question, `Allow ${toolName}? ${preview}`);
+    assert.equal(JSON.parse(dialog.options[0]).questions[0].question, `Allow \`${toolName}\`? ${preview}`);
     dialog.resolve(askAnswer(1));
     assert.equal(await pending, undefined);
   }
@@ -1099,10 +1099,10 @@ test("Pi2 uses the ask float for ordinary approvals and keeps file diff review",
   assert.equal(v, 1);
   assert.equal(questions.length, 1);
   assert.equal(questions[0].id, "permission");
-  assert.equal(questions[0].question, 'Allow other? {query: two spaces  and a "quote"\\path next}');
-  assert.deepEqual(questions[0].options.map(({ label }) => label), pi2Options);
+  assert.equal(questions[0].question, 'Allow `other`? {query: two spaces  and a "quote"\\path next}');
+  assert.deepEqual(questions[0].options.map(({ label }) => label), ["Allow", "Allow `other` in this session", "Deny"]);
   assert.match(questions[0].options[1].description, /regardless of arguments/);
-  dialogs[0].resolve(askAnswer(2));
+  dialogs[0].resolve(askOption(dialogs[0], 2));
   assert.equal(await first, undefined);
   assert.equal(await call("other", { query: "different" }), undefined);
   assert.equal(dialogs.length, 1);
@@ -1211,22 +1211,24 @@ for (const mode of ["tui", "rpc"]) {
       if (mode === "tui") {
         assert.equal(dialogs[index].kind, "custom");
         assert.doesNotMatch(dialogs[index].render(), /Approve this tool for the same path/);
-        assert.match(dialogs[index].render(), new RegExp(`\\[s\\] Allow ${tool} in a\\.txt in this session`));
-        assert.match(dialogs[index].render(), new RegExp(`\\[f\\] Allow ${tool} in \\./\\* in this session`));
-        assert.match(dialogs[index].render(), new RegExp(`\\[t\\] Allow ${tool} in \\./\\*\\* in this session`));
+        assert.match(dialogs[index].render(), new RegExp(`\\[s\\] Allow \`${tool}\` in \`a\\.txt\` in this session`));
+        assert.match(dialogs[index].render(), new RegExp(`\\[f\\] Allow \`${tool}\` in \`\\./\\*\` in this session`));
+        assert.match(dialogs[index].render(), new RegExp(`\\[t\\] Allow \`${tool}\` in \`\\./\\*\\*\` in this session`));
+        assert.match(dialogs[index].render(), new RegExp(`\\[l\\] Allow \`${tool}\` in this session`));
         dialogs[index].key("s");
       } else {
         assert.deepEqual(dialogs[index].options, [
           "Allow",
-          `Allow ${tool} in a.txt in this session`,
-          `Allow ${tool} in ./* in this session`,
-          `Allow ${tool} in ./** in this session`,
+          `Allow \`${tool}\` in \`a.txt\` in this session`,
+          `Allow \`${tool}\` in \`./*\` in this session`,
+          `Allow \`${tool}\` in \`./**\` in this session`,
+          `Allow \`${tool}\` in this session`,
           "Deny",
           "Deny with Reason",
         ]);
-        assert.equal(dialogs[index].title, `Allow ${tool}?\n\n${JSON.stringify(input, null, 2)}\n\n` +
+        assert.equal(dialogs[index].title, `Allow \`${tool}\`?\n\n${JSON.stringify(input, null, 2)}\n\n` +
           `${sessionChoice}: Approve this tool for the same path, regardless of other arguments.`);
-        dialogs[index].resolve(`Allow ${tool} in a.txt in this session`);
+        dialogs[index].resolve(`Allow \`${tool}\` in \`a.txt\` in this session`);
       }
       assert.equal(await first, undefined);
       assert.equal(await call(tool, changed), undefined);
@@ -1247,14 +1249,14 @@ test("TUI shell permissions show command bodies and support shortcuts and naviga
   const once = call("sandbox_bash", input);
   await setImmediate();
   const first = dialogs[0];
-  assert.deepEqual(first.options.blocked, { kind: "permission", message: "Allow bash?" });
+  assert.deepEqual(first.options.blocked, { kind: "permission", message: "Allow `bash`?" });
   assert.match(first.render(), /│ echo  hello[^\n]*\n│ echo world\\u001b[^\n]*\n│ {3}echo originally indented/);
-  assert.match(stripVTControlCharacters(first.render()), /Allow bash\?\n╭─+╮[\s\S]*╰─+╯\n → \[a\] Allow/);
+  assert.match(stripVTControlCharacters(first.render()), /Allow `bash`\?\n╭─+╮[\s\S]*╰─+╯\n → \[a\] Allow/);
   const unstyled = first.render().replaceAll("\x1b[1m", "").replaceAll("\x1b[22m", "");
   assert.doesNotMatch(unstyled, /command:|"command"|timeout/);
   assert.ok(!unstyled.includes("\x1b"));
-  assert.deepEqual([...first.render().matchAll(/\[([asdr])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
-    ["a", "Allow"], ["s", sessionChoice], ["d", "Deny"], ["r", "Deny with Reason"],
+  assert.deepEqual([...first.render().matchAll(/\[([asldr])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
+    ["a", "Allow"], ["s", sessionChoice], ["l", "Allow `bash` in this session"], ["d", "Deny"], ["r", "Deny with Reason"],
   ]);
   first.key("a");
   assert.equal(await once, undefined);
@@ -1268,7 +1270,7 @@ test("TUI shell permissions show command bodies and support shortcuts and naviga
   const withReason = call("powershell", { command: "Get-Item .", timeout: 31 });
   await setImmediate();
   assert.match(stripVTControlCharacters(dialogs[2].render()),
-    /Allow powershell\?\n╭─+╮\n│ Get-Item \.[^\n]*\n╰─+╯\n → \[a\] Allow/);
+    /Allow `powershell`\?\n╭─+╮\n│ Get-Item \.[^\n]*\n╰─+╯\n → \[a\] Allow/);
   assert.doesNotMatch(dialogs[2].render(), /command:|"command"|timeout/);
   dialogs[2].key("r");
   await setImmediate();
@@ -1299,7 +1301,7 @@ test("TUI boxes ordinary tool arguments with bold keys and aligned literal value
   await setImmediate();
   const prompt = dialogs[0];
   const output = prompt.render(44);
-  assert.match(stripVTControlCharacters(output), /Allow other\?\n[\s\S]*regardless of arguments\.\n╭─{42}╮[\s\S]*╰─{42}╯\n → \[a\] Allow/);
+  assert.match(stripVTControlCharacters(output), /Allow `other`\?\n[\s\S]*regardless of arguments\.\n╭─{42}╮[\s\S]*╰─{42}╯\n → \[a\] Allow/);
   assert.ok(output.includes('│ \x1b[1mquery\x1b[22m:  quoted "value"\\path'));
   assert.match(output, /\n│ {9}second line/);
   assert.ok(output.includes("\x1b[1mcount\x1b[22m: 2"));
@@ -1312,7 +1314,7 @@ test("TUI boxes ordinary tool arguments with bold keys and aligned literal value
   await setImmediate();
   const emptyOutput = stripVTControlCharacters(dialogs[1].render(44));
   assert.doesNotMatch(emptyOutput, /╭|╰|No arguments/);
-  assert.match(emptyOutput, /Allow other\?\n[\s\S]*regardless of arguments\.\n\n → \[a\] Allow/);
+  assert.match(emptyOutput, /Allow `other`\?\n[\s\S]*regardless of arguments\.\n\n → \[a\] Allow/);
   dialogs[1].key("d");
   assert.equal((await emptyPending).block, true);
 });
@@ -1419,7 +1421,7 @@ test("TUI shows one rendered file preview and falls back to Pi's renderer", { ti
     const file = call(tool, changedInput, event);
     await setImmediate();
     const prompt = dialogs.at(-1);
-    assert.match(stripVTControlCharacters(prompt.render(220)), new RegExp(`native [^\\n]*review-this.txt[\\s\\S]*Allow ${tool}\\?`));
+    assert.match(stripVTControlCharacters(prompt.render(220)), new RegExp(`native [^\\n]*review-this.txt[\\s\\S]*Allow \`${tool}\`\\?`));
     assert.doesNotMatch(prompt.render(), /sample\.txt|proposed text/);
     assert.deepEqual(renderer.renderCall(input, {}, context).render(80), []);
     const previous = getToolsExpanded();
@@ -1443,8 +1445,8 @@ test("TUI shows one rendered file preview and falls back to Pi's renderer", { ti
       await setImmediate();
       const dialog = dialogs.at(-1);
       const preview = stripVTControlCharacters(dialog.render());
-      assert.match(preview, new RegExp(`${args.path}[\\s\\S]*Allow ${tool}\\?`));
-      if (tool === "write") assert.match(preview, /proposed text[\s\S]*Allow write\?/);
+      assert.match(preview, new RegExp(`${args.path}[\\s\\S]*Allow \`${tool}\`\\?`));
+      if (tool === "write") assert.match(preview, /proposed text[\s\S]*Allow `write`\?/);
       assert.doesNotMatch(preview, /Proposed contents|Edit 1: (?:before|after)|"(?:path|content|edits|oldText|newText)"/);
       dialog.key("d");
       assert.equal((await fallback).block, true);
@@ -1470,7 +1472,7 @@ test("TUI shows one rendered file preview and falls back to Pi's renderer", { ti
     const pending = aliasSetup.call(alias, input, event);
     await setImmediate();
     const prompt = aliasSetup.dialogs.at(-1);
-    assert.match(stripVTControlCharacters(prompt.render(220)), new RegExp(`third-party ${tool} [^\\n]*sample\\.txt[\\s\\S]*Allow ${tool}\\?`));
+    assert.match(stripVTControlCharacters(prompt.render(220)), new RegExp(`third-party ${tool} [^\\n]*sample\\.txt[\\s\\S]*Allow \`${tool}\`\\?`));
     prompt.key("d");
     assert.equal((await pending).block, true);
   }
@@ -1493,7 +1495,7 @@ test("TUI renders Pi's write contents above approval even if the transcript is n
     invalidate: () => { invalidations++; } };
   assert.deepEqual(renderer.renderCall(input, theme, context).render(100), []);
   const preview = stripVTControlCharacters(prompt.render());
-  assert.match(preview, /write preview\.txt[\s\S]*first proposed line[\s\S]*second proposed line[\s\S]*Allow write\?/);
+  assert.match(preview, /write preview\.txt[\s\S]*first proposed line[\s\S]*second proposed line[\s\S]*Allow `write`\?/);
   assert.doesNotMatch(preview, /Proposed contents|"content"/);
   assert.equal(preview.match(/first proposed line/g)?.length, 1);
   prompt.key("d");
@@ -1515,7 +1517,7 @@ test("TUI crops long bash commands and parameters to screen height and re-wraps 
   assert.ok(initialLines.length <= 13, `expected <= 13 lines, got ${initialLines.length}`);
   for (const line of initialLines) assert.ok(visibleWidth(line) <= 80);
   const initialText = stripVTControlCharacters(bashDialog.render());
-  assert.match(initialText, /Allow bash\?\n╭─+╮[\s\S]*\.\.\. \(\d+ more lines\)[\s\S]*╰─+╯\n → \[a\] Allow[\s\S]*\[r\] Deny with Reason$/);
+  assert.match(initialText, /Allow `bash`\?\n╭─+╮[\s\S]*\.\.\. \(\d+ more lines\)[\s\S]*╰─+╯\n → \[a\] Allow[\s\S]*\[r\] Deny with Reason$/);
 
   // Narrower and shorter terminal re-wraps and re-crops while keeping the full prompt visible.
   bashDialog.resize(36, 14);
@@ -1523,7 +1525,7 @@ test("TUI crops long bash commands and parameters to screen height and re-wraps 
   assert.ok(narrowLines.length <= 9, `expected <= 9 lines, got ${narrowLines.length}`);
   for (const line of narrowLines) assert.ok(visibleWidth(line) <= 36);
   const narrowText = stripVTControlCharacters(bashDialog.render());
-  assert.match(narrowText, /Allow bash\?[\s\S]*\.\.\.[\s\S]*\[a\] Allow[\s\S]*\[r\] Deny with Reason$/);
+  assert.match(narrowText, /Allow `bash`\?[\s\S]*\.\.\.[\s\S]*\[a\] Allow[\s\S]*\[r\] Deny with Reason$/);
 
   // Taller terminal shows the full command without cropping.
   bashDialog.resize(80, 60);
@@ -1534,7 +1536,7 @@ test("TUI crops long bash commands and parameters to screen height and re-wraps 
   // Ultra-small terminal omits preview rather than pushing the permission prompt off screen.
   bashDialog.resize(80, 8);
   const tinyText = stripVTControlCharacters(bashDialog.render());
-  assert.match(tinyText, /Allow bash\?[\s\S]*\[a\] Allow[\s\S]*\[r\] Deny with Reason$/);
+  assert.match(tinyText, /Allow `bash`\?[\s\S]*\[a\] Allow[\s\S]*\[r\] Deny with Reason$/);
 
   bashDialog.key("d");
   assert.equal((await pendingBash).block, true);
@@ -1597,7 +1599,7 @@ test("TUI crops long write and edit previews and supports mouse click collapse/e
   const writeLines = writeDialog.renderLines();
   assert.ok(writeLines.length <= 11, `expected <= 11 lines, got ${writeLines.length}`);
   for (const line of writeLines) assert.ok(visibleWidth(line) <= 80);
-  assert.match(stripVTControlCharacters(writeDialog.render()), /\.\.\. \(\d+ more lines\)[\s\S]*Allow write\?[\s\S]*\[a\] Allow[\s\S]*\[r\] Deny with Reason$/);
+  assert.match(stripVTControlCharacters(writeDialog.render()), /\.\.\. \(\d+ more lines\)[\s\S]*Allow `write`\?[\s\S]*\[a\] Allow[\s\S]*\[r\] Deny with Reason$/);
 
   const prevExpanded = getToolsExpanded();
   const clickWrite = writeDialog.mouse({ type: "click", button: "left", x: 2, y: 1, screenX: 2, screenY: 1, width: 80, height: writeLines.length, shift: false, alt: false, ctrl: false, clickCount: 1 });
@@ -1629,7 +1631,7 @@ test("TUI crops long write and edit previews and supports mouse click collapse/e
 
   const editLines = editDialog.renderLines();
   assert.ok(editLines.length <= 19, `expected <= 19 lines, got ${editLines.length}`);
-  assert.match(stripVTControlCharacters(editDialog.render()), /diff-line-1[\s\S]*\.\.\. \(\d+ more lines\)[\s\S]*Allow edit\?[\s\S]*\[r\] Deny with Reason$/);
+  assert.match(stripVTControlCharacters(editDialog.render()), /diff-line-1[\s\S]*\.\.\. \(\d+ more lines\)[\s\S]*Allow `edit`\?[\s\S]*\[r\] Deny with Reason$/);
 
   // Click collapses the edit preview even though the renderer output itself does not change on setExpanded.
   editDialog.mouse({ type: "click", button: "left", x: 2, y: 1, screenX: 2, screenY: 1, width: 80, height: editLines.length, shift: false, alt: false, ctrl: false, clickCount: 1 });
@@ -1699,7 +1701,7 @@ test("tool-name-only grants cover queued calls with different arguments but not 
   const next = call("lookup", { query: "second", options: { limit: 10 } });
   await setImmediate();
   assert.match(dialogs[0].title, /regardless of arguments/);
-  dialogs[0].resolve(sessionChoice);
+  dialogs[0].resolve("Allow `lookup` in this session");
   assert.equal(await first, undefined);
   assert.equal(await next, undefined);
   assert.equal(dialogs.length, 1);
@@ -2117,7 +2119,7 @@ test("sandbox_ls ignores alias-key rules and uses original approvals through dis
   const shown = nextDialog(t.signal);
   const pending = call("sandbox_ls", {}, { toolCallId: id });
   const dialog = await shown;
-  assert.match(dialog.title, /Allow ls\?/);
+  assert.match(dialog.title, /Allow `ls`\?/);
   dialog.resolve(exactSession(dialog));
   assert.equal(await pending, undefined);
   await execute("sandbox_ls", {}, undefined, id);
@@ -2264,7 +2266,7 @@ test("an undecided overlay contributes resources without an implicit tool pass",
   assert.equal(policy.defaultSandbox().domain("fixtures.test"), "ask");
   assert.equal(policy.sandbox("bash", {}, session).domain("fixtures.test"), "allow");
   assert.equal(policy.sandbox("bash", {}, session).domain("outside.test"), "ask");
-  assert.equal(policy.sandbox("bash", {}, session).userShell, "ask");
+  assert.equal(policy.sandbox("bash", {}, session).userShell, "pass");
 });
 
 test("defaultGroup and group declarations are validated without shadowing", () => {
@@ -2570,7 +2572,7 @@ test("nested calls can request approval through their RPC UI", { timeout: 2000 }
   } } } } });
   const child = call("sandbox_ls", { path: "../child.txt" }, { parentToolCallId: "subagent" });
   await setImmediate();
-  assert.equal(dialogs[0].options[0], `Allow read from ${target}`);
+  assert.equal(dialogs[0].options[0], `Allow read from \`${target}\``);
   dialogs[0].resolve(firstAllow(dialogs[0]));
   assert.equal(await child, undefined);
 });
@@ -3614,14 +3616,16 @@ test("userShell treats all matches as equally specific and honors the global opt
   const project = (userShell) => ({ defaultGroup: "projectEntry", groups: { projectEntry: { tools: { "*": "globalEntry" }, userShell } } });
   const policy = (trusted = true) => loadPolicy(dirs.project, trusted);
   config("project", project("allow"));
-  for (const [action, flag, expected] of [["deny", false, "deny"], ["deny", true, "allow"], ["ask", false, "ask"], ["ask", true, "allow"]]) {
+  for (const [action, flag, expected] of [["deny", false, "deny"], ["deny", true, "allow"], ["ask", false, undefined], ["ask", true, "allow"]]) {
     config("global", global(action, flag));
-    assert.equal(policy().sandbox("bash", {}).userShell, expected);
+    if (expected === undefined) assert.throws(() => policy().sandbox("bash", {}).userShell, PolicyConfigurationError);
+    else assert.equal(policy().sandbox("bash", {}).userShell, expected);
     assert.equal(policy().defaultSandbox().userShell, "allow");
-    assert.equal(policy(false).sandbox("bash", {}).userShell, action);
+    if (action === "ask") assert.throws(() => policy(false).sandbox("bash", {}).userShell, PolicyConfigurationError);
+    else assert.equal(policy(false).sandbox("bash", {}).userShell, action);
   }
   config("project", project("inherited"));
-  assert.equal(policy().sandbox("bash", {}).userShell, "ask");
+  assert.throws(() => policy().sandbox("bash", {}).userShell, PolicyConfigurationError);
 });
 
 test("userShell resolves scalar group references without importing their sandbox resources", () => {
@@ -3656,31 +3660,22 @@ test("userShell resolves scalar group references without importing their sandbox
   const allowReadShell = loadPolicy(dirs.project, true).defaultSandbox();
   assert.equal(allowReadShell.domain("fixture.example"), "ask");
   assert.throws(() => allowReadShell.userShell, PolicyConfigurationError);
+  config("project", { defaultGroup: "local", groups: { local: { userShell: "ask" } } });
+  const askShell = loadPolicy(dirs.project, true).defaultSandbox();
+  assert.throws(() => askShell.userShell, PolicyConfigurationError);
 });
 
-test("user_bash asks once then returns only confined operations for the approved command", { timeout: 2000 }, async (t) => {
+test("user_bash enforces pass/deny/allow without prompting and rejects userShell ask", { timeout: 2000 }, async () => {
   const shellPolicy = (userShell) => ({ defaultGroup: "shell", groups: { shell: { userShell } } });
   const fixture = setup(shellPolicy("ask"));
   const event = { command: "echo fixture", cwd: fixture.workspace, excludeFromContext: false };
   const run = () => fixture.emit("user_bash", event);
-  await fixture.command("sandbox userShell enforce");
-  for (const choice of ["Allow", "Deny", undefined]) {
-    const shown = fixture.nextDialog(t.signal);
-    const pending = run();
-    const dialog = await shown;
-    assert.match(dialog.title, /operator shell.*echo fixture/s);
-    dialog.resolve(choice);
-    if (choice !== "Allow") await assert.rejects(pending, /was not approved/);
-    else assert.equal(typeof (await pending).operations.exec, "function");
-  }
-  const shown = fixture.nextDialog(t.signal);
-  const pending = run();
-  const dialog = await shown;
-  await fixture.command("sandbox network yolo");
-  dialog.resolve("Allow");
-  await assert.rejects(pending, /Permission state or working directory changed/);
-  const headless = setup(shellPolicy("ask"), "rpc", true, { hasUI: false });
-  await assert.rejects(headless.emit("user_bash", event), /interactive UI/);
+  await assert.rejects(run(), PolicyConfigurationError);
+
+  config("global", shellPolicy("pass"));
+  fixture.sessionStart();
+  assert.equal(typeof (await run()).operations.exec, "function");
+  assert.equal(fixture.dialogs.length, 0);
 
   config("global", shellPolicy("deny"));
   fixture.sessionStart();
@@ -3697,18 +3692,14 @@ test("user_bash and sandbox_bash reject a cwd alias retargeted after approval st
   mkdirSync(other);
   symlinkSync(dirs.project, workspace);
   const fixture = setup({ defaultGroup: "entry", groups: { entry: {
-    tools: { bash: "allow" }, userShell: "ask",
+    tools: { bash: "allow" }, userShell: "pass",
   } } }, "rpc", true, { cwd: workspace });
   const input = { command: "printf fixture" };
   const toolCallId = randomUUID();
   assert.equal(await fixture.call("sandbox_bash", input, { toolCallId }), undefined);
-  const shown = fixture.nextDialog(t.signal);
-  const operator = fixture.emit("user_bash", { ...input, cwd: workspace, excludeFromContext: false });
-  const dialog = await shown;
+  await assert.rejects(fixture.emit("user_bash", { ...input, cwd: other, excludeFromContext: false }), /Working directory changed/);
   unlinkSync(workspace);
   symlinkSync(other, workspace);
-  dialog.resolve("Allow");
-  await assert.rejects(operator, /working directory changed/);
   await assert.rejects(fixture.execute("sandbox_bash", input, t.signal, toolCallId), /No current confined sandbox_bash approval/);
 });
 
@@ -5801,7 +5792,7 @@ test("sandboxApproval prompts for and returns denial reason in TUI/select and pi
   selectDialog.resolve("Deny with Reason");
   const inputDialog = await inputShown;
   assert.equal(inputDialog.kind, "input");
-  assert.match(inputDialog.title, /Reason for denying sandbox read/);
+  assert.match(inputDialog.title, /Reason for denying `sandbox read`/);
   inputDialog.resolve("Use the public fixture instead.");
   const selectResult = await selectPending;
   assert.equal(selectResult.block, true);
@@ -5906,7 +5897,7 @@ test("pi2.nvim asks once per ask rule and uses diff review for edit and sandbox_
   r2.resolve(askOption(r2, 1));
   const r3 = await Promise.race([r3Shown, readPending.then((r) => { throw new Error(`readPending resolved before r3: ${JSON.stringify(r)}`); })]);
   assert.equal(r3.title, "__pi_ask__");
-  assert.match(r3.options[0], /Allow read\?/);
+  assert.match(r3.options[0], /Allow `read`\?/);
   r3.resolve(askOption(r3, 1));
   assert.equal(await readPending, undefined);
   assert.equal(dialogs.length, 5);
@@ -5925,7 +5916,7 @@ test("string-valued sandbox terminal actions apply to all four sandbox resources
       subtree: [],
       allowAll: action === "allow" || action === "pass",
     });
-    assert.equal(sandbox.userShell, "ask");
+    assert.equal(sandbox.userShell, "pass");
   }
 });
 
@@ -5949,7 +5940,7 @@ test("string-valued sandbox group references delegate all four sandbox resources
   assert.equal(sandbox.path([join(dirs.project, "notes.txt")], false, "write"), "allow");
   assert.equal(sandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:4100").action, "pass");
   assert.equal(sandbox.unixSocketPaths().allowAll, false);
-  assert.equal(sandbox.userShell, "ask");
+  assert.equal(sandbox.userShell, "pass");
 
   // Delegating to built-in default retains shipped resource rules and includeShipped semantics, without userShell.
   config("global", { defaultGroup: "entry", groups: { entry: { sandbox: "default" } } });
@@ -5958,7 +5949,7 @@ test("string-valued sandbox group references delegate all four sandbox resources
   assert.equal(sandbox.path([join(dirs.project, ".env")], false, "read"), "deny");
   assert.equal(sandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, "pass");
   assert.equal(sandbox.unauthenticatedSocksEndpointDecision(false), undefined);
-  assert.equal(sandbox.userShell, "ask");
+  assert.equal(sandbox.userShell, "pass");
 
   // Delegating to a group whose sandbox is a terminal action propagates allowAllUnixSockets.
   config("global", {
@@ -5971,7 +5962,7 @@ test("string-valued sandbox group references delegate all four sandbox resources
   sandbox = loadPolicy(dirs.project, false).defaultSandbox();
   assert.equal(sandbox.domain("example.com"), "allow");
   assert.equal(sandbox.unixSocketPaths().allowAll, true);
-  assert.equal(sandbox.userShell, "ask");
+  assert.equal(sandbox.userShell, "pass");
 });
 
 test("string-valued sandbox validation rejects allowRead, invalid types, unknown groups, and cycles", () => {
@@ -6507,9 +6498,10 @@ test("path tool prompts render exact, /*, and /** choices for files, directories
     await setImmediate();
     assert.deepEqual([...dialogs[0].render().matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
       ["a", "Allow"],
-      ["s", "Allow read in src/a.ts in this session"],
-      ["f", "Allow read in src/* in this session"],
-      ["t", "Allow read in src/** in this session"],
+      ["s", "Allow `read` in `src/a.ts` in this session"],
+      ["f", "Allow `read` in `src/*` in this session"],
+      ["t", "Allow `read` in `src/**` in this session"],
+      ["l", "Allow `read` in this session"],
       ["d", "Deny"],
       ["r", "Deny with Reason"],
     ]);
@@ -6520,9 +6512,10 @@ test("path tool prompts render exact, /*, and /** choices for files, directories
     await setImmediate();
     assert.deepEqual([...dialogs[1].render().matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
       ["a", "Allow"],
-      ["s", "Allow read in /top.txt in this session"],
-      ["f", "Allow read in /* in this session"],
-      ["t", "Allow read in /** in this session"],
+      ["s", "Allow `read` in `/top.txt` in this session"],
+      ["f", "Allow `read` in `/*` in this session"],
+      ["t", "Allow `read` in `/**` in this session"],
+      ["l", "Allow `read` in this session"],
       ["d", "Deny"],
       ["r", "Deny with Reason"],
     ]);
@@ -6530,9 +6523,9 @@ test("path tool prompts render exact, /*, and /** choices for files, directories
     assert.equal((await rootFileCall).block, true);
 
     for (const [path, expectedExact, expectedChildren, expectedSubtree] of [
-      ["src", "Allow ls in src in this session", "Allow ls in src/* in this session", "Allow ls in src/** in this session"],
-      ["src/", "Allow ls in src/ in this session", "Allow ls in src/* in this session", "Allow ls in src/** in this session"],
-      ["/", "Allow ls in / in this session", "Allow ls in /* in this session", "Allow ls in /** in this session"],
+      ["src", "Allow `ls` in `src` in this session", "Allow `ls` in `src/*` in this session", "Allow `ls` in `src/**` in this session"],
+      ["src/", "Allow `ls` in `src/` in this session", "Allow `ls` in `src/*` in this session", "Allow `ls` in `src/**` in this session"],
+      ["/", "Allow `ls` in `/` in this session", "Allow `ls` in `/*` in this session", "Allow `ls` in `/**` in this session"],
     ]) {
       const idx = dialogs.length;
       const dirCall = call("ls", { path });
@@ -6542,6 +6535,7 @@ test("path tool prompts render exact, /*, and /** choices for files, directories
         ["s", expectedExact],
         ["f", expectedChildren],
         ["t", expectedSubtree],
+        ["l", "Allow `ls` in this session"],
         ["d", "Deny"],
         ["r", "Deny with Reason"],
       ]);
@@ -6555,6 +6549,7 @@ test("path tool prompts render exact, /*, and /** choices for files, directories
     assert.deepEqual([...dialogs[bashIdx].render().matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
       ["a", "Allow"],
       ["s", sessionChoice],
+      ["l", "Allow `bash` in this session"],
       ["d", "Deny"],
       ["r", "Deny with Reason"],
     ]);
@@ -6571,12 +6566,13 @@ test("path tool prompts render exact, /*, and /** choices for files, directories
     assert.equal(dialogs[0].title, "__pi_ask__");
     assert.deepEqual(JSON.parse(dialogs[0].options[0]).questions[0].options.map((o) => o.label), [
       "Allow",
-      "Allow read in src/a.ts in this session",
-      "Allow read in src/* in this session",
-      "Allow read in src/** in this session",
+      "Allow `read` in `src/a.ts` in this session",
+      "Allow `read` in `src/*` in this session",
+      "Allow `read` in `src/**` in this session",
+      "Allow `read` in this session",
       "Deny",
     ]);
-    dialogs[0].resolve(askOption(dialogs[0], 5));
+    dialogs[0].resolve(askOption(dialogs[0], 6));
     assert.equal((await pending).block, true);
   }
   {
@@ -6586,9 +6582,10 @@ test("path tool prompts render exact, /*, and /** choices for files, directories
     await setImmediate();
     assert.deepEqual(dialogs[0].options, [
       "Allow",
-      "Allow ls in src/ in this session",
-      "Allow ls in src/* in this session",
-      "Allow ls in src/** in this session",
+      "Allow `ls` in `src/` in this session",
+      "Allow `ls` in `src/*` in this session",
+      "Allow `ls` in `src/**` in this session",
+      "Allow `ls` in this session",
       "Deny",
       "Deny with Reason",
     ]);
@@ -6701,10 +6698,10 @@ test("sandbox filesystem prompts filter impossible and policy-denied choices and
   const r1 = call("read", { path: "work/a.txt" });
   await setImmediate();
   assert.deepEqual([...dialogs[0].render(300).matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
-    ["a", `Allow read from ${workFile}`],
-    ["s", `Allow read from ${workFile} in this session`],
-    ["f", `Allow read in ${workDir}/* in this session`],
-    ["t", `Allow read in ${workDir}/** in this session`],
+    ["a", `Allow read from \`${workFile}\``],
+    ["s", `Allow read from \`${workFile}\` in this session`],
+    ["f", `Allow read in \`${workDir}/*\` in this session`],
+    ["t", `Allow read in \`${workDir}/**\` in this session`],
     ["d", "Deny"],
     ["r", "Deny with Reason"],
   ]);
@@ -6715,10 +6712,10 @@ test("sandbox filesystem prompts filter impossible and policy-denied choices and
   const w1 = call("write", { path: "work/a.txt", content: "updated" });
   await setImmediate();
   assert.deepEqual([...dialogs[1].render(300).matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
-    ["w", `Allow read and write for ${workFile}`],
-    ["e", `Allow read and write for ${workFile} in this session`],
-    ["c", `Allow read and write in ${workDir}/* in this session`],
-    ["b", `Allow read and write in ${workDir}/** in this session`],
+    ["w", `Allow read and write for \`${workFile}\``],
+    ["e", `Allow read and write for \`${workFile}\` in this session`],
+    ["c", `Allow read and write in \`${workDir}/*\` in this session`],
+    ["b", `Allow read and write in \`${workDir}/**\` in this session`],
     ["d", "Deny"],
     ["r", "Deny with Reason"],
   ]);
@@ -6729,10 +6726,10 @@ test("sandbox filesystem prompts filter impossible and policy-denied choices and
   const d1 = call("ls", { path: "work" });
   await setImmediate();
   assert.deepEqual([...dialogs[2].render(300).matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
-    ["a", `Allow read from ${workDir}`],
-    ["s", `Allow read from ${workDir} in this session`],
-    ["f", `Allow read in ${workDir}/* in this session`],
-    ["t", `Allow read in ${workDir}/** in this session`],
+    ["a", `Allow read from \`${workDir}\``],
+    ["s", `Allow read from \`${workDir}\` in this session`],
+    ["f", `Allow read in \`${workDir}/*\` in this session`],
+    ["t", `Allow read in \`${workDir}/**\` in this session`],
     ["d", "Deny"],
     ["r", "Deny with Reason"],
   ]);
@@ -6743,8 +6740,8 @@ test("sandbox filesystem prompts filter impossible and policy-denied choices and
   const w2 = call("write", { path: "ro-dir/a.txt", content: "updated" });
   await setImmediate();
   assert.deepEqual([...dialogs[3].render(300).matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
-    ["w", `Allow read and write for ${roFile}`],
-    ["e", `Allow read and write for ${roFile} in this session`],
+    ["w", `Allow read and write for \`${roFile}\``],
+    ["e", `Allow read and write for \`${roFile}\` in this session`],
     ["d", "Deny"],
     ["r", "Deny with Reason"],
   ]);
@@ -6755,8 +6752,8 @@ test("sandbox filesystem prompts filter impossible and policy-denied choices and
   const r3 = call("read", { path: "denied-dir/a.txt" });
   await setImmediate();
   assert.deepEqual([...dialogs[4].render(300).matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
-    ["a", `Allow read from ${deniedDirFile}`],
-    ["s", `Allow read from ${deniedDirFile} in this session`],
+    ["a", `Allow read from \`${deniedDirFile}\``],
+    ["s", `Allow read from \`${deniedDirFile}\` in this session`],
     ["d", "Deny"],
     ["r", "Deny with Reason"],
   ]);
@@ -6960,7 +6957,7 @@ test("subagent relay forwards path tool /* and sandbox read/write and /** sessio
   const nestedToolShown = root.nextDialog(t.signal);
   const nestedRead = sibling.call("read", { path: "shared/sub/c.txt" });
   const nestedToolDialog = await nestedToolShown;
-  assert.match(nestedToolDialog.render(300), /Allow read in shared\/sub\/c\.txt in this session/);
+  assert.match(nestedToolDialog.render(300), /Allow `read` in `shared\/sub\/c\.txt` in this session/);
   nestedToolDialog.key("a");
   assert.equal(await nestedRead, undefined);
   assert.equal(root.dialogs.length, 3);
@@ -7000,8 +6997,8 @@ test("FFF sandbox prompts omit read/write and omit /* /** for index access", { .
   }, 0, t.signal);
   const indexDialog = await indexShown;
   assert.deepEqual([...indexDialog.render(300).matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
-    ["a", `Allow read from ${dirs.project}`],
-    ["s", `Allow read from ${dirs.project} in this session`],
+    ["a", `Allow read from \`${dirs.project}\``],
+    ["s", `Allow read from \`${dirs.project}\` in this session`],
     ["d", "Deny"],
     ["r", "Deny with Reason"],
   ]);
@@ -7023,10 +7020,10 @@ test("FFF sandbox prompts omit read/write and omit /* /** for index access", { .
   }, 0, t.signal);
   const explicitDialog = await explicitShown;
   assert.deepEqual([...explicitDialog.render(300).matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
-    ["a", `Allow read from ${guide}`],
-    ["s", `Allow read from ${guide} in this session`],
-    ["f", `Allow read in ${docsDir}/* in this session`],
-    ["t", `Allow read in ${docsDir}/** in this session`],
+    ["a", `Allow read from \`${guide}\``],
+    ["s", `Allow read from \`${guide}\` in this session`],
+    ["f", `Allow read in \`${docsDir}/*\` in this session`],
+    ["t", `Allow read in \`${docsDir}/**\` in this session`],
     ["d", "Deny"],
     ["r", "Deny with Reason"],
   ]);
@@ -7781,4 +7778,348 @@ test("passRead is a reserved filesystem read-only pass action across config, tie
     permissionCommandCompletions("sandbox filesystem ")?.map(({ label }) => label),
     ["allow", "allowRead", "deny", "pass", "passRead", "yolo", "enforce"],
   );
+});
+
+test("userShell defaults to pass when omitted, rejects ask, and stays top-level independent of sandbox shorthand", () => {
+  // Omitted userShell defaults to pass.
+  config("global", { defaultGroup: "entry", groups: { entry: { tools: { read: "allow" } } } });
+  assert.equal(loadPolicy(dirs.project, false).defaultSandbox().userShell, "pass");
+
+  // Shorthand sandbox actions and group references never affect top-level userShell.
+  for (const sandbox of ["allow", "deny", "ask", "pass"]) {
+    config("global", { defaultGroup: "entry", groups: { entry: { sandbox } } });
+    assert.equal(loadPolicy(dirs.project, false).defaultSandbox().userShell, "pass");
+  }
+  config("global", {
+    defaultGroup: "entry",
+    groups: {
+      base: { userShell: "allow", sandbox: "allow" },
+      entry: { sandbox: "base" },
+    },
+  });
+  assert.equal(loadPolicy(dirs.project, false).defaultSandbox().userShell, "pass");
+
+  // Direct and delegated userShell resolving to ask throws PolicyConfigurationError.
+  config("global", { defaultGroup: "entry", groups: { entry: { userShell: "ask" } } });
+  const directAsk = loadPolicy(dirs.project, false).defaultSandbox();
+  assert.throws(() => directAsk.userShell, (error) =>
+    error instanceof PolicyConfigurationError && /ask is not supported for userShell/.test(error.message));
+
+  config("global", {
+    defaultGroup: "entry",
+    groups: {
+      target: { userShell: "ask" },
+      entry: { userShell: "target" },
+    },
+  });
+  const delegatedAsk = loadPolicy(dirs.project, false).defaultSandbox();
+  assert.throws(() => delegatedAsk.userShell, (error) =>
+    error instanceof PolicyConfigurationError && /ask is not supported for userShell/.test(error.message));
+
+  // Unreachable ask (shadowed by deny) does not throw.
+  config("global", {
+    defaultGroup: "entry",
+    groups: {
+      overlay: { userShell: "deny" },
+      entry: { tools: { bash: "overlay" }, userShell: "ask" },
+    },
+  });
+  assert.equal(loadPolicy(dirs.project, false).sandbox("bash", {}).userShell, "deny");
+});
+
+test("whole-tool session grant [l] covers any parameter for path and execution tools while respecting deny and sandbox rules", { timeout: 6000 }, async (t) => {
+  mkdirSync(join(dirs.project, "src"), { recursive: true });
+  mkdirSync(join(dirs.project, "secret"), { recursive: true });
+  writeFileSync(join(dirs.project, "src", "a.txt"), "a");
+  writeFileSync(join(dirs.project, "src", "b.txt"), "b");
+  writeFileSync(join(dirs.project, "secret", "locked.txt"), "locked");
+
+  const policy = {
+    defaultGroup: "entry",
+    groups: {
+      entry: {
+        tools: {
+          read: { "./**": "ask", "./secret/**": "deny" },
+          grep: { "./**": "ask", "./secret/**": "deny" },
+          find: { "./**": "ask", "./secret/**": "deny" },
+          bash: { "**": "ask", "rm -rf *": "deny" },
+          powershell: { "**": "ask", "Remove-Item *": "deny" },
+          codemode: { "": "ask", "forbidden()": "deny" },
+        },
+        sandbox: {
+          filesystem: {
+            "./src": "allow",
+            "./other.txt": "ask",
+          },
+          network: { "blocked.example": "ask" },
+        },
+      },
+    },
+  };
+
+  // Path tools (read, grep, find): [l] grants any asked path, still respects tool deny and sandbox filesystem ask.
+  {
+    const { call, dialogs } = setup(policy, "tui", true, { installed: ["read", "grep", "find"] });
+    for (const [tool, firstInput, secondInput, deniedInput] of [
+      ["read", { path: "src/a.txt" }, { path: "src/b.txt" }, { path: "secret/locked.txt" }],
+      ["grep", { pattern: "a", path: "src/a.txt" }, { pattern: "b", path: "src/b.txt" }, { pattern: "x", path: "secret/locked.txt" }],
+      ["find", { pattern: "*.txt", path: "src/a.txt" }, { pattern: "*.txt", path: "src/b.txt" }, { pattern: "*", path: "secret/locked.txt" }],
+    ]) {
+      const idx = dialogs.length;
+      const first = call(tool, firstInput);
+      await setImmediate();
+      assert.match(dialogs[idx].render(200), new RegExp(`\\[l\\] Allow \`${tool}\` in this session`));
+      dialogs[idx].key("l");
+      assert.equal(await first, undefined);
+
+      // Different path for the same tool is now allowed without prompting.
+      assert.equal(await call(tool, secondInput), undefined);
+      assert.equal(dialogs.length, idx + 1);
+
+      // Explicit tool deny rule still blocks even after whole-tool session grant.
+      const denied = await call(tool, deniedInput);
+      assert.equal(denied.block, true);
+      assert.equal(dialogs.length, idx + 1);
+    }
+
+    // Whole-tool grant for `read` does NOT bypass sandbox filesystem `ask` on ./other.txt.
+    writeFileSync(join(dirs.project, "other.txt"), "other");
+    const fsIdx = dialogs.length;
+    const otherRead = call("read", { path: "other.txt" });
+    await setImmediate();
+    assert.equal(dialogs.length, fsIdx + 1);
+    assert.match(stripVTControlCharacters(dialogs[fsIdx].render(200)), /Allow `sandbox read`\?/);
+    dialogs[fsIdx].key("d");
+    assert.equal((await otherRead).block, true);
+  }
+
+  // Command/source tools (bash, powershell, codemode): [l] grants any command/code, still respects tool deny.
+  {
+    const { call, dialogs, command } = setup(policy, "tui", true, { installed: ["bash", "powershell"] });
+    await command("sandbox yolo");
+    for (const [tool, field, firstVal, secondVal, deniedVal] of [
+      ["bash", "command", "echo one", "echo two", "rm -rf foo"],
+      ["powershell", "command", "Write-Output 1", "Write-Output 2", "Remove-Item foo"],
+      ["codemode", "code", "return 1;", "return 2;", "forbidden()"],
+    ]) {
+      const idx = dialogs.length;
+      const first = call(tool, { [field]: firstVal });
+      await setImmediate();
+      const rendered = dialogs[idx].render(200);
+      assert.match(rendered, /\[s\] Allow in this session/);
+      assert.match(rendered, new RegExp(`\\[l\\] Allow \`${tool}\` in this session`));
+      dialogs[idx].key("l");
+      assert.equal(await first, undefined);
+
+      // Different command/source for the same tool is now allowed without prompting.
+      assert.equal(await call(tool, { [field]: secondVal }), undefined);
+      assert.equal(dialogs.length, idx + 1);
+
+      // Explicit deny rule still blocks.
+      const denied = await call(tool, { [field]: deniedVal });
+      assert.equal(denied?.block, true, `${tool} deny should block`);
+      assert.equal(dialogs.length, idx + 1);
+    }
+  }
+
+  // Forwarded subagent approval with [l] shares whole-tool grant across child and sibling.
+  {
+    const root = setup(policy, "tui", true, { installed: ["read"] });
+    const rootId = root.startRelay(t);
+    const child = localChild(rootId, { installed: ["read"] });
+    const sibling = localChild(rootId, { installed: ["read"] });
+
+    const shown = root.nextDialog(t.signal);
+    const childCall = child.call("read", { path: "src/a.txt" });
+    const dialog = await shown;
+    assert.match(dialog.render(200), /\[l\] Allow `read` in this session/);
+    dialog.key("l");
+    assert.equal(await childCall, undefined);
+
+    // Sibling can read a different allowed-sandbox path without prompting.
+    assert.equal(await sibling.call("read", { path: "src/b.txt" }), undefined);
+    assert.equal(root.dialogs.length, 1);
+
+    // Explicit deny rule still blocks sibling.
+    assert.equal((await sibling.call("read", { path: "secret/locked.txt" })).block, true);
+
+    // Whole-tool grant on codemode also works over relay.
+    const codeShown = root.nextDialog(t.signal);
+    const codeCall = child.call("codemode", { code: "return 1;" });
+    const codeDialog = await codeShown;
+    assert.match(codeDialog.render(200), /\[l\] Allow `codemode` in this session/);
+    codeDialog.key("l");
+    assert.equal(await codeCall, undefined);
+    assert.equal(await sibling.call("codemode", { code: "return 2;" }), undefined);
+    assert.equal(root.dialogs.length, 2);
+  }
+});
+
+test("non-parameter-matching tools show Allow `<tool>` in this session while generic prompts keep Allow in this session", { timeout: 4000 }, async (t) => {
+  const policy = {
+    defaultGroup: "entry",
+    groups: {
+      entry: {
+        tools: { "mcp__docs": "ask", codemode: "ask" },
+        sandbox: { network: { "api.example": "ask" } },
+      },
+    },
+  };
+
+  // TUI: non-parameter-matching tool uses [s] Allow `<tool>` in this session (no [l]).
+  {
+    const { call, dialogs } = setup(policy, "tui");
+    const pending = call("mcp__docs", { query: "hello" });
+    await setImmediate();
+    assert.deepEqual([...dialogs[0].render(200).matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
+      ["a", "Allow"],
+      ["s", "Allow `mcp__docs` in this session"],
+      ["d", "Deny"],
+      ["r", "Deny with Reason"],
+    ]);
+    dialogs[0].key("s");
+    assert.equal(await pending, undefined);
+    assert.equal(await call("mcp__docs", { query: "world" }), undefined);
+    assert.equal(dialogs.length, 1);
+
+    // Missing subject for codemode falls back to generic "Allow in this session".
+    const missing = call("codemode", { code: "   " });
+    await setImmediate();
+    assert.deepEqual([...dialogs[1].render(200).matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
+      ["a", "Allow"],
+      ["s", sessionChoice],
+      ["d", "Deny"],
+      ["r", "Deny with Reason"],
+    ]);
+    dialogs[1].key("d");
+    assert.equal((await missing).block, true);
+  }
+
+  // Fallback ctx.ui.select: non-parameter-matching tool uses generic layout with Allow `<tool>` in this session.
+  {
+    const { call, dialogs } = setup(policy, "rpc");
+    const pending = call("mcp__docs", { query: "hello" });
+    await setImmediate();
+    assert.equal(dialogs[0].title,
+      `Allow \`mcp__docs\`?\n\n${JSON.stringify({ query: "hello" }, null, 2)}\n\n` +
+      "Allow `mcp__docs` in this session: Approve all calls to this tool for this session, regardless of arguments.");
+    assert.deepEqual(dialogs[0].options, ["Allow", "Deny", "Allow `mcp__docs` in this session", "Deny with Reason"]);
+    dialogs[0].resolve("Allow `mcp__docs` in this session");
+    assert.equal(await pending, undefined);
+    assert.equal(await call("mcp__docs", { query: "other" }), undefined);
+    assert.equal(dialogs.length, 1);
+  }
+
+  // Sandbox network keeps generic "Allow in this session".
+  {
+    const root = setup(policy, "tui");
+    const rootId = root.startRelay(t);
+    const state = await requestSessionState(rootId, [], t.signal);
+    const shown = root.nextDialog(t.signal);
+    const req = requestScopedApproval(rootId, {
+      cwd: dirs.project,
+      tool: "sandbox network",
+      input: { target: "api.example" },
+      sessionDescription: "",
+      scope: { kind: "network" },
+      version: state.version,
+    }, 0, t.signal);
+    const dialog = await shown;
+    assert.deepEqual([...dialog.render(200).matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
+      ["a", "Allow"],
+      ["s", sessionChoice],
+      ["d", "Deny"],
+      ["r", "Deny with Reason"],
+    ]);
+    dialog.key("d");
+    assert.equal(await req, undefined);
+  }
+});
+
+test("permission prompts wrap <tool> and <path> in backticks across TUI, Pi2 RPC, select, SOCKS, and denial reason inputs", { timeout: 4000 }, async (t) => {
+  mkdirSync(join(dirs.project, "dir"), { recursive: true });
+  writeFileSync(join(dirs.project, "dir", "note.txt"), "hello\nworld\n");
+  const policy = {
+    defaultGroup: "entry",
+    groups: {
+      entry: {
+        tools: { read: { "./**": "ask" }, custom_tool: "ask" },
+        sandbox: { filesystem: { "./dir": "allow" } },
+      },
+    },
+  };
+
+  // TUI: read path with line range + denial reason input.
+  {
+    const { call, dialogs } = setup(policy, "tui", true, { installed: ["read"] });
+    const pending = call("read", { path: "dir/note.txt", offset: 1, limit: 2 });
+    await setImmediate();
+    const rendered = stripVTControlCharacters(dialogs[0].render(200));
+    assert.match(rendered, /Allow `read`\? `dir\/note\.txt`:1-2/);
+    dialogs[0].key("r");
+    await setImmediate();
+    assert.equal(dialogs[1].kind, "input");
+    assert.equal(dialogs[1].title, "Reason for denying `read`");
+    dialogs[1].resolve("nope");
+    assert.deepEqual(await pending, { block: true, reason: "[rejected] nope" });
+  }
+
+  // Pi2 RPC: question wraps tool name in backticks.
+  {
+    process.env[scopeKey] = "/mock/pi2-scope.json";
+    const { call, dialogs } = setup(policy, "rpc");
+    const pending = call("custom_tool", { key: "val" });
+    await setImmediate();
+    const payload = JSON.parse(dialogs[0].options[0]);
+    assert.equal(payload.questions[0].question, "Allow `custom_tool`? {key: val}");
+    assert.deepEqual(payload.questions[0].options.map((o) => o.label), [
+      "Allow",
+      "Allow `custom_tool` in this session",
+      "Deny",
+    ]);
+    dialogs[0].resolve(askOption(dialogs[0], 3));
+    assert.equal((await pending).block, true);
+    delete process.env[scopeKey];
+  }
+
+  // Forwarded SOCKS listener prompt wraps tool and cwd in backticks.
+  {
+    const root = setup({
+      defaultGroup: "entry",
+      groups: {
+        entry: {
+          sandbox: {
+            network: { "api.example": "ask" },
+            unauthenticatedSocksProxy: { "127.0.0.1:*": "ask" },
+          },
+        },
+      },
+    }, "rpc");
+    const rootId = root.startRelay(t);
+    const state = await requestSessionState(rootId, [], t.signal);
+    const loaded = loadPolicy(dirs.project, true);
+    const selection = loaded.defaultSandbox(state.rules).selection;
+    const shown = root.nextDialog(t.signal);
+    const canonical = realpathSync(dirs.project);
+    const req = requestScopedApproval(rootId, {
+      cwd: canonical,
+      tool: "sandbox SOCKS listener",
+      input: {},
+      sessionDescription: "",
+      scope: {
+        kind: "socksListener",
+        endpoint: "127.0.0.1:45678",
+        tool: "bash",
+        policy: loaded.grantPolicy,
+        selection,
+        rules: "127.0.0.1:*:ask",
+      },
+      version: state.version,
+    }, 0, t.signal);
+    const dialog = await shown;
+    assert.match(dialog.title, new RegExp(`Allow an unauthenticated SOCKS CONNECT through 127\\.0\\.0\\.1:45678 for \`bash\` in \`${canonical.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\`\\?`));
+    assert.deepEqual(dialog.options, ["Allow", "Deny", sessionChoice]);
+    dialog.resolve("Deny");
+    assert.equal(await req, undefined);
+  }
 });

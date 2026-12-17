@@ -245,7 +245,7 @@ Use `/permission-groups` to temporarily turn enforcement off (`yolo`) or back on
 - **Tool-only YOLO:** Sandboxed tools still run under the selected sandbox. This is not equivalent to a configured `pass` rule.
 - **One resource layer off:** The remaining layer still applies to confined shell calls if enabled and still requires a working OS backend. Shell calls never fall back to unwrapped execution. With filesystem YOLO active, inline filesystem requests cannot grant access.
 - **Both resource layers off:** Original shell and search tools follow ordinary tool policy, and confined aliases do not run. Even with all three layers off, Pi's own tool validation and other extensions still apply.
-- **Operator shell override:** `sandbox userShell enforce` treats a configured `allow` as `pass` without overriding `ask` or `deny`. Neither `userShell` mode affects agent `bash` or `powershell`, and global or aggregate toggles do not reset the override. With both resource layers off, operator shells run unwrapped regardless of the override. Starting or reloading the session restores configuration-driven `userShell` behavior.
+- **Operator shell override:** `sandbox userShell enforce` treats a configured `allow` as `pass` without overriding `deny`. Neither `userShell` mode affects agent `bash` or `powershell`, and global or aggregate toggles do not reset the override. With both resource layers off, operator shells run unwrapped regardless of the override. Starting or reloading the session restores configuration-driven `userShell` behavior.
 
 ### Session Rules
 
@@ -339,13 +339,12 @@ Pi's operator shell runs inside the OS sandbox by default. It applies the active
 
 | `userShell` value | Effect |
 | --- | --- |
-| `pass` | Wrap without prompting. |
-| `ask` | Request interactive approval for this command, then wrap. |
+| `pass` | Wrap without prompting (also the default when omitted). |
 | `deny` | Block. |
 | `allow` | Run outside the sandbox. |
 | Visible group name | Resolve its `userShell` without importing sandbox resource rules. |
 
-- **Precedence:** Every applicable `userShell` rule is treated as equally specific and resolved with the same action and layer tie-breaks. The shipped `pass` participates only when reached. Session operator-shell toggles keep their priority.
+- **Precedence:** Every applicable `userShell` rule is treated as equally specific and resolved with the same action and layer tie-breaks. Omitted `userShell` defaults to `pass`. Resolving `userShell` to `ask` is a configuration error. Session operator-shell toggles keep their priority.
 - **Unavailable approval or confinement:** The command never falls back to unwrapped execution. Network access that requires a separate approval is denied unless an existing session host grant covers it—there is no second prompt.
 - **Legacy booleans:** Use `pass` for `true` and `allow` for `false`.
 
@@ -522,10 +521,12 @@ In Pi's TUI, `ask` prompts offer mnemonic hotkeys (arrow keys, `j`/`k`, and Ente
 
 | Prompt type | Hotkeys and choices |
 | --- | --- |
-| **Generic tool rules** (`bash`, `powershell`, `codemode`, MCP tools, overridden tools) and **sandbox network** | `[a]` Allow · `[s]` Allow in this session · `[d]` Deny · `[r]` Deny with Reason |
-| **Path-based tool rules** (`read`, `write`, `edit`, `grep`, `find`, `ls`, FFF tools) | `[a]` Allow · `[s]` Allow `<tool>` in `<path>` in this session · `[f]` Allow `<tool>` in `<dir>/*` in this session (direct children only) · `[t]` Allow `<tool>` in `<dir>/**` in this session (directory and subtree) · `[d]` Deny · `[r]` Deny with Reason |
-| **Sandbox filesystem read** (`sandbox read`) | `[a]` Allow read from `<path>` · `[s]` Allow read from `<path>` in this session · `[f]` Allow read in `<dir>/*` in this session · `[t]` Allow read in `<dir>/**` in this session · `[d]` Deny · `[r]` Deny with Reason |
-| **Sandbox filesystem write** (`sandbox write`) | `[w]` Allow read and write for `<path>` · `[e]` Allow read and write for `<path>` in this session · `[c]` Allow read and write in `<dir>/*` in this session · `[b]` Allow read and write in `<dir>/**` in this session · `[d]` Deny · `[r]` Deny with Reason |
+| **Command/source tool rules** (`bash`, `powershell`, `codemode`) | `[a]` Allow · `[s]` Allow in this session · `[l]` Allow `` `<tool>` `` in this session · `[d]` Deny · `[r]` Deny with Reason |
+| **Path-based tool rules** (`read`, `write`, `edit`, `grep`, `find`, `ls`, FFF tools) | `[a]` Allow · `[s]` Allow `` `<tool>` `` in `` `<path>` `` in this session · `[f]` Allow `` `<tool>` `` in `` `<dir>/*` `` in this session (direct children only) · `[t]` Allow `` `<tool>` `` in `` `<dir>/**` `` in this session (directory and subtree) · `[l]` Allow `` `<tool>` `` in this session · `[d]` Deny · `[r]` Deny with Reason |
+| **Other tool rules** (MCP tools, custom tools) | `[a]` Allow · `[s]` Allow `` `<tool>` `` in this session · `[d]` Deny · `[r]` Deny with Reason |
+| **Overridden tools, missing arguments, and sandbox network** | `[a]` Allow · `[s]` Allow in this session · `[d]` Deny · `[r]` Deny with Reason |
+| **Sandbox filesystem read** (`sandbox read`) | `[a]` Allow read from `` `<path>` `` · `[s]` Allow read from `` `<path>` `` in this session · `[f]` Allow read in `` `<dir>/*` `` in this session · `[t]` Allow read in `` `<dir>/**` `` in this session · `[d]` Deny · `[r]` Deny with Reason |
+| **Sandbox filesystem write** (`sandbox write`) | `[w]` Allow read and write for `` `<path>` `` · `[e]` Allow read and write for `` `<path>` `` in this session · `[c]` Allow read and write in `` `<dir>/*` `` in this session · `[b]` Allow read and write in `` `<dir>/**` `` in this session · `[d]` Deny · `[r]` Deny with Reason |
 
 - Here `<dir>` is the parent directory for file-like paths or `<path>` itself for directory-like paths.
 - Read-only requests never offer read-and-write choices, write requests never offer read-only choices, choices denied by policy (such as policy-denied directories) are omitted, and internal FFF workspace-index prompts omit `<dir>/*` and `<dir>/**`.

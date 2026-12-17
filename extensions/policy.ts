@@ -30,7 +30,7 @@ function emptySandbox(): Group["sandbox"] {
 type SocksListenerDecision = { action: Exclude<Action, "ask"> } | { action: "ask"; rules: string };
 export type SandboxPolicy = {
   selection: string;
-  userShell: Action;
+  userShell: Exclude<Action, "ask">;
   unixSocketPaths(optionalEnvironment?: NodeJS.ProcessEnv): { literal: string[]; subtree: string[]; allowAll: boolean };
   unauthenticatedSocksEndpointDecision(includeShipped?: boolean): ((endpoint: string) => SocksListenerDecision) | undefined;
   domain(host: string): Action;
@@ -834,7 +834,7 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
     const decision = resolveUserShell(group);
     if (decision && (!shell || compareDecisions(decision, shell, preferProject) < 0)) shell = decision;
   }
-  const shellAction: ResolvedAction = shell?.action ?? "ask";
+  const shellAction: ResolvedAction = shell?.action ?? "pass";
   let paths: Map<string, string[]> | undefined;
   function rulePaths(pattern: string, rules: Rules<string>): string[] {
     const base = rules === sessionFilesystem || rules === sessionUnixSockets ? session!.cwd : cwd;
@@ -972,8 +972,10 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
     return patterns;
   }
   return {
-    get userShell(): Action {
-      return requireSupportedAction(shellAction, "userShell");
+    get userShell(): Exclude<Action, "ask"> {
+      const action = requireSupportedAction(shellAction, "userShell");
+      if (action === "ask") throw new PolicyConfigurationError("ask is not supported for userShell.");
+      return action;
     },
     unixSocketPaths(optionalEnvironment) {
       const kind = "unixSockets";
