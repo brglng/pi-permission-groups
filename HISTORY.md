@@ -3,6 +3,10 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.20.1
+
+- Clarify `allow` vs. `pass` evaluation semantics in `README.md` and `README.zh-CN.md` (`allow` permits and stops evaluation; `pass` permits and continues evaluation to downstream rules).
+
 ## 0.20.0
 
 - Remove the `reason` field from `filesystemAccess` requests (accepting only `path` and `kind`) and update the sandbox retry guidance and documentation accordingly.
