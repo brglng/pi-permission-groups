@@ -3,6 +3,10 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.20.0
+
+- Remove the `reason` field from `filesystemAccess` requests (accepting only `path` and `kind`) and update the sandbox retry guidance and documentation accordingly.
+
 ## 0.19.0
 
 - Disallow resolving `userShell` to `ask` (throwing `PolicyConfigurationError` when reached), default omitted `userShell` to `pass` (enforcing the sandbox), and remove the operator-shell command approval prompt.

@@ -2,6 +2,10 @@
 
 每一条记录都汇总了对应版本的需求与设计要点。新版本添加在最上方。
 
+## 0.20.0
+
+- 移除 `filesystemAccess` 请求中的 `reason` 字段（仅保留 `path` 与 `kind`），并同步更新沙箱重试指引与文档。
+
 ## 0.19.0
 
 - 禁止将 `userShell` 解析为 `ask`（命中时抛出 `PolicyConfigurationError`），将省略的 `userShell` 默认回落为 `pass`（强制启用沙箱），并移除操作员 shell 的命令审批弹窗。
