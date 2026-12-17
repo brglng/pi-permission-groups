@@ -6,14 +6,14 @@
     "default": {
       "allowedEnvironmentVariables": ["SSH_AUTH_SOCK", "PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT"],
       "tools": {
-        "read": { ".": "pass", "./**": "pass" },
-        "grep": { ".": "pass", "./**": "pass" },
-        "find": { ".": "pass", "./**": "pass" },
-        "ls": { ".": "pass", "./**": "pass" },
-        "ffgrep": { ".": "pass", "./**": "pass" },
-        "fffind": { ".": "pass", "./**": "pass" },
+        "read": "pass",
         "write": "ask",
         "edit": "ask",
+        "grep": "pass",
+        "find": "pass",
+        "ls": "pass",
+        "ffgrep": "pass",
+        "fffind": "pass",
         "codemode": "allow",
         "**": "ask"
       },
