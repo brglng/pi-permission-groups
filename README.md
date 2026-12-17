@@ -89,16 +89,17 @@ Example configuration:
 
 These actions are terminal decisions and cannot be used as group names under `groups`:
 
-| Action | Tool decision |
+| Action | Meaning |
 | --- | --- |
-| `allow` | Skip the tool prompt for an eligible call. |
-| `pass` | Skip the tool prompt and keep the supported sandbox route. |
-| `ask` | Require approval and keep applicable path checks. |
-| `deny` | Block before execution. |
+| `allow` | Permit this rule and stop evaluation here—downstream rules are not consulted. |
+| `pass` | Permit this rule and continue evaluation—downstream rules still apply. |
+| `ask` | Require interactive approval, then continue with any applicable downstream rules. |
+| `deny` | Block immediately before execution. |
 
-- **Guarded file tools (`read`, `write`, `edit`):** `allow` also bypasses filesystem policy for that call, though it cannot open a blocked canonical route or bypass checks on an alias.
-- **Guarded shell and search tools:** `allow` skips the tool prompt while keeping active sandbox checks, matching the behavior of an alias.
-- **Unsupported routes for `pass`:** `pass` requires a supported sandbox route under the active layers; without one, the call fails with an error and never runs unconfined.
+- **How `allow` and `pass` relate to the sandbox:** `allow` and `pass` do not themselves mean “bypass the sandbox” or “enforce the sandbox”—that is simply a consequence of whether evaluation stops at this rule or continues to subsequent rules. For tools, `allow` stops the decision at the tool rule (which lets an eligible call bypass downstream sandbox checks), whereas `pass` lets evaluation continue to the sandbox rules.
+- **Guarded file tools (`read`, `write`, `edit`):** Because evaluation stops at `allow`, it skips filesystem policy checks for that call, though it cannot open a blocked canonical route or bypass checks on an alias.
+- **Guarded shell and search tools:** `allow` skips the tool prompt while keeping active sandbox checks on confined routes, matching the behavior of an alias.
+- **Unsupported routes for `pass`:** `pass` requires a supported downstream sandbox route under the active layers; without one, the call fails with an error and never runs unconfined.
 
 ### Parameter Matching
 
@@ -361,7 +362,7 @@ In `groups.<name>`, `sandbox` can be either an object of per-resource entries (`
 | `sandbox.<resource>: { ... }` | Pattern-to-target map accepting `pass`, `allow`, `deny`, `ask`, another visible group name (and `allowRead` / `passRead` on `filesystem`). |
 
 - **No implicit fallback for omitted resources:** Any omitted resource key (`network`, `filesystem`, `unixSockets`, `unauthenticatedSocksProxy`) does **not** fall back to `"default"` or the active global group. Unmatched lookups default to `ask`, and Unix sockets or unauthenticated SOCKS are blocked unless explicitly allowed. Delegate explicitly using shorthand or `""` (for example, `"network": "default"`, `"network": { "": "default" }`, `"filesystem": { "": "default", "/**": "allowRead" }`, or `"sandbox": "default"`).
-- **Action semantics:** Across all rule kinds, `pass` means passing the current rule and continuing to check other rules (except on unsandboxed tools, where finally resolving to `pass` is a configuration error). Sandbox `pass` and `allow` grant only the matching resource check; for filesystem rules, both permit reads and writes. `allowRead` terminates the decision on read (resolves to `allow` for read and `deny` for write without a grant prompt), while `passRead` passes the rule for reading so other rules continue to be checked (resolves to `pass` for read and `deny` for write without a grant prompt). Both `allowRead` and `passRead` are reserved (not valid group names) and are valid only when finally resolved for `sandbox.filesystem`. Configuring `allowRead` or `passRead` on `tools`, `userShell`, or other sandbox resources—or `pass` on an unsandboxed tool—is a configuration error only if a decision actually resolves to it, not when shadowed or unreachable.
+- **Action semantics:** Across all rule kinds, `allow` permits the rule and stops evaluation there (unreached downstream rules are no longer consulted), whereas `pass` permits the rule and lets evaluation continue so other rules still apply (except on unsandboxed tools, where finally resolving to `pass` is a configuration error). Sandbox `pass` and `allow` grant only the matching resource check; for filesystem rules, both permit reads and writes. `allowRead` permits read and stops evaluation (resolves to `allow` for read and `deny` for write without a grant prompt), while `passRead` permits read and continues evaluation (resolves to `pass` for read and `deny` for write without a grant prompt). Both `allowRead` and `passRead` are reserved (not valid group names) and are valid only when finally resolved for `sandbox.filesystem`. Configuring `allowRead` or `passRead` on `tools`, `userShell`, or other sandbox resources—or `pass` on an unsandboxed tool—is a configuration error only if a decision actually resolves to it, not when shadowed or unreachable.
 - **Group overlays:** All sandbox-bearing groups reached by matching tool branches participate alongside the selected entry, even if a branch did not win the tool decision. Resource references act as gates; the deciding resource pattern determines specificity. Tool and sandbox approvals remain separate.
 
 #### Network (`sandbox.network`)
