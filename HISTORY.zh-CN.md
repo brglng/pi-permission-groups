@@ -5,7 +5,7 @@
 ## 0.19.0
 
 - 禁止将 `userShell` 解析为 `ask`（命中时抛出 `PolicyConfigurationError`），将省略的 `userShell` 默认回落为 `pass`（强制启用沙箱），并移除操作员 shell 的命令审批弹窗。
-- 新增保留的沙箱文件系统动作 `passRead`（读取解析为 `pass`、写入解析为 `deny`），允许在工具和沙箱资源的 `""` 回退键上直接使用终端动作，在 `extensions/default-config.json` 中默认放行 `/tmp`，并为内置读取／搜索工具规则添加显式的 `"**": "ask"` 回退。
+- 新增保留的沙箱文件系统动作 `passRead`（读取解析为 `pass`、写入解析为 `deny`），允许在工具和沙箱资源的 `""` 回退键上直接使用终端动作，在 `extensions/default-config.json` 中默认放行 `/tmp`，并将内置读取／搜索工具规则（`read`、`grep`、`find`、`ls`、`ffgrep`、`fffind`）设为 `"pass"`。
 - 改进权限审批提示：为支持参数匹配的工具新增独立的整工具会话授权选项（`[l]` `Allow \`<tool>\` in this session`，不绕过沙箱和 `deny` 规则），将不支持参数匹配工具的 `Allow in this session` 更名为 `Allow \`<tool>\` in this session`，在所有权限提示中用反引号包裹 `<tool>` 和 `<path>`，将 `read` 提示精简为路径与行范围，并干净返回已批准的 Pi2 差异审查结果。
 
 ## 0.18.2

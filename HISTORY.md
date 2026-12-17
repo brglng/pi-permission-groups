@@ -6,7 +6,7 @@ at the top.
 ## 0.19.0
 
 - Disallow resolving `userShell` to `ask` (throwing `PolicyConfigurationError` when reached), default omitted `userShell` to `pass` (enforcing the sandbox), and remove the operator-shell command approval prompt.
-- Add `passRead` as a reserved sandbox filesystem action (resolving to `pass` for reads and `deny` for writes), allow terminal actions on `""` fallback keys across tools and sandbox resources, pass `/tmp` by default in `extensions/default-config.json`, and add explicit `"**": "ask"` fallbacks on built-in read/search tool rules.
+- Add `passRead` as a reserved sandbox filesystem action (resolving to `pass` for reads and `deny` for writes), allow terminal actions on `""` fallback keys across tools and sandbox resources, pass `/tmp` by default in `extensions/default-config.json`, and set built-in read/search tool rules (`read`, `grep`, `find`, `ls`, `ffgrep`, `fffind`) to `"pass"`.
 - Improve permission prompts: add a separate whole-tool session approval option (`[l]` `Allow \`<tool>\` in this session`) for parameter-matching tools without bypassing sandbox or `deny` rules, rename `Allow in this session` to `Allow \`<tool>\` in this session` for tools without parameter matching, wrap `<tool>` and `<path>` in backticks across all permission prompts, trim `read` prompt previews to path and line range, and return approved Pi2 diffs cleanly.
 
 ## 0.18.2
