@@ -10,6 +10,7 @@
         "ffgrep": "pass",
         "fff-multi-grep": "pass",
         "read": "pass",
+        "codemode": "allow",
         "": "ask"
       },
       "userShell": "pass",
