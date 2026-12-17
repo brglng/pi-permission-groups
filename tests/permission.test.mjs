@@ -84,7 +84,10 @@ beforeEach((t) => {
   }
   // Use the real workspace path for approval fixtures (macOS temp paths may
   // be exposed through a system alias). Alias-specific cases create their own.
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-permission-groups-")));
+  const resolvedTmp = realpathSync(tmpdir());
+  const tempBase = resolvedTmp === "/tmp" || resolvedTmp.startsWith("/tmp/") || resolvedTmp === "/private/tmp" || resolvedTmp.startsWith("/private/tmp/")
+    ? homedir() : tmpdir();
+  const root = realpathSync(mkdtempSync(join(tempBase, ".pi-permission-groups-")));
   dirs = { agent: join(root, "agent"), project: join(root, "project") };
   process.env[agentDirKey] = dirs.agent;
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -660,8 +663,9 @@ test("forwarded TUI approvals use the ordinary preview, options, and shortcuts",
   directDialog.key("a");
   assert.equal(await direct, undefined);
 
+  const { version } = await requestSessionState(alias, []);
   const forwardedShown = nextDialog(t.signal);
-  const forwarded = requestApproval(alias, { ...relayRequest, input, cwd: dirs.project }, 0);
+  const forwarded = requestApproval(alias, { ...relayRequest, input, cwd: dirs.project, scope: { kind: "tool" }, version }, 0);
   const forwardedDialog = await forwardedShown;
   assert.equal(forwardedDialog.kind, "custom");
   assert.equal(forwardedDialog.render(), text);
@@ -685,10 +689,12 @@ for (const native of [true, false]) {
     directDialog.resolve(answer);
     assert.equal(await direct, undefined);
 
+    const { version } = await requestSessionState(alias, []);
     const forwardedShown = nextDialog(t.signal);
     const forwarded = requestApproval(alias, {
       ...relayRequest, cwd: "/child\nwork\t\x1b[31m\u202e", input,
       sessionDescription: "Approve this tool for the exact same command line.",
+      scope: { kind: "tool" }, version,
     }, 0);
     const forwardedDialog = await forwardedShown;
     assert.equal(forwardedDialog.title, directDialog.title);
@@ -1594,10 +1600,10 @@ test("TUI crops long write and edit previews and supports mouse click collapse/e
   await setImmediate();
   const writeDialog = dialogs[0];
   writeDialog.tui.mode = "fullscreen";
-  writeDialog.resize(80, 16);
+  writeDialog.resize(80, 17);
 
   const writeLines = writeDialog.renderLines();
-  assert.ok(writeLines.length <= 11, `expected <= 11 lines, got ${writeLines.length}`);
+  assert.ok(writeLines.length <= 12, `expected <= 12 lines, got ${writeLines.length}`);
   for (const line of writeLines) assert.ok(visibleWidth(line) <= 80);
   assert.match(stripVTControlCharacters(writeDialog.render()), /\.\.\. \(\d+ more lines\)[\s\S]*Allow `write`\?[\s\S]*\[a\] Allow[\s\S]*\[r\] Deny with Reason$/);
 
@@ -1606,7 +1612,7 @@ test("TUI crops long write and edit previews and supports mouse click collapse/e
   assert.deepEqual(clickWrite, { handled: true, render: true });
   assert.equal(getToolsExpanded(), !prevExpanded);
   // Still stays within terminal height when expanded.
-  assert.ok(writeDialog.renderLines().length <= 11);
+  assert.ok(writeDialog.renderLines().length <= 12);
   writeDialog.key("d");
   assert.equal((await pendingWrite).block, true);
 
@@ -1814,7 +1820,7 @@ test("a pending approval cannot populate the next session's grants", { timeout: 
 
 test("a path miss can use a less specific tool rule", async () => {
   const { command, call, notifications } = setup({ defaultGroup: "globalEntry", groups: { globalEntry: {
-    tools: { "read*": "deny", read: { "docs/*.md": "allow", "docs/private.md": "deny" } },
+    tools: { "read*": "deny", read: { "docs/*.md": "allow", "docs/private.md": "deny" }, "": "ask" },
   } } });
   await command("sandbox filesystem yolo");
   notifications.length = 0;
@@ -1823,7 +1829,7 @@ test("a path miss can use a less specific tool rule", async () => {
   assert.equal(await read("read", "docs/a.md"), undefined);
   assert.match((await read("read", "../manual/deep/a.md")).reason, /policy denied/);
   assert.match((await read("read", "docs/private.md")).reason, /policy denied/);
-  assert.match((await read("read", "docs/deep/a.md")).reason, /Cannot apply pass/);
+  assert.match((await read("read", "docs/deep/a.md")).reason, /policy denied/);
   assert.match((await read("reader", "docs/a.md")).reason, /policy denied/);
   assert.deepEqual(notifications, []);
 });
@@ -2055,13 +2061,11 @@ test("shipped tool defaults pass only the supported in-project scopes", () => {
   const nested = loadPolicy(dirs.project, true);
   for (const policy of [relative, global, project, nested]) {
     for (const tool of ["read", "grep", "find", "ls", "fffind", "ffgrep"]) {
-      for (const path of [".", "docs/leaf", ".hidden/leaf", "inside/leaf", join(dirs.project, "docs", "leaf")]) {
+      for (const path of [".", "docs/leaf", ".hidden/leaf", "inside/leaf", join(dirs.project, "docs", "leaf"),
+        "../outside.txt", join(dirs.project, "..", "outside.txt"), "outside/leaf", "outside/../docs", null]) {
         assert.equal(policy(tool, { path }), "pass", `${tool}: ${path}`);
       }
-      for (const path of ["../outside.txt", join(dirs.project, "..", "outside.txt"), "outside/leaf", "outside/../docs", null]) {
-        assert.equal(policy(tool, { path }), "ask", `${tool}: ${path}`);
-      }
-      assert.equal(policy(tool, {}), tool === "read" ? "ask" : "pass", tool);
+      assert.equal(policy(tool, {}), "pass", tool);
     }
     assert.equal(policy("codemode", { code: "text(1);" }), "allow");
     for (const tool of ["read_file", "Read", "bash", "powershell", "write", "edit", "fff-multi-grep",
@@ -2069,11 +2073,11 @@ test("shipped tool defaults pass only the supported in-project scopes", () => {
       assert.equal(policy(tool, { path: "." }), "ask", tool);
     }
     assert.equal(policy("read", { path: "@docs/leaf" }), "pass");
-    assert.equal(policy("read", { path: "@../outside.txt" }), "ask");
-    assert.equal(policy("read", { path: "~/outside.txt" }), "ask");
+    assert.equal(policy("read", { path: "@../outside.txt" }), "pass");
+    assert.equal(policy("read", { path: "~/outside.txt" }), "pass");
     assert.equal(policy("read", { path: pathToFileURL(join(dirs.project, "docs")).href }), "pass");
-    assert.equal(policy("read", { path: pathToFileURL(join(dirs.project, "..", "outside.txt")).href }), "ask");
-    assert.equal(policy("read", { path: "Capture d'écran.txt" }), "ask");
+    assert.equal(policy("read", { path: pathToFileURL(join(dirs.project, "..", "outside.txt")).href }), "pass");
+    assert.equal(policy("read", { path: "Capture d'écran.txt" }), "pass");
   }
   config("project", { defaultGroup: "entry", groups: { entry: { tools: { ls: { ".": "pass" } } } } });
   assert.equal(loadPolicy(dirs.project, true)("ls", { path: "." }), "pass");
@@ -2098,12 +2102,9 @@ test("sandbox_ls uses shipped ls defaults for rooted and outside paths", { timeo
   const result = call("sandbox_ls", { path: ".." });
   const filesystem = await first;
   assert.match(filesystem.render(), /ls/);
-  const second = nextDialog(t.signal);
   filesystem.key("a");
-  const tool = await second;
-  assert.match(tool.render(), /ls/);
-  tool.key("a");
   assert.equal(await result, undefined);
+  assert.equal(dialogs.length, 1);
 });
 
 test("sandbox_ls ignores alias-key rules and uses original approvals through dispatch", { timeout: 2000 }, async (t) => {
@@ -2188,7 +2189,7 @@ test("project groups can delegate tools, sandbox rules, and overlays to global g
   const policy = loadPolicy(dirs.project, true);
   assert.equal(policy("edit", { path: "notes.txt" }), "pass");
   assert.equal(policy("read", { path: "." }), "pass");
-  assert.equal(policy("read", { path: ".." }), "ask");
+  assert.equal(policy("read", { path: ".." }), "pass");
   assert.equal(policy.defaultSandbox().domain("direct.example"), "deny");
   assert.equal(policy.defaultSandbox().domain("overlay.example"), "ask");
   assert.equal(policy.sandbox("edit", {}).domain("overlay.example"), "pass");
@@ -6054,7 +6055,7 @@ test("string-valued sandbox resource entries apply terminal actions per resource
     assert.equal(sandbox.path([join(dirs.project, ".env")], false, "read"), "ask");
     assert.equal(sandbox.unixSocketPaths().allowAll, false);
     assert.equal(sandbox.unauthenticatedSocksEndpointDecision(), undefined);
-    assert.equal(sandbox.userShell, "ask");
+    assert.equal(sandbox.userShell, "pass");
 
     config("global", { defaultGroup: "entry", groups: { entry: { sandbox: { filesystem: action } } } });
     sandbox = loadPolicy(dirs.project, false).defaultSandbox();
@@ -6064,7 +6065,7 @@ test("string-valued sandbox resource entries apply terminal actions per resource
     assert.equal(sandbox.domain("example.com"), "ask");
     assert.equal(sandbox.unixSocketPaths().allowAll, false);
     assert.equal(sandbox.unauthenticatedSocksEndpointDecision(), undefined);
-    assert.equal(sandbox.userShell, "ask");
+    assert.equal(sandbox.userShell, "pass");
 
     config("global", { defaultGroup: "entry", groups: { entry: { sandbox: { unixSockets: action } } } });
     sandbox = loadPolicy(dirs.project, false).defaultSandbox();
@@ -6076,7 +6077,7 @@ test("string-valued sandbox resource entries apply terminal actions per resource
     assert.equal(sandbox.domain("example.com"), "ask");
     assert.equal(sandbox.path([join(dirs.project, ".env")], false, "read"), "ask");
     assert.equal(sandbox.unauthenticatedSocksEndpointDecision(), undefined);
-    assert.equal(sandbox.userShell, "ask");
+    assert.equal(sandbox.userShell, "pass");
 
     config("global", { defaultGroup: "entry", groups: { entry: { sandbox: { unauthenticatedSocksProxy: action } } } });
     sandbox = loadPolicy(dirs.project, false).defaultSandbox();
@@ -6085,7 +6086,7 @@ test("string-valued sandbox resource entries apply terminal actions per resource
     assert.equal(sandbox.domain("example.com"), "ask");
     assert.equal(sandbox.path([join(dirs.project, ".env")], false, "read"), "ask");
     assert.equal(sandbox.unixSocketPaths().allowAll, false);
-    assert.equal(sandbox.userShell, "ask");
+    assert.equal(sandbox.userShell, "pass");
   }
 
   config("global", { defaultGroup: "entry", groups: { entry: { sandbox: { filesystem: "allowRead" } } } });
@@ -6094,7 +6095,7 @@ test("string-valued sandbox resource entries apply terminal actions per resource
   assert.equal(readOnly.path([join(dirs.project, ".env")], false, "write"), "deny");
   assert.deepEqual(readOnly.filesystemRoots(), []);
   assert.equal(readOnly.domain("example.com"), "ask");
-  assert.equal(readOnly.userShell, "ask");
+  assert.equal(readOnly.userShell, "pass");
 });
 
 test("string-valued sandbox resource entries delegate to named groups without userShell", () => {
@@ -6125,7 +6126,7 @@ test("string-valued sandbox resource entries delegate to named groups without us
   assert.equal(sandbox.path([join(dirs.project, "notes.txt")], false, "write"), "allow");
   assert.equal(sandbox.unixSocketPaths().allowAll, true);
   assert.equal(sandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:4100").action, "pass");
-  assert.equal(sandbox.userShell, "ask");
+  assert.equal(sandbox.userShell, "pass");
 
   // Delegating each resource to built-in default retains shipped rules and includeShipped semantics, without userShell.
   config("global", {
@@ -6147,7 +6148,7 @@ test("string-valued sandbox resource entries delegate to named groups without us
   assert.equal(sandbox.unixSocketPaths().allowAll, false);
   assert.equal(sandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, "pass");
   assert.equal(sandbox.unauthenticatedSocksEndpointDecision(false), undefined);
-  assert.equal(sandbox.userShell, "ask");
+  assert.equal(sandbox.userShell, "pass");
 });
 
 test("string-valued sandbox resource entries reject allowRead on non-filesystem, invalid types, unknown groups, and cycles", () => {

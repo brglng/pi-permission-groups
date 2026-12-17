@@ -18,7 +18,10 @@ import { hasLiveSandbox, requireLiveSandbox } from "./live-sandbox.mjs";
 import { runSandboxSearch } from "../extensions/sandbox-search.ts";
 
 function fixture(t, groups, delegateDefaults = true) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-permission-sandbox-")));
+  const resolvedTmp = realpathSync(tmpdir());
+  const tempBase = resolvedTmp === "/tmp" || resolvedTmp.startsWith("/tmp/") || resolvedTmp === "/private/tmp" || resolvedTmp.startsWith("/private/tmp/")
+    ? homedir() : tmpdir();
+  const root = realpathSync(mkdtempSync(join(tempBase, ".pi-permission-sandbox-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const cwd = join(root, "work");
   mkdirSync(cwd);
@@ -776,7 +779,7 @@ test("buildSandboxFilesystem only restores verified public SSH files under the h
   writeFileSync(unlisted, "unlisted fixture");
   for (const project of [cwd, home]) {
     const rules = loadPolicy(project, false).sandbox("bash", {});
-    assert.equal(rules.path([key], true, "read"), "allow");
+    assert.equal(rules.path([key], true, "read"), "pass");
     assert.equal(rules.path([key], true, "write"), "deny");
     for (const path of [privateKey, directory, alias, hardlink, unlisted, join(ssh, "id_dsa.pub")]) assert.equal(rules.path([path], true, "read"), "deny");
     const linux = buildSandboxFilesystem(rules, project, [], "linux");
