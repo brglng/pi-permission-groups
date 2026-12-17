@@ -982,10 +982,9 @@ const pi2BashReminder = "sandbox_bash supports only built-in Pi Bash features an
 const filesystemAccessSchema = Type.Optional(Type.Array(Type.Object({
   path: Type.String({ minLength: 1 }),
   kind: Type.Union([Type.Literal("read"), Type.Literal("write")]),
-  reason: Type.String({ minLength: 1 }),
 }), { minItems: 1, description: "Supervised filesystem access needed by this call. Use exact literal paths and only ask-eligible read or write access. Check for partial side effects before retrying a failed call with this field." }));
 
-type FilesystemAccess = { path: string; kind: "read" | "write"; reason: string };
+type FilesystemAccess = { path: string; kind: "read" | "write" };
 
 function withFilesystemAccess<T extends TSchema>(parameters: T): T {
   const properties = (parameters as TSchema & { properties?: Record<string, TSchema> }).properties;
@@ -1002,12 +1001,12 @@ function filesystemAccessRequests(input: Record<string, unknown>): FilesystemAcc
   if (requests === undefined) return [];
   if (!Array.isArray(requests) || requests.length === 0) throw new Error("Sandbox filesystemAccess must contain one or more requests.");
   return requests.map((request) => {
-    if (!isRecord(request) || Object.keys(request).some((key) => !["path", "kind", "reason"].includes(key)) ||
+    if (!isRecord(request) || Object.keys(request).some((key) => !["path", "kind"].includes(key)) ||
         typeof request.path !== "string" || !request.path.trim() || !filesystemPattern(request.path) || request.path.endsWith("/**") ||
-        (request.kind !== "read" && request.kind !== "write") || typeof request.reason !== "string" || !request.reason.trim()) {
-      throw new Error("Sandbox filesystemAccess requests need an exact literal path, read or write kind, and a reason.");
+        (request.kind !== "read" && request.kind !== "write")) {
+      throw new Error("Sandbox filesystemAccess requests need an exact literal path and a read or write kind.");
     }
-    return { path: request.path, kind: request.kind, reason: request.reason };
+    return { path: request.path, kind: request.kind };
   });
 }
 
@@ -1022,7 +1021,7 @@ export function shellFilesystemRetryGuidance(cwd: string, rules: SandboxPolicy, 
       if (paths.some((spelling) => spelling !== path) || rules.path(paths, true, kind) !== "ask") continue;
       const grant = shellGrantTarget(cwd, path, kind);
       buildSandboxFilesystem(rules, cwd, [...grants, grant]);
-      entries.push(`- { "path": ${formatSandboxPath(path)}, "kind": "${kind}", "reason": "<why this access is needed>" }` +
+      entries.push(`- { "path": ${formatSandboxPath(path)}, "kind": "${kind}" }` +
         (grant.directory ? " (a shell directory grant covers its subtree)" : ""));
     } catch { /* Do not suggest a specific grant the backend cannot represent. */ }
   }
@@ -1407,7 +1406,7 @@ export default function permission(pi: ExtensionAPI) {
   }
 
   async function sandboxApproval(ctx: ExtensionContext, state: SessionState, kind: "read" | "write" | "network", target: string,
-    scope: ApprovalScope, signal: AbortSignal, validate: () => Promise<boolean>, context?: { reason: string; command?: string },
+    scope: ApprovalScope, signal: AbortSignal, validate: () => Promise<boolean>, context?: { reason?: string; command?: string },
     filesystemCapabilities?: FilesystemPromptCapabilities): Promise<{ approved: "once" | "session"; readWrite?: true } | { denialReason: string } | undefined> {
     if (signal.aborted) return;
     const current = policy;
@@ -1594,7 +1593,7 @@ export default function permission(pi: ExtensionAPI) {
     const availability = !state.enforcement.filesystem ? " Filesystem enforcement must be enabled to use filesystemAccess."
       : !canRequestApproval(ctx, state) ? " Ask requests require an approval UI, which is unavailable in this session." : "";
     return `${caution} If safe and the failure is addressable by filesystem access, ${route === calledName ? `explicitly retry ${route}` : `call ${route} instead`} with filesystemAccess. ` +
-      "Use an independently known exact literal path and access kind; supply your actual reason. " +
+      "Use an independently known exact literal path and access kind. " +
       "Policy still applies: denied access cannot be approved, and ask access requires extension approval. Do not guess a path." +
       constraint + availability + (pi2RpcSession && tool === "bash" && route === alias ? ` ${pi2BashReminder}` : "") +
       `\nRegistered parameter schema for ${route}: ${schema}`;
@@ -1942,13 +1941,13 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     if (requests.length && !filesystem) throw new Error("Sandbox filesystem enforcement is not active.");
     function checkRequests(latest: SessionState) {
       const liveRules = current!.sandbox(shellTool, stockInput, latest.rules);
-      return requests.map(({ path, kind, reason }) => {
+      return requests.map(({ path, kind }) => {
         const paths = filesystemPaths(ctx.cwd, path);
         const decision = liveRules.path(paths, true, kind);
         if (decision === "deny") throw new Error(`Sandbox denied ${kind} access to requested path ${formatSandboxPath(paths[0])}. This access cannot be approved.`);
         const grant = shellGrantTarget(ctx.cwd, path, kind);
         const scope = filesystemScope(calledName, path, liveRules.selection, current!);
-        return { grant, paths, scope, decision, reason, key: filesystemGrantKey(scope, cwd, kind, paths, grant.directory) };
+        return { grant, paths, scope, decision, key: filesystemGrantKey(scope, cwd, kind, paths, grant.directory) };
       });
     }
     const rethrowRequestError = (error: unknown): never => {
@@ -1981,7 +1980,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     const once = new Set<string>();
     if (checked.length) await queue(async () => {
       await beforeLaunch();
-      for (const { decision, grant, paths, scope, reason, key } of checked) {
+      for (const { decision, grant, paths, scope, key } of checked) {
         if (decision !== "ask") continue;
         const now = await requireState(active);
         await beforeLaunch();
@@ -1991,7 +1990,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
         const choice = await sandboxApproval(ctx, state, grant.kind, grant.path, scope, active, async () => {
           await beforeLaunch();
           return true;
-        }, { reason, command: params.command }, capabilities);
+        }, { command: params.command }, capabilities);
         if (choice && "denialReason" in choice) throw new Error(choice.denialReason);
         if (!choice) throw new Error(`Sandbox ${grant.kind} access not granted for ${formatSandboxPath(grant.path)}. No command was started.`);
         once.add(key);
@@ -2539,8 +2538,8 @@ Registered parameter schema for ${alias}: ${schema}`;
         const canonical = canonicalCwd(cwd);
         requireFffWorkspace(canonical);
         if (requests.some(({ kind }) => kind !== "read")) return rejected(`${calledName} supports only read requests in filesystemAccess.`);
-        const accessRequests: { path: string; reason: string; fffAccess: NonNullable<FilesystemApprovalScope["fffAccess"]> }[] =
-          requests.map(({ path, reason }) => ({ path, reason, fffAccess: "explicit" }));
+        const accessRequests: { path: string; reason?: string; fffAccess: NonNullable<FilesystemApprovalScope["fffAccess"]> }[] =
+          requests.map(({ path }) => ({ path, fffAccess: "explicit" }));
         if (!accessRequests.some(({ path }) => filesystemPaths(cwd, path).at(-1) === canonical)) {
           accessRequests.unshift({ path: ".", fffAccess: "index", reason: "The index is independent of query filters." });
         }
@@ -2552,7 +2551,9 @@ Registered parameter schema for ${alias}: ${schema}`;
             if (decision === "deny") throw new Error(`Sandbox policy denied ${calledName} read access to requested path ${formatSandboxPath(paths[0])}.`);
             const scope = { ...filesystemScope(calledName, path, rules.selection, loaded!), fffAccess };
             const grant = shellGrantTarget(cwd, path, "read");
-            const explanation = grant.path === canonical ? `Read the entire workspace for FFF indexing. ${reason}` : reason;
+            const explanation = grant.path === canonical
+              ? (reason ? `Read the entire workspace for FFF indexing. ${reason}` : "Read the entire workspace for FFF indexing.")
+              : reason;
             return { grant, paths, scope, reason: explanation, decision, key: filesystemGrantKey(scope, canonical, "read", paths, grant.directory) };
           });
           if (new Set(targets.map(({ grant }) => grant.path)).size !== targets.length) throw new Error("Duplicate sandbox filesystemAccess request.");
@@ -2578,7 +2579,7 @@ Registered parameter schema for ${alias}: ${schema}`;
           if (once.has(key) || matchesFilesystemGrant(latest.grants, scope, canonical, "read", paths, grant.directory)) continue;
           const liveRules = loaded!.sandbox(toolName, stockInput, latest.rules);
           const capabilities = computeFilesystemCapabilities(cwd, grant.path, paths, liveRules, true);
-          const choice = await sandboxApproval(ctx, state, "read", grant.path, scope, active, async () => Boolean(await validate()), { reason }, capabilities);
+          const choice = await sandboxApproval(ctx, state, "read", grant.path, scope, active, async () => Boolean(await validate()), reason ? { reason } : undefined, capabilities);
           if (choice && "denialReason" in choice) return rejected(choice.denialReason);
           if (!choice) return rejected(`Sandbox read access not granted for ${formatSandboxPath(grant.path)}. The operation was not started.`);
           once.add(key);
@@ -2618,14 +2619,14 @@ Registered parameter schema for ${alias}: ${schema}`;
           const entries = requests.map((request) => ({ ...request, paths: pathEntries(request.path, request.kind) }));
           const operationPaths = pathEntries(subject, access);
           if (!entries.some(({ kind, paths }) => kind === access && JSON.stringify(paths) === JSON.stringify(operationPaths))) {
-            entries.unshift({ path: subject, kind: access, reason: "", paths: operationPaths });
+            entries.unshift({ path: subject, kind: access, paths: operationPaths });
           }
-          const checked = entries.map(({ path, kind, reason, paths }) => {
+          const checked = entries.map(({ path, kind, paths }) => {
             const decision = liveRules.path(paths, true, kind);
             if (decision === "deny") throw new Error(`Sandbox policy denied ${toolName} ${kind} access to requested path ${formatSandboxPath(paths[0])}.`);
             const scope = filesystemScope(calledName, path, liveRules.selection, loaded!);
             const grant = search && decision === "ask" ? shellGrantTarget(cwd, path, kind) : undefined;
-            return { paths, decision, scope, kind, reason, grant, key: filesystemGrantKey(scope, canonical, kind, paths, grant?.directory) };
+            return { paths, decision, scope, kind, grant, key: filesystemGrantKey(scope, canonical, kind, paths, grant?.directory) };
           });
           if (new Set(checked.map(({ key }) => key)).size !== checked.length) throw new Error("Duplicate sandbox filesystemAccess request.");
           return checked;
@@ -2681,13 +2682,13 @@ Registered parameter schema for ${alias}: ${schema}`;
             return createParents ? missingWriteParents(target, liveRules, (parentPaths) => parentApproved(parentPaths, latest, false)) : [];
           },
         };
-        for (const { kind, paths: entryPaths, scope, key, grant, reason } of asking) {
+        for (const { kind, paths: entryPaths, scope, key, grant } of asking) {
           const { latest, liveRules } = await validate();
           if (hasGrant(latest, scope, kind, entryPaths, grant?.directory)) continue;
           const requestedPath = grant?.path ?? entryPaths[0];
           if (!canRequestApproval(ctx, state)) return rejected(`An interactive UI is required to approve sandbox access for ${toolName}: ${kind} access to requested path ${formatSandboxPath(requestedPath)}.`);
           const capabilities = computeFilesystemCapabilities(cwd, requestedPath, entryPaths, liveRules!, false);
-          const choice = await sandboxApproval(ctx, state, kind, requestedPath, scope, active, async () => Boolean(await validate()), reason ? { reason } : undefined, capabilities);
+          const choice = await sandboxApproval(ctx, state, kind, requestedPath, scope, active, async () => Boolean(await validate()), undefined, capabilities);
           if (choice && "denialReason" in choice) return rejected(choice.denialReason);
           if (!choice) return rejected(`Sandbox access not granted for ${toolName}: ${kind} access to requested path ${formatSandboxPath(requestedPath)}. The operation was not started.`);
           once.add(key);

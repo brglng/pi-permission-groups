@@ -2,10 +2,10 @@
 
 [English](README.md) | **简体中文**
 
-一个用于 [Pi](https://pi.dev) 的权限控制扩展，让你能精细管理哪些工具调用可以自动放行、哪些需要审批、哪些直接拦截。
+一个用于 [Pi](https://pi.dev) 的权限控制扩展，提供极为精细且自由度极高的组回退规则与操作系统级沙箱隔离，让你能精确控制哪些工具调用自动放行、哪些需要审批、哪些直接拦截，并在启用沙箱时支持模型主动重试。
 
-- **分层权限规则：** 将内置默认策略、全局策略、受信任项目策略与临时会话规则组合在一起，支持按工具名与参数精细匹配。
-- **操作系统级沙箱：** 基于 macOS Seatbelt 或 Linux bubblewrap，隔离 Agent 的 Shell 与搜索工具，以及手动执行的 `!` / `!!` 命令。
+- **极为精细且自由度极高的组回退规则：** 将内置默认策略、全局策略、受信任项目策略与临时会话规则自由组合；支持按工具名、按参数模式、按沙箱资源在任意层级委派与回退具名权限组，并跨分支按具体程度裁决。
+- **操作系统级沙箱与模型主动重试：** 基于 macOS Seatbelt 或 Linux bubblewrap，隔离 Agent 的 Shell 与搜索工具以及手动执行的 `!` / `!!` 命令。启用沙箱强制执行时，遇到路径受限或需要改用沙箱别名不会终止当前轮次，而是返回结构化诊断与重试引导，使模型可以携带显式 `filesystemAccess` 或改用对应的 `sandbox_*` 工具主动重试。
 - **交互式审批与 Neovim 集成：** 可在 Pi 的 TUI 中直接审批、将子 Agent 的审批请求转发给父会话，或在 [pi2.nvim](#pi2nvim-集成) 中原生审查文件差异。
 
 ## 目录
@@ -360,7 +360,7 @@ Pi 中手动执行的 `!` / `!!` 命令默认在操作系统沙箱内运行。�
 | `sandbox.<resource>: "<group>"` | 通过 `""` 将该项资源委托给指定可见组，不影响 `userShell`（例如 `"network": "default"` 或 `"filesystem": "default"`）。 |
 | `sandbox.<resource>: { ... }` | 模式到目标的映射，值可填 `pass`、`allow`、`deny`、`ask`、其他可见组名（`filesystem` 还支持 `allowRead` 和 `passRead`）。 |
 
-- **省略资源不会隐式回退：** 任何省略的资源键（`network`、`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`）都**不会**自动回退到 `"default"` 或当前全局组。未命中的查询默认回退到 `ask`，Unix 套接字和无认证 SOCKS 在未明确放行时一律拦截。如需复用，请用简写或 `""` ��式委托（例如 `"network": "default"`、`"network": { "": "default" }`、`"filesystem": { "": "default", "/**": "allowRead" }` 或 `"sandbox": "default"`）。
+- **省略资源不会隐式回退：** 任何省略的资源键（`network`、`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`）都**不会**自动回退到 `"default"` 或当前全局组。未命中的查询默认回退到 `ask`，Unix 套接字和无认证 SOCKS 在未明确放行时一律拦截。如需复用，请用简写或 `""` 式委托（例如 `"network": "default"`、`"network": { "": "default" }`、`"filesystem": { "": "default", "/**": "allowRead" }` 或 `"sandbox": "default"`）。
 - **动作语义：** 在所有规则类型中，`pass` 的含义都是「放行当前这一关并继续检查其他规则」（无沙箱工具除外，若最终落到 `pass` 属于配置错误）。沙箱中的 `pass` 和 `allow` 只授予对应的资源权限；在文件系统规则里，两者都同时允许读和写。`allowRead` 在读取时直接终结判定（读解析为 `allow`、写解析为 `deny` 且不弹窗），而 `passRead` 在读取时放行当前规则以便继续检查其他规则（读解析为 `pass`、写解析为 `deny` 且不弹窗）。`allowRead` 和 `passRead` 均为保留字（不能作组名），只允许最终解析到 `sandbox.filesystem` 时生效。如果在 `tools`、`userShell` 或其他沙箱资源上配了 `allowRead` / `passRead`，或在无沙箱工具上配了 `pass`，只有在实际判定落到该规则时才报配置错误，被覆盖或不可达时不会报错。
 - **多组叠加：** 只要某个匹配的工具分支到达了包含 `sandbox` 的组，哪怕该分支没有赢得最终的工具判定，它的沙箱规则也会和入口组一起参与评估。资源引用本身只起门控作用，具体程度由最终命中的资源模式决定。工具审批与沙箱审批始终相互独立。
 
@@ -461,12 +461,12 @@ Pi 中手动执行的 `!` / `!!` 命令默认在操作系统沙箱内运行。�
 
 ### 申请文件系统访问权限
 
-如果你已经通过其他途径明确知道精确路径和访问类型，且生效策略允许申请审批，可以在工具调用里传入 `filesystemAccess` 数组，每个元素包含 `path`、`kind`（`read` 或 `write`）和 `reason`：
+如果你已经通过其他途径明确知道精确路径和访问类型，且生效策略允许申请审批，可以在工具调用里传入 `filesystemAccess` 数组，每个元素包含 `path` 和 `kind`（`read` 或 `write`）：
 
 ```json
 {
   "command": "cat review.txt",
-  "filesystemAccess": [{"path": "review.txt", "kind": "read", "reason": "Read the requested review notes"}]
+  "filesystemAccess": [{"path": "review.txt", "kind": "read"}]
 }
 ```
 
@@ -495,7 +495,7 @@ Pi 中手动执行的 `!` / `!!` 命令默认在操作系统沙箱内运行。�
 
 以下策略与授权组合无法安全编译：
 
-- 文件系统根目录读取最终落为 `deny`，或落为未获批的 `ask`（包括省略 `"/**": "allowRead"` / `"/**": "passRead"` 的内置默认配置）。当根目录读取解析为 `ask` 时，通过 `filesystemAccess` 显式申请 `{ "path": "/", "kind": "read", "reason": "..." }` 会在扩展内弹窗，批准后即可满足只读根基线且不放宽显式拒绝；若既无批准授权也无显式 `"/**": "allowRead"` / `"/**": "passRead"` 规则，编译器会以 `Failed path: "/"` 失败关闭。通配符委托不能为沙箱内 FFF 提供精确文件审批来源。
+- 文件系统根目录读取最终落为 `deny`，或落为未获批的 `ask`（包括省略 `"/**": "allowRead"` / `"/**": "passRead"` 的内置默认配置）。当根目录读取解析为 `ask` 时，通过 `filesystemAccess` 显式申请 `{ "path": "/", "kind": "read" }` 会在扩展内弹窗，批准后即可满足只读根基线且不放宽显式拒绝；若既无批准授权也无显式 `"/**": "allowRead"` / `"/**": "passRead"` 规则，编译器会以 `Failed path: "/"` 失败关闭。通配符委托不能为沙箱内 FFF 提供精确文件审批来源。
 - 位于显式 `deny` 或 `ask` 根目录之下的授权。
 - 包含显式限制或写入授权的只读目录授权。
 - 覆盖了必需运行时写入路径的限制规则。

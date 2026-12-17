@@ -58,7 +58,7 @@ function assertRetryContract(message, route, parameters) {
 function assertFilesystemAccessSchema(actual, stock) {
   const { filesystemAccess, ...properties } = actual.properties;
   assert.equal(filesystemAccess.type, "array");
-  assert.deepEqual(filesystemAccess.items.required, ["path", "kind", "reason"]);
+  assert.deepEqual(filesystemAccess.items.required, ["path", "kind"]);
   assert.deepEqual({ ...actual, properties }, stock);
 }
 
@@ -567,7 +567,7 @@ test("a child shell filesystemAccess session grant requires a repeated declarati
   mkdirSync(dirs.project);
   writeFileSync(join(dirs.project, "review.txt"), "fixture");
   const child = localChild(alias);
-  const request = { command, filesystemAccess: [{ kind: "read", path: "review.txt", reason: "Review fixture" }] };
+  const request = { command, filesystemAccess: [{ kind: "read", path: "review.txt" }] };
   const policy = loadPolicy(dirs.project, true);
   const selection = JSON.stringify(["review", "default", "globalEntry"]);
   assert.equal(policy.sandbox("bash", { command }).selection, selection);
@@ -578,7 +578,7 @@ test("a child shell filesystemAccess session grant requires a repeated declarati
   const admission = child.call("sandbox_bash", request, { toolCallId: id });
   const toolDialog = await toolShown;
   assert.match(toolDialog.title, /^Allow `bash`\?/);
-  assert.doesNotMatch(toolDialog.title, /filesystemAccess|Review fixture/);
+  assert.doesNotMatch(toolDialog.title, /filesystemAccess/);
   toolDialog.resolve(sessionChoice);
   assert.equal(await admission, undefined);
   const toolGrant = { kind: "tool", key: { tool: "bash", subject: command } };
@@ -588,7 +588,7 @@ test("a child shell filesystemAccess session grant requires a repeated declarati
   const filesystemShown = root.nextDialog(t.signal);
   const pending = child.execute("sandbox_bash", request, t.signal, id);
   const filesystemDialog = await filesystemShown;
-  assert.match(filesystemDialog.title, /Review fixture/);
+  assert.match(filesystemDialog.title, /review\.txt/);
   filesystemDialog.resolve(exactSession(filesystemDialog));
   assert.equal((await pending).structuredContent.exit_code, 0);
   const sibling = localChild(alias);
@@ -813,7 +813,7 @@ test("sandbox resource YOLO modes retain tool policy, file validation, and saved
   mkdirSync(workspace);
   const input = { path: "notes.txt", content: "fixture" };
   const read = () => call("read", { path: input.path });
-  const filesystemAccess = [{ kind: "read", path: input.path, reason: "Fixture" }];
+  const filesystemAccess = [{ kind: "read", path: input.path }];
   await command("sandbox network yolo");
   assert.match((await read()).reason, /Sandbox policy denied/);
   await command("sandbox filesystem yolo");
@@ -2968,7 +2968,7 @@ test("declining filesystemAccess prevents Bash from reaching the executor", { sk
     tools: { bash: "pass" }, sandbox: { filesystem: { "outside/": "ask" } },
   } } });
   mkdirSync(join(workspace, "outside"), { recursive: true });
-  const input = { command: "printf touched > marker", filesystemAccess: [{ path: "outside", kind: "write", reason: "Test directory access" }] };
+  const input = { command: "printf touched > marker", filesystemAccess: [{ path: "outside", kind: "write" }] };
   for (const name of ["bash", "sandbox_bash"]) {
     const dialog = nextDialog(t.signal);
     const execution = executeApproved(name, input, t.signal);
@@ -3043,7 +3043,7 @@ test("executeShell asks before compilation and preserves the full failure afterw
   } } }, "rpc", true, { initialize });
   mkdirSync(workspace);
   writeFileSync(join(workspace, "review.txt"), "fixture");
-  const input = { command: "touch marker", filesystemAccess: [{ path: "review.txt", kind: "read", reason: "Read fixture" }] };
+  const input = { command: "touch marker", filesystemAccess: [{ path: "review.txt", kind: "read" }] };
   for (const name of ["bash", "sandbox_bash"]) {
     const shown = nextDialog(t.signal);
     const failure = assert.rejects(executeApproved(name, input), ({ message }) => {
@@ -3075,8 +3075,8 @@ test("executeSearch approves multiple filesystemAccess paths distinct from an op
   } } }, "rpc", true, { initialize });
   mkdirSync(join(workspace, "src"), { recursive: true });
   const filesystemAccess = [
-    { path: "read.txt", kind: "read", reason: "Read another path" },
-    { path: "write.txt", kind: "write", reason: "Write another path" },
+    { path: "read.txt", kind: "read" },
+    { path: "write.txt", kind: "write" },
   ];
   for (const name of ["grep", "sandbox_grep", "find", "sandbox_find"]) {
     const input = { pattern: "fixture", ...(name.includes("find") ? {} : { path: "src" }), filesystemAccess };
@@ -3089,15 +3089,15 @@ test("executeSearch approves multiple filesystemAccess paths distinct from an op
     });
     const prompt = async (pending) => Promise.race([pending, failure.then(() => assert.fail("approval dialog was not shown"))]);
     const read = await prompt(first);
-    assert.match(read.title, /Read another path/);
+    assert.match(read.title, /read\.txt/);
     const second = nextDialog(t.signal);
     read.resolve(firstAllow(read));
     const write = await prompt(second);
-    assert.match(write.title, /Write another path/);
+    assert.match(write.title, /write\.txt/);
     write.resolve(firstAllow(write));
     await failure;
     assert.match((await call(name, { ...input, filesystemAccess: [...filesystemAccess,
-      { path: "denied.txt", kind: "read", reason: "Denied path" }] })).reason, /Sandbox policy denied.*denied.txt/);
+      { path: "denied.txt", kind: "read" }] })).reason, /Sandbox policy denied.*denied.txt/);
   }
   assert.equal(dialogs.length, 8);
   assert.deepEqual(calls.map((grants) => grants.map(({ path, kind }) => [path, kind])),
@@ -3164,7 +3164,7 @@ test("headless shell denies an ask request without attempting filesystem compila
   mkdirSync(workspace);
   for (const name of ["bash", "sandbox_bash"]) {
     await assert.rejects(executeApproved(name, { command: "printf fixture", filesystemAccess:
-      [{ path: "review.txt", kind: "read", reason: "Read fixture" }] }), /access not granted.*No command was started/);
+      [{ path: "review.txt", kind: "read" }] }), /access not granted.*No command was started/);
   }
   assert.equal(dialogs.length, 0);
 });
@@ -3196,8 +3196,8 @@ test("shellFilesystemRetryGuidance only offers representable literal asks from k
   assert.deepEqual(shellFilesystemRetryGuidance(cwd, rules, alreadyGranted, diagnostics), []);
   const entries = shellFilesystemRetryGuidance(cwd, rules, [], diagnostics);
   assert.deepEqual(entries.map((entry) => JSON.parse(entry.slice(2))), [
-    { path: join(cwd, "question.txt"), kind: "read", reason: "<why this access is needed>" },
-    { path: join(cwd, "restricted", "nested.txt"), kind: "read", reason: "<why this access is needed>" },
+    { path: join(cwd, "question.txt"), kind: "read" },
+    { path: join(cwd, "restricted", "nested.txt"), kind: "read" },
   ]);
 });
 
@@ -3231,10 +3231,10 @@ for (const owned of [true, false]) {
     } else t.diagnostic("Kernel denial records were unavailable; testing explicit retry with an independently known path.");
     const shown = nextDialog(t.signal);
     const pending = executeApproved(route, { command, filesystemAccess: [
-      { path: join(workspace, "review.txt"), kind: "read", reason: "Read approved fixture" },
+      { path: join(workspace, "review.txt"), kind: "read" },
     ] });
     const approval = await Promise.race([shown, pending.then(() => assert.fail("Shell launched before filesystem approval"))]);
-    assert.match(approval.title, /Read approved fixture/);
+    assert.match(approval.title, /review\.txt/);
     assert.equal(readFileSync(attempts, "utf8"), "run\n");
     approval.resolve(firstAllow(approval));
     const retry = await pending;
@@ -3331,7 +3331,7 @@ test("inline shell requests reject hard denies, read-only writes, and nonliteral
   mkdirSync(workspace);
   writeFileSync(join(workspace, "target.txt"), "fixture");
   symlinkSync("target.txt", join(workspace, "alias.txt"));
-  const input = (path, kind) => ({ command: "touch started", filesystemAccess: [{ path, kind, reason: "Read fixture" }] });
+  const input = (path, kind) => ({ command: "touch started", filesystemAccess: [{ path, kind }] });
   await assert.rejects(executeApproved("sandbox_bash", input("./alias.txt", "read")), {
     message: `Sandbox denied read access to requested path ${JSON.stringify(join(workspace, "alias.txt"))}. This access cannot be approved.`,
   });
@@ -3348,8 +3348,10 @@ test("inline native requests enforce each entry and bind approval to the exact c
   } } });
   mkdirSync(workspace);
   writeFileSync(join(workspace, "review.txt"), "fixture");
-  const access = { kind: "read", path: "review.txt", reason: "Inline fixture" };
+  const access = { kind: "read", path: "review.txt" };
   const input = { path: access.path, filesystemAccess: [access] };
+  assert.match((await call("read", { ...input, filesystemAccess: [{ ...access, reason: "unexpected" }] })).reason,
+    /need an exact literal path and a read or write kind/);
   assert.match((await call("read", { ...input, filesystemAccess: [access, { ...access, path: "elsewhere.txt" }] })).reason,
     /Sandbox policy denied.*elsewhere.txt/);
   for (const changeInput of [true, false]) {
@@ -3357,7 +3359,7 @@ test("inline native requests enforce each entry and bind approval to the exact c
     const shown = nextDialog(t.signal);
     const allowed = call("read", input, { toolCallId: id });
     const dialog = await shown;
-    assert.match(dialog.title, /Inline fixture/);
+    assert.match(dialog.title, /review\.txt/);
     dialog.resolve(firstAllow(dialog));
     assert.equal(await allowed, undefined);
     if (changeInput) await assert.rejects(execute("read", { path: input.path }, t.signal, id), /Tool arguments changed/);
@@ -3375,21 +3377,21 @@ test("tool and filesystem approvals are separate for a checked read", { timeout:
   mkdirSync(workspace);
   writeFileSync(join(workspace, "review.txt"), "fixture");
   writeFileSync(join(workspace, "allowed.txt"), "allowed fixture");
-  const allowed = { path: "allowed.txt", filesystemAccess: [{ path: "allowed.txt", kind: "read", reason: "Already allowed" }] };
+  const allowed = { path: "allowed.txt", filesystemAccess: [{ path: "allowed.txt", kind: "read" }] };
   assert.match((await executeApproved("read", allowed)).content[0].text, /allowed fixture/);
-  const input = { path: "review.txt", filesystemAccess: [{ path: "review.txt", kind: "read", reason: "Inline fixture" }] };
+  const input = { path: "review.txt", filesystemAccess: [{ path: "review.txt", kind: "read" }] };
   const denied = await call("read", { ...input, path: "blocked.txt" });
   assert.match(denied.reason, /Permission policy denied read/);
   assert.equal(dialogs.length, 0);
   const first = nextDialog(t.signal);
   const run = executeApproved("read", input);
   const filesystem = await first;
-  assert.match(filesystem.title, /Inline fixture/);
+  assert.match(filesystem.title, /review\.txt/);
   const second = nextDialog(t.signal);
   filesystem.resolve(firstAllow(filesystem));
   const tool = await second;
   assert.match(tool.title, /review\.txt/);
-  assert.doesNotMatch(tool.title, /filesystemAccess|Inline fixture/);
+  assert.doesNotMatch(tool.title, /filesystemAccess/);
   tool.resolve(exactSession(tool));
   assert.match((await run).content[0].text, /fixture/);
   const askedAgain = nextDialog(t.signal);
@@ -3401,10 +3403,10 @@ test("tool and filesystem approvals are separate for a checked read", { timeout:
 
 test("inline Bash declarations cannot be changed between admission and execution", async () => {
   const { call, execute, dialogs } = setup({ defaultGroup: "globalEntry", groups: { globalEntry: { tools: { bash: "pass" } } } });
-  const input = { command: "printf fixture", filesystemAccess: [{ kind: "write", path: "file.txt", reason: "Original request" }] };
+  const input = { command: "printf fixture", filesystemAccess: [{ kind: "write", path: "file.txt" }] };
   const id = randomUUID();
   assert.equal(await call("sandbox_bash", input, { toolCallId: id }), undefined);
-  const changed = { ...input, filesystemAccess: [{ ...input.filesystemAccess[0], reason: "Changed request" }] };
+  const changed = { ...input, filesystemAccess: [{ ...input.filesystemAccess[0], path: "other.txt" }] };
   await assert.rejects(execute("sandbox_bash", changed, undefined, id), /Tool arguments changed before sandbox_bash execution/);
   assert.equal(dialogs.length, 0);
 });
@@ -3418,17 +3420,17 @@ test("inline Bash approves each distinct asked path, skips allowed paths, and ne
   for (const file of ["review.txt", "second.txt", "allowed.txt"]) writeFileSync(join(workspace, file), "granted");
   const command = 'printf "run\n" >> attempts.txt; for file in allowed.txt review.txt second.txt; do test "$(cat "$file")" = granted || exit 1; done';
   const input = { command, filesystemAccess: [
-    { kind: "read", path: "allowed.txt", reason: "Already allowed fixture" },
-    { kind: "read", path: "review.txt", reason: "First exact approval fixture" },
-    { kind: "read", path: "second.txt", reason: "Second exact approval fixture" },
+    { kind: "read", path: "allowed.txt" },
+    { kind: "read", path: "review.txt" },
+    { kind: "read", path: "second.txt" },
   ] };
   async function run(choices) {
     let shown = nextDialog(t.signal);
     const pending = executeApproved("sandbox_bash", input);
     for (const [i, choice] of choices.entries()) {
       const dialog = await Promise.race([shown, pending.then(() => assert.fail("Shell launched before filesystem approval"))]);
-      assert.match(dialog.title, i === 0 ? /First exact approval fixture/ : /Second exact approval fixture/);
-      assert.doesNotMatch(dialog.title, /Already allowed fixture/);
+      assert.match(dialog.title, i === 0 ? /review\.txt/ : /second\.txt/);
+      assert.doesNotMatch(dialog.title, /allowed\.txt/);
       assert.equal(existsSync(join(workspace, "attempts.txt")), dialogs.length > 2);
       if (i + 1 < choices.length) shown = nextDialog(t.signal);
       dialog.resolve(choice === "Allow" ? firstAllow(dialog) : choice);
@@ -4735,8 +4737,8 @@ test("sandbox_read, sandbox_write and sandbox_edit keep the stock schema and exe
     writeFileSync(join(workspace, "read.txt"), "read fixture");
     writeFileSync(join(workspace, "edit.txt"), "before");
     const operations = {
-      read: { path: "read.txt", filesystemAccess: [{ path: "read.txt", kind: "read", reason: "Read fixture" }] },
-      write: { path: "parent/write.txt", content: "written", filesystemAccess: [{ path: "parent", kind: "write", reason: "Create parent" }] },
+      read: { path: "read.txt", filesystemAccess: [{ path: "read.txt", kind: "read" }] },
+      write: { path: "parent/write.txt", content: "written", filesystemAccess: [{ path: "parent", kind: "write" }] },
       edit: { path: "edit.txt", edits: [{ oldText: "before", newText: "after" }] },
     };
     for (const [name, input] of Object.entries(operations)) {
@@ -5009,7 +5011,7 @@ test("confined FFF keeps query policy independent of exact read declarations and
       const toolName = 'sandbox_' + name;
       const toolCallId = randomUUID();
       const input = { ...(name === 'fff-multi-grep' ? {} : { path: filter }),
-        ...(path === undefined ? {} : { filesystemAccess: [{ path, kind, reason: 'Index fixture' }] }) };
+        ...(path === undefined ? {} : { filesystemAccess: [{ path, kind }] }) };
       const decision = await handlers.get('tool_call')({ toolName, toolCallId, input }, ctx);
       if (decision || !execute) return decision;
       beforeExecute?.();
@@ -5035,7 +5037,7 @@ test("confined FFF keeps query policy independent of exact read declarations and
     assert.match((await call('ffgrep', 'review.txt', 'read', 'restricted-query')).reason, /Permission policy denied ffgrep/);
     for (const name of names) {
       const scope = tools.get('sandbox_' + name).parameters.properties.filesystemAccess;
-      assert.deepEqual(scope.items.required, ['path', 'kind', 'reason']);
+      assert.deepEqual(scope.items.required, ['path', 'kind']);
       if (!['darwin', 'linux'].includes(process.platform)) {
         assert.match((await call(name, 'review.txt')).reason, /cannot guarantee denied-content confinement/);
         continue;
@@ -5163,7 +5165,7 @@ test("sandbox_bash prompts before execution for unrepresentable ask filesystemAc
       sandbox: { filesystem: { "/**": "allowRead", "/dev/null": "ask" } },
     } },
   }, "rpc", true);
-  const input = { command: "true", filesystemAccess: [{ path: "/dev/null", kind: "read", reason: "Read character device fixture" }] };
+  const input = { command: "true", filesystemAccess: [{ path: "/dev/null", kind: "read" }] };
   const dialog = nextDialog(t.signal);
   const failure = assert.rejects(executeApproved("sandbox_bash", input), ({ message }) => {
     assert.match(message, /Sandbox access requests need a regular file or directory|OS sandbox unavailable:/);
@@ -5218,7 +5220,7 @@ test("sandbox_fffind prompts before execution for unrepresentable ask filesystem
     const run = async (path, expected) => {
       const before = prompts;
       const toolCallId = randomUUID();
-      const input = { path: 'docs', filesystemAccess: [{ path, kind: 'read', reason: 'Unrepresentable FFF fixture' }] };
+      const input = { path: 'docs', filesystemAccess: [{ path, kind: 'read' }] };
       assert.equal(await handlers.get('tool_call')({ toolName: 'sandbox_fffind', toolCallId, input }, ctx), undefined);
       assert.equal(prompts, before + 1);
       await assert.rejects(tools.get('sandbox_fffind').execute(toolCallId, input, undefined, undefined, ctx), ({ message }) => {
@@ -5264,17 +5266,17 @@ test("ls and sandbox_ls approve filesystemAccess without an explicit path", { ti
     } },
   } } }, "rpc", true, { activeTools: ["ls"] });
   const input = { filesystemAccess: [
-    { path: "allowed.txt", kind: "read", reason: "No approval required" },
-    { path: "review.txt", kind: "read", reason: "Explicit approval required" },
+    { path: "allowed.txt", kind: "read" },
+    { path: "review.txt", kind: "read" },
   ] };
   for (const name of ["ls", "sandbox_ls"]) {
     const shown = nextDialog(t.signal);
     const pending = executeApproved(name, input);
     const prompt = await Promise.race([shown, pending.then(() => assert.fail("approval dialog was not shown"))]);
-    assert.match(prompt.title, /Explicit approval required/);
+    assert.match(prompt.title, /review\.txt/);
     prompt.resolve(firstAllow(prompt));
     await pending;
-    const denied = await call(name, { filesystemAccess: [{ path: "denied.txt", kind: "read", reason: "Blocked" }] });
+    const denied = await call(name, { filesystemAccess: [{ path: "denied.txt", kind: "read" }] });
     assert.match(denied.reason, /Sandbox policy denied ls.*denied.txt/);
   }
   assert.equal(dialogs.length, 2);
@@ -5824,7 +5826,7 @@ test("sandboxApproval prompts for and returns denial reason in TUI/select and pi
   const bashShown = pi2Fixture.nextDialog(t.signal);
   const bashPending = pi2Fixture.executeApproved("sandbox_bash", {
     command: "echo hi",
-    filesystemAccess: [{ path: "./secret.txt", kind: "read", reason: "inspect" }],
+    filesystemAccess: [{ path: "./secret.txt", kind: "read" }],
   });
   const bashDialog = await bashShown;
   assert.equal(bashDialog.title, "__pi_ask__");
@@ -5884,7 +5886,7 @@ test("pi2.nvim asks once per ask rule and uses diff review for edit and sandbox_
   const r1Shown = nextDialog(t.signal);
   const readPending = call("sandbox_read", {
     path: "note.txt",
-    filesystemAccess: [{ path: "extra.txt", kind: "read", reason: "compare" }],
+    filesystemAccess: [{ path: "extra.txt", kind: "read" }],
   });
   const r1 = await Promise.race([r1Shown, readPending.then((r) => { throw new Error(`readPending resolved before r1: ${JSON.stringify(r)}`); })]);
   assert.equal(r1.title, "__pi_ask__");
@@ -6767,7 +6769,7 @@ test("sandbox filesystem prompts filter impossible and policy-denied choices and
   dialogs[5].key("e");
   assert.equal(await w3, undefined);
   assert.equal(await call("write", { path: "work/a.txt", content: "again" }), undefined);
-  assert.equal(await call("write", { path: "work/a.txt", content: "rw", filesystemAccess: [{ path: "work/a.txt", kind: "read", reason: "read check" }] }), undefined);
+  assert.equal(await call("write", { path: "work/a.txt", content: "rw", filesystemAccess: [{ path: "work/a.txt", kind: "read" }] }), undefined);
   assert.equal(dialogs.length, 6);
 });
 
@@ -6848,7 +6850,7 @@ test("sandbox filesystem write session grants cover read and write and /* vs /**
       tools: { bash: "pass" },
       sandbox: { filesystem: { "box": "ask" } },
     } } }, "tui", true, { initialize });
-    const writeInput = { command: "true", filesystemAccess: [{ path: "box/a.txt", kind: "write", reason: "Write a" }] };
+    const writeInput = { command: "true", filesystemAccess: [{ path: "box/a.txt", kind: "write" }] };
     const firstDialog = nextDialog(t.signal);
     const firstFail = assert.rejects(executeApproved("sandbox_bash", writeInput), /fixture permissions/);
     (await firstDialog).key("w");
@@ -6862,7 +6864,7 @@ test("sandbox filesystem write session grants cover read and write and /* vs /**
     assert.deepEqual(calls.at(-1), [{ kind: "write", path: join(dirs.project, "box", "a.txt"), directory: false }]);
 
     // Subsequent read and write requests on the same path use the recorded session grants without prompting.
-    const readInput = { command: "true", filesystemAccess: [{ path: "box/a.txt", kind: "read", reason: "Read a" }] };
+    const readInput = { command: "true", filesystemAccess: [{ path: "box/a.txt", kind: "read" }] };
     await assert.rejects(executeApproved("sandbox_bash", readInput), /fixture permissions/);
     assert.deepEqual(calls.at(-1), [{ kind: "read", path: join(dirs.project, "box", "a.txt"), directory: false }]);
     await assert.rejects(executeApproved("sandbox_bash", writeInput), /fixture permissions/);

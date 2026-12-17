@@ -2,10 +2,10 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-A [Pi](https://pi.dev) extension that gives you fine-grained control over which tool calls run automatically, which require approval, and which are blocked.
+A [Pi](https://pi.dev) extension that gives you fine-grained control over which tool calls run automatically, which require approval, and which are blocked—built around highly flexible, granular group fallback rules and OS-level sandboxing where the model can proactively retry blocked calls.
 
-- **Layered permission rules:** Combine built-in defaults, global policies, trusted project policies, and temporary session overrides with per-tool and per-argument matching.
-- **OS-level sandboxing:** Confine agent shell and search tools—as well as operator `!`/`!!` shells—using macOS Seatbelt or Linux bubblewrap.
+- **Granular, flexible group fallback rules:** Compose named groups across built-in defaults, global policies, trusted project policies, and temporary session overrides. Delegate and fall back at any level—per tool, per argument pattern, or per sandbox resource—with cross-branch specificity ranking.
+- **OS-level sandboxing with proactive model retry:** Confine agent shell and search tools—as well as operator `!`/`!!` shells—using macOS Seatbelt or Linux bubblewrap. When sandbox enforcement blocks an operation or requires a confined alias, the extension returns structured diagnostics without terminating the turn so the model can proactively retry with explicit `filesystemAccess` or the matching `sandbox_*` tool.
 - **Interactive approvals and Neovim integration:** Review prompts in Pi's TUI, forward subagent approvals to a parent session, or review file diffs natively in [pi2.nvim](#pi2nvim-integration).
 
 ## Table of Contents
@@ -461,12 +461,12 @@ This check inspects POSIX metadata only: it relies on macOS system-volume protec
 
 ### Requesting Filesystem Access
 
-When you independently know the exact path and access type, and the effective policy permits asking, add `filesystemAccess` to the tool call as an array of one or more objects with `path`, `kind` (`read` or `write`), and `reason`:
+When you independently know the exact path and access type, and the effective policy permits asking, add `filesystemAccess` to the tool call as an array of one or more objects with `path` and `kind` (`read` or `write`):
 
 ```json
 {
   "command": "cat review.txt",
-  "filesystemAccess": [{"path": "review.txt", "kind": "read", "reason": "Read the requested review notes"}]
+  "filesystemAccess": [{"path": "review.txt", "kind": "read"}]
 }
 ```
 
@@ -495,7 +495,7 @@ On Linux and Android, shell grant targets must already exist, and a configured w
 
 Some policy and grant combinations cannot be safely compiled:
 
-- An effective filesystem-root read `deny`, or an unapproved root read `ask` (including the shipped default where `"/**": "allowRead"` / `"/**": "passRead"` is omitted). When root read resolves to `ask`, explicitly requesting `{ "path": "/", "kind": "read", "reason": "..." }` via `filesystemAccess` prompts in the extension and, once approved, satisfies the read-only root baseline without widening explicit denials; without an approved grant or an explicit `"/**": "allowRead"` / `"/**": "passRead"` rule, the compiler fails closed with `Failed path: "/"`. A wildcard delegation does not supply exact-file approval provenance for confined FFF.
+- An effective filesystem-root read `deny`, or an unapproved root read `ask` (including the shipped default where `"/**": "allowRead"` / `"/**": "passRead"` is omitted). When root read resolves to `ask`, explicitly requesting `{ "path": "/", "kind": "read" }` via `filesystemAccess` prompts in the extension and, once approved, satisfies the read-only root baseline without widening explicit denials; without an approved grant or an explicit `"/**": "allowRead"` / `"/**": "passRead"` rule, the compiler fails closed with `Failed path: "/"`. A wildcard delegation does not supply exact-file approval provenance for confined FFF.
 - Grants below an explicit denied or `ask` root.
 - Read-only directory grants containing an explicit restriction or write grant.
 - Restrictions covering required runtime write paths.
