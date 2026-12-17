@@ -376,7 +376,7 @@ test("session commands use config argument matching, validation, priority, and r
 });
 
 test("session state changes reach running and nested children without rebasing relative rules", relayTestOptions, async (t) => {
-  const root = setup({ defaultGroup: "globalEntry", groups: { globalEntry: { tools: { read: { "./**": "deny", "**": "deny" }, write: { "**": "pass" } }, sandbox: { filesystem: { "shared dir": "deny" } } } } });
+  const root = setup({ defaultGroup: "globalEntry", groups: { globalEntry: { tools: { read: "deny", write: { "**": "pass" } }, sandbox: { filesystem: { "shared dir": "deny" } } } } });
   const rootId = root.startRelay(t);
   await root.command("sandbox filesystem yolo");
   const other = join(dirs.project, "..", "other");
