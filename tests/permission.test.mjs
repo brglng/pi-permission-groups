@@ -2974,7 +2974,7 @@ test("declining filesystemAccess prevents Bash from reaching the executor", { sk
     const execution = executeApproved(name, input, t.signal);
     const rejection = assert.rejects(execution, /access not granted.*No command was started/);
     const result = await Promise.race([dialog, rejection.then(() => assert.fail("approval dialog was not shown"))]);
-    assert.match(result.title, /Test directory access/);
+    assert.match(result.title, /outside/);
     assert.equal(existsSync(join(workspace, "marker")), false);
     result.resolve("Deny");
     await rejection;
@@ -3052,7 +3052,7 @@ test("executeShell asks before compilation and preserves the full failure afterw
       return true;
     });
     const dialog = await Promise.race([shown, failure.then(() => assert.fail("approval dialog was not shown"))]);
-    assert.match(dialog.title, /Read fixture/);
+    assert.match(dialog.title, /review\.txt/);
     assert.equal(calls.length, dialogs.length - 1);
     dialog.resolve(firstAllow(dialog));
     await failure;
@@ -3429,8 +3429,8 @@ test("inline Bash approves each distinct asked path, skips allowed paths, and ne
     const pending = executeApproved("sandbox_bash", input);
     for (const [i, choice] of choices.entries()) {
       const dialog = await Promise.race([shown, pending.then(() => assert.fail("Shell launched before filesystem approval"))]);
-      assert.match(dialog.title, i === 0 ? /review\.txt/ : /second\.txt/);
-      assert.doesNotMatch(dialog.title, /allowed\.txt/);
+      assert.match(dialog.title, i === 0 ? /"target": "[^"]*review\.txt"/ : /"target": "[^"]*second\.txt"/);
+      assert.doesNotMatch(dialog.title, /"target": "[^"]*allowed\.txt"/);
       assert.equal(existsSync(join(workspace, "attempts.txt")), dialogs.length > 2);
       if (i + 1 < choices.length) shown = nextDialog(t.signal);
       dialog.resolve(choice === "Allow" ? firstAllow(dialog) : choice);
@@ -5173,7 +5173,7 @@ test("sandbox_bash prompts before execution for unrepresentable ask filesystemAc
     return true;
   });
   const prompt = await Promise.race([dialog, failure.then(() => assert.fail("approval dialog was not shown before execution"))]);
-  assert.match(prompt.title, /Read character device fixture/);
+  assert.match(prompt.title, /\/dev\/null/);
   prompt.resolve(firstAllow(prompt));
   await failure;
   assert.equal(dialogs.length, 1);
