@@ -107,16 +107,16 @@
 
 - **字符串形式的规则**作用于整个工具，不检查参数。
 - **对象形式的规则**按下表匹配对应参数。
-- **会话级授权**必须完全匹配相同的原始工具名，以及下表列出的参数范围。
+- **会话级授权**始终匹配相同的原始工具名。根据工具类型不同，审批弹窗会提供精确参数授权、目录范围路径授权（`<dir>/*` 和 `<dir>/**`）以及/或整工具授权（``Allow `<tool>` in this session``，绝不绕过沙箱或 `deny` 规则）——详见[TUI 选项与预览](#tui-选项与预览)。
 
-| 工具 | 配置规则（对象形式） | 本会话允许（Allow in this session） |
+| 工具 | 配置规则（对象形式） | 会话授权选项 |
 | --- | --- | --- |
-| `read`、`write`、`edit` | 用路径 glob 匹配 `path` | 精确的 `path` |
-| `grep`、`find`、`ffgrep`、`fffind`、`ls` | 用路径 glob 匹配 `path` 范围；忽略搜索关键词或模式 | 精确的 `path` 范围；忽略搜索关键词或模式 |
-| `bash`、`powershell` | 用 glob 匹配原始 `command` 字符串，不做 Shell 语法解析 | 精确完整的 `command`（含空白字符） |
-| `codemode` | 精确匹配完整 `code`（含空白字符和换行）；源码键为字面量，不是 glob | 精确完整的 `code`（含空白字符和换行） |
-| `fff-multi-grep` | 用路径 glob 匹配当前工作区（`.`） | 当前工作区；忽略搜索模式与过滤条件 |
-| 其他所有工具 | 不支持参数映射，请使用字符串规则 | 仅匹配工具名，忽略参数 |
+| `read`、`write`、`edit` | 用路径 glob 匹配 `path` | 精确的 `path`、`<dir>/*`、`<dir>/**` 或整工具 |
+| `grep`、`find`、`ffgrep`、`fffind`、`ls` | 用路径 glob 匹配 `path` 范围；忽略搜索关键词或模式 | 精确的 `path` 范围、`<dir>/*`、`<dir>/**` 或整工具；忽略搜索关键词或模式 |
+| `bash`、`powershell` | 用 glob 匹配原始 `command` 字符串，不做 Shell 语法解析 | 精确完整的 `command`（含空白字符）或整工具 |
+| `codemode` | 精确匹配完整 `code`（含空白字符和换行）；源码键为字面量，不是 glob | 精确完整的 `code`（含空白字符和换行）或整工具 |
+| `fff-multi-grep` | 用路径 glob 匹配当前工作区（`.`） | 当前工作区（`.`）、`<dir>/*`、`<dir>/**` 或整工具；忽略搜索模式与过滤条件 |
+| 其他所有工具 | 不支持参数映射，请使用字符串规则 | 仅整工具（``Allow `<tool>` in this session``）；忽略参数 |
 
 对于搜索工具和 `ls`，省略 `path` 会按 `.` 处理；`ls` 的空字符串路径同样按 `.` 处理。策略规则评估的是搜索范围，而不是工具实际扫描或返回的单个文件。
 
@@ -237,7 +237,7 @@
 | `tool yolo\|enforce` | 跳过工具规则判定、工具审批和 pi2.nvim 差异审查。 |
 | `sandbox filesystem yolo\|enforce` | 跳过沙箱路径检查和文件系统审批提示。 |
 | `sandbox network yolo\|enforce` | 对沙箱内的 Shell 调用停用域名检查、Unix 套接字限制和内置代理。 |
-| `sandbox userShell yolo\|enforce` | 让手动执行的 `!` / `!!` 命令在沙箱外运行。 |
+| `userShell yolo\|enforce` | 让手动执行的 `!` / `!!` 命令在沙箱外运行。 |
 | `sandbox yolo\|enforce` | 同时关闭文件系统和网络两层沙箱。 |
 | `yolo\|enforce` | 同时关闭全部三层。 |
 
@@ -246,7 +246,7 @@
 - **仅工具层开启 YOLO：** 沙箱工具仍会在所选沙箱中运行，这不等同于配置中的 `pass` 规则。
 - **只关闭一个沙箱资源层：** 另一层若仍启用，就会继续约束沙箱内的 Shell 调用，且仍需要可用的操作系统后端；Shell 调用绝不会退回到无沙箱执行。文件系统层处于 YOLO 时，工具参数中的内联文件系统权限申请无法生效。
 - **关闭两个沙箱资源层：** 原始 Shell 和搜索工具回归普通工具策略，沙箱别名则停止运行。即便三层全部关闭，Pi 自身的工具校验以及其他扩展仍然照常生效。
-- **用户 Shell 覆盖开关：** `sandbox userShell enforce` 会把配置中的 `allow` 当作 `pass` 处理，但不会覆盖 `deny`。`userShell` 的两种切换都不影响 Agent 的 `bash` 或 `powershell`，全局切换或 `sandbox` 联合切换也不会重置它。如果两层沙箱都已关闭，无论此开关如何设置，用户 Shell 都会在沙箱外运行。启动或重新加载会话后，`userShell` 恢复由配置文件决定。
+- **用户 Shell 开关：** `userShell yolo` 会跳过配置中的 `userShell` 规则，让手动执行的 `!` / `!!` 命令在沙箱外运行；`userShell enforce` 会恢复按配置执行 `userShell` 规则（按原样遵循配置中的 `allow`、`pass` 和 `deny`）。`userShell` 的两种切换都不影响 Agent 的 `bash` 或 `powershell`，全局切换或 `sandbox` 联合切换也不会重置它。如果两层沙箱都已关闭，无论此开关如何设置，用户 Shell 都会在沙箱外运行。启动或重新加载会话后，`userShell` 恢复为强制执行。
 
 ### 会话规则
 
@@ -486,7 +486,7 @@ Pi 中手动执行的 `!` / `!!` 命令默认在操作系统沙箱内运行。�
 
 #### 授权范围与有效期
 
-- **Allow** 只对当前这一次调用有效；**Allow in this session** 只覆盖完全相同的工具、沙箱策略、工作目录、路径和访问类型。
+- 单次调用选项（**Allow read from `` `<path>` ``** / **Allow read and write in `` `<path>` ``**）只对当前这一次调用有效。会话授权选项在相同的工具、沙箱策略、工作目录和访问类型下，覆盖精确路径（`<path>`）、目录直接文件子项（`<dir>/*`）或目录及整个子树（`<dir>/**`），但绝不会覆盖显式的 `deny` 规则。
 - Shell 和 FFF 调用如果要复用已获批的权限，必须在后续调用中再次显式声明。例如，之前批准过 FFF 工作区根目录，后续调用不重新声明根目录仍无法通过根目录检查。
 - 只要会话策略规则发生变化，或会话启动、恢复、重载，所有文件系统会话授权都会重置。请同步重启已有的父会话与子会话，确保它们使用一致的审批协议。工具审批永远不会修改磁盘上的策略文件。
 
@@ -526,8 +526,8 @@ Pi 可能会在一批工具调用实际开始前就先把它们全部批准。
 | **基于路径的工具规则**（`read`、`write`、`edit`、`grep`、`find`、`ls`、FFF 工具） | `[a]` Allow · `[s]` Allow `` `<tool>` `` in `` `<path>` `` in this session · `[f]` Allow `` `<tool>` `` in `` `<dir>/*` `` in this session（仅直接子项）· `[t]` Allow `` `<tool>` `` in `` `<dir>/**` `` in this session（目录及整个子树）· `[l]` Allow `` `<tool>` `` in this session · `[d]` Deny · `[r]` Deny with Reason |
 | **其他工具规则**（MCP 工具、自定义工具） | `[a]` Allow · `[s]` Allow `` `<tool>` `` in this session · `[d]` Deny · `[r]` Deny with Reason |
 | **被覆盖的工具、缺少参数与沙箱网络** | `[a]` Allow · `[s]` Allow in this session · `[d]` Deny · `[r]` Deny with Reason |
-| **沙箱文件系统读取**（`sandbox read`） | `[a]` Allow read from `` `<path>` `` · `[s]` Allow read from `` `<path>` `` in this session · `[f]` Allow read in `` `<dir>/*` `` in this session · `[t]` Allow read in `` `<dir>/**` `` in this session · `[d]` Deny · `[r]` Deny with Reason |
-| **沙箱文件系统写入**（`sandbox write`） | `[w]` Allow read and write for `` `<path>` `` · `[e]` Allow read and write for `` `<path>` `` in this session · `[c]` Allow read and write in `` `<dir>/*` `` in this session · `[b]` Allow read and write in `` `<dir>/**` `` in this session · `[d]` Deny · `[r]` Deny with Reason |
+| **沙箱文件系统读取**（`sandbox read`） | `[a]` Allow read from `` `<path>` `` · `[s]` Allow read from `` `<path>` `` in this session · `[f]` Allow read from `` `<dir>/*` `` in this session · `[t]` Allow read from `` `<dir>/**` `` in this session · `[d]` Deny · `[r]` Deny with Reason |
+| **沙箱文件系统写入**（`sandbox write`） | `[w]` Allow read and write in `` `<path>` `` · `[e]` Allow read and write in `` `<path>` `` in this session · `[c]` Allow read and write in `` `<dir>/*` `` in this session · `[b]` Allow read and write in `` `<dir>/**` `` in this session · `[d]` Deny · `[r]` Deny with Reason |
 
 - 这里的 `<dir>` 对文件类路径指其父目录，对目录类路径指 `<path>` 本身。
 - 只读请求不会提供读写选项，写入请求不会提供只读选项；被策略禁止的选项（例如策略拒绝的目录）会自动隐藏；FFF 内部工作区索引提示也会隐藏 `<dir>/*` 和 `<dir>/**`。
@@ -549,7 +549,7 @@ Pi 可能会在一批工具调用实际开始前就先把它们全部批准。
 
 会话授权的具体覆盖范围见[参数匹配](#参数匹配)。
 
-- 路径授权不会扩散到别名路径、其他拼写，或同一 glob 匹配到的其他路径。
+- 精确路径授权不会扩散到别名路径、其他拼写，或同一 glob 匹配到的其他路径。目录授权（`<dir>/*` 和 `<dir>/**`）覆盖 `<dir>` 的直接子项或整个子树，整工具授权（``Allow `<tool>` in this session``）覆盖该工具的所有调用，但不会绕过沙箱或 `deny` 规则。
 - 如果必需的路径无效，或必需的 `command` / `code` 缺失或为空白，该次调用无法生成可复用的授权。
 - 授权无法覆盖策略中的 `deny`，且在会话启动或重载时失效。
 
@@ -560,7 +560,7 @@ Pi 可能会在一批工具调用实际开始前就先把它们全部批准。
 - **两端都要加载：** 子会话也必须加载本扩展——只在父会话加载不会对子会话生效。
 - **父会话 UI 路由：** 带有受支持父会话身份的本地 Pi 子会话会直接使用父会话的 UI，即使子会话自身有 UI。如果声明的父会话不可用，子会话会直接拦截，不会复用之前的审批，也不会回退到自己的 UI。
 - **在根会话统一控制：** 在根会话里管理覆盖规则和模式切换即可。所有子会话（包括已在运行和多层嵌套的子会话）在后续判定中都会实时沿用你当前的强制执行模式、规则和精确授权。但不会为正在运行中的 Shell 命令重新挂载文件系统沙箱。
-- **共享会话授权：** **Allow in this session** 会在根会话共享经验证的转发授权。其他会话必须完全匹配同一作用域（包括相对工具路径键的发起工作目录，以及 Shell 授权对应的沙箱和命令）。单次调用的 **Allow** 从不共享。
+- **共享会话授权：** 会话级审批（**Allow ... in this session**，包括精确路径、`<dir>/*`、`<dir>/**`、整工具和沙箱文件系统会话选项）会在根会话共享经验证的转发授权。其他会话必须匹配同一作用域（包括相对工具路径键的发起工作目录，以及 Shell 授权对应的沙箱和命令）。单次调用的审批（**Allow**、**Allow read from `` `<path>` ``**、**Allow read and write in `` `<path>` ``**）从不共享。
 
 ### 不同宿主中的行为
 
@@ -591,7 +591,7 @@ Pi 可能会在一批工具调用实际开始前就先把它们全部批准。
 其他触发 `ask` 的调用会打开 pi2.nvim 的原生 `ask` 浮窗，提供与 [TUI](#tui-选项与预览) 相同的选项（包括路径感知的工具选项与沙箱文件系统读/写选项），但不包含 **Deny with Reason**。
 
 - `bash` 和 `powershell` 只显示命令本身，不带 `command:` 前缀；其他工具按 `{key: value}` 形式展示参数。两类预览都会把换行替换为空格。
-- 若要附带理由拒绝，请选择内置的「Type your own answer…」（中文界面为「自己输入…」）。输入的文字会作为拒绝理由发回给 Agent，绝不会放行调用。如果禁用了自由输入，仍可直接点 **Deny** 无理由拒绝；取消弹窗同样会拦截调用。
+- 若要附带理由拒绝，请选择内置的「自己输入…」。输入的文字会作为拒绝理由发回给 Agent，绝不会放行调用。如果禁用了自由输入，仍可直接点 **Deny** 无理由拒绝；取消弹窗同样会拦截调用。
 
 ## 版本历史与许可证
 

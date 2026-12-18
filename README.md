@@ -107,16 +107,16 @@ Always configure confined aliases under their original tool name (for example, `
 
 - A **string-valued rule** matches the whole tool without inspecting arguments.
 - An **object-valued rule** matches the parameter shown below.
-- **Session grants** always require the exact same original tool name plus the parameter match listed below.
+- **Session grants** always match the original tool name. Depending on the tool, prompts offer an exact parameter grant, directory-scoped path grants (`<dir>/*` and `<dir>/**`), and/or a whole-tool grant (``Allow `<tool>` in this session``, which never bypasses sandbox or `deny` rules)—see [TUI Choices and Previews](#tui-choices-and-previews).
 
-| Tools | Configuration (object-valued rule) | Allow in this session |
+| Tools | Configuration (object-valued rule) | Session grant options |
 | --- | --- | --- |
-| `read`, `write`, `edit` | `path` matched against path globs | Exact `path` |
-| `grep`, `find`, `ffgrep`, `fffind`, `ls` | `path` scope matched against path globs; search patterns are ignored | Exact `path` scope; search patterns are ignored |
-| `bash`, `powershell` | Raw `command` matched against globs, without shell parsing | Exact full `command`, including whitespace |
-| `codemode` | Exact full `code`, including whitespace and newlines; source keys are literal, not globs | Exact full `code`, including whitespace and newlines |
-| `fff-multi-grep` | Current workspace (`.`) matched against path globs | Current workspace; patterns and constraints are ignored |
-| All other tools | Argument maps are not supported; use a string-valued rule | Tool name only; arguments are ignored |
+| `read`, `write`, `edit` | `path` matched against path globs | Exact `path`, `<dir>/*`, `<dir>/**`, or whole tool |
+| `grep`, `find`, `ffgrep`, `fffind`, `ls` | `path` scope matched against path globs; search patterns are ignored | Exact `path` scope, `<dir>/*`, `<dir>/**`, or whole tool; search patterns are ignored |
+| `bash`, `powershell` | Raw `command` matched against globs, without shell parsing | Exact full `command` (including whitespace) or whole tool |
+| `codemode` | Exact full `code`, including whitespace and newlines; source keys are literal, not globs | Exact full `code` (including whitespace and newlines) or whole tool |
+| `fff-multi-grep` | Current workspace (`.`) matched against path globs | Current workspace (`.`), `<dir>/*`, `<dir>/**`, or whole tool; patterns and constraints are ignored |
+| All other tools | Argument maps are not supported; use a string-valued rule | Whole tool only (``Allow `<tool>` in this session``); arguments are ignored |
 
 For search tools and `ls`, an omitted `path` is treated as `.`; an empty `ls` path is also treated as `.`. Policy rules evaluate the search scope, not individual files visited or returned by the tool.
 
@@ -237,7 +237,7 @@ Use `/permission-groups` to temporarily turn enforcement off (`yolo`) or back on
 | `tool yolo\|enforce` | Skip tool rule decisions, tool approvals, and pi2.nvim diff review. |
 | `sandbox filesystem yolo\|enforce` | Skip sandbox path checks and filesystem prompts. |
 | `sandbox network yolo\|enforce` | Disable domain checks, Unix socket restrictions, and the built-in proxy for confined shell calls. |
-| `sandbox userShell yolo\|enforce` | Run operator `!`/`!!` outside the sandbox. |
+| `userShell yolo\|enforce` | Run operator `!`/`!!` outside the sandbox. |
 | `sandbox yolo\|enforce` | Turn off both sandbox resource layers together. |
 | `yolo\|enforce` | Turn off all three layers together. |
 
@@ -246,7 +246,7 @@ Use `/permission-groups` to temporarily turn enforcement off (`yolo`) or back on
 - **Tool-only YOLO:** Sandboxed tools still run under the selected sandbox. This is not equivalent to a configured `pass` rule.
 - **One resource layer off:** The remaining layer still applies to confined shell calls if enabled and still requires a working OS backend. Shell calls never fall back to unwrapped execution. With filesystem YOLO active, inline filesystem requests cannot grant access.
 - **Both resource layers off:** Original shell and search tools follow ordinary tool policy, and confined aliases do not run. Even with all three layers off, Pi's own tool validation and other extensions still apply.
-- **Operator shell override:** `sandbox userShell enforce` treats a configured `allow` as `pass` without overriding `deny`. Neither `userShell` mode affects agent `bash` or `powershell`, and global or aggregate toggles do not reset the override. With both resource layers off, operator shells run unwrapped regardless of the override. Starting or reloading the session restores configuration-driven `userShell` behavior.
+- **Operator shell toggle:** `userShell yolo` skips configured `userShell` rules so operator `!`/`!!` shells run outside the sandbox, and `userShell enforce` restores configured `userShell` enforcement (honoring configured `allow`, `pass`, and `deny`). Neither `userShell` mode affects agent `bash` or `powershell`, and global or `sandbox` aggregate toggles do not reset it. With both sandbox resource layers off, operator shells run unwrapped regardless of `userShell`. Starting or reloading the session restores `userShell` enforcement.
 
 ### Session Rules
 
@@ -486,7 +486,7 @@ Tool approval and filesystem approval are separate. `filesystemAccess` does not 
 
 #### Grant Scope and Lifetime
 
-- **Allow** covers only the current call. **Allow in this session** covers only the same tool, sandbox policy, working directory, path, and access type.
+- Single-call choices (**Allow read from `` `<path>` ``** / **Allow read and write in `` `<path>` ``**) cover only the current call. Session choices cover the same tool, sandbox policy, working directory, and access type for either the exact path (`<path>`), direct file children (`<dir>/*`), or the directory and its subtree (`<dir>/**`), without overriding explicit `deny` rules.
 - Shell and FFF calls must declare an approved request again to reuse it. For example, an approval for the FFF workspace root cannot satisfy the root check on a later call unless that call declares the root again.
 - Filesystem session grants reset whenever session policy rules change and on session start, resume, or reload. Restart existing parent and child sessions together so they use the same approval protocol. Tool approvals never edit policy files.
 
@@ -526,8 +526,8 @@ In Pi's TUI, `ask` prompts offer mnemonic hotkeys (arrow keys, `j`/`k`, and Ente
 | **Path-based tool rules** (`read`, `write`, `edit`, `grep`, `find`, `ls`, FFF tools) | `[a]` Allow · `[s]` Allow `` `<tool>` `` in `` `<path>` `` in this session · `[f]` Allow `` `<tool>` `` in `` `<dir>/*` `` in this session (direct children only) · `[t]` Allow `` `<tool>` `` in `` `<dir>/**` `` in this session (directory and subtree) · `[l]` Allow `` `<tool>` `` in this session · `[d]` Deny · `[r]` Deny with Reason |
 | **Other tool rules** (MCP tools, custom tools) | `[a]` Allow · `[s]` Allow `` `<tool>` `` in this session · `[d]` Deny · `[r]` Deny with Reason |
 | **Overridden tools, missing arguments, and sandbox network** | `[a]` Allow · `[s]` Allow in this session · `[d]` Deny · `[r]` Deny with Reason |
-| **Sandbox filesystem read** (`sandbox read`) | `[a]` Allow read from `` `<path>` `` · `[s]` Allow read from `` `<path>` `` in this session · `[f]` Allow read in `` `<dir>/*` `` in this session · `[t]` Allow read in `` `<dir>/**` `` in this session · `[d]` Deny · `[r]` Deny with Reason |
-| **Sandbox filesystem write** (`sandbox write`) | `[w]` Allow read and write for `` `<path>` `` · `[e]` Allow read and write for `` `<path>` `` in this session · `[c]` Allow read and write in `` `<dir>/*` `` in this session · `[b]` Allow read and write in `` `<dir>/**` `` in this session · `[d]` Deny · `[r]` Deny with Reason |
+| **Sandbox filesystem read** (`sandbox read`) | `[a]` Allow read from `` `<path>` `` · `[s]` Allow read from `` `<path>` `` in this session · `[f]` Allow read from `` `<dir>/*` `` in this session · `[t]` Allow read from `` `<dir>/**` `` in this session · `[d]` Deny · `[r]` Deny with Reason |
+| **Sandbox filesystem write** (`sandbox write`) | `[w]` Allow read and write in `` `<path>` `` · `[e]` Allow read and write in `` `<path>` `` in this session · `[c]` Allow read and write in `` `<dir>/*` `` in this session · `[b]` Allow read and write in `` `<dir>/**` `` in this session · `[d]` Deny · `[r]` Deny with Reason |
 
 - Here `<dir>` is the parent directory for file-like paths or `<path>` itself for directory-like paths.
 - Read-only requests never offer read-and-write choices, write requests never offer read-only choices, choices denied by policy (such as policy-denied directories) are omitted, and internal FFF workspace-index prompts omit `<dir>/*` and `<dir>/**`.
@@ -549,7 +549,7 @@ In Pi's TUI, `ask` prompts offer mnemonic hotkeys (arrow keys, `j`/`k`, and Ente
 
 See [Parameter Matching](#parameter-matching) for what a session grant covers.
 
-- Path grants do not extend to aliases, alternate spellings, or other paths matching a glob.
+- Exact path grants do not extend to aliases, alternate spellings, or other paths matching a glob. Directory grants (`<dir>/*` and `<dir>/**`) match direct children or subtrees of `<dir>`, and whole-tool grants (``Allow `<tool>` in this session``) match any call to that tool without bypassing sandbox or `deny` rules.
 - A call cannot create a reusable grant if a required path is invalid or a required `command` or `code` is missing or blank.
 - Grants do not override a policy denial and expire at session start or reload.
 
@@ -560,7 +560,7 @@ See [Parameter Matching](#parameter-matching) for what a session grant covers.
 - **Load in both:** Load the extension in the child session too—loading it only in the parent does not enforce policy inside the child.
 - **Parent UI routing:** Local Pi children with a supported parent identity use the parent's UI even when the child has its own UI. If a declared parent is unavailable, the child blocks instead of reusing earlier approvals or falling back to its own UI.
 - **Root-session control:** Manage overrides and toggles in the root session. Children (including existing and nested children) use the operator's current enforcement modes, rules, and exact grants on subsequent decisions. This does not remount a filesystem sandbox around an already-running shell command.
-- **Shared session grants:** **Allow in this session** shares a verified forwarded grant at the root. Other sessions must match the exact same scope, including the issuing working directory for relative tool-path keys and the selected sandbox and command for shell grants. **Allow** for a single call is never shared.
+- **Shared session grants:** Session-scoped approvals (**Allow ... in this session**, including exact, `<dir>/*`, `<dir>/**`, whole-tool, and sandbox filesystem session choices) share a verified forwarded grant at the root. Other sessions must match the same scope, including the issuing working directory for relative tool-path keys and the selected sandbox and command for shell grants. Single-call approvals (**Allow**, **Allow read from `` `<path>` ``**, **Allow read and write in `` `<path>` ``**) are never shared.
 
 ### Host-Specific Behavior
 
@@ -591,7 +591,7 @@ When pi2.nvim launches Pi in interactive RPC mode, `ask` for an eligible stock `
 For other `ask` calls, pi2.nvim opens its native `ask` float with the same choices as the [TUI](#tui-choices-and-previews) (including path-aware tool choices and sandbox filesystem read/write choices), except **Deny with Reason**.
 
 - `bash` and `powershell` show just the command without a `command:` caption. Other tools show arguments as `{key: value}`. Both previews replace line breaks with spaces.
-- To deny with a reason, choose the built-in "Type your own answer…" option ("自己输入…" in Chinese). Your text goes back to the agent as the denial reason and never authorizes the call. If free text is disabled, **Deny** still works without a reason. Cancelling also blocks the call.
+- To deny with a reason, choose the built-in "Type your own answer…" option. Your text goes back to the agent as the denial reason and never authorizes the call. If free text is disabled, **Deny** still works without a reason. Cancelling also blocks the call.
 
 ## Version History and License
 

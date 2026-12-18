@@ -16,7 +16,7 @@ const enforcementScopes = {
   sandbox: ["filesystem", "network"],
   "sandbox filesystem": ["filesystem"],
   "sandbox network": ["network"],
-  "sandbox userShell": ["userShell"],
+  userShell: ["userShell"],
 } as const satisfies Record<string, readonly (keyof Enforcement)[]>;
 
 export function updateEnforcement(current: Enforcement, words: string[]): Enforcement | undefined {
@@ -35,11 +35,11 @@ export function permissionCommandCompletions(prefix: string): { value: string; l
   const parts = prefix.trimStart().split(/\s+/u);
   const partial = parts.pop()!;
   const scope = parts.join(" ");
-  const choices = scope === "" ? ["tool", "sandbox", "yolo", "enforce"]
+  const choices = scope === "" ? ["tool", "sandbox", "userShell", "yolo", "enforce"]
     : scope === "tool" ? ["allow", "deny", "pass", "yolo", "enforce"]
-    : scope === "sandbox" ? ["filesystem", "network", "unixSockets", "unauthenticatedSocksProxy", "userShell", "yolo", "enforce"]
+    : scope === "userShell" ? ["yolo", "enforce"]
+    : scope === "sandbox" ? ["filesystem", "network", "unixSockets", "unauthenticatedSocksProxy", "yolo", "enforce"]
     : scope === "sandbox filesystem" ? ["allow", "allowRead", "deny", "pass", "passRead", "yolo", "enforce"]
-    : scope === "sandbox userShell" ? ["yolo", "enforce"]
     : scope === "sandbox unixSockets" ? process.platform === "darwin" ? ["allow", "deny", "pass"] : ["deny"]
     : scope === "sandbox unauthenticatedSocksProxy" ? ["allow", "deny", "pass"]
     : scope === "sandbox network" ? ["allow", "deny", "pass", "yolo", "enforce"] : [];

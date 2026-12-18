@@ -790,18 +790,19 @@ test("bare YOLO bypasses tool and sandbox enforcement, and enforce restores Pi2 
 test("permission-groups completions offer only the current standalone and scoped grammar", () => {
   const { completions } = setup();
   const values = (prefix) => completions(prefix)?.map(({ value }) => value) ?? null;
-  assert.deepEqual(values(""), ["tool", "sandbox", "yolo", "enforce"]);
+  assert.deepEqual(values(""), ["tool", "sandbox", "userShell", "yolo", "enforce"]);
   assert.deepEqual(values("yo"), ["yolo"]);
   assert.deepEqual(values("enforce"), ["enforce"]);
   assert.deepEqual(values("tool "), ["tool allow", "tool deny", "tool pass", "tool yolo", "tool enforce"]);
-  assert.deepEqual(values("sandbox "), ["sandbox filesystem", "sandbox network", "sandbox unixSockets", "sandbox unauthenticatedSocksProxy", "sandbox userShell", "sandbox yolo", "sandbox enforce"]);
+  assert.deepEqual(values("userShell "), ["userShell yolo", "userShell enforce"]);
+  assert.deepEqual(values("sandbox "), ["sandbox filesystem", "sandbox network", "sandbox unixSockets", "sandbox unauthenticatedSocksProxy", "sandbox yolo", "sandbox enforce"]);
   assert.deepEqual(values("sandbox filesystem allow"), ["sandbox filesystem allow", "sandbox filesystem allowRead"]);
   assert.deepEqual(values("sandbox filesystem pass"), ["sandbox filesystem pass", "sandbox filesystem passRead"]);
   assert.deepEqual(values("sandbox network allow"), ["sandbox network allow"]);
   assert.deepEqual(values("sandbox network pass"), ["sandbox network pass"]);
   assert.deepEqual(values("sandbox filesystem yolo"), ["sandbox filesystem yolo"]);
   assert.deepEqual(values("sandbox network en"), ["sandbox network enforce"]);
-  for (const prefix of ["enable", "disable", "sandbox allow ", "sandbox network allowRead", "sandbox network passRead", "sandbox unixSockets allowRead", "sandbox unixSockets passRead", "sandbox unauthenticatedSocksProxy yolo", "sandbox unixSockets yolo", "yolo "]) assert.equal(values(prefix), null);
+  for (const prefix of ["enable", "disable", "sandbox allow ", "sandbox userShell ", "sandbox network allowRead", "sandbox network passRead", "sandbox unixSockets allowRead", "sandbox unixSockets passRead", "sandbox unauthenticatedSocksProxy yolo", "sandbox unixSockets yolo", "yolo "]) assert.equal(values(prefix), null);
 });
 
 test("sandbox resource YOLO modes retain tool policy, file validation, and saved rules", { timeout: 2000 }, async (t) => {
@@ -3589,11 +3590,11 @@ test("user_bash confines both operator shell forms without agent tool prompts or
   const shell = (excludeFromContext) => emit("user_bash", { command: "echo operator", cwd: workspace, excludeFromContext });
   for (const excluded of [false, true]) assert.equal(typeof (await shell(excluded)).operations.exec, "function");
   assert.equal(dialogs.length, 0);
-  await command("sandbox userShell yolo");
+  await command("userShell yolo");
   assert.equal(await shell(true), undefined);
   await command("sandbox enforce");
   assert.equal(await shell(false), undefined);
-  await command("sandbox userShell enforce");
+  await command("userShell enforce");
   assert.equal(typeof (await shell(false)).operations.exec, "function");
   await command("sandbox yolo");
   assert.equal(await shell(false), undefined);
@@ -3602,8 +3603,8 @@ test("user_bash confines both operator shell forms without agent tool prompts or
   config("global", { allowProjectPolicyLooseningGlobal: true, defaultGroup: "globalEntry", groups: { globalEntry: { userShell: "allow" } } });
   sessionStart();
   assert.equal(await shell(false), undefined);
-  await command("sandbox userShell enforce");
-  assert.equal(typeof (await shell(false)).operations.exec, "function");
+  await command("userShell enforce");
+  assert.equal(await shell(false), undefined);
   sessionStart();
   assert.equal(await shell(true), undefined);
   config("global", { defaultGroup: "globalEntry", groups: { globalEntry: { userShell: false } } });
@@ -3682,9 +3683,9 @@ test("user_bash enforces pass/deny/allow without prompting and rejects userShell
 
   config("global", shellPolicy("deny"));
   fixture.sessionStart();
-  await fixture.command("sandbox userShell enforce");
+  await fixture.command("userShell enforce");
   await assert.rejects(run(), /denied the operator shell/);
-  await fixture.command("sandbox userShell yolo");
+  await fixture.command("userShell yolo");
   assert.equal(await run(), undefined);
 });
 
@@ -6703,8 +6704,8 @@ test("sandbox filesystem prompts filter impossible and policy-denied choices and
   assert.deepEqual([...dialogs[0].render(300).matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
     ["a", `Allow read from \`${workFile}\``],
     ["s", `Allow read from \`${workFile}\` in this session`],
-    ["f", `Allow read in \`${workDir}/*\` in this session`],
-    ["t", `Allow read in \`${workDir}/**\` in this session`],
+    ["f", `Allow read from \`${workDir}/*\` in this session`],
+    ["t", `Allow read from \`${workDir}/**\` in this session`],
     ["d", "Deny"],
     ["r", "Deny with Reason"],
   ]);
@@ -6715,8 +6716,8 @@ test("sandbox filesystem prompts filter impossible and policy-denied choices and
   const w1 = call("write", { path: "work/a.txt", content: "updated" });
   await setImmediate();
   assert.deepEqual([...dialogs[1].render(300).matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
-    ["w", `Allow read and write for \`${workFile}\``],
-    ["e", `Allow read and write for \`${workFile}\` in this session`],
+    ["w", `Allow read and write in \`${workFile}\``],
+    ["e", `Allow read and write in \`${workFile}\` in this session`],
     ["c", `Allow read and write in \`${workDir}/*\` in this session`],
     ["b", `Allow read and write in \`${workDir}/**\` in this session`],
     ["d", "Deny"],
@@ -6731,8 +6732,8 @@ test("sandbox filesystem prompts filter impossible and policy-denied choices and
   assert.deepEqual([...dialogs[2].render(300).matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
     ["a", `Allow read from \`${workDir}\``],
     ["s", `Allow read from \`${workDir}\` in this session`],
-    ["f", `Allow read in \`${workDir}/*\` in this session`],
-    ["t", `Allow read in \`${workDir}/**\` in this session`],
+    ["f", `Allow read from \`${workDir}/*\` in this session`],
+    ["t", `Allow read from \`${workDir}/**\` in this session`],
     ["d", "Deny"],
     ["r", "Deny with Reason"],
   ]);
@@ -6743,8 +6744,8 @@ test("sandbox filesystem prompts filter impossible and policy-denied choices and
   const w2 = call("write", { path: "ro-dir/a.txt", content: "updated" });
   await setImmediate();
   assert.deepEqual([...dialogs[3].render(300).matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
-    ["w", `Allow read and write for \`${roFile}\``],
-    ["e", `Allow read and write for \`${roFile}\` in this session`],
+    ["w", `Allow read and write in \`${roFile}\``],
+    ["e", `Allow read and write in \`${roFile}\` in this session`],
     ["d", "Deny"],
     ["r", "Deny with Reason"],
   ]);
@@ -6945,7 +6946,7 @@ test("subagent relay forwards path tool /* and sandbox read/write and /** sessio
   const childRead = child.call("read", { path: "shared/a.txt" });
   const fsDialog = await fsShown;
   const toolShown = root.nextDialog(t.signal);
-  // Choose [t] Allow read in <shared>/** in this session.
+  // Choose [t] Allow read from <shared>/** in this session.
   fsDialog.key("t");
   const toolDialog = await toolShown;
   // Choose [f] Allow read in shared/* in this session.
@@ -7025,8 +7026,8 @@ test("FFF sandbox prompts omit read/write and omit /* /** for index access", { .
   assert.deepEqual([...explicitDialog.render(300).matchAll(/\[([a-zA-Z])\] ([^\n]+)/g)].map((m) => [m[1], m[2]]), [
     ["a", `Allow read from \`${guide}\``],
     ["s", `Allow read from \`${guide}\` in this session`],
-    ["f", `Allow read in \`${docsDir}/*\` in this session`],
-    ["t", `Allow read in \`${docsDir}/**\` in this session`],
+    ["f", `Allow read from \`${docsDir}/*\` in this session`],
+    ["t", `Allow read from \`${docsDir}/**\` in this session`],
     ["d", "Deny"],
     ["r", "Deny with Reason"],
   ]);

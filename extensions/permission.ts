@@ -258,9 +258,9 @@ function sandboxFilesystemPromptChoices(
   if (kind === "write") {
     if (capabilities.writeTarget) {
       choices.push(
-        { key: "w", label: `Allow read and write for \`${displayPath}\``, description: "Approve read and write access to this path once.",
+        { key: "w", label: `Allow read and write in \`${displayPath}\``, description: "Approve read and write access to this path once.",
           action: { kind: "allow", readWrite: true } },
-        { key: "e", label: `Allow read and write for \`${displayPath}\` in this session`,
+        { key: "e", label: `Allow read and write in \`${displayPath}\` in this session`,
           description: "Approve read and write access to this path in this session.",
           action: { kind: "session", mode: "exact", readWrite: true } },
       );
@@ -284,10 +284,10 @@ function sandboxFilesystemPromptChoices(
     );
     if (dir !== undefined && capabilities.dirRead) {
       choices.push(
-        { key: "f", label: `Allow read in \`${formatDirGlob(dir, "*")}\` in this session`,
+        { key: "f", label: `Allow read from \`${formatDirGlob(dir, "*")}\` in this session`,
           description: "Approve read access to direct file children in this directory in this session.",
           action: { kind: "session", mode: "children" } },
-        { key: "t", label: `Allow read in \`${formatDirGlob(dir, "**")}\` in this session`,
+        { key: "t", label: `Allow read from \`${formatDirGlob(dir, "**")}\` in this session`,
           description: "Approve read access to this directory and its subtree in this session.",
           action: { kind: "session", mode: "subtree" } },
       );
@@ -1802,7 +1802,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     const rules = select(state);
     const action = rules.userShell;
     if (action === "deny") throw new Error("Permission policy denied the operator shell.");
-    if (action === "allow" && userShell !== true) return;
+    if (action === "allow") return;
     const signal = AbortSignal.any([sandboxSession.signal, ...(ctx.signal ? [ctx.signal] : [])]);
     const cwd = canonicalCwd(event.cwd);
     let launchCwd: string | undefined;
@@ -2251,7 +2251,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
           ctx.ui.notify("Permission rule updated for this session.", "info");
         }
       } catch (error) {
-        ctx.ui.notify(`Usage: /permission-groups [tool|sandbox [filesystem|network|userShell]] yolo|enforce, or ${error instanceof Error ? error.message : String(error)}`, "warning");
+        ctx.ui.notify(`Usage: /permission-groups [tool|sandbox [filesystem|network]|userShell] yolo|enforce, or ${error instanceof Error ? error.message : String(error)}`, "warning");
       }
     },
   });
