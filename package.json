@@ -1,11 +1,21 @@
 {
   "name": "@brglng/pi-permission-groups",
   "version": "0.20.1",
-  "description": "Tool-call permission rules and approvals for Pi, with Pi2.nvim diff review",
+  "description": "Fine-grained tool-call permission groups for Pi with fallback rules, OS-level sandboxing, proactive model retry, subagent approvals, and pi2.nvim diff review",
   "type": "module",
   "license": "MPL-2.0",
   "keywords": [
-    "pi-package"
+    "pi-package",
+    "pi-extension",
+    "pi-coding-agent",
+    "coding-agent",
+    "permissions",
+    "sandbox",
+    "security",
+    "seatbelt",
+    "bubblewrap",
+    "neovim",
+    "pi2.nvim"
   ],
   "repository": {
     "type": "git",
