@@ -18,6 +18,8 @@
         "filesystem": {
           "~/github/brglng/sandbox-runtime": "pass",
           "./**": "pass",
+          "~/.pi/agent/npm": "pass",
+          "~/.local/share/nvim/lazy/pi2.nvim": "pass",
           "": "ask"
         }
       }
