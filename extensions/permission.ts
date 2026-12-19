@@ -8,7 +8,7 @@ import { stripVTControlCharacters } from "node:util";
 import { isKeyRepeat, matchesKey, Text, truncateToWidth, visibleWidth, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { Type, type TSchema } from "typebox";
 import { createBashToolDefinition, createPowerShellToolDefinition, SettingsManager, createEditToolDefinition, createWriteToolDefinition, createReadToolDefinition, createFindToolDefinition, createGrepToolDefinition, createLsToolDefinition, detectSupportedImageMimeTypeFromFile, formatReadLineRange, ToolExecutionComponent, type EditToolDetails, type ExtensionAPI, type ExtensionContext, type MessageUpdateEvent, type ToolCallEvent, type ToolCallEventResult, type ToolDefinition, type ToolInfo, type ToolRenderers } from "@earendil-works/pi-coding-agent";
-import { emptySessionRules, isRecord, loadPolicy, pathSubject, PolicyConfigurationError, supportsPathRules, updateSessionRules, type Policy, type SandboxPolicy } from "./policy.ts";
+import { applySessionRuleUpdate, emptySessionRules, isRecord, loadPolicy, pathSubject, PolicyConfigurationError, supportsPathRules, type Policy, type SandboxPolicy } from "./policy.ts";
 
 import { requestCanonicalLease, requestScopedApproval, requestSessionState, serveApprovals, type ApprovalRequest, type CanonicalLeaseRequest, type FilesystemPromptCapabilities, type ScopedApprovalReply } from "./approval-relay.ts";
 import { domainHost, filesystemPattern, filesystemPaths, isWithin, nativeAbsolutePath, nativeFilesystemPaths, nativePathVariants } from "./sandbox-policy.ts";
@@ -2244,11 +2244,11 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
           if (words.at(-1) === "enforce") ctx.ui.notify(`Enforcing ${scope} permissions for this session.`, "info");
           else ctx.ui.notify(`YOLO mode: ${scope} enforcement is off for this session.`, "warning");
         } else {
-          const rules = updateSessionRules(sessionState.rules, words);
+          const { rules, message } = applySessionRuleUpdate(sessionState.rules, words);
           sessionState = { ...sessionState, rules, grants: sessionState.grants.filter(({ kind }) => kind !== "filesystem" && kind !== "socksListener"), version: randomUUID() };
           closeFffWorkers();
           syncCanonicalVersion();
-          ctx.ui.notify("Permission rule updated for this session.", "info");
+          ctx.ui.notify(message, "info");
         }
       } catch (error) {
         ctx.ui.notify(`Usage: /permission-groups [tool|sandbox [filesystem|network]|userShell] yolo|enforce, or ${error instanceof Error ? error.message : String(error)}`, "warning");

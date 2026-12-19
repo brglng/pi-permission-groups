@@ -264,36 +264,63 @@ export function isSessionRules(value: unknown): value is SessionRules {
         resourcePattern(kind, pattern) === pattern && sessionAction(action) && !resourceActionError(kind, pattern, action)));
 }
 
-export function updateSessionRules(current: SessionRules, [kind, second, third, ...patterns]: string[]): SessionRules {
+function formatSessionRuleToken(value: string): string {
+  return /[\s,"']/u.test(value) ? JSON.stringify(value) : value;
+}
+
+function formatSessionRuleMessage(scope: string, targets: string[], action: string): string {
+  const noun = targets.length > 1 ? "rules" : "rule";
+  const target = targets.length ? ` ${targets.map(formatSessionRuleToken).join(", ")}` : "";
+  return `Permission ${noun} updated for this session: ${scope}${target} -> ${action}.`;
+}
+
+export function applySessionRuleUpdate(current: SessionRules, [kind, second, third, ...patterns]: string[]): { rules: SessionRules; message: string } {
   const at = "Session rule";
   const [action, selector] = kind === "sandbox" ? [third, second] : [second, third];
   if (!validPattern(selector) || !patterns.every(validPattern)) invalid(at, "expected non-empty patterns without NUL characters");
   if (kind === "tool" && sessionAction(action)) {
     const tools = new Map(current.tools);
+    const targets: string[] = [];
     if (!patterns.length) tools.set(selector, action);
     else {
       if (!supportsArgumentSelector(selector)) invalid(at, "object rules must match at least one path, command, or source tool");
       const previous = tools.get(selector);
       const values = new Map((Array.isArray(previous) ? previous : []).map((entry) => [entry[0], entry]));
       const hasPaths = hasPathSelector(selector);
-      for (const pattern of patterns) values.set(pattern, hasPaths ? [pattern, action, expandPathGlob(pattern, at)] : [pattern, action]);
+      const seen = new Set<string>();
+      for (const pattern of patterns) {
+        values.set(pattern, hasPaths ? [pattern, action, expandPathGlob(pattern, at)] : [pattern, action]);
+        seen.add(pattern);
+      }
+      targets.push(...seen);
       tools.set(selector, [...values.values()]);
     }
-    return { ...current, tools: [...tools] };
+    return {
+      rules: { ...current, tools: [...tools] },
+      message: formatSessionRuleMessage(`tool ${formatSessionRuleToken(selector)}`, targets, action),
+    };
   }
   if (kind === "sandbox" && patterns.length && selector === "filesystem" && (sessionAction(action) || isReadOnlyAction(action))) {
     const rules = new Map(current.filesystem);
     const subtrees = new Set(current.filesystemSubtrees);
+    const targets = new Map<string, string>();
     for (const pattern of patterns) {
       const normalized = sandboxFilesystemPattern(pattern);
       if (normalized === undefined) invalid(at, `unsupported filesystem pattern ${JSON.stringify(pattern)}`);
       const error = resourceActionError("filesystem", normalized, action);
       if (error) invalid(at, error);
       rules.set(normalized, action);
-      if (!isSandboxGlob(normalized) && pattern.endsWith("/**")) subtrees.add(normalized);
+      const subtree = !isSandboxGlob(normalized) && pattern.endsWith("/**");
+      if (subtree) subtrees.add(normalized);
       else subtrees.delete(normalized);
+      let display = normalized;
+      if (subtree) display = normalized === "/" ? "/**" : `${normalized}/**`;
+      targets.set(normalized, display);
     }
-    return { ...current, filesystem: [...rules], filesystemSubtrees: [...subtrees] };
+    return {
+      rules: { ...current, filesystem: [...rules], filesystemSubtrees: [...subtrees] },
+      message: formatSessionRuleMessage("sandbox filesystem", [...targets.values()], action),
+    };
   }
   if (kind === "sandbox" && selector === "unixSockets" && isReadOnlyAction(action)) {
     invalid(at, `Unix socket access cannot be restricted to read-only; ${action} is only valid for sandbox filesystem rules`);
@@ -301,6 +328,7 @@ export function updateSessionRules(current: SessionRules, [kind, second, third, 
   if (kind === "sandbox" && patterns.length &&
       (selector === "network" || selector === "unixSockets" || selector === "unauthenticatedSocksProxy") && sessionAction(action)) {
     const rules = new Map(current[selector]);
+    const targets = new Set<string>();
     for (const pattern of patterns) {
       if (selector === "unauthenticatedSocksProxy" && environmentVariablePattern.test(pattern)) {
         invalid(at, "runtime endpoint variables require an allowlisted config group; use a literal listener endpoint or glob in session rules");
@@ -310,10 +338,18 @@ export function updateSessionRules(current: SessionRules, [kind, second, third, 
       const error = resourceActionError(selector, normalized, action);
       if (error) invalid(at, error);
       rules.set(normalized, action);
+      targets.add(normalized);
     }
-    return { ...current, [selector]: [...rules] };
+    return {
+      rules: { ...current, [selector]: [...rules] },
+      message: formatSessionRuleMessage(`sandbox ${selector}`, [...targets], action),
+    };
   }
   invalid(at, "expected tool allow|deny|pass <tool-pattern> [<argument-pattern> ...], sandbox filesystem allow|allowRead|deny|pass|passRead <path-pattern> ..., or sandbox network|unixSockets|unauthenticatedSocksProxy allow|deny|pass <pattern> ...");
+}
+
+export function updateSessionRules(current: SessionRules, words: string[]): SessionRules {
+  return applySessionRuleUpdate(current, words).rules;
 }
 
 function sessionToolConfig(session: SessionRules): Pick<Config, "groups" | "defaultGroup"> {

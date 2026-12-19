@@ -3959,7 +3959,7 @@ test("unauthenticatedSocksProxy rejects old destination rules in files, session 
     assert.equal(isSessionRules({ ...emptySessionRules(dirs.project), unauthenticatedSocksProxy: [[pattern, "allow"]] }), false);
   }
   await child.command("sandbox unauthenticatedSocksProxy allow localhost:*");
-  assert.equal(child.notifications.at(-1)[0], "Permission rule updated for this session.");
+  assert.equal(child.notifications.at(-1)[0], "Permission rule updated for this session: sandbox unauthenticatedSocksProxy 127.0.0.1:* -> allow.");
   await child.command("sandbox unauthenticatedSocksProxy allowRead localhost:*");
   assert.equal(child.notifications.at(-1)[1], "warning");
   await child.command("sandbox network allow 127.0.0.1:*");
@@ -3995,7 +3995,7 @@ test("unixSockets validates configured and session actions for the current platf
   await command("sandbox unixSockets allowRead sockets/**");
   assert.equal(notifications.at(-1)[1], "warning");
   await command("sandbox unixSockets deny sockets/**");
-  assert.equal(notifications.at(-1)[0], "Permission rule updated for this session.");
+  assert.equal(notifications.at(-1)[0], "Permission rule updated for this session: sandbox unixSockets sockets/** -> deny.");
   for (const [pattern, action, message] of [["sockets/*.sock", "deny", /unsupported unixSockets/],
     ["sockets", "missing", /unknown group/]]) {
     config("global", { defaultGroup: "globalEntry", groups: { globalEntry: { sandbox: { unixSockets: { [pattern]: action } } } } });
@@ -4504,7 +4504,7 @@ test("a child cannot admit a canonical call against a state-only parent relay", 
   const result = await child.call("bash", { command: "printf fixture" });
   assert.match(result.reason, /Could not secure a current authorization/);
   await first.command("tool deny bash");
-  assert.match(first.notifications.at(-1)[0], /Permission rule updated/);
+  assert.equal(first.notifications.at(-1)[0], "Permission rule updated for this session: tool bash -> deny.");
   const stale = { type: "canonical-acquire", token: randomUUID(), version: state.version };
   assert.equal(await requestCanonicalLease(state.canonicalAuthority, stale), false);
   await first.command("yolo");
@@ -8125,5 +8125,24 @@ test("permission prompts wrap <tool> and <path> in backticks across TUI, Pi2 RPC
     assert.deepEqual(dialog.options, ["Allow", "Deny", sessionChoice]);
     dialog.resolve("Deny");
     assert.equal(await req, undefined);
+  }
+});
+
+test("permission-groups rule updates report the updated rule and target action", async () => {
+  const { command, notifications } = setup();
+  const cases = [
+    ["tool allow bash", "Permission rule updated for this session: tool bash -> allow."],
+    ['tool allow bash "git status"', 'Permission rule updated for this session: tool bash "git status" -> allow.'],
+    ["tool deny read .env .env.*", "Permission rules updated for this session: tool read .env, .env.* -> deny."],
+    ["sandbox filesystem allowRead docs/**", "Permission rule updated for this session: sandbox filesystem docs/** -> allowRead."],
+    ["sandbox filesystem passRead docs notes/**", "Permission rules updated for this session: sandbox filesystem docs, notes/** -> passRead."],
+    ["sandbox filesystem deny docs docs/**", "Permission rule updated for this session: sandbox filesystem docs/** -> deny."],
+    ["sandbox network allow EXAMPLE.COM", "Permission rule updated for this session: sandbox network example.com -> allow."],
+    ["sandbox unixSockets deny sockets/**", "Permission rule updated for this session: sandbox unixSockets sockets/** -> deny."],
+    ["sandbox unauthenticatedSocksProxy allow localhost:*", "Permission rule updated for this session: sandbox unauthenticatedSocksProxy 127.0.0.1:* -> allow."],
+  ];
+  for (const [args, expected] of cases) {
+    await command(args);
+    assert.deepEqual(notifications.at(-1), [expected, "info"]);
   }
 });
