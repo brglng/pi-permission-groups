@@ -11,7 +11,7 @@ Backward compatibility is not a goal of this project. Do not consider backward c
 
 ## Sandbox executor
 
-- Never add sandbox executor preflight checks or probing in this extension.
+- Never add sandbox executor preflight checks or probing in this extension. Delegate this to the sandbox runtime.
 
 ## Machine-specific rule for `zpan-mba2022`
 
@@ -29,6 +29,7 @@ When preparing a release of either this extension or the sandbox runtime:
 - Do all release preparation and make all release-related changes on that branch:
   - For extension releases only, verify compatibility with the latest `pi2.nvim` API. If the extension is incompatible, update it without waiting for further approval and repeat verification until compatibility is confirmed.
   - Never modify `pi2.nvim` itself unless the user explicitly asks you to do so.
-  - Check whether the sandbox runtime's upstream has changed since our last sandbox runtime release. If it has, integrate the upstream changes while preserving our additions and intentional behavior changes. Verify that the upstream functionality and our customizations still work together.
+  - Check whether the sandbox runtime's upstream has a new release or version tag since our last sandbox runtime release. If it has, integrate the upstream changes while preserving our additions and intentional behavior changes. Verify that the upstream functionality and our customizations still work together.
   - Run CI on the release branch. Keep fixing issues and rerunning CI until all checks pass, unless user requests ignoring CI result.
-- Merge the release branch into `main` and publish only after the merge.
+  - After fixing all CI issues, merge the release branch into `main` without asking for further approval.
+  - Publish only after finishing merging the release branch into `main`.
