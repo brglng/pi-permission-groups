@@ -3,6 +3,13 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.21.0
+
+- Make `userShell` a top-level `/permission-groups` scope (`/permission-groups userShell yolo|enforce`, replacing `sandbox userShell`) and honor configured `userShell: "allow"` even when `userShell enforce` is active.
+- Standardize sandbox filesystem approval prompt wording to `Allow read from` and `Allow read and write in`.
+- Include the updated rule target(s) and action in `/permission-groups` session rule update notifications (e.g. `Permission rule updated for this session: tool bash -> allow.`).
+- Update npm package description/keywords and pin `@brglng/sandbox-runtime` `0.0.91`.
+
 ## 0.20.1
 
 - Clarify `allow` vs. `pass` evaluation semantics in `README.md` and `README.zh-CN.md` (`allow` permits and stops evaluation; `pass` permits and continues evaluation to downstream rules).
