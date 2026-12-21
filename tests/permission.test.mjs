@@ -241,7 +241,10 @@ test("guarded canonical tools use original policy and still enforce active layer
   for (const name of ["bash", "powershell"]) {
     assert.match((await call(name, { command: "echo fixture" })).reason, /Permission policy denied/);
   }
-  for (const [name, input] of [["grep", { pattern: "fixture" }], ["find", { pattern: "*.txt" }], ["ls", {}]]) {
+  assert.equal(await call("grep", { pattern: "fixture", path: "private.txt" }), undefined);
+  assert.equal(await call("ls", { path: "private.txt" }), undefined);
+  assert.match((await call("find", { pattern: "*.txt", path: "private.txt" })).reason, /Sandbox policy denied/);
+  for (const [name, input] of [["sandbox_grep", { pattern: "fixture" }], ["sandbox_find", { pattern: "*.txt" }], ["sandbox_ls", {}]]) {
     assert.match((await call(name, { ...input, path: "private.txt" })).reason, /Sandbox policy denied/);
   }
   mkdirSync(workspace, { recursive: true });
@@ -852,7 +855,8 @@ test("filesystem YOLO allows ordinary external search paths while retaining tool
   const names = ["ffgrep", "fffind", "fff-multi-grep"];
   const rejection = ["darwin", "linux"].includes(process.platform) ? /Cannot use canonical .*No sandbox alias is available/
     : /Cannot use canonical .*No supported confined route is available on this backend/;
-  for (const tool of names) assert.match((await call(tool, input)).reason, rejection);
+  for (const tool of ["ffgrep", "fffind"]) assert.match((await call(tool, input)).reason, rejection);
+  assert.equal(await call("fff-multi-grep", input), undefined);
   await command("tool yolo");
   for (const tool of names) assert.match((await call(tool, input)).reason, rejection);
   await command("tool enforce");
@@ -2855,12 +2859,13 @@ test("guarded read, write and edit obey configured pass, allow, ask and deny", {
     edit: (path) => ({ path, edits: [{ oldText: "original", newText: "updated" }] }),
   };
   for (const name of Object.keys(inputs)) {
-    const { call, execute, executeApproved, nextDialog, dialogs, emit, workspace } = setup({
+    const { call, execute, executeApproved, nextDialog, dialogs, emit, workspace, pi } = setup({
       defaultGroup: "entry", groups: { entry: {
         tools: { [name]: { "allowed.txt": "allow", "asked*.txt": "ask", "denied.txt": "deny", "**": "pass" } },
         sandbox: { filesystem: { "allowed.txt": "deny", "asked-blocked.txt": "deny", "blocked.txt": "deny" } },
       } },
     });
+    pi.setActiveTools([...pi.getActiveTools(), `sandbox_${name}`]);
     const input = inputs[name];
     mkdirSync(workspace, { recursive: true });
     for (const path of ["allowed.txt", "asked.txt", "asked-other.txt", "asked-blocked.txt", "denied.txt", "blocked.txt", "passed.txt"]) {
@@ -2872,7 +2877,11 @@ test("guarded read, write and edit obey configured pass, allow, ask and deny", {
       else assert.equal(readFileSync(join(workspace, path), "utf8"), "updated");
     }
     assert.match((await call(name, input("denied.txt"))).reason, /Permission policy denied/);
-    for (const path of ["allowed.txt", "blocked.txt", "asked-blocked.txt"]) {
+    const allowedResult = await executeApproved(name, input("allowed.txt"));
+    if (name === "read") assert.match(allowedResult.content[0].text, /original/);
+    else assert.equal(readFileSync(join(workspace, "allowed.txt"), "utf8"), "updated");
+    assert.match((await call(`sandbox_${name}`, input("allowed.txt"))).reason, /Sandbox policy denied/);
+    for (const path of ["blocked.txt", "asked-blocked.txt"]) {
       assert.match((await call(name, input(path))).reason, /Sandbox policy denied/);
       assert.equal(readFileSync(join(workspace, path), "utf8"), "original");
     }
@@ -2922,7 +2931,7 @@ function assertBashFailure(result) {
   assert.equal(result.isError, true);
 }
 
-test("guarded Bash and its alias stay confined for allow, pass and ask", { skip: process.platform !== "darwin", timeout: 10000 }, async (t) => {
+test("guarded Bash bypasses sandbox on allow while alias, pass, ask, and tool yolo stay confined", { skip: process.platform !== "darwin", timeout: 10000 }, async (t) => {
   const bashPolicy = (action) => ({ defaultGroup: "globalEntry", groups: { globalEntry: { tools: { bash: action } } } });
   const fixture = setup(bashPolicy("pass"));
   mkdirSync(fixture.workspace);
@@ -2945,7 +2954,8 @@ test("guarded Bash and its alias stay confined for allow, pass and ask", { skip:
   config("global", withShippedDefaults(bashPolicy("allow")));
   fixture.sessionStart();
   await fixture.command("sandbox network yolo");
-  for (const name of ["bash", "sandbox_bash"]) await assertConfined(name);
+  assert.match((await fixture.executeApproved("bash", escapePath)).content[0].text, /synthetic fixture/);
+  await assertConfined("sandbox_bash");
   await fixture.command("sandbox yolo");
   assert.match((await fixture.executeApproved("bash", escapePath)).content[0].text, /synthetic fixture/);
   await fixture.command("sandbox enforce");
@@ -3803,20 +3813,18 @@ for (const [name, change] of [["operator shell", "cwd"], ["sandbox_bash", "cwd"]
   });
 }
 
-test("foreign canonical Bash and searches reject policy allow, deny, ask and pass without inspecting input", async () => {
+test("foreign canonical Bash and searches allow bypass on allow, deny on deny, and reject pass/ask/tool-yolo", async () => {
   const names = ["bash", "grep", "find", "ls"];
-  const fixture = setup({ defaultGroup: "entry", groups: { entry: { tools: { codemode: "pass", widget: "pass" } } } },
+  const inputs = { bash: { command: "printf fixture" }, grep: { pattern: "fixture" }, find: { pattern: "*" }, ls: { path: "." } };
+  const fixture = setup({ defaultGroup: "entry", groups: { entry: { tools: { widget: "ask" } } } },
     "rpc", true, { installed: names, foreignTools: names.map((name) => ({ name })), hasUI: false });
   for (const name of names) {
-    for (const action of ["allow", "deny", "ask", "pass"]) {
-      await fixture.command(`tool ${action} ${name}`);
-      const call = fixture.emit("tool_call", { toolName: name, toolCallId: randomUUID(), parentToolCallId: "parent",
-        get input() { return assert.fail("Canonical rejection must not inspect arguments"); } });
-      assert.match((await call).reason, new RegExp(`Cannot use canonical ${name}`));
-    }
-  }
-  for (const [name, input] of [["codemode", { code: "text(1);" }], ["widget", {}]]) {
-    assert.match((await fixture.call(name, input)).reason, new RegExp(`Cannot apply pass to ${name}`));
+    await fixture.command(`tool allow ${name}`);
+    assert.equal(await fixture.call(name, inputs[name]), undefined);
+    await fixture.command(`tool deny ${name}`);
+    assert.match((await fixture.call(name, inputs[name])).reason, /Permission policy denied/);
+    await fixture.command(`tool pass ${name}`);
+    assert.match((await fixture.call(name, inputs[name])).reason, new RegExp(`Cannot use canonical ${name}`));
   }
   await fixture.command("tool yolo");
   assert.equal(await fixture.call("widget", {}), undefined);
@@ -4042,7 +4050,7 @@ test("Linux rejects socket path grants and accepts valid rich filesystem glob sy
 const aliasPolicy = { defaultGroup: "globalEntry", groups: { globalEntry: { tools: { bash: "ask", grep: "pass", find: "pass" },
   sandbox: { filesystem: { "./**": "allow", "./private": "deny" } } } } };
 
-test("foreign canonical Bash and grep require their relevant layers off", async () => {
+test("foreign canonical Bash and grep bypass on allow and require relevant layers off on pass/ask/tool-yolo", async () => {
   const bash = { command: "printf fixture" };
   const search = { pattern: "fixture" };
   const { call, command, executeApproved } = setup(aliasPolicy, "rpc", true, {
@@ -4050,6 +4058,9 @@ test("foreign canonical Bash and grep require their relevant layers off", async 
   });
   await command("tool allow bash");
   await command("tool allow grep");
+  assert.equal(await executeApproved("bash", bash), "foreign fixture");
+  assert.equal(await call("grep", search), undefined);
+  await command("tool yolo");
   await command("sandbox filesystem yolo");
   assert.match((await call("bash", bash)).reason, /Cannot use canonical bash/);
   assert.equal(await call("grep", search), undefined);
@@ -4082,10 +4093,14 @@ test("canonical powershell requires both sandbox layers off before ordinary poli
   const fixture = setup(reviewPolicy, "rpc", true, { activeTools: ["powershell"],
     foreignTools: [{ name: "powershell", execute: () => ++executions }] });
   const { call, command, dialogs, executeApproved, notifications } = fixture;
-  for (const action of ["allow", "ask", "pass", "deny"]) {
-    await command(`tool ${action} powershell`);
-    assert.match((await call("powershell", powerShellInput)).reason, /Cannot use canonical powershell/);
-  }
+  await command("tool pass powershell");
+  assert.match((await call("powershell", powerShellInput)).reason, /Cannot use canonical powershell/);
+  await command("tool deny powershell");
+  assert.match((await call("powershell", powerShellInput)).reason, /Permission policy denied/);
+  await command("tool allow powershell");
+  assert.equal(await executeApproved("powershell", powerShellInput), 1);
+  executions = 0;
+  await command("tool deny powershell");
   await command("tool yolo");
   assert.match((await call("powershell", powerShellInput)).reason, /Cannot use canonical powershell/);
   await command("sandbox network yolo");
@@ -4107,6 +4122,7 @@ test("canonical powershell requires both sandbox layers off before ordinary poli
   assert.match(notifications.at(-1)[0], /pending or their completion is unknown/);
   await fixture.emit("tool_execution_end", event);
   await command("sandbox network enforce");
+  await command("tool pass powershell");
   assert.match((await call("powershell", powerShellInput)).reason, /Cannot use canonical powershell/);
 });
 
@@ -5026,6 +5042,10 @@ test("confined FFF keeps query policy independent of exact read declarations and
         const input = { path: 'docs' };
         const toolCallId = randomUUID();
         const blocked = await handlers.get('tool_call')({ toolName, toolCallId, input }, ctx);
+        if (toolName === 'fffind') {
+          assert.equal(blocked, undefined);
+          continue;
+        }
         assert.match(blocked.reason, new RegExp('Cannot use canonical ' + toolName));
         if (supported) assert.match(blocked.reason, new RegExp('Use sandbox_' + toolName));
         else {
@@ -5597,12 +5617,29 @@ for (const foreignFirst of [true, false]) {
   });
 }
 
-test("allowRead on unsupported resources and pass on unsandboxed tools error only when finally resolved", async () => {
+test("allowRead on unsupported resources errors when resolved and pass on unsupported tools errors in config", async () => {
+  for (const tools of [
+    { custom_pass: "pass" },
+    { codemode: "pass" },
+    { codemode: { "return 1;": "pass" } },
+    { sandbox_bash: "pass" },
+    { "*": "pass" },
+    { "**": "pass" },
+    { "": "pass" },
+    { "shadowed_*": "pass", shadowed_pass: "allow" },
+  ]) {
+    config("global", { defaultGroup: "entry", groups: { entry: { tools } } });
+    assert.throws(() => loadPolicy(dirs.project, false), /pass requires a tool with a supported sandbox route/);
+  }
+  for (const words of [["tool", "pass", "codemode"], ["tool", "pass", "custom_pass"], ["tool", "pass", "*"], ["tool", "pass", "codemode", "return 1;"]]) {
+    assert.throws(() => updateSessionRules(emptySessionRules(dirs.project), words), /pass requires a tool with a supported sandbox route/);
+  }
+
   config("global", {
     defaultGroup: "entry",
     groups: {
       unused: {
-        tools: { custom_tool: "allowRead", other_tool: "pass" },
+        tools: { custom_tool: "allowRead" },
         userShell: "allowRead",
         sandbox: {
           network: { "unused.example": "allowRead" },
@@ -5611,7 +5648,7 @@ test("allowRead on unsupported resources and pass on unsandboxed tools error onl
         },
       },
       fallback: {
-        tools: { custom_tool: "allowRead", custom_pass: "pass", "shadowed_*": "pass", "shadowed_al*": "allowRead" },
+        tools: { custom_tool: "allowRead", "shadowed_al*": "allowRead" },
         userShell: "allowRead",
         sandbox: {
           network: { "bad.example": "allowRead", "ok.example": "allowRead" },
@@ -5623,7 +5660,6 @@ test("allowRead on unsupported resources and pass on unsandboxed tools error onl
         tools: {
           "": "fallback",
           shadowed_allowread: "allow",
-          shadowed_pass: "allow",
         },
         userShell: "pass",
         sandbox: {
@@ -5636,7 +5672,6 @@ test("allowRead on unsupported resources and pass on unsandboxed tools error onl
   });
   const loaded = loadPolicy(dirs.project, false);
   assert.equal(loaded("shadowed_allowread", {}), "allow");
-  assert.equal(loaded("shadowed_pass", {}), "allow");
   assert.throws(() => loaded("custom_tool", {}), PolicyConfigurationError);
   const sandbox = loaded.defaultSandbox();
   assert.equal(sandbox.userShell, "pass");
@@ -5651,7 +5686,7 @@ test("allowRead on unsupported resources and pass on unsandboxed tools error onl
     defaultGroup: "entry",
     groups: {
       entry: {
-        tools: { custom_tool: "allowRead", custom_pass: "pass", shadowed_pass: "allow" },
+        tools: { custom_tool: "allowRead", shadowed_pass: "allow" },
         sandbox: { filesystem: { "./**": "allow" } },
       },
     },
@@ -5660,9 +5695,6 @@ test("allowRead on unsupported resources and pass on unsandboxed tools error onl
   assert.equal(allowReadResult.block, true);
   assert.match(allowReadResult.reason, /allowRead is only valid in sandbox filesystem rules/);
   assert.doesNotMatch(allowReadResult.reason, /Permission policy failed|filesystemAccess/);
-  const passResult = await call("custom_pass", {});
-  assert.equal(passResult.block, true);
-  assert.match(passResult.reason, /Cannot apply pass to custom_pass/);
   assert.equal(await call("shadowed_pass", {}), undefined);
 });
 

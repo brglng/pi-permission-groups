@@ -96,10 +96,9 @@ These actions are terminal decisions and cannot be used as group names under `gr
 | `ask` | Require interactive approval, then continue with any applicable downstream rules. |
 | `deny` | Block immediately before execution. |
 
-- **How `allow` and `pass` relate to the sandbox:** `allow` and `pass` do not themselves mean “bypass the sandbox” or “enforce the sandbox”—that is simply a consequence of whether evaluation stops at this rule or continues to subsequent rules. For tools, `allow` stops the decision at the tool rule (which lets an eligible call bypass downstream sandbox checks), whereas `pass` lets evaluation continue to the sandbox rules.
-- **Guarded file tools (`read`, `write`, `edit`):** Because evaluation stops at `allow`, it skips filesystem policy checks for that call, though it cannot open a blocked canonical route or bypass checks on an alias.
-- **Guarded shell and search tools:** `allow` skips the tool prompt while keeping active sandbox checks on confined routes, matching the behavior of an alias.
-- **Unsupported routes for `pass`:** `pass` requires a supported downstream sandbox route under the active layers; without one, the call fails with an error and never runs unconfined.
+- **How `allow` and `pass` relate to the sandbox:** `allow` and `pass` do not themselves mean “bypass the sandbox” or “enforce the sandbox”—that is simply a consequence of whether evaluation stops at this rule or continues to subsequent rules. For canonical file, shell, and search tools (`read`, `write`, `edit`, `bash`, `powershell`, `grep`, `find`, `ls`, `fffind`, `ffgrep`, `fff-multi-grep`), `allow` stops evaluation at the tool rule and bypasses the sandbox, whereas `pass` routes the call to the sandbox rules.
+- **Confined aliases (`sandbox_*`):** Calling a `sandbox_*` alias explicitly requests confined execution, so `allow` on the original tool skips the alias's tool prompt without bypassing its sandbox checks.
+- **Unsupported routes for `pass`:** Configuring `pass` (in policy files or `/permission-groups tool pass`) for a tool selector without a supported downstream sandbox route (including `codemode`, arbitrary extension tools, alias names, or globs such as `*`/`**`) is a configuration error. If a supported tool configured with `pass` is called when no sandbox route is active (for example, after `/permission-groups sandbox filesystem yolo`), the call fails with an error and never runs unconfined.
 
 ### Parameter Matching
 
@@ -222,7 +221,7 @@ The immutable [built-in configuration](extensions/default-config.json) is select
 
 Sandbox aliases inherit the corresponding original tool's policy.
 
-- **Path qualification for `pass`:** Searches with no path use the project root. Outside paths (including symlink escapes) and indeterminate scopes do not qualify for `pass`. Configuring `pass` for an unsupported route (including `codemode` and search tools with no guarded implementation) produces an error rather than native execution.
+- **Path qualification for `pass`:** Searches with no path use the project root. Outside paths (including symlink escapes) and indeterminate scopes do not qualify for `pass`. Configuring `pass` for a tool selector without a supported downstream sandbox route (including `codemode`, arbitrary extension tools, or globs) is a configuration error, and calling a `pass` rule when no confined route is active fails with an error rather than running unconfined.
 - **Shipped filesystem baseline:** `pass` skips tool approval, not applicable sandbox checks. When the sandbox applies, the shipped filesystem policy:
   - Passes reads and writes within the project subtree and `/tmp` (`"./**": "pass"`, `"/tmp": "pass"`), and defaults to `ask` outside those paths (except for explicitly denied credential paths such as `./.env`, `./.netrc`, and `~/.ssh`), unless a user or project group opts into `"/**": "allowRead"` / `"/**": "passRead"` or approves a root read grant.
   - Carves out only exact `passRead` exceptions from the home SSH denial, including `authorized_keys`, `known_hosts`, and selected public keys. Each exception requires an existing regular file at the configured path, with no symlinks or hard links. Project `.ssh` stays denied unless it is the actual home `.ssh` directory.
@@ -275,7 +274,7 @@ Examples:
 
 Session rules win over configured rules, **including protected global denies**, with these limits:
 
-- Tool `allow` skips the tool prompt for an eligible call, but cannot open a blocked canonical route or disable enforcement on a `sandbox_*` alias.
+- Tool `allow` stops evaluation at the tool rule and bypasses the sandbox for canonical tools, while on a `sandbox_*` alias it skips only the tool prompt without disabling sandbox enforcement.
 - Sandbox rules affect only their own resource and never skip a tool prompt.
 - Relative path rules stay anchored to the working directory of the session that issued them.
 - Toggles affect subsequent decisions, not the OS restrictions of already-running processes.
@@ -289,15 +288,15 @@ Session rules win over configured rules, **including protected global denies**, 
 | --- | --- | --- |
 | `bash`, `powershell` | `sandbox_bash`, `sandbox_powershell` | Filesystem and network, independently |
 | `grep`, `find`, `ls` | `sandbox_grep`, `sandbox_find`, `sandbox_ls` | Filesystem |
-| `read`, `write`, `edit` | `sandbox_read`, `sandbox_write`, `sandbox_edit` | Filesystem (native path checks; `allow` bypasses those checks) |
+| `read`, `write`, `edit` | `sandbox_read`, `sandbox_write`, `sandbox_edit` | Filesystem (native path checks) |
 | `fffind`, `ffgrep`, `fff-multi-grep` | `sandbox_fffind`, `sandbox_ffgrep`, `sandbox_fff-multi-grep` | No guarded canonical route; use an alias with filesystem enforcement active (each FFF tool is supported only when it exists in the tool registry) |
 
 - **Startup binding:** After startup or reload, the extension overrides a canonical tool only when Pi provides it (`builtin`, not overridden by a third-party extension). Binding runs in the first `before_agent_start`, after all `session_start` and `resources_discover` handlers finish and before Pi selects the tool loadout for that request.
-- **Owned vs. unowned canonical routes:** When owned, the canonical tool accepts `filesystemAccess` and does not redirect to `sandbox_*`. When not owned, canonical calls with a relevant sandbox layer active are blocked regardless of tool policy (including before wrappers are installed) and redirect to the corresponding `sandbox_*` alias with its registered parameter schema, without telling the model to retry the canonical tool.
+- **Owned vs. unowned canonical routes:** When owned, the canonical tool accepts `filesystemAccess` and does not redirect to `sandbox_*`. When not owned, canonical calls whose tool policy resolves to `pass` or `ask` (or with tool enforcement off) under an active sandbox layer are blocked and redirect to the corresponding `sandbox_*` alias with its registered parameter schema, without telling the model to retry the canonical tool. An explicit tool `allow` bypasses the sandbox and lets the canonical tool run unconfined.
 - **Always-available aliases:** All 11 supported tools (`bash`, `powershell`, `grep`, `find`, `ls`, `read`, `write`, `edit`, `fffind`, `ffgrep`, `fff-multi-grep`) always expose `sandbox_*` aliases regardless of canonical ownership (each FFF tool is supported only when that tool exists in the tool registry). With the relevant layers off, known owners follow ordinary tool policy. Neither route falls back to unconfined execution when required confinement is unavailable.
 - **OS isolation vs. native path checks:** Guarded shell and search tools use the same checks as their stock aliases, and both routes follow the original tool's policy. `ls` and the file tools (`read`, `write`, `edit`) use native path checks rather than OS process isolation; these checks are not atomic protection against concurrent filesystem changes.
 - **Pi 1.8.0 ownership limitation:** The SDK can label custom tools supplied through `baseToolsOverride` as `builtin`, so this extension cannot distinguish them from stock tools and may replace them. Registry ownership checks are best-effort because the public API does not attest which implementation Pi retained for dispatch. Model runs must wait for startup binding or reload to finish—starting a run from discovery or before awaiting bind/reload is unsupported. Peers are expected to finish registering guarded canonical and `sandbox_*` names by the end of discovery; peer registrations after discovery (including in a later `before_agent_start` handler) are unsupported.
-- **Unsupported routes for `pass`:** `pass` does not provide a confined route to FFF's original tool names, `codemode`, or arbitrary extension tools.
+- **Unsupported routes for `pass`:** Configuring `pass` for tool selectors without a supported downstream sandbox route (such as `codemode`, arbitrary extension tools, alias names, or globs) is a configuration error. For FFF tools (`fffind`, `ffgrep`, `fff-multi-grep`), `pass` is valid in configuration and routes through their `sandbox_*` aliases rather than their original tool names.
 
 ### Alias Availability and Options
 
@@ -362,7 +361,7 @@ In `groups.<name>`, `sandbox` can be either an object of per-resource entries (`
 | `sandbox.<resource>: { ... }` | Pattern-to-target map accepting `pass`, `allow`, `deny`, `ask`, another visible group name (and `allowRead` / `passRead` on `filesystem`). |
 
 - **No implicit fallback for omitted resources:** Any omitted resource key (`network`, `filesystem`, `unixSockets`, `unauthenticatedSocksProxy`) does **not** fall back to `"default"` or the active global group. Unmatched lookups default to `ask`, and Unix sockets or unauthenticated SOCKS are blocked unless explicitly allowed. Delegate explicitly using shorthand or `""` (for example, `"network": "default"`, `"network": { "": "default" }`, `"filesystem": { "": "default", "/**": "allowRead" }`, or `"sandbox": "default"`).
-- **Action semantics:** Across all rule kinds, `allow` permits the rule and stops evaluation there (unreached downstream rules are no longer consulted), whereas `pass` permits the rule and lets evaluation continue so other rules still apply (except on unsandboxed tools, where finally resolving to `pass` is a configuration error). Sandbox `pass` and `allow` grant only the matching resource check; for filesystem rules, both permit reads and writes. `allowRead` permits read and stops evaluation (resolves to `allow` for read and `deny` for write without a grant prompt), while `passRead` permits read and continues evaluation (resolves to `pass` for read and `deny` for write without a grant prompt). Both `allowRead` and `passRead` are reserved (not valid group names) and are valid only when finally resolved for `sandbox.filesystem`. Configuring `allowRead` or `passRead` on `tools`, `userShell`, or other sandbox resources—or `pass` on an unsandboxed tool—is a configuration error only if a decision actually resolves to it, not when shadowed or unreachable.
+- **Action semantics:** Across all rule kinds, `allow` permits the rule and stops evaluation there (unreached downstream rules are no longer consulted), whereas `pass` permits the rule and lets evaluation continue so other rules still apply (configuring `pass` on a tool selector without a supported downstream sandbox route is a configuration error). Sandbox `pass` and `allow` grant only the matching resource check; for filesystem rules, both permit reads and writes. `allowRead` permits read and stops evaluation (resolves to `allow` for read and `deny` for write without a grant prompt), while `passRead` permits read and continues evaluation (resolves to `pass` for read and `deny` for write without a grant prompt). Both `allowRead` and `passRead` are reserved (not valid group names) and are valid only when finally resolved for `sandbox.filesystem`. Configuring `allowRead` or `passRead` on `tools`, `userShell`, or other sandbox resources is a configuration error only if a decision actually resolves to it, not when shadowed or unreachable; configuring `pass` on an unsupported tool selector is rejected immediately when loading configuration.
 - **Group overlays:** All sandbox-bearing groups reached by matching tool branches participate alongside the selected entry, even if a branch did not win the tool decision. Resource references act as gates; the deciding resource pattern determines specificity. Tool and sandbox approvals remain separate.
 
 #### Network (`sandbox.network`)
@@ -532,6 +531,7 @@ In Pi's TUI, `ask` prompts offer mnemonic hotkeys (arrow keys, `j`/`k`, and Ente
 - Here `<dir>` is the parent directory for file-like paths or `<path>` itself for directory-like paths.
 - Read-only requests never offer read-and-write choices, write requests never offer read-only choices, choices denied by policy (such as policy-denied directories) are omitted, and internal FFF workspace-index prompts omit `<dir>/*` and `<dir>/**`.
 - Explicit `deny` rules on individual paths inside a granted `<dir>` always take precedence over `<dir>/*` and `<dir>/**` session grants.
+- Every `Allow ...` choice in a permission prompt approves only that single rule (once or for this session) and never bypasses the sandbox.
 
 **Prompt previews:**
 

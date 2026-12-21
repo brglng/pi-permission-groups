@@ -66,6 +66,7 @@ export type SessionRules = {
 const fileTools = new Set(["read", "write", "edit"]);
 const searchTools = new Set(["grep", "find", "fffind", "ffgrep", "fff-multi-grep", "ls"]);
 const commandTools = new Set(["bash", "powershell"]);
+const sandboxTools = new Set([...fileTools, ...searchTools, ...commandTools]);
 const environmentName = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const configPath = ["extensions", "pi-permission-groups", "config.json"];
 
@@ -200,8 +201,18 @@ function hasPathSelector(pattern: string) {
   return [...fileTools, ...searchTools].some((tool) => matchesToolSelector(tool, pattern));
 }
 
+function supportsPassSelector(pattern: string): boolean {
+  return sandboxTools.has(pattern);
+}
+
 function toolValue(value: unknown, pattern: string, location: string, allowedEnvironmentVariables: ReadonlySet<string>): ToolRule {
-  if (!isRecord(value)) return target(value, location);
+  if (!isRecord(value)) {
+    const destination = target(value, location);
+    if (destination === "pass" && !supportsPassSelector(pattern)) {
+      invalid(location, `pass requires a tool with a supported sandbox route, not ${JSON.stringify(pattern)}`);
+    }
+    return destination;
+  }
   const hasPaths = hasPathSelector(pattern);
   const hasCommands = [...commandTools].some((tool) => matchesToolSelector(tool, pattern));
   const hasSource = matchesToolSelector("codemode", pattern);
@@ -209,6 +220,13 @@ function toolValue(value: unknown, pattern: string, location: string, allowedEnv
     invalid(location, "object rules must match at least one path, command, or source tool");
   }
   const raw = targets(value, location, true);
+  if (!supportsPassSelector(pattern)) {
+    for (const [argument, destination] of raw) {
+      if (destination === "pass") {
+        invalid(`${location}.${argument}`, `pass requires a tool with a supported sandbox route, not ${JSON.stringify(pattern)}`);
+      }
+    }
+  }
   const paths = hasPaths ? [...raw].map(([glob, name]): [string, string] =>
     [glob === "" ? "" : expandPathGlob(glob, location, allowedEnvironmentVariables), name]) : undefined;
   return { raw, paths };
@@ -248,10 +266,11 @@ function uniqueEntries(value: unknown, valid: (entry: unknown[]) => boolean): bo
 
 export function isSessionRules(value: unknown): value is SessionRules {
   return isRecord(value) && typeof value.cwd === "string" && isAbsolute(value.cwd) && !value.cwd.includes("\0") &&
-    uniqueEntries(value.tools, ([pattern, rule, ...rest]) => !rest.length && (
-      sessionAction(rule) || (typeof pattern === "string" && supportsArgumentSelector(pattern) &&
+    uniqueEntries(value.tools, ([pattern, rule, ...rest]) => !rest.length && typeof pattern === "string" && (
+      (sessionAction(rule) && (rule !== "pass" || supportsPassSelector(pattern))) || (supportsArgumentSelector(pattern) &&
         Array.isArray(rule) && rule.length > 0 && uniqueEntries(rule, ([argument, action, pathPattern, ...extra]) => !extra.length &&
-          sessionAction(action) && (hasPathSelector(pattern) ? validSessionPathGlob(argument, pathPattern) : pathPattern === undefined))))) &&
+          sessionAction(action) && (action !== "pass" || supportsPassSelector(pattern)) &&
+          (hasPathSelector(pattern) ? validSessionPathGlob(argument, pathPattern) : pathPattern === undefined))))) &&
     uniqueEntries(value.filesystem, ([pattern, action, ...rest]) => !rest.length && typeof pattern === "string" &&
       sandboxFilesystemPattern(pattern) === pattern && (sessionAction(action) || isReadOnlyAction(action)) &&
       !resourceActionError("filesystem", pattern, action)) &&
@@ -279,6 +298,9 @@ export function applySessionRuleUpdate(current: SessionRules, [kind, second, thi
   const [action, selector] = kind === "sandbox" ? [third, second] : [second, third];
   if (!validPattern(selector) || !patterns.every(validPattern)) invalid(at, "expected non-empty patterns without NUL characters");
   if (kind === "tool" && sessionAction(action)) {
+    if (action === "pass" && !supportsPassSelector(selector)) {
+      invalid(at, `pass requires a tool with a supported sandbox route, not ${JSON.stringify(selector)}`);
+    }
     const tools = new Map(current.tools);
     const targets: string[] = [];
     if (!patterns.length) tools.set(selector, action);

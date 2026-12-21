@@ -1848,6 +1848,10 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     const active = AbortSignal.any([sandboxSession.signal, ...(signal ? [signal] : [])]);
     const state = await requireState(active);
     const version = takeCallVersion(id, state, calledName, params);
+    if (calledName === "ls" && state.enforcement.tool && current?.("ls", withoutFilesystemAccess(params), state.rules) === "allow") {
+      requireStockRoute(calledName, version, params);
+      return createLsToolDefinition(ctx.cwd).execute(id, params, active, onUpdate, ctx);
+    }
     if (calledName === "ls" && !state.enforcement.filesystem) {
       requireStockRoute(calledName, version, params);
       if (guard && (guard.cwd !== canonicalCwd(ctx.cwd) || nativeSubject(calledName, params, false) !== guard.subject)) {
@@ -1907,7 +1911,8 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     const version = takeCallVersion(id, state, calledName, params);
     // Reuse Pi's path normalization without re-reading settings or losing SDK overrides.
     const bashSettings = shellTool === "bash" ? SettingsManager.inMemory(pi.getSettings()) : undefined;
-    if (calledName === shellTool && !sandboxLayerActive(shellTool, state)) {
+    const bypassed = calledName === shellTool && state.enforcement.tool && current?.(shellTool, withoutFilesystemAccess(params), state.rules) === "allow";
+    if (calledName === shellTool && (!sandboxLayerActive(shellTool, state) || bypassed)) {
       requireStockRoute(calledName, version, params);
       if (shellTool === "powershell") return createPowerShellToolDefinition(ctx.cwd).execute(id, params, signal, onUpdate, ctx);
       return createBashToolDefinition(ctx.cwd, { shellPath: bashSettings?.getShellPath(), commandPrefix: bashSettings?.getShellCommandPrefix() })
@@ -2067,7 +2072,8 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     const guard = nativeCalls.get(id);
     nativeCalls.delete(id);
     const version = takeCallVersion(id, state, calledName, input);
-    if (executeStock && !state.enforcement.filesystem) {
+    const bypassed = Boolean(executeStock) && state.enforcement.tool && current?.(tool, withoutFilesystemAccess(input), state.rules) === "allow";
+    if (executeStock && (!state.enforcement.filesystem || bypassed)) {
       requireStockRoute(calledName, version, input);
       return executeStock();
     }
@@ -2436,14 +2442,14 @@ Registered parameter schema for ${alias}: ${schema}`;
     const checked = ownsTool(original, checkedToolParameters.get(calledName));
     // Pi does not expose the dispatch wrapper to this hook. Canonical routing
     // requires stable registrations and fails closed on detectable owner changes.
-    if (confinedOriginal && sandboxLayerActive(confinedOriginal, state) && !checked) {
-      const pi2Search = needsPi2Companion(confinedOriginal, pi.getAllTools());
-      const guidance = (isFffTool(confinedOriginal) || pi2Search) && !supportsCompanionBackend()
+    const rejectUnownedCanonical = () => {
+      const pi2Search = needsPi2Companion(confinedOriginal!, pi.getAllTools());
+      const guidance = (isFffTool(confinedOriginal!) || pi2Search) && !supportsCompanionBackend()
         ? " No supported confined route is available on this backend."
-        : pi2Search && !companionOwner(confinedOriginal)
+        : pi2Search && !companionOwner(confinedOriginal!)
           ? " The Pi2 search companion could not be verified; no stock replacement was run." : aliasGuidance();
       return rejected(`Cannot use canonical ${calledName} with sandbox enforcement active.${guidance}`);
-    }
+    };
     const stock = original?.sourceInfo?.source === "builtin";
     const replacementOwner = foreignToolOwner(original);
     if (leasedOriginal && !checked && !stock && replacementOwner === undefined) {
@@ -2500,12 +2506,12 @@ Registered parameter schema for ${alias}: ${schema}`;
     async function checkVersion() {
       if ((await requireState(active)).version !== version) throw new Error(`Permission state changed for ${toolName}.`);
     }
-    async function permit(toolApproval = false, reviewedInput?: string) {
+    async function permit(toolApproval = false, reviewedInput?: string, confineShell = true) {
       if (isGuarded && typeof toolCallId === "string") {
         callVersions.set(toolCallId, { version, calledName, input: inputSnapshot });
         if (guard) nativeCalls.set(toolCallId, guard);
       }
-      if (confined && isShellTool(confined) && typeof toolCallId === "string") {
+      if (confineShell && confined && isShellTool(confined) && typeof toolCallId === "string") {
         if (JSON.stringify(event.input) !== inputSnapshot) return rejected(`Tool arguments changed during approval for ${calledName}.`);
         shellApprovals.set(toolCallId, { version, calledName, input: inputSnapshot, cwd: canonicalCwd(ctx.cwd), approved: toolApproval });
       }
@@ -2517,10 +2523,13 @@ Registered parameter schema for ${alias}: ${schema}`;
       const action = tool ? loaded!(toolName, stockInput, state.rules) : "pass";
       if (action === "deny") return rejected(`Permission policy denied ${toolName}.`);
       const requests = declared ? filesystemAccessRequests(input) : [];
-      if (action === "allow" && !confined) {
+      if (action === "allow" && !aliasTool) {
         if (declared) return rejected(`Cannot request filesystem access on an unsandboxed ${calledName} call.`);
         previews.allowLiveEdit(event);
-        return permit();
+        return permit(false, undefined, false);
+      }
+      if (confinedOriginal && sandboxLayerActive(confinedOriginal, state) && !checked) {
+        return rejectUnownedCanonical();
       }
       const workspaceIndex = aliasTool !== undefined && isFffTool(aliasTool);
       const owner = aliasTool && companionOwner(aliasTool);
