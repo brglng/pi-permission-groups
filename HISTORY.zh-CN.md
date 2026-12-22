@@ -2,6 +2,12 @@
 
 每一条记录都汇总了对应版本的需求与设计要点。新版本添加在最上方。
 
+## 0.23.0
+
+- 在沙箱启用且第三方扩展覆盖了当前活跃的受限工具时，动态注入 `<pi-permission-groups>` 系统提示词段落，引导模型改用对应的 `sandbox_*` 别名并在文件系统约束启用时说明 `filesystemAccess` 用法；随会话中策略切换自动更新，且保留其他扩展对系统提示词的修改。
+- 将未命中的 `unixSocket()` 查询默认回落为 `ask`（与 `filesystem` 和 `network` 保持一致），并在 macOS 根目录读取默认为 `ask`（`denyRead`/`denyWrite` 包含 `/`）时允许精确普通文件的 FFF 读取授权。
+- 将 `@brglng/sandbox-runtime` 固定为 `0.0.92`（在 macOS 与 Linux 上支持默认拒绝根目录读取并自动放行必需的系统只读路径）。
+
 ## 0.22.0
 
 - 将策略配置迁移至单数 `defaultGroup` 与带类型键的 `groups.<group>.<type>` 结构（`tool`、`userShell`、`sandbox`），支持 `<group>.<type>` 目标、同组 `<type>` 简写以及独立的组名/策略类型名命名空间，并对内置、第三方与全局层强制不可变性。

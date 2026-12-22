@@ -3,6 +3,12 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.23.0
+
+- Inject a dynamic `<pi-permission-groups>` system prompt section whenever third-party extensions override active confined tools while sandbox enforcement is active, redirecting those tools to their `sandbox_*` aliases and documenting `filesystemAccess` when filesystem enforcement is on; updates automatically on mid-session policy toggles and preserves other extensions' system prompt modifications.
+- Default unmatched `unixSocket()` queries to `ask` (matching `filesystem` and `network`) and allow exact regular-file FFF read grants on macOS when root reads default to `ask` (with `/` in `denyRead`/`denyWrite`).
+- Pin `@brglng/sandbox-runtime` to `0.0.92` (supporting deny-by-default root reads with essential system read paths on macOS and Linux).
+
 ## 0.22.0
 
 - Migrate policy configuration to singular `defaultGroup` and typed `groups.<group>.<type>` entries (`tool`, `userShell`, `sandbox`), supporting `<group>.<type>` targets, bare `<type>` same-group shorthand, and separate group/type namespaces with immutability across built-in, third-party, and global layers.
