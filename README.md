@@ -108,7 +108,6 @@ Tool rules resolve to either a terminal action (`allow`, `ask`, `deny`), a same-
 
 - **Confined aliases (`sandbox_*`):** Calling a `sandbox_*` alias explicitly requests confined execution, so `allow` on the original tool skips the alias's tool prompt without bypassing its sandbox checks.
 - **Supported sandbox routes:** Routing a tool selector to a `sandbox` group (in policy files or `/permission-groups tool <sandbox-group>`) is valid only for exact tool names with a supported sandbox route (`read`, `write`, `edit`, `bash`, `powershell`, `grep`, `find`, `ls`, `fffind`, `ffgrep`, `fff-multi-grep`)—targeting a `sandbox` group from `codemode`, arbitrary extension tools, alias names, or globs (`*`/`**`) is a configuration error. If a tool routed to a `sandbox` group is called when no sandbox route is active (for example, after `/permission-groups sandbox filesystem yolo`), the call fails with an error and never runs unconfined.
-- **Legacy `pass` / `passRead` removed:** Use a `sandbox` group name (such as `"default.sandbox"`) instead of `"pass"`, `"allow"` in sandbox resource rules instead of `"pass"`, and `"allowRead"` instead of `"passRead"`.
 
 ### Parameter Matching
 
@@ -448,12 +447,6 @@ OS confinement uses `@brglng/sandbox-runtime`. When the runtime reports that it 
 - **Linux filesystem-only mode (`sandbox network yolo`):** The runtime must support turning off Unix socket blocking without dropping filesystem confinement.
 - **Android / Termux:** Confined launches require the trusted Linux bootstrap; there is no alternate Termux trust configuration.
 - **Repository project policy on Linux:** When using this repository's project policy on Linux, both writable checkout roots must exist: `~/github/brglng/pi-permission-groups` and `~/github/brglng/sandbox-runtime`.
-
-#### Known Limitation: macOS Sandbox Enforcement
-
-When sandboxing is enforced, the extension trusts `/usr/bin/sandbox-exec` only if it is an executable regular file and it and every parent directory are root-owned, are not symlinks, and have no group or other write bits. If any check fails, the tool does not run.
-
-This check inspects POSIX metadata only: it relies on macOS system-volume protections, does not inspect ACLs, and does not probe whether `sandbox-exec` enforces its profile. In some macOS launch contexts (including some Node.js launches), `sandbox-exec` can accept a profile without enforcing it—this also applies to exact regular-file grants. Verify enforcement independently in your launch environment before relying on the macOS sandbox for isolation.
 
 ### Shell Access
 

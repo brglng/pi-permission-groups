@@ -108,7 +108,6 @@
 
 - **沙箱别名（`sandbox_*`）：** 调用 `sandbox_*` 别名本身即显式要求受限执行，因此原始工具上的 `allow` 只会跳过别名的工具审批提示，而不会绕过其沙箱检查。
 - **受支持的沙箱路由：** 将工具选择器路由到 `sandbox` 组（在配置文件或 `/permission-groups tool <sandbox-group>` 中）仅对支持沙箱路由的精确工具名有效（`read`、`write`、`edit`、`bash`、`powershell`、`grep`、`find`、`ls`、`fffind`、`ffgrep`、`fff-multi-grep`）——对 `codemode`、任意扩展工具、别名名称或 `*` / `**` 等 glob 指向 `sandbox` 组属于配置错误。如果路由到 `sandbox` 组的工具在调用时没有启用的沙箱路由（例如执行了 `/permission-groups sandbox filesystem yolo` 之后），调用会直接报错，绝不会退回到无沙箱执行。
-- **已移除旧版 `pass` / `passRead`：** 请用具体的 `sandbox` 组名（如 `"default.sandbox"`）替代工具规则中的 `"pass"`，在沙箱资源规则中用 `"allow"` 替代 `"pass"`，用 `"allowRead"` 替代 `"passRead"`。
 
 ### 参数匹配
 
@@ -448,12 +447,6 @@ Pi 中手动执行的 `!` / `!!` 命令由独立的 `userShell` 策略类型控�
 - **Linux 仅文件系统模式（`sandbox network yolo`）：** 运行时必须支持在不放弃文件系统隔离的前提下关闭 Unix 套接字拦截。
 - **Android / Termux：** 沙箱启动依赖受信任的 Linux 引导机制，没有单独的 Termux 信任配置。
 - **在 Linux 上使用本仓库项目策略：** 两个可写代码库目录必须同时存在：`~/github/brglng/pi-permission-groups` 和 `~/github/brglng/sandbox-runtime`。
-
-#### 已知限制：macOS 沙箱隔离
-
-启用沙箱强制执行时，扩展只信任 `/usr/bin/sandbox-exec`：它必须是可执行的普通文件，且它本身及每一级父目录都必须归 root 所有、不是符号链接、也没有 group 或 other 写权限位。任意一项检查不通过，工具都不会运行。
-
-这项检查只看 POSIX 元数据，依托 macOS 系统卷的保护机制，不检查 ACL，也不会探测 `sandbox-exec` 是否真正执行了配置文件。在某些 macOS 启动环境（包括部分 Node.js 启动场景）下，`sandbox-exec` 可能接受了配置却未实际生效——精确普通文件授权也会受此影响。在把 macOS 沙箱当作安全边界依赖之前，请先在你的实际启动环境中独立验证隔离是否生效。
 
 ### Shell 访问行为
 
