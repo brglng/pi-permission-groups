@@ -667,4 +667,4 @@ export default function myExtension(_pi: ExtensionAPI) {
 
 ## 版本历史与许可证
 
-发布要求与设计演变请参阅[版本历史](https://github.com/brglng/pi-permission-groups/blob/main/HISTORY.zh-CN.md)。本项目基于 MPL-2.0 许可证发布。
+发布要求与设计演变请参阅[版本历史](https://github.com/brglng/pi-permission-groups/blob/main/HISTORY.zh-CN.md)。本项目基于 [MITNC-1.0](LICENSE)（MIT + NO CLAUDE License）许可证发布。

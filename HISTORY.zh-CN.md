@@ -9,6 +9,7 @@
 - 支持 `userShell: "ask"`（在沙箱约束下进行单次命令审批，子会话自动转发至父会话审批），并将省略或未命中的规则默认回落为 `ask`（`userShell` 默认回落为当前组的 `sandbox`），不再隐式回落到 `default.<type>`。
 - 强化路由与平局裁决约束：`tool` 仅可指向 `tool` 或受支持的 `sandbox` 路由，`userShell` 仅可指向 `userShell` 或 `sandbox`，`sandbox` 禁止直接或间接路由到 `tool`/`userShell`（允许在 `network`/`unauthenticatedSocksProxy` 上路由到自定义类型，禁止在 OS 编译的 `filesystem`/`unixSockets` 上使用自定义路由），且 `allowProjectPolicyLooseningGlobal` 仅作用于终结规则之间的平局并保证三方平局与遍历顺序无关。
 - 新增第三方扩展 API（`@brglng/pi-permission-groups/api` 与 `pi.events` 的 `pi-permission-groups:ready` / `pi-permission-groups:register`），支持按 `owner` 限制每扩展最多注册一个组、延迟注册校验失败自动回滚、`getActivePolicy()` / `getEnforcement()` / 故障关闭的 `getLiveEnforcement(signal?)`，以及 `/permission-groups` 斜杠命令对扩展注册类型的支持。
+- 将扩展许可证更换为 `MITNC-1.0`（MIT + NO CLAUDE License）。
 
 ## 0.21.0
 

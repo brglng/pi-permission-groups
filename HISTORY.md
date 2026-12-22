@@ -10,6 +10,7 @@ at the top.
 - Support `userShell: "ask"` (confined single-command prompt with parent approval relay in child sessions) and default omitted/unmatched rules to `ask` (except `userShell`, which defaults to the active group's `sandbox`) with no implicit fallback to `default.<type>`.
 - Enforce routing and tie-breaking invariants: `tool` targets only `tool` or supported `sandbox` routes, `userShell` targets only `userShell` or `sandbox`, `sandbox` cannot route to `tool` or `userShell` (directly or indirectly) and allows custom-type routing on `network`/`unauthenticatedSocksProxy` while rejecting custom routes on OS-compiled `filesystem`/`unixSockets`, and `allowProjectPolicyLooseningGlobal` applies only to terminal-vs-terminal ties with order-independent 3-way tie resolution.
 - Add third-party extension API (`@brglng/pi-permission-groups/api` and `pi.events`: `pi-permission-groups:ready` / `pi-permission-groups:register`) with owner-scoped single-group registration, atomic rollback on failed late registration, `getActivePolicy()` / `getEnforcement()` / fail-closed `getLiveEnforcement(signal?)`, and `/permission-groups` slash-command support for extension-registered types.
+- Re-license the extension under `MITNC-1.0` (`MIT + NO CLAUDE License`).
 
 ## 0.21.0
 

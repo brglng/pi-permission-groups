@@ -667,4 +667,4 @@ Third-party extensions can query the active policy and enforcement state via `@b
 
 ## Version History and License
 
-See the [version history](https://github.com/brglng/pi-permission-groups/blob/main/HISTORY.md) for release requirements and design. Licensed under MPL-2.0.
+See the [version history](https://github.com/brglng/pi-permission-groups/blob/main/HISTORY.md) for release requirements and design. Licensed under [MITNC-1.0](LICENSE) (MIT + NO CLAUDE License).
