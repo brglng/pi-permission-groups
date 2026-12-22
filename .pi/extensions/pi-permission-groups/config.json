@@ -2,24 +2,27 @@
   "defaultGroup": "pi-permission-groups",
   "groups": {
     "pi-permission-groups": {
-      "tools": {
-        "grep": "pass",
-        "find": "pass",
-        "ls": "pass",
-        "fffind": "pass",
-        "ffgrep": "pass",
-        "fff-multi-grep": "pass",
-        "read": "pass",
+      "tool": {
+        "grep": "sandbox",
+        "find": "sandbox",
+        "ls": "sandbox",
+        "fffind": "sandbox",
+        "ffgrep": "sandbox",
+        "fff-multi-grep": "sandbox",
+        "read": "sandbox",
         "codemode": "allow",
         "": "ask"
       },
-      "userShell": "pass",
+      "userShell": "sandbox",
       "sandbox": {
+        "network": "default.sandbox",
+        "unixSockets": "default.sandbox",
+        "unauthenticatedSocksProxy": "default.sandbox",
         "filesystem": {
-          "~/github/brglng/sandbox-runtime": "pass",
-          "./**": "pass",
-          "~/.pi/agent/npm": "pass",
-          "~/.local/share/nvim/lazy/pi2.nvim": "pass",
+          "~/github/brglng/sandbox-runtime": "allow",
+          "./**": "allow",
+          "~/.pi/agent/npm": "allowRead",
+          "~/.local/share/nvim/lazy/pi2.nvim": "allowRead",
           "": "ask"
         }
       }

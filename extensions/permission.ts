@@ -9,6 +9,7 @@ import { isKeyRepeat, matchesKey, Text, truncateToWidth, visibleWidth, type TuiM
 import { Type, type TSchema } from "typebox";
 import { createBashToolDefinition, createPowerShellToolDefinition, SettingsManager, createEditToolDefinition, createWriteToolDefinition, createReadToolDefinition, createFindToolDefinition, createGrepToolDefinition, createLsToolDefinition, detectSupportedImageMimeTypeFromFile, formatReadLineRange, ToolExecutionComponent, type EditToolDetails, type ExtensionAPI, type ExtensionContext, type MessageUpdateEvent, type ToolCallEvent, type ToolCallEventResult, type ToolDefinition, type ToolInfo, type ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { applySessionRuleUpdate, emptySessionRules, isRecord, loadPolicy, pathSubject, PolicyConfigurationError, supportsPathRules, type Policy, type SandboxPolicy } from "./policy.ts";
+import { _registerEventPayload, _resetRegistryForReload, _setActiveRuntimeState, _setEnforcementRefresher, getEnforcement, listTypes, registrationAPI } from "./api.ts";
 
 import { requestCanonicalLease, requestScopedApproval, requestSessionState, serveApprovals, type ApprovalRequest, type CanonicalLeaseRequest, type FilesystemPromptCapabilities, type ScopedApprovalReply } from "./approval-relay.ts";
 import { domainHost, filesystemPattern, filesystemPaths, isWithin, nativeAbsolutePath, nativeFilesystemPaths, nativePathVariants } from "./sandbox-policy.ts";
@@ -1233,7 +1234,7 @@ export async function authorizeSocksListener(endpoint: string, tool: string, cwd
     return { action: match.action, scope, key, version: state.version,
       granted: key !== undefined && state.grants.some((entry) => entry.kind === "socksListener" && entry.key === key) };
   };
-  const allowed = (action: string) => action === "allow" || action === "pass";
+  const allowed = (action: string) => action === "allow";
   const initial = await decision();
   if (!initial) return;
   let once: { version: string; key: string } | undefined;
@@ -1261,9 +1262,51 @@ export async function authorizeSocksListener(endpoint: string, tool: string, cwd
 }
 
 export default function permission(pi: ExtensionAPI) {
+  let readyEmitted = false;
+  let lastPolicyContext: { cwd: string; trusted: boolean } | undefined;
+
+  function sandboxFor(activePolicy: Policy, toolName: string, input: Record<string, unknown>, state: SessionState): SandboxPolicy {
+    return state.enforcement.tool
+      ? activePolicy.sandbox(toolName, input, state.rules)
+      : activePolicy.defaultSandbox(state.rules);
+  }
+
+  function reloadPolicy(cwd: string, trusted: boolean, notify?: (msg: string) => void) {
+    policy = undefined;
+    policyError = undefined;
+    approvalTimeoutMs = 0;
+    try {
+      const loaded = loadPolicy(cwd, trusted);
+      policy = loaded;
+      approvalTimeoutMs = loaded.approvalTimeoutMs;
+    } catch (error) {
+      policyError = `Unable to load permission policy: ${error instanceof Error ? error.message : String(error)}`;
+      notify?.(policyError);
+    }
+    _setActiveRuntimeState(policy, isChild ? undefined : sessionState.enforcement);
+  }
+
+  pi.events?.on("pi-permission-groups:register", (payload: unknown) => {
+    if (lastPolicyContext && (canonicalAuthority.leases.size || canonicalCalls.size)) {
+      throw new Error(pendingCanonical);
+    }
+    let reloaded: (Policy & { approvalTimeoutMs: number }) | undefined;
+    _registerEventPayload(payload, lastPolicyContext ? () => {
+      reloaded = loadPolicy(lastPolicyContext!.cwd, lastPolicyContext!.trusted);
+    } : undefined);
+    if (reloaded) {
+      closeFffWorkers();
+      policy = reloaded;
+      policyError = undefined;
+      approvalTimeoutMs = reloaded.approvalTimeoutMs;
+      sessionState = { ...sessionState, version: randomUUID() };
+      syncCanonicalVersion();
+    }
+  });
+
   const trustedSearchOwner = captureSearchTrust();
   const nativeCalls = new Map<string, NativeGuard>();
-  const callVersions = new Map<string, { version: string; calledName: string; input?: string }>();
+  const callVersions = new Map<string, { version: string; calledName: string; input?: string; policy?: Policy }>();
   const previews = deferToolPreviews(pi, (id) => { nativeCalls.delete(id); shellApprovals.delete(id); callVersions.delete(id); });
   function newSession(cwd: string): SessionState {
     return { enforcement: { tool: true, filesystem: true, network: true },
@@ -1277,7 +1320,7 @@ export default function permission(pi: ExtensionAPI) {
     for (const { worker } of fffWorkers.values()) worker.close();
     fffWorkers.clear();
   }
-  const shellApprovals = new Map<string, { version: string; calledName: string; input: string; cwd: string; approved: boolean }>();
+  const shellApprovals = new Map<string, { version: string; calledName: string; input: string; cwd: string; approved: boolean; policy?: Policy }>();
   let policyError: string | undefined;
   let approvalTimeoutMs = 0;
   const approvedDiffs = new Set<string>();
@@ -1343,12 +1386,21 @@ export default function permission(pi: ExtensionAPI) {
       syncCanonicalVersion();
       return sessionState;
     }
-    if (parent) return requestSessionState(parent, route(previous), signal);
+    if (parent) {
+      const sessionSignal = sandboxSession.signal;
+      const activeSignal = signal ? AbortSignal.any([sessionSignal, signal]) : sessionSignal;
+      const parentState = await requestSessionState(parent, route(previous), activeSignal);
+      if (!sessionSignal.aborted) {
+        _setActiveRuntimeState(policy, parentState ? parentState.enforcement : null);
+      }
+      return sessionSignal.aborted ? undefined : parentState;
+    }
   }
 
   function syncCanonicalVersion() {
     canonicalVersion(canonicalAuthority, !transitionClosed && !deferredCanonicalReset && !sandboxSession.signal.aborted
       ? sessionState.version : undefined);
+    _setActiveRuntimeState(policy, isChild ? undefined : sessionState.enforcement);
   }
 
   async function admitCanonical(event: ToolCallEvent, state: SessionState, signal: AbortSignal): Promise<boolean> {
@@ -1454,7 +1506,9 @@ export default function permission(pi: ExtensionAPI) {
   function takeCallVersion(id: string, state: SessionState, calledName: string, input: Record<string, unknown>) {
     const approval = callVersions.get(id);
     callVersions.delete(id);
-    if (approval && approval.version !== state.version) throw new Error("Permission state changed before tool execution.");
+    if (approval && (approval.version !== state.version || approval.policy !== policy)) {
+      throw new Error("Permission state changed before tool execution.");
+    }
     if (approval && (approval.calledName !== calledName || (approval.input !== undefined && approval.input !== JSON.stringify(input)))) {
       throw new Error(`Tool arguments changed before ${calledName} execution.`);
     }
@@ -1479,8 +1533,8 @@ export default function permission(pi: ExtensionAPI) {
     if (input.filesystemAccess !== undefined) throw new Error(`No current filesystemAccess approval for ${tool}.`);
     if (calledName !== tool) throw new Error(`No current sandbox approval for ${calledName}.`);
     requireCheckedOwner(tool, version);
-    const action = state.enforcement.tool ? policy?.(tool, withoutFilesystemAccess(input), state.rules) : "pass";
-    if (action === "allow" || (!state.enforcement.filesystem && (action === "pass" || action === "ask"))) return;
+    const action = state.enforcement.tool ? policy?.(tool, withoutFilesystemAccess(input), state.rules) : undefined;
+    if (action === "allow" || (!state.enforcement.filesystem && (!state.enforcement.tool || action === "ask"))) return;
     throw new Error(`No current sandbox approval for ${tool}.`);
   }
 
@@ -1793,16 +1847,42 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
   }
 
   pi.on("user_bash", async (event, ctx) => {
-    const current = policy;
     const state = await requireState();
+    const current = policy;
     const { filesystem, network, userShell } = state.enforcement;
     if ((!filesystem && !network) || userShell === false) return;
     if (!current) throw new Error(policyError ?? "Permission policy is unavailable.");
-    const select = (latest: SessionState) => current.sandbox("bash", { command: event.command }, latest.rules);
+    const shellTarget = current.userShell();
+    if (shellTarget === "deny") throw new Error("Permission policy denied the operator shell.");
+    if (shellTarget === "allow") return;
+    if (shellTarget === "ask") {
+      const signal = AbortSignal.any([sandboxSession.signal, ...(ctx.signal ? [ctx.signal] : [])]);
+      let choice: unknown;
+      if (isChild) {
+        if (!parent) throw new Error("Permission policy requires a live parent UI to approve the operator shell.");
+        choice = await requestScopedApproval(parent, {
+          cwd: event.cwd,
+          tool: "userShell",
+          input: { command: event.command },
+          scope: { kind: "userShell" },
+          sessionDescription: "",
+          version: state.version,
+          route: route(),
+        }, approvalTimeoutMs, signal);
+      } else {
+        if (!ctx.hasUI) throw new Error("Permission policy requires interactive UI to approve the operator shell.");
+        choice = await queue(() => ctx.ui.select(
+          `Allow operator shell command \`${singleLine(event.command)}\`?`,
+          ["Allow", "Deny"],
+          { signal, timeout: approvalTimeoutMs || undefined },
+        ));
+      }
+      if (choice !== "Allow") throw new Error("Operator shell denied by user.");
+    }
+    const select = (latest: SessionState) => shellTarget === "ask" || shellTarget === "sandbox"
+      ? current.defaultSandbox(latest.rules)
+      : current.sandboxTarget(shellTarget, latest.rules);
     const rules = select(state);
-    const action = rules.userShell;
-    if (action === "deny") throw new Error("Permission policy denied the operator shell.");
-    if (action === "allow") return;
     const signal = AbortSignal.any([sandboxSession.signal, ...(ctx.signal ? [ctx.signal] : [])]);
     const cwd = canonicalCwd(event.cwd);
     let launchCwd: string | undefined;
@@ -1827,11 +1907,11 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
       if (!latest || policy !== current || active.aborted || !launchCwdUnchanged()) return false;
       if (!latest.enforcement.network) return true;
       const decision = select(latest).domain(canonical);
-      return decision === "allow" || decision === "pass" || (decision === "ask" &&
+      return decision === "allow" || (decision === "ask" &&
         latest.grants.some(({ kind, key }) => kind === "network" && key === canonical));
     }, signal, settings.getShellPath(), process.platform, {
       filesystem, network, beforeLaunch, authorizeSocksListener: authorizeLiveSocksListener(ctx, current, "operator shell", cwd, launchCwdUnchanged, select, (latest) => {
-        const next = select(latest).userShell;
+        const next = current.userShell();
         return latest.enforcement.userShell !== false && next !== "deny";
       }),
     }) };
@@ -1901,8 +1981,8 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     ...[id, params, signal, onUpdate, ctx]: Parameters<typeof stockBash.execute>) {
     const ticket = shellApprovals.get(id);
     shellApprovals.delete(id);
-    const current = policy;
     const state = await requireState(signal);
+    const current = policy;
     const input = JSON.stringify(params);
     const cwd = canonicalCwd(ctx.cwd);
     let launchCwd: string | undefined;
@@ -1918,14 +1998,14 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
       return createBashToolDefinition(ctx.cwd, { shellPath: bashSettings?.getShellPath(), commandPrefix: bashSettings?.getShellCommandPrefix() })
         .execute(id, params, signal, onUpdate, ctx);
     }
-    if (!version || ticket?.version !== state.version || ticket.calledName !== calledName || ticket.input !== input || ticket.cwd !== cwd ||
+    if (!version || ticket?.version !== state.version || ticket.policy !== current || ticket.calledName !== calledName || ticket.input !== input || ticket.cwd !== cwd ||
         !confinedRouteAvailable(shellTool, calledName) || !sandboxLayerActive(shellTool, state)) {
       throw new Error(`No current confined ${calledName} approval.`);
     }
     const { tool, filesystem, network } = state.enforcement;
     if (!current) throw new Error(policyError ?? "Permission policy is unavailable.");
     const stockInput = withoutFilesystemAccess(params);
-    const action = tool ? current(shellTool, stockInput, state.rules) : "pass";
+    const action = tool ? current(shellTool, stockInput, state.rules) : undefined;
     const approved = ticket.approved;
     if (action === "deny") throw new Error(`Permission policy denied ${shellTool}.`);
     if (action === "ask" && !approved && !state.grants.some(({ kind, key }) => kind === "tool" && key.tool === shellTool && key.subject === params.command)) {
@@ -1939,13 +2019,13 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
       appendFilesystemRetryGuidance(error, shellTool, calledName, state, ctx);
       throw error;
     }
-    const rules = current.sandbox(shellTool, stockInput, state.rules);
+    const rules = sandboxFor(current, shellTool, stockInput, state);
     const sessionSignal = sandboxSession.signal;
     const active = AbortSignal.any([sessionSignal, ...(signal ? [signal] : [])]);
     const requests = filesystemAccessRequests(params);
     if (requests.length && !filesystem) throw new Error("Sandbox filesystem enforcement is not active.");
     function checkRequests(latest: SessionState) {
-      const liveRules = current!.sandbox(shellTool, stockInput, latest.rules);
+      const liveRules = sandboxFor(current!, shellTool, stockInput, latest);
       return requests.map(({ path, kind }) => {
         const paths = filesystemPaths(ctx.cwd, path);
         const decision = liveRules.path(paths, true, kind);
@@ -1990,7 +2070,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
         const now = await requireState(active);
         await beforeLaunch();
         if (once.has(key) || matchesFilesystemGrant(now.grants, scope, cwd, grant.kind, paths, grant.directory)) continue;
-        const liveRules = current!.sandbox(shellTool, stockInput, now.rules);
+        const liveRules = sandboxFor(current!, shellTool, stockInput, now);
         const capabilities = computeFilesystemCapabilities(ctx.cwd, grant.path, paths, liveRules, false);
         const choice = await sandboxApproval(ctx, state, grant.kind, grant.path, scope, active, async () => {
           await beforeLaunch();
@@ -2013,10 +2093,10 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
           if (canonical === undefined) return false;
           const latest = await liveState(active);
           if (!latest || active.aborted || policy !== current || !launchCwdUnchanged()) return false;
-          const nextAction = latest.enforcement.tool ? current(shellTool, stockInput, latest.rules) : "pass";
+          const nextAction = latest.enforcement.tool ? current(shellTool, stockInput, latest.rules) : undefined;
           if (nextAction === "deny" || (nextAction === "ask" && action !== "ask")) return false;
           if (!latest.enforcement.network) return true;
-          const domain = current.sandbox(shellTool, stockInput, latest.rules).domain(canonical);
+          const domain = sandboxFor(current, shellTool, stockInput, latest).domain(canonical);
           if (domain === "deny") return false;
           if (domain !== "ask" || latest.grants.some(({ kind, key }) => kind === "network" && key === canonical)) return true;
           const choice = await sandboxApproval(ctx, latest, "network", canonical, { kind: "network" }, active, async () => {
@@ -2029,8 +2109,8 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     }, sessionSignal, shellPath, process.platform, {
       filesystem, network, beforeLaunch, processDiagnostics, reportExecutorErrors: true,
       onFilesystemDiagnostics: filesystem && supportsCompanionBackend() ? (report) => { diagnosticsReport = report; } : undefined,
-      authorizeSocksListener: authorizeLiveSocksListener(ctx, current, calledName, cwd, launchCwdUnchanged, (latest) => current.sandbox(shellTool, stockInput, latest.rules), (latest) => {
-        const next = latest.enforcement.tool ? current(shellTool, stockInput, latest.rules) : "pass";
+      authorizeSocksListener: authorizeLiveSocksListener(ctx, current, calledName, cwd, launchCwdUnchanged, (latest) => sandboxFor(current, shellTool, stockInput, latest), (latest) => {
+        const next = latest.enforcement.tool ? current(shellTool, stockInput, latest.rules) : undefined;
         return confinedRouteAvailable(shellTool, calledName) && next !== "deny" && (next !== "ask" || action === "ask");
       }),
     });
@@ -2092,7 +2172,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     };
     await beforeLaunch();
     const root = filesystemPaths(ctx.cwd, guard.target).at(-1)!;
-    const rules = current.sandbox(tool, stockInput, state.rules);
+    const rules = sandboxFor(current, tool, stockInput, state);
     const grants = guard.searchGrants ?? [];
     const processDiagnostics: SandboxProcessStatus = {};
     let diagnosticsReport: Promise<readonly SandboxFilesystemDiagnostic[]> | undefined;
@@ -2149,7 +2229,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
       }
       const cwd = realpathSync(ctx.cwd);
       // Never reuse the policy instance that memoized path resolution on an earlier check.
-      const rules = current.sandbox(tool, stockInput, latest.rules);
+      const rules = sandboxFor(current, tool, stockInput, latest);
       let filesystem: ExactMacOSFilesystem | undefined;
       try {
         if (fff && guard.companion?.fff) {
@@ -2229,7 +2309,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
 
   pi.registerCommand("permission-groups", {
     description: "Manage tool and sandbox permissions for this session",
-    getArgumentCompletions: permissionCommandCompletions,
+    getArgumentCompletions: (prefix) => permissionCommandCompletions(prefix, policy?.sandboxTargets(), listTypes()),
     handler: async (args, ctx) => {
       if (isChild) {
         ctx.ui.notify("Manage permissions from the parent session.", "warning");
@@ -2241,7 +2321,8 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
       }
       try {
         const words = sessionCommandWords(args);
-        const enforcement = updateEnforcement(sessionState.enforcement, words);
+        const customTypes = listTypes();
+        const enforcement = updateEnforcement(sessionState.enforcement, words, new Set(customTypes.keys()));
         if (enforcement) {
           sessionState = { ...sessionState, enforcement, version: randomUUID() };
           closeFffWorkers();
@@ -2249,15 +2330,35 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
           const scope = words.slice(0, -1).join(" ") || "tool and sandbox";
           if (words.at(-1) === "enforce") ctx.ui.notify(`Enforcing ${scope} permissions for this session.`, "info");
           else ctx.ui.notify(`YOLO mode: ${scope} enforcement is off for this session.`, "warning");
+        } else if (words.length >= 1 && customTypes.has(words[0])) {
+          const typeName = words[0];
+          const typeDef = customTypes.get(typeName)!;
+          if (!typeDef.slashCommand) {
+            throw new Error(`expected ${typeName} yolo|enforce`);
+          }
+          const message = await typeDef.slashCommand.execute(words.slice(1), {
+            cwd: ctx.cwd,
+            enforcement: {
+              tool: sessionState.enforcement.tool,
+              filesystem: sessionState.enforcement.filesystem,
+              network: sessionState.enforcement.network,
+              userShell: sessionState.enforcement.userShell,
+              ...sessionState.enforcement.custom,
+            },
+            notify: (msg, level = "info") => ctx.ui.notify(msg, level),
+          });
+          sessionState = { ...sessionState, version: randomUUID() };
+          syncCanonicalVersion();
+          if (typeof message === "string" && message) ctx.ui.notify(message, "info");
         } else {
-          const { rules, message } = applySessionRuleUpdate(sessionState.rules, words);
+          const { rules, message } = applySessionRuleUpdate(sessionState.rules, words, { sandboxTargets: policy?.sandboxTargets() });
           sessionState = { ...sessionState, rules, grants: sessionState.grants.filter(({ kind }) => kind !== "filesystem" && kind !== "socksListener"), version: randomUUID() };
           closeFffWorkers();
           syncCanonicalVersion();
           ctx.ui.notify(message, "info");
         }
       } catch (error) {
-        ctx.ui.notify(`Usage: /permission-groups [tool|sandbox [filesystem|network]|userShell] yolo|enforce, or ${error instanceof Error ? error.message : String(error)}`, "warning");
+        ctx.ui.notify(`Usage: /permission-groups [tool|sandbox [filesystem|network]|userShell|<type>] yolo|enforce, or ${error instanceof Error ? error.message : String(error)}`, "warning");
       }
     },
   });
@@ -2277,6 +2378,17 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     stopRelay?.();
     stopRelay = undefined;
     sessionState = newSession(ctx.cwd);
+    policy = undefined;
+    _setActiveRuntimeState(undefined, isChild ? (event.reason === "reload" ? undefined : null) : sessionState.enforcement);
+    _setEnforcementRefresher(async (signal) => {
+      const sessionSignal = sandboxSession.signal;
+      const latest = await liveState(signal);
+      if (!latest || sessionSignal.aborted || signal?.aborted) {
+        if (!sessionSignal.aborted && isChild) _setActiveRuntimeState(policy, null);
+        return undefined;
+      }
+      return getEnforcement();
+    });
     previews.reset(ctx);
     approvedDiffs.clear();
     sandboxSession.abort();
@@ -2285,17 +2397,13 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     nativeCalls.clear();
     shellApprovals.clear();
     callVersions.clear();
-    policy = undefined;
-    policyError = undefined;
-    approvalTimeoutMs = 0;
-    try {
-      const loaded = loadPolicy(ctx.cwd, ctx.isProjectTrusted?.() === true);
-      policy = loaded;
-      approvalTimeoutMs = loaded.approvalTimeoutMs;
-    } catch (error) {
-      policyError = `Unable to load permission policy: ${error instanceof Error ? error.message : String(error)}`;
-      if (ctx.hasUI) ctx.ui.notify(policyError, "error");
+    if (!readyEmitted) {
+      readyEmitted = true;
+      pi.events?.emit("pi-permission-groups:ready", registrationAPI);
     }
+    const trusted = ctx.isProjectTrusted?.() === true;
+    lastPolicyContext = { cwd: ctx.cwd, trusted };
+    reloadPolicy(ctx.cwd, trusted, ctx.hasUI ? (msg) => ctx.ui.notify(msg, "error") : undefined);
     aliases = ctx.sessionManager ? [ctx.sessionManager.getSessionId(), ctx.sessionManager.getSessionFile()]
       .filter((id): id is string => Boolean(id)) : [];
     transitionClosed = false;
@@ -2332,6 +2440,17 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
             if (choice === sessionChoice) return { commit: async () => !signal.aborted && !transitionClosed && canonicalCwd(request.cwd) === request.cwd &&
               addGrant(version, { kind: "socksListener", key }) };
             return;
+          }
+          if (request.scope?.kind === "userShell") {
+            if (request.tool !== "userShell" || enforcement.userShell === false || version !== request.version || transitionClosed ||
+              typeof request.input.command !== "string") return;
+            const choice = await ctx.ui.select(
+              `Allow operator shell command \`${singleLine(request.input.command)}\`?`,
+              ["Allow", "Deny"],
+              { signal, timeout },
+            );
+            if (signal.aborted || transitionClosed || version !== sessionState.version) return;
+            return choice === "Allow" ? "Allow" : undefined;
           }
           const layer = request.scope?.kind ?? "tool";
           if (!enforcement[layer] || (request.scope && version !== request.version)) return;
@@ -2388,6 +2507,9 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
           ...(!ctx.hasUI && { approvalUnavailable: true as const }) };
       });
     }
+    if (isChild && parent) {
+      return liveState(sandboxSession.signal).then(() => undefined, () => undefined);
+    }
   });
 
   pi.on("session_shutdown", (event, ctx) => {
@@ -2395,6 +2517,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
       const aliases = pi.getActiveTools().filter((name) => autoSelectedAliases.has(name));
       if (aliases.length) automaticAliasesOnReload.set(ctx.sessionManager, { sessionId: ctx.sessionManager.getSessionId(), aliases });
     }
+    _resetRegistryForReload();
     transitionClosed = true;
     if (!isChild) canonicalVersion(canonicalAuthority);
     sandboxSession.abort();
@@ -2462,27 +2585,29 @@ Registered parameter schema for ${alias}: ${schema}`;
         ? foreignToolOwner(current) === replacementOwner
         : checked ? ownsTool(current, checkedToolParameters.get(calledName)) : current?.sourceInfo?.source === "builtin");
     }
-    async function admitOriginal() {
+    async function admitOriginal(expectedPolicy: Policy | undefined = policy) {
       const changed = () => rejected(`Tool ownership changed during approval for ${calledName}.`);
       if (!originalUnchanged()) return changed();
+      if (policy !== expectedPolicy) return rejected(`Permission state changed for ${toolName}.`);
       if (leasedOriginal && !await admitCanonical(event, state, active)) {
         return rejected(transitionClosed || state.canonicalAdmissionClosed ? transitionCanonical
           : `Could not secure a current authorization for ${calledName}. Retry after the permission state settles.`);
       }
       if (!originalUnchanged()) return changed();
+      if (policy !== expectedPolicy) return rejected(`Permission state changed for ${toolName}.`);
     }
     const guardedRoute = checked && sandboxLayerActive(calledName, state);
     const confined = aliasTool ?? (guardedRoute ? confinedOriginal : undefined);
-    const supportsPass = () => aliasTool !== undefined ? aliasAvailable(aliasTool) && sandboxLayerActive(aliasTool, state)
+    const supportsSandboxRoute = () => aliasTool !== undefined ? aliasAvailable(aliasTool) && sandboxLayerActive(aliasTool, state)
       : guardedRoute && originalUnchanged();
-    const unavailablePass = () => rejected(`Cannot apply pass to ${calledName}: no supported sandbox route with the active enforcement layers.${aliasGuidance()} ` +
+    const unavailableSandboxRoute = (targetGroup: string) => rejected(`Cannot route ${calledName} to sandbox group ${JSON.stringify(targetGroup)}: no supported sandbox route with the active enforcement layers.${aliasGuidance()} ` +
       (canRequestApproval(ctx, state) ? "Use ask for explicit approval or allow only if unsandboxed execution is intended."
         : "Use allow only if unsandboxed execution is intended."));
     const isGuarded = aliasTool !== undefined || checked;
     const declared = isGuarded && isRecord(event.input) && "filesystemAccess" in event.input && event.input.filesystemAccess !== undefined;
     if (declared && !filesystem) return rejected("Sandbox filesystem enforcement is not active.");
     if (!tool && !filesystem && !network) {
-      if (isGuarded && typeof toolCallId === "string") callVersions.set(toolCallId, { version: state.version, calledName, input: JSON.stringify(event.input) });
+      if (isGuarded && typeof toolCallId === "string") callVersions.set(toolCallId, { version: state.version, calledName, input: JSON.stringify(event.input), policy });
       previews.allowLiveEdit(event);
       return admitOriginal();
     }
@@ -2504,23 +2629,26 @@ Registered parameter schema for ${alias}: ${schema}`;
     const replacementInput = replacementOwner === undefined ? undefined : JSON.stringify(input);
     const replacementInputUnchanged = () => replacementInput === undefined || replacementInput === JSON.stringify(event.input);
     async function checkVersion() {
-      if ((await requireState(active)).version !== version) throw new Error(`Permission state changed for ${toolName}.`);
+      if ((await requireState(active)).version !== version || policy !== loaded) {
+        throw new Error(`Permission state changed for ${toolName}.`);
+      }
     }
     async function permit(toolApproval = false, reviewedInput?: string, confineShell = true) {
       if (isGuarded && typeof toolCallId === "string") {
-        callVersions.set(toolCallId, { version, calledName, input: inputSnapshot });
+        callVersions.set(toolCallId, { version, calledName, input: inputSnapshot, policy: loaded });
         if (guard) nativeCalls.set(toolCallId, guard);
       }
       if (confineShell && confined && isShellTool(confined) && typeof toolCallId === "string") {
         if (JSON.stringify(event.input) !== inputSnapshot) return rejected(`Tool arguments changed during approval for ${calledName}.`);
-        shellApprovals.set(toolCallId, { version, calledName, input: inputSnapshot, cwd: canonicalCwd(ctx.cwd), approved: toolApproval });
+        shellApprovals.set(toolCallId, { version, calledName, input: inputSnapshot, cwd: canonicalCwd(ctx.cwd), approved: toolApproval, policy: loaded });
       }
-      const rejection = await admitOriginal();
+      const rejection = await admitOriginal(loaded);
       return rejection ?? (!replacementInputUnchanged() || (reviewedInput !== undefined && reviewedInput !== JSON.stringify(event.input))
         ? rejected(`Tool arguments changed during approval for ${calledName}.`) : undefined);
     }
     try {
-      const action = tool ? loaded!(toolName, stockInput, state.rules) : "pass";
+      const action = tool ? loaded!(toolName, stockInput, state.rules) : undefined;
+      const isSandboxRoute = action !== undefined && action !== "allow" && action !== "deny" && action !== "ask";
       if (action === "deny") return rejected(`Permission policy denied ${toolName}.`);
       const requests = declared ? filesystemAccessRequests(input) : [];
       if (action === "allow" && !aliasTool) {
@@ -2541,7 +2669,7 @@ Registered parameter schema for ${alias}: ${schema}`;
       const pathForApproval = () => nativeSubject(toolName, stockInput, filesystem);
       const subject = pathTool ? pathForApproval() : undefined;
       if (pathTool && !workspaceIndex && (subject === undefined || subject.includes("\0"))) return rejected(`Invalid or unsupported ${toolName} path.`);
-      if (tool && action === "pass" && !supportsPass()) return unavailablePass();
+      if (tool && isSandboxRoute && !supportsSandboxRoute()) return unavailableSandboxRoute(action);
       if (workspaceIndex && owner) {
         const cwd = ctx.cwd;
         const canonical = canonicalCwd(cwd);
@@ -2553,7 +2681,7 @@ Registered parameter schema for ${alias}: ${schema}`;
           accessRequests.unshift({ path: ".", fffAccess: "index", reason: "The index is independent of query filters." });
         }
         const getProfile = (latest: SessionState) => {
-          const rules = loaded!.sandbox(toolName, stockInput, latest.rules);
+          const rules = sandboxFor(loaded!, toolName, stockInput, latest);
           const targets = accessRequests.map(({ path, reason, fffAccess }) => {
             const paths = filesystemPaths(cwd, path);
             const decision = rules.path(paths, true, "read");
@@ -2586,7 +2714,7 @@ Registered parameter schema for ${alias}: ${schema}`;
         for (const { grant, paths, scope, reason, key } of profile.needingApproval) {
           const latest = await validate();
           if (once.has(key) || matchesFilesystemGrant(latest.grants, scope, canonical, "read", paths, grant.directory)) continue;
-          const liveRules = loaded!.sandbox(toolName, stockInput, latest.rules);
+          const liveRules = sandboxFor(loaded!, toolName, stockInput, latest);
           const capabilities = computeFilesystemCapabilities(cwd, grant.path, paths, liveRules, true);
           const choice = await sandboxApproval(ctx, state, "read", grant.path, scope, active, async () => Boolean(await validate()), reason ? { reason } : undefined, capabilities);
           if (choice && "denialReason" in choice) return rejected(choice.denialReason);
@@ -2615,7 +2743,7 @@ Registered parameter schema for ${alias}: ${schema}`;
         const canonical = canonicalCwd(cwd);
         const read = toolName === "read";
         const paths = nativeFilesystemPaths(cwd, subject, read);
-        const rules = filesystem ? loaded!.sandbox(toolName, stockInput, state.rules) : undefined;
+        const rules = filesystem ? sandboxFor(loaded!, toolName, stockInput, state) : undefined;
         const access = isFileTool ? "write" : "read";
         const accessPath = `${access} access to requested path ${formatSandboxPath(paths[0])}`;
         const target = nativePathVariants(cwd, subject, false)[0];
@@ -2666,7 +2794,7 @@ Registered parameter schema for ${alias}: ${schema}`;
               (actualPath !== undefined && !nativePathVariants(cwd, subject, read).includes(actualPath))) {
             throw new Error(`Sandbox path changed during approval for ${toolName}.`);
           }
-          const liveRules = rules && loaded!.sandbox(toolName, stockInput, latest.rules);
+          const liveRules = rules && sandboxFor(loaded!, toolName, stockInput, latest);
           if (liveRules?.selection !== rules?.selection || JSON.stringify(getAccess(liveRules)) !== accessSnapshot) {
             throw new Error(`Sandbox access not granted for ${toolName}: ${accessPath}.`);
           }
@@ -2703,9 +2831,9 @@ Registered parameter schema for ${alias}: ${schema}`;
           once.add(key);
         }
       }
-      if (action === "pass" || action === "allow") {
+      if (!tool || isSandboxRoute || action === "allow") {
         await guard?.check();
-        if (tool && action === "pass" && !supportsPass()) return unavailablePass();
+        if (tool && isSandboxRoute && !supportsSandboxRoute()) return unavailableSandboxRoute(action);
         if (isFileTool && !tool) previews.allowLiveEdit(event);
         return permit();
       }
@@ -2775,7 +2903,7 @@ Registered parameter schema for ${alias}: ${schema}`;
         if (isGuarded && typeof toolCallId === "string") {
           guard.input = inputSnapshot;
           guard.approvedResult = { content: [{ type: "text", text: reason }], details: appliedDetails };
-          callVersions.set(toolCallId, { version, calledName, input: inputSnapshot });
+          callVersions.set(toolCallId, { version, calledName, input: inputSnapshot, policy: loaded });
           nativeCalls.set(toolCallId, guard);
           return undefined;
         }
@@ -2821,7 +2949,7 @@ Registered parameter schema for ${alias}: ${schema}`;
           promptChoice?.action.kind === "allow";
         if (isAllowed) {
           const latest = await liveState(active);
-          if (latest?.version !== state.version) return rejected(`Permission state changed for ${toolName}.`);
+          if (latest?.version !== state.version || policy !== loaded) return rejected(`Permission state changed for ${toolName}.`);
           await guard?.check();
           if (isChild && preview && guard) {
             const current = snapshotFile(guard.target);

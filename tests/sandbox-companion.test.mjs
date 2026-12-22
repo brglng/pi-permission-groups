@@ -138,7 +138,15 @@ test('compileCompanionFilesystem rechecks restrictive paths and rejects mutable 
   mkdirSync(home, { recursive: true });
   mkdirSync(azureTarget, { recursive: true });
   symlinkSync(azureTarget, join(home, '.azure'));
-  writeFileSync(join(config, 'config.json'), JSON.stringify({ defaultGroup: 'custom', groups: { custom: { tools: { '*': 'default' }, sandbox: { filesystem: { '/**': 'allowRead', './restricted': 'deny' } } } } }));
+  writeFileSync(join(config, 'config.json'), JSON.stringify({
+    defaultGroup: 'custom',
+    groups: {
+      custom: {
+        tool: { grep: 'custom.sandbox', '': 'default.tool' },
+        sandbox: { filesystem: { '': 'default.sandbox', '/**': 'allowRead', './restricted': 'deny' } },
+      },
+    },
+  }));
   environment(t, 'PI_CODING_AGENT_DIR', agent);
   environment(t, 'HOME', home);
   const policy = loadPolicy(cwd, false);
@@ -176,10 +184,15 @@ test('compileFffFilesystem replaces only an exact file ask without widening its 
   writeFileSync(join(cwd, '.env'), 'fixture');
   const readonly = join(cwd, 'read-only.txt');
   writeFileSync(readonly, 'fixture');
-  writeFileSync(join(config, 'config.json'), JSON.stringify({ defaultGroup: 'custom', groups: { custom: {
-    tools: { '*': 'default' },
-    sandbox: { filesystem: { '/**': 'allowRead', './notes.txt': 'ask', './review': 'ask', './read-only.txt': 'allowRead' } },
-  } } }));
+  writeFileSync(join(config, 'config.json'), JSON.stringify({
+    defaultGroup: 'custom',
+    groups: {
+      custom: {
+        tool: { ffgrep: 'custom.sandbox', '': 'default.tool' },
+        sandbox: { filesystem: { '': 'default.sandbox', '/**': 'allowRead', './notes.txt': 'ask', './review': 'ask', './read-only.txt': 'allowRead' } },
+      },
+    },
+  }));
   environment(t, 'PI_CODING_AGENT_DIR', agent);
   environment(t, 'HOME', home);
   const policy = loadPolicy(cwd, false).sandbox('ffgrep', {});
@@ -224,9 +237,16 @@ test('compileFffFilesystem requires literal ask provenance across config layers 
   mkdirSync(dirname(globalFile), { recursive: true });
   mkdirSync(dirname(localFile), { recursive: true });
   writeFileSync(candidate, 'fixture');
-  const config = (filesystem, detail, group = 'entry') => ({ defaultGroup: group, groups: {
-    [group]: { tools: { "*": "default" }, sandbox: { filesystem: { "/**": "allowRead", ...filesystem } } }, ...(detail && { detail: { sandbox: { filesystem: detail } } }),
-  } });
+  const config = (filesystem, detail, provider = 'entry') => ({
+    defaultGroup: provider,
+    groups: {
+      [provider]: {
+        tool: { ffgrep: `${provider}.sandbox`, '': 'default.tool' },
+        sandbox: { filesystem: { '': 'default.sandbox', '/**': 'allowRead', ...filesystem } },
+      },
+      ...(detail && { detail: { sandbox: { filesystem: detail } } }),
+    },
+  });
   const global = (filesystem, detail) => writeFileSync(globalFile, JSON.stringify(config(filesystem, detail)));
   const compile = (trusted = false, session) => {
     const policy = loadPolicy(cwd, trusted).sandbox('ffgrep', {}, session);
@@ -236,24 +256,24 @@ test('compileFffFilesystem requires literal ask provenance across config layers 
   const refused = /cannot enforce an exact file-only FFF grant/i;
   global({ './notes.txt/**': 'ask' });
   assert.throws(() => compile(), refused);
-  global({ './notes.txt': 'detail' }, { './notes.txt/**': 'ask' });
+  global({ './notes.txt': 'detail.sandbox' }, { './notes.txt/**': 'ask' });
   assert.throws(() => compile(), refused);
-  global({ './notes.txt/**': 'detail' }, { './notes.txt': 'ask' });
+  global({ './notes.txt/**': 'detail.sandbox' }, { './notes.txt': 'ask' });
   assert.throws(() => compile(), refused);
-  global({ './notes.txt': 'detail' }, { './notes.txt': 'ask' });
+  global({ './notes.txt': 'detail.sandbox' }, { './notes.txt': 'ask' });
   assert.deepEqual(compile().macOSExactFilesystem.regularFileReadGrants, [candidate]);
 
   mkdirSync(join(cwd, 'sibling'));
   const subtreeAsk = { './notes.txt/**': 'ask' };
-  global({ './notes.txt': 'ask', './sibling': 'detail' }, subtreeAsk);
+  global({ './notes.txt': 'ask', './sibling': 'detail.sandbox' }, subtreeAsk);
   assert.deepEqual(compile().macOSExactFilesystem.regularFileReadGrants, [candidate]);
-  global({ './notes.txt': 'ask', '.': 'detail' }, subtreeAsk);
+  global({ './notes.txt': 'ask', '.': 'detail.sandbox' }, subtreeAsk);
   assert.throws(() => compile(), refused);
-  global({ './notes.txt': 'ask', './notes.txt/child': 'detail' }, subtreeAsk);
+  global({ './notes.txt': 'ask', './notes.txt/child': 'detail.sandbox' }, subtreeAsk);
   assert.equal(loadPolicy(cwd, false).sandbox('ffgrep', {}).hasExactLiteralReadAsk(candidate), false);
   assert.throws(() => compile(), /cannot enforce mutable filesystem rule/);
   symlinkSync('notes.txt', join(cwd, 'alias.txt'));
-  global({ './notes.txt': 'ask', './alias.txt': 'detail' }, subtreeAsk);
+  global({ './notes.txt': 'ask', './alias.txt': 'detail.sandbox' }, subtreeAsk);
   assert.equal(loadPolicy(cwd, false).sandbox('ffgrep', {}).hasExactLiteralReadAsk(candidate), false);
   assert.throws(() => compile(), /cannot enforce mutable filesystem rule/);
 
@@ -264,7 +284,7 @@ test('compileFffFilesystem requires literal ask provenance across config layers 
   global({ './notes.txt/**': 'ask' });
   writeFileSync(localFile, JSON.stringify(config({ './notes.txt': 'ask' }, undefined, 'project')));
   assert.deepEqual(compile(true).macOSExactFilesystem.regularFileReadGrants, [candidate]);
-  writeFileSync(localFile, JSON.stringify(config({ '/**': 'entry' }, undefined, 'project')));
+  writeFileSync(localFile, JSON.stringify(config({ '/**': 'entry.sandbox' }, undefined, 'project')));
   assert.throws(() => compile(true), refused);
   global({ './notes.txt': 'ask' });
   assert.throws(() => compile(true), refused); // A universal nonliteral gate is not exact provenance.
@@ -286,7 +306,15 @@ test('compileCompanionFilesystem rejects a deny glob instead of sending it as a 
   const agent = join(root, 'agent');
   const config = join(agent, 'extensions', 'pi-permission-groups');
   mkdirSync(config, { recursive: true });
-  writeFileSync(join(config, 'config.json'), JSON.stringify({ defaultGroup: 'custom', groups: { custom: { tools: { '*': 'default' }, sandbox: { filesystem: { '/**': 'allowRead' } } } } }));
+  writeFileSync(join(config, 'config.json'), JSON.stringify({
+    defaultGroup: 'custom',
+    groups: {
+      custom: {
+        tool: { grep: 'custom.sandbox', '': 'default.tool' },
+        sandbox: { filesystem: { '': 'default.sandbox', '/**': 'allowRead' } },
+      },
+    },
+  }));
   environment(t, 'PI_CODING_AGENT_DIR', agent);
   const policy = loadPolicy(cwd, false).sandbox('grep', {});
   const pattern = join(cwd, '*.fixture');
@@ -333,9 +361,17 @@ test('compileCompanionFilesystem and compileFffFilesystem use standard Linux fil
   environment(t, 'PI_CODING_AGENT_DIR', agent);
   const path = configPath(agent);
   mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, JSON.stringify({ defaultGroup: 'entry', groups: { entry: { sandbox: { filesystem: {
-    '.': 'allow', 'restricted': 'deny', 'review': 'ask',
-  } } } } }));
+  writeFileSync(path, JSON.stringify({
+    defaultGroup: 'entry',
+    groups: {
+      entry: {
+        tool: { grep: 'entry.sandbox', '': 'default.tool' },
+        sandbox: { filesystem: {
+          '.': 'allow', 'restricted': 'deny', 'review': 'ask',
+        } },
+      },
+    },
+  }));
   mkdirSync(join(cwd, 'review'));
   const grant = { kind: 'read', path: join(cwd, 'review'), directory: true };
   const rules = loadPolicy(cwd, false).sandbox('grep', {});
@@ -356,9 +392,17 @@ test('compileCompanionFilesystem and compileFffFilesystem accept an approved roo
   environment(t, 'PI_CODING_AGENT_DIR', agent);
   const path = configPath(agent);
   mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, JSON.stringify({ defaultGroup: 'entry', groups: { entry: { sandbox: { filesystem: {
-    '.': 'allow', 'restricted': 'deny',
-  } } } } }));
+  writeFileSync(path, JSON.stringify({
+    defaultGroup: 'entry',
+    groups: {
+      entry: {
+        tool: { fffind: 'entry.sandbox', '': 'default.tool' },
+        sandbox: { filesystem: {
+          '.': 'allow', 'restricted': 'deny',
+        } },
+      },
+    },
+  }));
   const rules = loadPolicy(cwd, false).sandbox('fffind', {});
   const rootGrant = { kind: 'read', path: '/', directory: true };
   for (const platform of ['darwin', 'linux']) {

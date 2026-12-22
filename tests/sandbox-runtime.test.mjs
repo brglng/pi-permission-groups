@@ -29,18 +29,39 @@ function fixture(t, groups, delegateDefaults = true) {
   process.env.PI_CODING_AGENT_DIR = join(root, "agent");
   if (!groups && delegateDefaults) groups = { custom: {} };
   if (groups) {
-    if (delegateDefaults) {
-      const custom = groups.custom;
-      const sandbox = custom.sandbox ?? {};
-      const hasRoot = Boolean(sandbox.filesystem && ("/" in sandbox.filesystem || "/**" in sandbox.filesystem));
-      groups = { ...groups, custom: { ...custom, tools: { "": "default", ...custom.tools }, sandbox: {
-        ...sandbox, filesystem: { ...(!hasRoot && { "/**": "allowRead" }), ...sandbox.filesystem }, network: { "": "default", ...sandbox.network },
-        unixSockets: { "": "default", ...sandbox.unixSockets }, unauthenticatedSocksProxy: { "": "default", ...sandbox.unauthenticatedSocksProxy },
-      } } };
+    const configGroups = {};
+    for (const [name, def] of Object.entries(groups)) {
+      if (name === "custom") {
+        const sandbox = def.sandbox;
+        if (delegateDefaults) {
+          const sandboxObj = sandbox ?? {};
+          const hasRoot = Boolean(sandboxObj.filesystem && ("/" in sandboxObj.filesystem || "/**" in sandboxObj.filesystem));
+          configGroups.custom = {
+            tool: { "": "default.tool", ...def.tool },
+            sandbox: {
+              ...sandboxObj,
+              filesystem: { "": "default.sandbox", ...(!hasRoot && { "/**": "allowRead" }), ...sandboxObj.filesystem },
+              network: { "": "default.sandbox", ...sandboxObj.network },
+              unixSockets: { "": "default.sandbox", ...sandboxObj.unixSockets },
+              unauthenticatedSocksProxy: { "": "default.sandbox", ...sandboxObj.unauthenticatedSocksProxy },
+            },
+          };
+        } else {
+          configGroups.custom = {
+            ...(def.tool ? { tool: def.tool } : {}),
+            ...(sandbox !== undefined ? { sandbox } : {}),
+          };
+        }
+      } else {
+        configGroups[name] = {
+          ...(def.tool ? { tool: def.tool } : {}),
+          ...(def.sandbox !== undefined ? { sandbox: def.sandbox } : {}),
+        };
+      }
     }
     const config = join(process.env.PI_CODING_AGENT_DIR, "extensions", "pi-permission-groups");
     mkdirSync(config, { recursive: true });
-    writeFileSync(join(config, "config.json"), JSON.stringify({ defaultGroup: "custom", groups }));
+    writeFileSync(join(config, "config.json"), JSON.stringify({ defaultGroup: "custom", groups: configGroups }));
   }
   try {
     const policy = loadPolicy(cwd, false);
@@ -452,7 +473,7 @@ test("buildSandboxFilesystem compiles custom macOS root read grants with read re
 
 test("buildSandboxFilesystem keeps descendant and equivalent symlink denies in compiled rules", (t) => {
   const { cwd, rules } = fixture(t, { custom: { sandbox: { filesystem: {
-    "longer-spelling-of-docs": "pass", "docs/review": "deny", "docs/notes": "allow", "mirror": "deny",
+    "longer-spelling-of-docs": "allow", "docs/review": "deny", "docs/notes": "allow", "mirror": "deny",
   } } } });
   const docs = join(cwd, "docs");
   mkdirSync(docs);
@@ -470,7 +491,7 @@ test("buildSandboxFilesystem keeps descendant and equivalent symlink denies in c
 });
 
 test("buildSandboxFilesystem compiles overlapping subtrees and enforces exact scoped grants", (t) => {
-  const { root, cwd, rules } = fixture(t, { custom: { sandbox: { filesystem: { "./restricted": "ask", "./restricted/child": "pass" } } } });
+  const { root, cwd, rules } = fixture(t, { custom: { sandbox: { filesystem: { "./restricted": "ask", "./restricted/child": "allow" } } } });
   const overlapping = buildSandboxFilesystem(rules, cwd, [], "linux");
   assert.ok(overlapping.denyRead.includes(join(cwd, "restricted")));
   assert.ok(overlapping.allowRead.includes(join(cwd, "restricted", "child")));
@@ -573,7 +594,7 @@ test("buildSandboxFilesystem preserves explicit allowRead and compiles custom ro
 
 test("sandboxNetworkFilter allows unmatched valid hosts, honors explicit ask and deny, and stops on abort", async (t) => {
   const { rules } = fixture(t, { custom: { sandbox: { network: {
-    "*.example.test": "pass", "denied.example.test": "deny", "ask.example.test": "ask",
+    "*.example.test": "allow", "denied.example.test": "deny", "ask.example.test": "ask",
     "declined.test": "ask", "late.test": "ask",
   } } } });
   const controller = new AbortController();
@@ -779,7 +800,7 @@ test("buildSandboxFilesystem only restores verified public SSH files under the h
   writeFileSync(unlisted, "unlisted fixture");
   for (const project of [cwd, home]) {
     const rules = loadPolicy(project, false).sandbox("bash", {});
-    assert.equal(rules.path([key], true, "read"), "pass");
+    assert.equal(rules.path([key], true, "read"), "allow");
     assert.equal(rules.path([key], true, "write"), "deny");
     for (const path of [privateKey, directory, alias, hardlink, unlisted, join(ssh, "id_dsa.pub")]) assert.equal(rules.path([path], true, "read"), "deny");
     const linux = buildSandboxFilesystem(rules, project, [], "linux");
@@ -823,7 +844,7 @@ test("buildSandboxFilesystem compiles root miss as root denyRead/denyWrite until
     assert.ok(!approved.denyRead.includes("/"));
     assert.ok(!approved.allowWrite.includes("/"));
   }
-  const explicit = fixture(t, { custom: { tools: { "*": "default" }, sandbox: { filesystem: { ".": "allow", "/**": "allowRead" } } } }, false);
+  const explicit = fixture(t, { custom: { sandbox: { filesystem: { "": "default.sandbox", ".": "allow", "/**": "allowRead" } } } }, false);
   for (const platform of ["darwin", "linux"]) {
     const compiled = buildSandboxFilesystem(explicit.policy.sandbox("bash", {}), explicit.cwd, [], platform);
     assert.ok(compiled.allowWrite.includes(explicit.cwd));
@@ -849,7 +870,7 @@ test("buildSandboxFilesystem compiles a scoped read approval for a shipped exact
   const config = join(agent, "extensions", "pi-permission-groups");
   mkdirSync(config, { recursive: true });
   writeFileSync(join(config, "config.json"), JSON.stringify({ defaultGroup: "custom", groups: {
-    custom: { tools: { "*": "default" }, sandbox: { filesystem: { "/**": "allowRead", "~/.ssh/known_hosts": "ask" } } },
+    custom: { sandbox: { filesystem: { "": "default.sandbox", "/**": "allowRead", "~/.ssh/known_hosts": "ask" } } },
   } }));
   const prior = process.env.HOME;
   const priorAgent = process.env.PI_CODING_AGENT_DIR;
@@ -890,7 +911,7 @@ test("buildSandboxFilesystem does not infer exact read exceptions from custom pa
 
 test("buildSandboxFilesystem emits backend-aligned glob patterns directly across platforms", (t) => {
   const { cwd, rules } = fixture(t, { custom: { sandbox: { filesystem: {
-    vault: "deny", "vault/**/*.p[ue]b": "public",
+    vault: "deny", "vault/**/*.p[ue]b": "public.sandbox",
   } } }, public: { sandbox: { filesystem: { "vault/**/*.p[ue]b": "allowRead" } } } });
   const vault = join(cwd, "vault");
   const glob = join(vault, "**/*.p[ue]b");
@@ -904,13 +925,13 @@ test("buildSandboxFilesystem emits backend-aligned glob patterns directly across
 });
 
 test("buildSandboxFilesystem compiles named glob intersections only when representable", { skip: process.platform !== "darwin" }, (t) => {
-  const enclosed = fixture(t, { custom: { sandbox: { filesystem: { src: "details" } } }, details: { sandbox: {
+  const enclosed = fixture(t, { custom: { sandbox: { filesystem: { src: "details.sandbox" } } }, details: { sandbox: {
     filesystem: { "src/**/blocked?.txt": "deny", "other/*.txt": "deny" },
   } } });
   const compiled = buildSandboxFilesystem(enclosed.rules, enclosed.cwd, [], "darwin");
   assert.ok(compiled.denyRead.includes(join(enclosed.cwd, "src/**/blocked?.txt")));
   assert.ok(!compiled.denyRead.includes(join(enclosed.cwd, "other/*.txt")));
-  const ambiguous = fixture(t, { custom: { sandbox: { filesystem: { "src/**/blocked?.txt": "details" } } }, details: { sandbox: {
+  const ambiguous = fixture(t, { custom: { sandbox: { filesystem: { "src/**/blocked?.txt": "details.sandbox" } } }, details: { sandbox: {
     filesystem: { "src/nested": "deny" },
   } } });
   assert.throws(() => buildSandboxFilesystem(ambiguous.rules, ambiguous.cwd, [], "darwin"),
@@ -989,7 +1010,7 @@ test("buildSandboxNetwork detects pinned and local support for scoped SOCKS and 
 
 test("shipped optional socket configuration requires its declaring group's environment allowlist", (t) => {
   const { root } = fixture(t);
-  for (const file of ["policy.ts", "path-globs.ts", "sandbox-policy.ts"]) {
+  for (const file of ["api.ts", "policy.ts", "path-globs.ts", "sandbox-policy.ts"]) {
     copyFileSync(new URL(`../extensions/${file}`, import.meta.url), join(root, file));
   }
   const shipped = JSON.parse(readFileSync(new URL("../extensions/default-config.json", import.meta.url), "utf8"));
@@ -1037,14 +1058,14 @@ test("buildSandboxNetwork treats the shipped agent socket as an optional exact e
   const omittedResources = fixture(t, { custom: { sandbox: { filesystem: { "/**": "allowRead" } } } }, false).rules;
   assert.deepEqual(omittedResources.unixSocketPaths(process.env).literal, []);
   assert.equal(omittedResources.unauthenticatedSocksEndpointDecision(), undefined);
-  const omittedSandbox = fixture(t, { custom: { tools: { read: "pass" } } }, false).rules;
+  const omittedSandbox = fixture(t, { custom: { tool: { read: "default.sandbox" } } }, false).rules;
   assert.deepEqual(omittedSandbox.unixSocketPaths(process.env).literal, []);
   assert.equal(omittedSandbox.unauthenticatedSocksEndpointDecision(), undefined);
   const delegates = fixture(t, { custom: { sandbox: {
-    filesystem: { "": "default", [endpoint]: "allowRead" }, unixSockets: { "": "default" }, unauthenticatedSocksProxy: { "": "default" },
+    filesystem: { "": "default.sandbox", [endpoint]: "allowRead" }, unixSockets: { "": "default.sandbox" }, unauthenticatedSocksProxy: { "": "default.sandbox" },
   } } }, false).rules;
   assert.deepEqual(delegates.unixSocketPaths(process.env).literal, [endpoint]);
-  assert.equal(delegates.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, "pass");
+  assert.equal(delegates.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, "allow");
   assert.equal(delegates.unauthenticatedSocksEndpointDecision(false), undefined);
   const broadRestriction = fixture(t, { custom: { sandbox: { unixSockets: { [`${cwd}/**`]: "ask" } } } }).rules;
   assert.deepEqual(buildSandboxNetwork(broadRestriction, "darwin").allowUnixSocketPaths, network.allowUnixSocketPaths);
@@ -1205,9 +1226,9 @@ test("buildSandboxNetwork checks the owned SOCKS listener independently of desti
   assert.deepEqual(prompts, Array(3).fill(`127.0.0.1:${port}`));
 });
 
-test("buildSandboxNetwork emits allowAllUnixSockets on darwin and linux for string-valued sandbox and unixSockets allow/pass", (t) => {
+test("buildSandboxNetwork emits allowAllUnixSockets on darwin and linux for string-valued sandbox and unixSockets allow", (t) => {
   for (const sandboxFor of [(action) => action, (action) => ({ unixSockets: action })]) {
-    for (const action of ["allow", "pass"]) {
+    for (const action of ["allow"]) {
       const { rules } = fixture(t, { custom: { sandbox: sandboxFor(action) } }, false);
       for (const platform of ["darwin", "linux"]) {
         const network = buildSandboxNetwork(rules, platform);
@@ -1226,8 +1247,8 @@ test("buildSandboxNetwork emits allowAllUnixSockets on darwin and linux for stri
       }
     }
     const conflict = fixture(t, {
-      custom: { tools: { bash: "sockDeny" }, sandbox: sandboxFor("allow") },
-      sockDeny: { sandbox: { unixSockets: { "blocked.sock": "deny" } } },
+      custom: { tool: { bash: "sockDeny.sandbox" }, sandbox: sandboxFor("allow") },
+      sockDeny: { sandbox: { unixSockets: { "": "custom.sandbox", "blocked.sock": "deny" } } },
     }, false);
     const bashRules = conflict.policy.sandbox("bash", {});
     assert.throws(() => buildSandboxNetwork(bashRules, "darwin"), /overlapping sandbox Unix socket policy/);

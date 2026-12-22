@@ -73,7 +73,7 @@ export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grant
     if (read === "deny") return "deny";
     const write = policy.literalPath(paths, true, "write");
     const matching = withGrants ? grants.filter((grant) => grant.path === path) : [];
-    if (write === "allow" || write === "pass" || (write === "ask" && matching.some(({ kind }) => kind === "write"))) return "write";
+    if (write === "allow" || (write === "ask" && matching.some(({ kind }) => kind === "write"))) return "write";
     return read !== "ask" || matching.some(({ kind }) => kind === "read") ? "read" : "ask";
   };
   const roots = new Map([...new Set([...policy.filesystemRoots(exactMacOS), ...grants.map(({ path }) => path)])]
@@ -135,7 +135,7 @@ export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grant
       denyWrite.add(pattern);
     } else {
       allowRead.add(pattern);
-      if (write === "allow" || write === "pass") allowWrite.add(pattern);
+      if (write === "allow") allowWrite.add(pattern);
       else denyWrite.add(pattern);
     }
   }
@@ -280,7 +280,7 @@ export function buildSandboxNetwork(policy: SandboxPolicy, platform = process.pl
     const active = () => !signal.aborted && socksListener?.port() === port;
     const allowed = () => {
       const { action } = decide(endpoint);
-      return action === "allow" || action === "pass";
+      return action === "allow";
     };
     const recheck = socksListener?.authorize ? await socksListener.authorize(endpoint, signal) : allowed() ? allowed : undefined;
     if (recheck && active()) return async () => active() && await recheck() && active();

@@ -29,8 +29,13 @@
     "@earendil-works/pi-tui": "*",
     "typebox": "*"
   },
+  "exports": {
+    ".": "./extensions/permission.ts",
+    "./api": "./extensions/api.ts"
+  },
   "files": [
     "README.zh-CN.md",
+    "extensions/api.ts",
     "extensions/permission.ts",
     "extensions/approval-relay.ts",
     "extensions/session-state.ts",

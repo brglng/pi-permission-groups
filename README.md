@@ -17,6 +17,7 @@ A [Pi](https://pi.dev) extension that gives you fine-grained control over which 
 - [Approval](#approval)
 - [Subagent Approval](#subagent-approval)
 - [pi2.nvim Integration](#pi2nvim-integration)
+- [Third-Party Extension API](#third-party-extension-api)
 - [Version History and License](#version-history-and-license)
 
 ## Install
@@ -45,12 +46,12 @@ Both files are read on session start and `/reload`. Missing files are fine, but 
 **How rules are resolved:**
 
 1. **Session rules come first:** A matching session rule always overrides configured rules.
-2. **Entry group selection:** Otherwise, evaluation starts at the trusted project's `defaultGroup`, falls back to the global file's `defaultGroup` if the project sets none, or uses the built-in `default` group if neither sets one.
-3. **Specificity across reachable branches:** All terminal rules across matching branches reachable from the entry group are compared. The most specific rule wins, even over a broader `deny`. If no terminal rule matches, the result is `ask`—other entry groups are never tried implicitly.
+2. **Entry group selection:** `defaultGroup` selects the active entry group: trusted project's `defaultGroup` overrides global's `defaultGroup`, which overrides `"default"`. Evaluating a policy type `<type>` starts at `"<defaultGroup>.<type>"` (for example `default.tool`, `default.userShell`, `default.sandbox`).
+3. **Specificity across reachable same-type branches:** Within a type, same-type `<group>.<type>` references are followed and all matching outcomes across reachable branches are compared by specificity. The most specific rule wins, even over a broader `deny`. A cross-type reference (such as a `tool` rule targeting a `<group>.sandbox` policy) is a terminal outcome for the originating type—the first reached cross-type target wins, while a more-specific same-type rule still outranks a less-specific cross-type route. If no rule matches (or the active `defaultGroup` omits that policy type), the result defaults to `ask`—except `userShell`, which defaults to `sandbox` (the active group's `sandbox` policy, or an empty sandbox defaulting to `ask`). Rules never implicitly fall back to `default.<type>` unless explicitly referenced.
 4. **Tie-breaking at equal specificity:**
-   - **Action priority:** `deny` > `ask` > `pass` / `passRead` > `allow` / `allowRead` (for `sandbox.filesystem` reads, `passRead` resolves to `pass` and `allowRead` resolves to `allow`; for writes, both resolve to `deny`)
-   - **Layer priority:** project > global > built-in (measured by where the deciding rule is defined, not where its group is referenced)
-   - **Traversal order:** Otherwise equal candidates preserve stable traversal order.
+   - **Action / route priority:** `deny` > `ask` > cross-type policy route (e.g. `"default.sandbox"`) > `allow` / `allowRead` (for `sandbox` `filesystem` reads, `allowRead` resolves to `allow`; for writes, it resolves to `deny`)
+   - **Layer priority:** project > global > built-in / 3rd-party (measured by where the deciding rule is defined, not where its target is referenced)
+   - **Traversal order:** Otherwise equal candidates (and tied cross-type routes) preserve stable traversal order.
 5. **Allowing project rules to loosen global ties:** Set `"allowProjectPolicyLooseningGlobal": true` (default `false`) in the **global** file to prefer a project terminal rule over a non-project terminal rule in a tie, even when the project rule is less strict (for example, a tied project `allow` can beat a global `ask` or `deny`). This does not change global vs. built-in ties, and it only affects rule ranking—not independent safety or confinement checks.
 
 Example configuration:
@@ -60,45 +61,49 @@ Example configuration:
   "defaultGroup": "workspace",
   "groups": {
     "workspace": {
-      "tools": {
-        "read": { "private/**": "deny", "docs/**": "allow" },
+      "tool": {
+        "read": { "private/**": "deny", "docs/**": "workspace.sandbox" },
         "write": { "generated/**": "allow" },
         "edit": { "vendor/**": "deny" },
-        "bash": { "git status": "allow" },
+        "bash": { "git status": "allow", "**": "workspace.sandbox" },
         "powershell": { "Get-Location": "allow" },
         "list-*": "allow"
       },
-      "userShell": "pass",
+      "userShell": "workspace.sandbox",
       "sandbox": {
-        "network": { "*.example.com": "pass", "private.example.com": "deny" },
-        "filesystem": { "/**": "default", "./**": "pass", "./.env": "deny" }
+        "network": { "*.example.com": "allow", "private.example.com": "deny" },
+        "filesystem": { "": "default.sandbox", "./**": "allow", "./.env": "deny" }
       }
     }
   }
 }
 ```
 
-### Group Selection
+### Groups, Policy Types, Namespaces, and Immutability
 
-- **Default entry:** Omitting `defaultGroup` leaves entry selection to the next layer. An explicit `defaultGroup` can point to `default` or any visible group. Omit `groups` if you only need to select an already-defined group.
-- **Cross-layer visibility:** Trusted project files can reference global groups in `defaultGroup` and in rules, but cannot redefine them. Global files cannot reference project groups.
-- **Validation:** Duplicate definitions, missing references, and reference cycles are configuration errors.
-- **Built-in `default`:** The built-in `default` group cannot be redefined. If you are migrating an external `groups.default`, rename it and point `defaultGroup` to the new name.
+Every entry under `groups` declares a named **group** mapping policy **types** directly to their type-specific schemas, plus an optional `allowedEnvironmentVariables` array:
 
-### Tool Rule Actions
+- **Built-in types:** `tool`, `userShell`, and `sandbox` (distinct across all groups).
+- **Policy targets (`<group>.<type>` and `<type>` shorthand):** Reference any policy as `"<group>.<type>"` (for example `"default.tool"`, `"default.userShell"`, `"default.sandbox"`). Writing a bare known type name `"<type>"` (such as `"sandbox"` inside `"workspace.tool"` or `"workspace.userShell"`) is shorthand for `"<group>.<type>"` within the same group. Neither group names nor type names may contain `.`.
+- **Separate namespaces:** Group names and type names occupy separate namespaces—a group may be named `"tool"` or `"sandbox"` without colliding with the type `"tool"` or `"sandbox"`.
+- **Default entry (`defaultGroup`):** Omitting `defaultGroup` leaves entry selection to the next layer. Omit `groups` if you only need to select an already-defined group.
+- **Cross-layer visibility & immutability:** Built-in types (`tool`, `userShell`, `sandbox`), the built-in `"default"` group, 3rd-party registered types and groups, and global groups are all **immutable**—attempting to redefine or add keys to any of them in a later registration or config layer is an error. Trusted project files can reference global, 3rd-party, and built-in `"<group>.<type>"` targets; global files cannot reference project groups.
+- **Route restrictions & validation:** Duplicate definitions, missing references, unknown types, and reference cycles are configuration errors. Built-in `sandbox` policies cannot route to `tool` or `userShell` (directly or indirectly), and may route to `sandbox` or custom API-registered types; `userShell` policies can only route to `userShell` or `sandbox`; `tool` policies can only route to `tool` or `sandbox` (with `sandbox` restricted to supported sandbox-capable tools). Custom API-registered types validate their own routes and may reference built-in or custom targets.
 
-These actions are terminal decisions and cannot be used as group names under `groups`:
+### Tool Rule Outcomes
 
-| Action | Meaning |
+Tool rules resolve to either a terminal action (`allow`, `ask`, `deny`), a same-type `tool` group (delegation), or a cross-type `sandbox` group (confined execution). Terminal action names (`allow`, `deny`, `ask`, `allowRead`) cannot be used as group names under `groups`:
+
+| Outcome | Meaning |
 | --- | --- |
-| `allow` | Permit this rule and stop evaluation here—downstream rules are not consulted. |
-| `pass` | Permit this rule and continue evaluation—downstream rules still apply. |
-| `ask` | Require interactive approval, then continue with any applicable downstream rules. |
+| `allow` | Permit this call and **bypass the sandbox** for canonical tools. |
+| `<sandbox-group>` | Permit tool approval and **run confined** under that `sandbox` group (e.g. `"default.sandbox"`). |
+| `ask` | Require interactive approval, then continue with any applicable sandbox enforcement (using the active `defaultGroup`'s `sandbox` policy). |
 | `deny` | Block immediately before execution. |
 
-- **How `allow` and `pass` relate to the sandbox:** `allow` and `pass` do not themselves mean “bypass the sandbox” or “enforce the sandbox”—that is simply a consequence of whether evaluation stops at this rule or continues to subsequent rules. For canonical file, shell, and search tools (`read`, `write`, `edit`, `bash`, `powershell`, `grep`, `find`, `ls`, `fffind`, `ffgrep`, `fff-multi-grep`), `allow` stops evaluation at the tool rule and bypasses the sandbox, whereas `pass` routes the call to the sandbox rules.
 - **Confined aliases (`sandbox_*`):** Calling a `sandbox_*` alias explicitly requests confined execution, so `allow` on the original tool skips the alias's tool prompt without bypassing its sandbox checks.
-- **Unsupported routes for `pass`:** Configuring `pass` (in policy files or `/permission-groups tool pass`) for a tool selector without a supported downstream sandbox route (including `codemode`, arbitrary extension tools, alias names, or globs such as `*`/`**`) is a configuration error. If a supported tool configured with `pass` is called when no sandbox route is active (for example, after `/permission-groups sandbox filesystem yolo`), the call fails with an error and never runs unconfined.
+- **Supported sandbox routes:** Routing a tool selector to a `sandbox` group (in policy files or `/permission-groups tool <sandbox-group>`) is valid only for exact tool names with a supported sandbox route (`read`, `write`, `edit`, `bash`, `powershell`, `grep`, `find`, `ls`, `fffind`, `ffgrep`, `fff-multi-grep`)—targeting a `sandbox` group from `codemode`, arbitrary extension tools, alias names, or globs (`*`/`**`) is a configuration error. If a tool routed to a `sandbox` group is called when no sandbox route is active (for example, after `/permission-groups sandbox filesystem yolo`), the call fails with an error and never runs unconfined.
+- **Legacy `pass` / `passRead` removed:** Use a `sandbox` group name (such as `"default.sandbox"`) instead of `"pass"`, `"allow"` in sandbox resource rules instead of `"pass"`, and `"allowRead"` instead of `"passRead"`.
 
 ### Parameter Matching
 
@@ -126,7 +131,7 @@ For example, to allow one exact `codemode` snippet in a trusted project and ask 
   "defaultGroup": "workspace",
   "groups": {
     "workspace": {
-      "tools": { "codemode": { "text(1);\ntext(2);": "allow" } }
+      "tool": { "codemode": { "text(1);\ntext(2);": "allow" } }
     }
   }
 }
@@ -136,8 +141,8 @@ This allows that exact snippet and prompts for other `codemode` calls without ma
 
 #### Ordering and Globs
 
-- **`tools` object:** Rules are keyed by tool name or glob; arrays are not supported.
-- **Whole-tool rules:** Rules like `"read": "allow"`, `"write": "deny"`, and `"ffgrep": "ask"` apply regardless of path. Use `sandbox.filesystem` for shared sandbox path rules and `tools` for tool-specific globs.
+- **`tool` object:** Rules are keyed by tool name or glob; arrays are not supported.
+- **Whole-tool rules:** Rules like `"read": "allow"`, `"write": "deny"`, `"read": "default.sandbox"`, and `"ffgrep": "ask"` apply regardless of path. Use `sandbox` groups for shared filesystem path rules and `tool` groups for tool-specific globs.
 - **Specificity ranking:**
   1. **Tool selector:** Exact tool name beats a tool glob.
   2. **Argument match (within the same selector rank):** Exact argument > argument glob > whole-tool rule.
@@ -159,25 +164,25 @@ Relative paths (including `read`, `write`, and `edit` inputs) resolve against Pi
 - **Workspace boundaries:** An in-project link can match an in-project target (`*/e` can match `d/e` via `c -> d`). However, a project link that escapes the workspace cannot confer a match even under its original spelling. An explicit path outside the workspace can still match without symlink traversal.
 - **Fail-closed protections:** A conflicting `deny` reached through a valid link takes precedence. Invalid traversal fails closed if any path rule for the tool could reach `deny` or `ask`; otherwise, the path rules do not match. Symlink loops in the requested path always fail closed.
 
-### Group Fallback
+### Policy Fallback
 
-A matching selector can decide directly or delegate to another group for the same call:
+A matching selector can decide directly or delegate to another `"<group>.<type>"` target for the same call:
 
-- **Reachability, not rank:** A group reference controls reachability, not specificity rank. A branch with no explicit deciding rule contributes nothing, even if it defines sandbox rules. Only a miss across the entire applicable tree falls back to `ask`. The symlink and invalid-path protections above still apply.
-- **Universal fallback key (`""`):** Use the empty string `""` as a fallback to delegate to another group or set a fallback terminal action:
+- **Reachability, not rank:** A policy reference controls reachability, not specificity rank. A branch with no explicit deciding rule contributes nothing, even if its group defines sandbox rules. Only a miss across the entire applicable tree falls back to `ask`. The symlink and invalid-path protections above still apply.
+- **Universal fallback key (`""`):** Use the empty string `""` as a fallback to delegate to another policy target or set a fallback terminal action:
 
 | Scope | `""` behavior |
 | --- | --- |
-| `groups.<name>.tools` (top-level tool map) | Alias for `"**"` (matches any tool name including names with `/`, same specificity `[1, 1, 0, 0]`, accepts group names, terminal actions, or object argument rules). |
-| `tools.<tool>` argument maps (path tools, `bash`/`powershell`, `codemode`) | Universal fallback. Accepts group names or terminal actions (`allow`, `deny`, `ask`, `pass`; fallback specificity `[2]`, tying with string shorthand). |
-| `sandbox.network`, `sandbox.filesystem`, `sandbox.unixSockets`, `sandbox.unauthenticatedSocksProxy` | Universal fallback. Accepts group names or terminal actions (`allow`, `deny`, `ask`, `pass`, plus `allowRead` and `passRead` on `sandbox.filesystem`; fallback specificity `[2]`). |
+| `tool` policy (top-level tool map) | Alias for `"**"` (matches any tool name including names with `/`, same specificity `[1, 1, 0, 0]`, accepts same-type `<group>.tool` targets, terminal actions, or object argument rules). |
+| `tool` argument maps (path tools, `bash`/`powershell`, `codemode`) | Universal fallback. Accepts policy targets or terminal actions (`allow`, `deny`, `ask`, or a `<group>.sandbox` target on supported tools; fallback specificity `[2]`, tying with string shorthand). |
+| `sandbox` resource maps (`network`, `filesystem`, `unixSockets`, `unauthenticatedSocksProxy`) | Universal fallback. Accepts `<group>.sandbox` targets or terminal actions (`allow`, `deny`, `ask`, plus `allowRead` on `filesystem`; fallback specificity `[2]`). |
 
-- **Reserved keys and competition:** `""`, `"*"`, and `"**"` are not valid group names, and whitespace-only keys (such as `"   "`) are rejected everywhere. A `""` fallback is always reachable in its scope and its terminal rules compete directly with matching local rules—it is not tried only after a miss. Because `""` is separate from path patterns, you can combine delegation with a root rule in the same map: for example, `"filesystem": { "": "default", "/**": "allowRead" }` keeps the built-in filesystem baseline and credential protections while making otherwise-unmatched paths read-only.
+- **Reserved keys and competition:** `""`, `"*"`, and `"**"` are not valid group or type names, and whitespace-only keys (such as `"   "`) are rejected everywhere. A `""` fallback is always reachable in its scope and its terminal rules compete directly with matching local rules—it is not tried only after a miss. Because `""` is separate from path patterns, you can combine delegation with a root rule in the same map: for example, `"filesystem": { "": "default.sandbox", "/**": "allowRead" }` keeps the built-in filesystem baseline and credential protections while making otherwise-unmatched paths read-only.
 - **Pure pattern syntax for `*` and `**`:** Neither acts as a special named-fallback key:
-  - In `tools` and command arguments, `*` does not span `/` (use `""` or `"**"` for names containing `/`).
-  - In `sandbox.filesystem`, `"**"` keeps its sandbox-runtime glob meaning (matching files under the current working directory).
+  - In `tool` rules and command arguments, `*` does not span `/` (use `""` or `"**"` for names containing `/`).
+  - In `sandbox` `filesystem` rules, `"**"` keeps its sandbox-runtime glob meaning (matching files under the current working directory).
   - In `codemode`, source keys other than `""` are always literal (even `"*"`).
-- **Reusing a global group directly:** Name the group explicitly. For top-level `userShell`, shorthand `sandbox`, or shorthand `sandbox.<resource>`, write the group name directly—for example `"userShell": "default"`, `"sandbox": "default"` (delegating all four sandbox resources via `""` without affecting `userShell`), or `"network": "default"` inside `sandbox`.
+- **Reusing a global group directly:** Reference its `"<group>.<type>"` target explicitly. For `userShell`, shorthand `sandbox`, or shorthand `sandbox` resource entries, write the target directly—for example `"userShell": "default.sandbox"`, `"sandbox": "default.sandbox"`, or `"network": "default.sandbox"`.
 
 For example, with this global config (assuming no project policy and no symlinks):
 
@@ -186,17 +191,17 @@ For example, with this global config (assuming no project policy and no symlinks
   "defaultGroup": "workspace",
   "groups": {
     "workspace": {
-      "tools": {
+      "tool": {
         "write": {
-          "docs/index.md": "generated",
-          "docs/generated/**": "generated",
+          "docs/index.md": "generated.tool",
+          "docs/generated/**": "generated.tool",
           "docs/*.md": "ask",
           "docs/**": "deny"
         }
       }
     },
     "generated": {
-      "tools": { "write": { "docs/generated/**": "allow" } }
+      "tool": { "write": { "docs/generated/**": "allow" } }
     }
   }
 }
@@ -211,20 +216,19 @@ For example, with this global config (assuming no project policy and no symlinks
 
 ### Built-in Policy
 
-The immutable [built-in configuration](extensions/default-config.json) is selected when neither config file picks an entry group, or when reached via explicit delegation. Its optional verified Unix socket and managed SOCKS listener rules are not implicit grants for other entry groups.
+The immutable [built-in configuration](extensions/default-config.json) defines `default.tool`, `default.userShell`, and `default.sandbox`, which are selected when neither config file overrides `defaultGroup`, or when reached via explicit delegation. Its optional verified Unix socket and managed SOCKS listener rules are not implicit grants for other sandbox groups.
 
-| Tools | Default decision |
+| Tools (`default.tool`) | Default decision |
 | --- | --- |
-| `read`, `grep`, `find`, `ls`, `ffgrep`, `fffind` | `pass` for the project root or a descendant; otherwise `ask` where the call passes validation. |
+| `read`, `grep`, `find`, `ls`, `ffgrep`, `fffind` | Routed to `default.sandbox` (skips tool approval; runs under `default.sandbox`). |
 | `codemode` | `allow`; the extension does not sandbox the call itself. |
 | `write`, `edit`, `fff-multi-grep`, and other original tools | `ask`. |
 
-Sandbox aliases inherit the corresponding original tool's policy.
+`default.userShell` routes operator `!`/`!!` shells to `default.sandbox`. Sandbox aliases inherit the corresponding original tool's policy.
 
-- **Path qualification for `pass`:** Searches with no path use the project root. Outside paths (including symlink escapes) and indeterminate scopes do not qualify for `pass`. Configuring `pass` for a tool selector without a supported downstream sandbox route (including `codemode`, arbitrary extension tools, or globs) is a configuration error, and calling a `pass` rule when no confined route is active fails with an error rather than running unconfined.
-- **Shipped filesystem baseline:** `pass` skips tool approval, not applicable sandbox checks. When the sandbox applies, the shipped filesystem policy:
-  - Passes reads and writes within the project subtree and `/tmp` (`"./**": "pass"`, `"/tmp": "pass"`), and defaults to `ask` outside those paths (except for explicitly denied credential paths such as `./.env`, `./.netrc`, and `~/.ssh`), unless a user or project group opts into `"/**": "allowRead"` / `"/**": "passRead"` or approves a root read grant.
-  - Carves out only exact `passRead` exceptions from the home SSH denial, including `authorized_keys`, `known_hosts`, and selected public keys. Each exception requires an existing regular file at the configured path, with no symlinks or hard links. Project `.ssh` stays denied unless it is the actual home `.ssh` directory.
+- **Shipped filesystem baseline (`default.sandbox`):** Routing to `default.sandbox` skips tool approval, not applicable sandbox checks. When the sandbox applies, `default.sandbox`:
+  - Allows reads and writes within the project subtree and `/tmp` (`"./**": "allow"`, `"/tmp": "allow"`), and defaults to `ask` outside those paths (except for explicitly denied credential paths such as `./.env`, `./.netrc`, and `~/.ssh`), unless a user or project group opts into `"/**": "allowRead"` or approves a root read grant.
+  - Carves out only exact `allowRead` exceptions from the home SSH denial, including `authorized_keys`, `known_hosts`, and selected public keys. Each exception requires an existing regular file at the configured path, with no symlinks or hard links. Project `.ssh` stays denied unless it is the actual home `.ssh` directory.
 - **Credential denial limits:** This is not a recursive credential-name filter—nested credentials and differently named files (such as `./service/.env` or `./.env.staging`) need explicit rules. A broad custom grant does not replace a more specific shipped credential denial. An equally specific project rule can win only when `allowProjectPolicyLooseningGlobal` is enabled, and independent confinement checks still apply.
 
 ## Slash Command
@@ -242,27 +246,27 @@ Use `/permission-groups` to temporarily turn enforcement off (`yolo`) or back on
 
 `enforce` resumes the selected layers while keeping their existing session rules and grants.
 
-- **Tool-only YOLO:** Sandboxed tools still run under the selected sandbox. This is not equivalent to a configured `pass` rule.
+- **Tool-only YOLO:** Sandboxed tools still run under the selected sandbox. This is not equivalent to a configured `allow` bypass.
 - **One resource layer off:** The remaining layer still applies to confined shell calls if enabled and still requires a working OS backend. Shell calls never fall back to unwrapped execution. With filesystem YOLO active, inline filesystem requests cannot grant access.
 - **Both resource layers off:** Original shell and search tools follow ordinary tool policy, and confined aliases do not run. Even with all three layers off, Pi's own tool validation and other extensions still apply.
-- **Operator shell toggle:** `userShell yolo` skips configured `userShell` rules so operator `!`/`!!` shells run outside the sandbox, and `userShell enforce` restores configured `userShell` enforcement (honoring configured `allow`, `pass`, and `deny`). Neither `userShell` mode affects agent `bash` or `powershell`, and global or `sandbox` aggregate toggles do not reset it. With both sandbox resource layers off, operator shells run unwrapped regardless of `userShell`. Starting or reloading the session restores `userShell` enforcement.
+- **Operator shell toggle:** `userShell yolo` skips configured `userShell` rules so operator `!`/`!!` shells run outside the sandbox, and `userShell enforce` restores configured `userShell` enforcement (honoring configured `allow`, `deny`, or a `sandbox` group). Neither `userShell` mode affects agent `bash` or `powershell`, and global or `sandbox` aggregate toggles do not reset it. With both sandbox resource layers off, operator shells run unwrapped regardless of `userShell`. Starting or reloading the session restores `userShell` enforcement.
 
 ### Session Rules
 
 Add temporary rules for the current session without editing policy files:
 
 ```text
-/permission-groups tool allow|deny|pass <tool-pattern> [<argument-pattern> ...]
-/permission-groups sandbox filesystem allow|allowRead|deny|pass|passRead <path-pattern> ...
-/permission-groups sandbox network allow|deny|pass <domain-pattern> ...
-/permission-groups sandbox unixSockets allow|deny|pass <path-pattern> ...
-/permission-groups sandbox unauthenticatedSocksProxy allow|deny|pass <listener-endpoint-glob> ...
+/permission-groups tool allow|deny|<sandbox-group> <tool-pattern> [<argument-pattern> ...]
+/permission-groups sandbox filesystem allow|allowRead|deny <path-pattern> ...
+/permission-groups sandbox network allow|deny <domain-pattern> ...
+/permission-groups sandbox unixSockets allow|deny <path-pattern> ...
+/permission-groups sandbox unauthenticatedSocksProxy allow|deny <listener-endpoint-glob> ...
 ```
 
 Examples:
 
 ```text
-/permission-groups tool pass read "release notes/**" docs/**
+/permission-groups tool default.sandbox read "release notes/**" docs/**
 /permission-groups tool deny bash 'git push *'
 /permission-groups sandbox filesystem allowRead "release notes/**" docs
 /permission-groups sandbox network allow '*.example.com' api.example.net
@@ -292,11 +296,11 @@ Session rules win over configured rules, **including protected global denies**, 
 | `fffind`, `ffgrep`, `fff-multi-grep` | `sandbox_fffind`, `sandbox_ffgrep`, `sandbox_fff-multi-grep` | No guarded canonical route; use an alias with filesystem enforcement active (each FFF tool is supported only when it exists in the tool registry) |
 
 - **Startup binding:** After startup or reload, the extension overrides a canonical tool only when Pi provides it (`builtin`, not overridden by a third-party extension). Binding runs in the first `before_agent_start`, after all `session_start` and `resources_discover` handlers finish and before Pi selects the tool loadout for that request.
-- **Owned vs. unowned canonical routes:** When owned, the canonical tool accepts `filesystemAccess` and does not redirect to `sandbox_*`. When not owned, canonical calls whose tool policy resolves to `pass` or `ask` (or with tool enforcement off) under an active sandbox layer are blocked and redirect to the corresponding `sandbox_*` alias with its registered parameter schema, without telling the model to retry the canonical tool. An explicit tool `allow` bypasses the sandbox and lets the canonical tool run unconfined.
+- **Owned vs. unowned canonical routes:** When owned, the canonical tool accepts `filesystemAccess` and does not redirect to `sandbox_*`. When not owned, canonical calls whose tool policy resolves to a `sandbox` group or `ask` (or with tool enforcement off) under an active sandbox layer are blocked and redirect to the corresponding `sandbox_*` alias with its registered parameter schema, without telling the model to retry the canonical tool. An explicit tool `allow` bypasses the sandbox and lets the canonical tool run unconfined.
 - **Always-available aliases:** All 11 supported tools (`bash`, `powershell`, `grep`, `find`, `ls`, `read`, `write`, `edit`, `fffind`, `ffgrep`, `fff-multi-grep`) always expose `sandbox_*` aliases regardless of canonical ownership (each FFF tool is supported only when that tool exists in the tool registry). With the relevant layers off, known owners follow ordinary tool policy. Neither route falls back to unconfined execution when required confinement is unavailable.
 - **OS isolation vs. native path checks:** Guarded shell and search tools use the same checks as their stock aliases, and both routes follow the original tool's policy. `ls` and the file tools (`read`, `write`, `edit`) use native path checks rather than OS process isolation; these checks are not atomic protection against concurrent filesystem changes.
 - **Pi 1.8.0 ownership limitation:** The SDK can label custom tools supplied through `baseToolsOverride` as `builtin`, so this extension cannot distinguish them from stock tools and may replace them. Registry ownership checks are best-effort because the public API does not attest which implementation Pi retained for dispatch. Model runs must wait for startup binding or reload to finish—starting a run from discovery or before awaiting bind/reload is unsupported. Peers are expected to finish registering guarded canonical and `sandbox_*` names by the end of discovery; peer registrations after discovery (including in a later `before_agent_start` handler) are unsupported.
-- **Unsupported routes for `pass`:** Configuring `pass` for tool selectors without a supported downstream sandbox route (such as `codemode`, arbitrary extension tools, alias names, or globs) is a configuration error. For FFF tools (`fffind`, `ffgrep`, `fff-multi-grep`), `pass` is valid in configuration and routes through their `sandbox_*` aliases rather than their original tool names.
+- **Unsupported routes for sandbox group targets:** Configuring a `sandbox` group target for tool selectors without a supported downstream sandbox route (such as `codemode`, arbitrary extension tools, alias names, or globs) is a configuration error. For FFF tools (`fffind`, `ffgrep`, `fff-multi-grep`), routing to a `sandbox` group is valid in configuration and routes through their `sandbox_*` aliases rather than their original tool names.
 
 ### Alias Availability and Options
 
@@ -335,46 +339,46 @@ Session rules win over configured rules, **including protected global denies**, 
 
 ### Operator Shell (`!` and `!!`)
 
-Pi's operator shell runs inside the OS sandbox by default. It applies the active sandbox layers and any group selected by the command, without requesting agent tool approval. `!!` still excludes output from agent context.
+Pi's operator shell is controlled by the `userShell` policy type (default entry `default.userShell`, which routes to `default.sandbox`). When omitted on a custom `defaultGroup`, it defaults to `sandbox` (that group's `sandbox` policy, or an empty sandbox defaulting to `ask`). It applies the active sandbox layers without requesting agent tool approval. `!!` still excludes output from agent context.
 
 | `userShell` value | Effect |
 | --- | --- |
-| `pass` | Wrap without prompting (also the default when omitted). |
+| `<group>.sandbox` or `sandbox` | Wrap without prompting under that `sandbox` policy (default `sandbox`). |
+| `ask` | Prompt for single-command approval (`Allow` / `Deny`); on `Allow`, still run confined inside the sandbox. |
 | `deny` | Block. |
 | `allow` | Run outside the sandbox. |
-| Visible group name | Resolve its `userShell` without importing sandbox resource rules. |
+| `<group>.userShell` | Delegate to another visible `userShell` policy. |
 
-- **Precedence:** Every applicable `userShell` rule is treated as equally specific and resolved with the same action and layer tie-breaks. Omitted `userShell` defaults to `pass`. Resolving `userShell` to `ask` is a configuration error. Session operator-shell toggles keep their priority.
+- **Validation and precedence:** Configuring `userShell` as `allowRead` or routing it (directly or indirectly) to a `tool` policy is a configuration error. Session operator-shell toggles keep their priority.
 - **Unavailable approval or confinement:** The command never falls back to unwrapped execution. Network access that requires a separate approval is denied unless an existing session host grant covers it—there is no second prompt.
-- **Legacy booleans:** Use `pass` for `true` and `allow` for `false`.
 
 ### Sandbox Resource Rules
 
-In `groups.<name>`, `sandbox` can be either an object of per-resource entries (`network`, `filesystem`, `unixSockets`, `unauthenticatedSocksProxy`) or a shorthand string. Likewise, each resource key inside an object-valued `sandbox` can be either a pattern-to-target map or a shorthand string:
+In a group's `sandbox` entry, the value can be either an object of per-resource entries (`network`, `filesystem`, `unixSockets`, `unauthenticatedSocksProxy`) or a shorthand string. Likewise, each resource key inside an object-valued `sandbox` can be either a pattern-to-target map or a shorthand string:
 
 | Form | Behavior |
 | --- | --- |
-| `sandbox: "<action>"` (`allow`, `deny`, `ask`, `pass`) | Applies as the broadest catch-all across all four resources (`network: "*"`, `filesystem: "/"`, `unauthenticatedSocksProxy: "127.0.0.1:*"`, and a catch-all `unixSockets` wildcard). Does not affect top-level `userShell`. `allowRead` and `passRead` are rejected here. |
-| `sandbox: "<group>"` | Delegates all four sandbox resources to that visible group via `""` without affecting `userShell`. |
-| `sandbox.<resource>: "<action>"` | Applies as the broadest catch-all for that resource. `allowRead` and `passRead` are accepted on `sandbox.filesystem` and rejected at parse time on `network`, `unixSockets`, and `unauthenticatedSocksProxy`. |
-| `sandbox.<resource>: "<group>"` | Delegates that resource to the named visible group via `""` without affecting `userShell` (for example, `"network": "default"` or `"filesystem": "default"`). |
-| `sandbox.<resource>: { ... }` | Pattern-to-target map accepting `pass`, `allow`, `deny`, `ask`, another visible group name (and `allowRead` / `passRead` on `filesystem`). |
+| `sandbox: "<action>"` (`allow`, `deny`, `ask`) | Applies as the broadest catch-all across all four resources (`network: "*"`, `filesystem: "/"`, `unauthenticatedSocksProxy: "127.0.0.1:*"`, and a catch-all `unixSockets` wildcard). `allowRead` is rejected here. |
+| `sandbox: "<group>.sandbox"` | Delegates all four sandbox resources to that visible `sandbox` policy via `""`. |
+| `sandbox.<resource>: "<action>"` | Applies as the broadest catch-all for that resource. `allowRead` is accepted on `filesystem` and rejected at parse time on `network`, `unixSockets`, and `unauthenticatedSocksProxy`. |
+| `sandbox.<resource>: "<group>.sandbox"` | Delegates that resource to the named visible `sandbox` policy via `""` (for example, `"network": "default.sandbox"` or `"filesystem": "default.sandbox"`). |
+| `sandbox.<resource>: { ... }` | Pattern-to-target map accepting `allow`, `deny`, `ask`, another visible `sandbox` policy target (and `allowRead` on `filesystem`). |
 
-- **No implicit fallback for omitted resources:** Any omitted resource key (`network`, `filesystem`, `unixSockets`, `unauthenticatedSocksProxy`) does **not** fall back to `"default"` or the active global group. Unmatched lookups default to `ask`, and Unix sockets or unauthenticated SOCKS are blocked unless explicitly allowed. Delegate explicitly using shorthand or `""` (for example, `"network": "default"`, `"network": { "": "default" }`, `"filesystem": { "": "default", "/**": "allowRead" }`, or `"sandbox": "default"`).
-- **Action semantics:** Across all rule kinds, `allow` permits the rule and stops evaluation there (unreached downstream rules are no longer consulted), whereas `pass` permits the rule and lets evaluation continue so other rules still apply (configuring `pass` on a tool selector without a supported downstream sandbox route is a configuration error). Sandbox `pass` and `allow` grant only the matching resource check; for filesystem rules, both permit reads and writes. `allowRead` permits read and stops evaluation (resolves to `allow` for read and `deny` for write without a grant prompt), while `passRead` permits read and continues evaluation (resolves to `pass` for read and `deny` for write without a grant prompt). Both `allowRead` and `passRead` are reserved (not valid group names) and are valid only when finally resolved for `sandbox.filesystem`. Configuring `allowRead` or `passRead` on `tools`, `userShell`, or other sandbox resources is a configuration error only if a decision actually resolves to it, not when shadowed or unreachable; configuring `pass` on an unsupported tool selector is rejected immediately when loading configuration.
-- **Group overlays:** All sandbox-bearing groups reached by matching tool branches participate alongside the selected entry, even if a branch did not win the tool decision. Resource references act as gates; the deciding resource pattern determines specificity. Tool and sandbox approvals remain separate.
+- **No implicit fallback for omitted resources:** Any omitted resource key (`network`, `filesystem`, `unixSockets`, `unauthenticatedSocksProxy`) does **not** fall back to `"default.sandbox"` or the active global group. Unmatched lookups default to `ask`, and Unix sockets or unauthenticated SOCKS are blocked unless explicitly allowed. Delegate explicitly using shorthand or `""` (for example, `"network": "default.sandbox"`, `"network": { "": "default.sandbox" }`, `"filesystem": { "": "default.sandbox", "/**": "allowRead" }`, or `"sandbox": "default.sandbox"`).
+- **Action semantics:** Inside `sandbox` policies, `allow` grants the matching resource check (for `filesystem`, both reads and writes), `ask` prompts, and `deny` blocks. `allowRead` is a reserved `filesystem`-only action that permits reads (`allow`) and denies writes (`deny`) without a grant prompt; using `allowRead` on `tool`, `userShell`, or non-`filesystem` sandbox resources is a configuration error.
+- **Selected sandbox policy:** When a `tool` rule routes directly to a `sandbox` policy, that sandbox policy is evaluated for the call; otherwise the active `defaultGroup`'s `sandbox` policy is used. Resource references act as gates; the deciding resource pattern determines specificity. Tool and sandbox approvals remain separate.
 
-#### Network (`sandbox.network`)
+#### Network (`network`)
 
-- **Patterns:** Use an exact hostname/address, `*.example.com` (subdomains at any depth, excluding the apex; requires at least two labels after `*.`), or `""` for fallback (group name or terminal action). In object maps and session rules, bare `"*"` is accepted **only** for `"deny"`—mirroring `@brglng/sandbox-runtime`'s `deniedDomains` vs. `allowedDomains` schema—and is rejected for `allow`, `pass`, `ask`, or group names. Bare `"**"` is always rejected. Use string shorthand (`"network": "pass"`, `"allow"`, `"ask"`, or `"deny"`) or `""` for catch-all actions.
+- **Patterns:** Use an exact hostname/address, `*.example.com` (subdomains at any depth, excluding the apex; requires at least two labels after `*.`), or `""` for fallback (group name or terminal action). In object maps and session rules, bare `"*"` is accepted **only** for `"deny"`—mirroring `@brglng/sandbox-runtime`'s `deniedDomains` vs. `allowedDomains` schema—and is rejected for `allow`, `ask`, or group names. Bare `"**"` is always rejected. Use string shorthand (`"network": "allow"`, `"ask"`, or `"deny"`) or `""` for catch-all actions.
 - **Precedence:** Exact matches beat longer suffixes, which beat the catch-all.
 - **Syntax:** Use ASCII hostnames (punycode for internationalized names). Ports, URL schemes, paths, and other wildcard syntax are not supported.
-- **Built-in:** The shipped `"network": "pass"` rule permits otherwise-unmatched valid destinations through the runtime's proxies, not direct outbound connections.
+- **Built-in:** The shipped `"network": "allow"` rule in `default.sandbox` permits otherwise-unmatched valid destinations through the runtime's proxies, not direct outbound connections.
 - **Approval:** Configured `ask` rules still require approval, and an unavailable approval route means denial. A session grant covers only the exact host.
 
-#### Filesystem (`sandbox.filesystem`)
+#### Filesystem (`filesystem`)
 
-- **Paths:** Use literal paths (a directory covers its subtree), append `/**` to name a subtree explicitly, use glob patterns (`*`, `**`, `?`, `[...]`, including globs with trailing `/**` such as `src/*/**`), or use `""` for fallback (group name or terminal action, including `allowRead` and `passRead`). Paths may be absolute, project-relative, or start with `~/`. Variable substitution and `..` are not supported. These restrictions do not affect `tools` argument globs.
+- **Paths:** Use literal paths (a directory covers its subtree), append `/**` to name a subtree explicitly, use glob patterns (`*`, `**`, `?`, `[...]`, including globs with trailing `/**` such as `src/*/**`), or use `""` for fallback (group name or terminal action, including `allowRead`). Paths may be absolute, project-relative, or start with `~/`. Variable substitution and `..` are not supported. These restrictions do not affect `tool` argument globs.
 - **Precedence:** For literal rules, the closest matching ancestor wins, and the built-in root catch-all ranks last. Supported rich globs outrank literal ancestors and are ranked by glob specificity. A denial on any resolved path spelling blocks access.
 - **Native checks:** Native tools also check filesystem identity for aliases, including existing parents of new paths, and conservatively honor restrictions when an unresolved spelling may be an alias.
 
@@ -384,11 +388,11 @@ See [Platform Support and Requirements](#platform-support-and-requirements) for 
 
 With the network layer active, Unix sockets are blocked unless a rule explicitly permits access.
 
-- **Patterns:** Use a concrete socket path, an explicit subtree ending in `/**` (such as `/path/to/dir/**`), or `""` for fallback (group name or terminal action). Bare `"*"`, `"**"`, `"/**"`, and other glob patterns are rejected in object maps; use string shorthand (`"unixSockets": "allow"|"deny"|"ask"|"pass"`) or `""` for catch-all rules.
+- **Patterns:** Use a concrete socket path, an explicit subtree ending in `/**` (such as `/path/to/dir/**`), or `""` for fallback (group name or terminal action). Bare `"*"`, `"**"`, `"/**"`, and other glob patterns are rejected in object maps; use string shorthand (`"unixSockets": "allow"|"deny"|"ask"`) or `""` for catch-all rules.
 - **macOS:** With a capable runtime, a literal allows one socket path, and the pinned runtime also supports explicit `/**` subtrees. Relative paths resolve against the project and `~/` against home. Aliased paths and subtree grants with denied descendants that the backend cannot represent are rejected. Literal sockets outrank subtrees, and narrower matching subtrees outrank broader ones.
 - **Linux, Android, and Windows:** Unix sockets cannot be granted by path.
-- **Catch-all (`allowAllUnixSockets`):** When a string-valued `sandbox` or `sandbox.unixSockets` resolves Unix sockets to `allow` or `pass`, the runtime enables `allowAllUnixSockets` on both macOS and Linux (on Linux, this also unblocks `AF_VSOCK`). Any overlapping explicit `deny` or `ask` Unix socket rule is rejected because the backend allowlist cannot carve out a denial inside an all-sockets grant.
-- **Rules:** `allowRead` and `passRead` are valid only for filesystem rules—resolving a Unix socket rule to `allowRead` or `passRead` is a configuration error (allowing a socket does not make its protocol read-only). User-configured rules do not support environment patterns and are not silently omitted.
+- **Catch-all (`allowAllUnixSockets`):** When a string-valued `sandbox` or `sandbox.unixSockets` resolves Unix sockets to `allow`, the runtime enables `allowAllUnixSockets` on both macOS and Linux (on Linux, this also unblocks `AF_VSOCK`). Any overlapping explicit `deny` or `ask` Unix socket rule is rejected because the backend allowlist cannot carve out a denial inside an all-sockets grant.
+- **Rules:** `allowRead` is valid only for filesystem rules—resolving a Unix socket rule to `allowRead` is a configuration error (allowing a socket does not make its protocol read-only). User-configured rules do not support environment patterns and are not silently omitted.
 - **Shipped SSH agent exception:** The host Pi process's `SSH_AUTH_SOCK` is explicitly listed in the shipped group's `allowedEnvironmentVariables`. It must name an existing socket at an absolute, unaliased path. An unset or unusable value, a policy restriction, or a backend without exact socket support omits only this shipped exception, and the rule never injects the variable into isolated tool environments.
   - **Security note:** Agent socket access lets sandboxed commands request signatures with keys loaded in the agent—use an agent containing only keys you intend to delegate. The default does not grant private-key reads or direct outbound networking. Git over SSH still requires a proxy-capable transport and trusted host keys (for example, in the permitted `known_hosts` file).
 
@@ -399,11 +403,11 @@ These rules match the runtime-owned host listener `127.0.0.1:<assigned-port>`, n
 - **Endpoints:** Use a literal (`127.0.0.1:45678`), a loopback listener glob (`127.0.0.1:*` or `127.0.0.1:45[0-9]??`), or `""` for fallback (group name or terminal action). Supported operators are `*`, `?`, and simple digit classes. `localhost:` normalizes to `127.0.0.1:` without a DNS lookup. Both host and port are required; bare `"*"` and `"**"` are rejected in object maps (use string shorthand or `""` for a catch-all rule).
 - **Migration:** Destination-only patterns such as `*.example.com` are rejected. Move them to `sandbox.network` and add a separate listener rule only if you intend to permit no-auth access.
 - **Listener by platform:** macOS uses the host listener directly. On Linux, the workload's namespace-local listener (port 1080) forwards through a Unix socket bridge; rules still match the assigned host endpoint, not port 1080 or the bridge socket path.
-- **Shipped rule:** On capable macOS and Linux runtimes, `"${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}": "pass"` passes the managed listener. This whole-pattern variable must appear in the declaring group's `allowedEnvironmentVariables`. It resolves only from the runtime's listener, never from or into a process environment. Session rules use literal endpoints or globs, not variables.
+- **Shipped rule:** On capable macOS and Linux runtimes, `"${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}": "allow"` permits the managed listener. This whole-pattern variable must appear in the declaring group's `allowedEnvironmentVariables`. It resolves only from the runtime's listener, never from or into a process environment. Session rules use literal endpoints or globs, not variables.
 - **Precedence and network interaction:** For a verified no-auth CONNECT listener, one ranked endpoint decision is chosen: exact literals outrank the runtime variable, which outranks globs (ranked by more literal characters, then fewer wildcards), with the same session override and tie-breaks.
   - A missing SOCKS decision, SOCKS `deny` or `ask`, or an unknown listener does not permit unauthenticated access.
-  - A SOCKS `allow` or `pass` permits the listener unless an equally or more specific configured `sandbox.network` rule for its host applies (an exact network host ties an exact SOCKS endpoint; network `*` is less specific than an endpoint rule).
-  - When a `sandbox.network` rule wins, `deny` blocks the no-auth CONNECT, `allow` or `pass` permits the listener, and `ask` prompts for listener approval.
+  - A SOCKS `allow` permits the listener unless an equally or more specific configured `sandbox.network` rule for its host applies (an exact network host ties an exact SOCKS endpoint; network `*` is less specific than an endpoint rule).
+  - When a `sandbox.network` rule wins, `deny` blocks the no-auth CONNECT, `allow` permits the listener, and `ask` prompts for listener approval.
 - **Approval scope:** **Allow** applies to one CONNECT. **Allow in this session** applies only to the same SOCKS selector, winning network `ask` rule, and tool policy scope—this can include a new verified managed port if the same selector still matches, but an exact port never authorizes another port. Neither choice approves the requested destination, and a live denial overrides earlier approval.
 - **Requiring authentication:** To require authentication on every managed port, allowlist `PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT` in the declaring group and set its whole-pattern selector to `deny`. A configured endpoint glob does not outweigh the shipped runtime selector, though an exact endpoint rule still outranks it.
 - **Scope and runtime notes:**
@@ -421,11 +425,11 @@ Sandbox key syntax and platform semantics align with `@brglng/sandbox-runtime`:
 | `sandbox.filesystem` literal path or trailing `/**` | Native Seatbelt `subpath` rules (covers path and subtree) | Native bind mounts (`--bind`/`--ro-bind`) and `tmpfs`/`/dev/null` masks | Concrete normalized paths with ACL / sandbox rules |
 | `sandbox.filesystem` `*`, `**`, `?`, `[...]` (including globs with trailing `/**` such as `src/*/**`) | Live Seatbelt `regex` rules (dynamically matches new files); `deny`/`ask` globs also cover their subtrees | Expanded at launch time by walking the static base directory into existing concrete paths (launch-time snapshot) | Only `*` and `?` are glob metacharacters (`[` and `]` are literal filename characters); expanded case-insensitively at launch time |
 | `sandbox.network` exact host, `*.example.com`, bare `*` (`deny` only), string shorthand | Proxy-based host filtering (`*` is `deniedDomains`-only; `**` rejected) | Proxy-based host filtering (`*` is `deniedDomains`-only; `**` rejected) | Proxy-based host filtering (`*` is `deniedDomains`-only; `**` rejected) |
-| `sandbox.unixSockets` literal path, `/dir/**`, string shorthand | Literal (`allowUnixSocketPaths`), subtree (`allowUnixSockets`), or catch-all (`allowAllUnixSockets`); bare `*`/`**` rejected | Per-path grants rejected (`seccomp` cannot filter by path); string shorthand `allow`/`pass` enables `allowAllUnixSockets` (also unblocks `AF_VSOCK`); bare `*`/`**` rejected | Per-path grants rejected; bare `*`/`**` rejected |
-| `sandbox.unauthenticatedSocksProxy` `127.0.0.1:<port>`, `127.0.0.1:*`, string shorthand | Matches host loopback listener (`*`, `?`, digit classes); bare `*`/`**` rejected | Matches assigned host loopback listener behind namespace bridge; bare `*`/`**` rejected | Not used (no scoped unauthenticated SOCKS listener path); bare `*`/`**` rejected |
-| `""` in any sandbox resource map | Universal fallback (group names or terminal actions; `allowRead` and `passRead` on `filesystem`) | Universal fallback (group names or terminal actions; `allowRead` and `passRead` on `filesystem`) | Universal fallback (group names or terminal actions; `allowRead` and `passRead` on `filesystem`) |
+| `unixSockets` literal path, `/dir/**`, string shorthand | Literal (`allowUnixSocketPaths`), subtree (`allowUnixSockets`), or catch-all (`allowAllUnixSockets`); bare `*`/`**` rejected | Per-path grants rejected (`seccomp` cannot filter by path); string shorthand `allow` enables `allowAllUnixSockets` (also unblocks `AF_VSOCK`); bare `*`/`**` rejected | Per-path grants rejected; bare `*`/`**` rejected |
+| `unauthenticatedSocksProxy` `127.0.0.1:<port>`, `127.0.0.1:*`, string shorthand | Matches host loopback listener (`*`, `?`, digit classes); bare `*`/`**` rejected | Matches assigned host loopback listener behind namespace bridge; bare `*`/`**` rejected | Not used (no scoped unauthenticated SOCKS listener path); bare `*`/`**` rejected |
+| `""` in any sandbox resource map | Universal fallback (group names or terminal actions; `allowRead` on `filesystem`) | Universal fallback (group names or terminal actions; `allowRead` on `filesystem`) | Universal fallback (group names or terminal actions; `allowRead` on `filesystem`) |
 
-- **Platform glob semantics:** Sandbox filesystem glob resolution follows the running platform's sandbox backend rules. On POSIX platforms (macOS, Linux, Android), `*` matches within one path segment, `**` spans path segments (`**/` matches zero or more directories), `?` matches one non-separator character, and `[...]` matches a character set (`^`, `!`, `*`, and `?` are literal members inside `[...]`, and invalid or unclosed brackets are treated as literal text). On macOS, `deny`/`ask` globs cover their subtrees without widening `allow`/`pass`/`allowRead`/`passRead` read grants. On Windows, `[` and `]` are literal characters and only `*` and `?` trigger glob expansion.
+- **Platform glob semantics:** Sandbox filesystem glob resolution follows the running platform's sandbox backend rules. On POSIX platforms (macOS, Linux, Android), `*` matches within one path segment, `**` spans path segments (`**/` matches zero or more directories), `?` matches one non-separator character, and `[...]` matches a character set (`^`, `!`, `*`, and `?` are literal members inside `[...]`, and invalid or unclosed brackets are treated as literal text). On macOS, `deny`/`ask` globs cover their subtrees without widening `allow`/`allowRead` read grants. On Windows, `[` and `]` are literal characters and only `*` and `?` trigger glob expansion.
 - **macOS globs:** The runtime rejects conflicting glob overlap, grants that may intersect a deny, and read-only rules that conflict with narrower write grants.
 - **Linux / Android mounts:** Because bubblewrap cannot evaluate regexes at runtime, globs are expanded against the filesystem at launch time. New host paths outside a mounted denial are not continuously monitored until a new launch. Verified SSH files and supported read-only snapshots are mounted read-only without exposing the rest of the directory.
 - **All backends:** A named filesystem branch combining a rich glob with another path pattern must have a provably representable intersection with its gates—an identical glob or an enclosing literal ancestor gate is supported, whereas a partially overlapping or ambiguous gate that would require a new pattern is rejected at compilation. An `allow` inside a literal denied subtree is rejected where precedence cannot be preserved, except for the verified built-in exact public SSH files and supported Linux/Android snapshots above. Restrictions that conflict with required runtime paths fail closed, and unrepresentable policy never silently falls back to weaker permissions.
@@ -448,8 +452,8 @@ This check inspects POSIX metadata only: it relies on macOS system-volume protec
 
 ### Shell Access
 
-- **Reads:** Under the shipped default policy, root read resolves to `ask` (see [Backend Limits on Grants](#backend-limits-on-grants)), so a confined shell cannot launch until you either approve `{ "path": "/", "kind": "read", ... }` via `filesystemAccess` or configure an explicit root read rule (such as `"/**": "allowRead"` or `"/**": "passRead"`). Once root read is permitted, the shell can read ordinary paths outside the project; current backends cannot enforce a general `ask` rule for all reads outside the workspace, so configure specific path restrictions instead.
-- **Writes:** The shell needs an allowed path, except for runtime scratch space (such as `/tmp/agents`) and required devices. The shipped `default` group passes `/tmp` (including `/private/tmp` on macOS); custom groups that do not delegate to `default` have no implicit write grant for `/tmp`. Explicit restrictions must still be enforced or execution is refused. These exceptions apply only to shell calls, not native path tools.
+- **Reads:** Under the shipped default policy, root read resolves to `ask` (see [Backend Limits on Grants](#backend-limits-on-grants)), so a confined shell cannot launch until you either approve `{ "path": "/", "kind": "read", ... }` via `filesystemAccess` or configure an explicit root read rule (such as `"/**": "allowRead"`). Once root read is permitted, the shell can read ordinary paths outside the project; current backends cannot enforce a general `ask` rule for all reads outside the workspace, so configure specific path restrictions instead.
+- **Writes:** The shell needs an allowed path, except for runtime scratch space (such as `/tmp/agents`) and required devices. The shipped `default.sandbox` group allows `/tmp` (including `/private/tmp` on macOS); custom sandbox groups that do not delegate to `default.sandbox` have no implicit write grant for `/tmp`. Explicit restrictions must still be enforced or execution is refused. These exceptions apply only to shell calls, not native path tools.
 - **Denials and retry guidance:** OS filesystem denials do **not** synchronously open an approval dialog. On both macOS and Linux, when the sandbox executor fails or denies filesystem access (including non-zero exits with macOS `kernel-denial` or Linux `possible-blocked-write` path hints), the tool surfaces:
   - The failed path or path hint (if any)
   - The executor error code and full message
@@ -470,12 +474,12 @@ When you independently know the exact path and access type, and the effective po
 }
 ```
 
-Tool approval and filesystem approval are separate. `filesystemAccess` does not change how tool policy matches commands, search arguments, or operation paths, and is rejected on unconfined routes. When a tool call includes `filesystemAccess`, the extension evaluates policy (`deny` blocks, `ask` prompts in the extension, `allow`/`pass` proceeds) and passes the approved request straight to the sandbox executor without preflighting whether it will compile or succeed; if the executor fails again for any reason, the same retry/alias guidance is returned.
+Tool approval and filesystem approval are separate. `filesystemAccess` does not change how tool policy matches commands, search arguments, or operation paths, and is rejected on unconfined routes. When a tool call includes `filesystemAccess`, the extension evaluates policy (`deny` blocks, `ask` prompts in the extension, `allow` proceeds) and passes the approved request straight to the sandbox executor without preflighting whether it will compile or succeed; if the executor fails again for any reason, the same retry/alias guidance is returned.
 
 - **Confined shell calls:** Approval happens before launch. Do not use globs in requests. Each distinct `ask` request needs its own approval, while `allow` paths do not prompt. Shell directory grants cover their subtrees—prefer file requests where possible.
 - **Confined `grep` and `find` (stock and Pi2 companion):** Accept one or more `filesystemAccess` requests for ask-eligible paths (not limited to matching `input.path`, and allowed even when `path` is omitted).
 - **Guarded `ls`, `read`, `write`, `edit` (canonical tools and `sandbox_*` aliases):** Accept `filesystemAccess` requests (including `ls` with omitted `path` and `write` parent directories) using the tool's filesystem approval prompt.
-- **Refusals:** Only `ask` access prompts—hard denies and writes to `allowRead` / `passRead` paths cannot be approved. A refused request stops the operation from running. Choosing **Deny with Reason** (in the Pi TUI/picker) or entering a custom answer in `pi2.nvim`'s `ask` float returns your reason to the agent.
+- **Refusals:** Only `ask` access prompts—hard denies and writes to `allowRead` paths cannot be approved. A refused request stops the operation from running. Choosing **Deny with Reason** (in the Pi TUI/picker) or entering a custom answer in `pi2.nvim`'s `ask` float returns your reason to the agent.
 
 #### Confined FFF Requests
 
@@ -495,7 +499,7 @@ On Linux and Android, shell grant targets must already exist, and a configured w
 
 Some policy and grant combinations cannot be safely compiled:
 
-- An effective filesystem-root read `deny`, or an unapproved root read `ask` (including the shipped default where `"/**": "allowRead"` / `"/**": "passRead"` is omitted). When root read resolves to `ask`, explicitly requesting `{ "path": "/", "kind": "read" }` via `filesystemAccess` prompts in the extension and, once approved, satisfies the read-only root baseline without widening explicit denials; without an approved grant or an explicit `"/**": "allowRead"` / `"/**": "passRead"` rule, the compiler fails closed with `Failed path: "/"`. A wildcard delegation does not supply exact-file approval provenance for confined FFF.
+- An effective filesystem-root read `deny`, or an unapproved root read `ask` (including the shipped default where `"/**": "allowRead"` is omitted). When root read resolves to `ask`, explicitly requesting `{ "path": "/", "kind": "read" }` via `filesystemAccess` prompts in the extension and, once approved, satisfies the read-only root baseline without widening explicit denials; without an approved grant or an explicit `"/**": "allowRead"` rule, the compiler fails closed with `Failed path: "/"`. A wildcard delegation does not supply exact-file approval provenance for confined FFF.
 - Grants below an explicit denied or `ask` root.
 - Read-only directory grants containing an explicit restriction or write grant.
 - Restrictions covering required runtime write paths.
@@ -572,7 +576,7 @@ See [Parameter Matching](#parameter-matching) for what a session grant covers.
 
 - **Forwarded file reviews:** For forwarded `edit` and `write` reviews, Neovim reviews a disposable copy. You can accept the change as proposed or reject it—editing the diff and accepting it cannot authorize the call. Only the child can apply an approved proposal to the real target, after rechecking the original path and base contents.
 - **Timeouts and disconnects:** Set `"approvalTimeoutMs"` in the global permission JSON to cap how long a forwarded request can wait (default `0`, no timeout). A parent disconnect or child cancellation prevents the request from granting permission. The relay is not a sandbox against other processes running as the same OS user.
-- **Headless runs:** Use `pass` on supported routes to skip the tool prompt while keeping sandbox checks, use guarded tools or their `sandbox_*` aliases, and scope resource grants narrowly.
+- **Headless runs:** Route supported tools to a `sandbox` group (such as `"default.sandbox"`) to skip the tool prompt while keeping sandbox checks, use guarded tools or their `sandbox_*` aliases, and scope resource grants narrowly.
 
 ## pi2.nvim Integration
 
@@ -592,6 +596,74 @@ For other `ask` calls, pi2.nvim opens its native `ask` float with the same choic
 
 - `bash` and `powershell` show just the command without a `command:` caption. Other tools show arguments as `{key: value}`. Both previews replace line breaks with spaces.
 - To deny with a reason, choose the built-in "Type your own answer…" option. Your text goes back to the agent as the denial reason and never authorizes the call. If free text is disabled, **Deny** still works without a reason. Cancelling also blocks the call.
+
+## Third-Party Extension API
+
+Third-party Pi extensions can register custom policy types and one immutable group per extension so users can configure them in global and project `config.json` files alongside built-in `tool`, `userShell`, and `sandbox` policies.
+
+### Registration via ESM
+
+Import from `@brglng/pi-permission-groups/api` and register inside your extension factory (or in a `"pi-permission-groups:ready"` listener)—not at module top-level—so Pi's session teardown/reload lifecycle cleanly re-registers fresh callbacks:
+
+```ts
+import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import {
+  registerType,
+  registerTypes,
+  registerGroup,
+  createRegistrar,
+} from "@brglng/pi-permission-groups/api";
+
+export default function myExtension(_pi: ExtensionAPI) {
+  registerType({
+    name: "mcp",
+    defaultTarget: "myext.mcp",
+    terminalActions: ["allow", "deny", "ask"],
+    validateRules(rules, ctx) {
+      // Validate rules and route constraints, returning { compiled, references? }
+      const entries = Object.entries(rules as Record<string, string>);
+      return {
+        compiled: entries,
+        references: entries.map(([, target]) => target).filter((t) => !ctx.isTerminalAction(t)),
+      };
+    },
+    evaluate(compiled, input) {
+      // Return candidate { target, specificity, metadata? } entries
+      return compiled
+        .filter(([prefix]) => prefix === "" || String(input).startsWith(prefix))
+        .map(([prefix, target]) => ({ target, specificity: prefix === "" ? [2] : [1, -prefix.length] }));
+    },
+  });
+
+  // An extension may register only one group (enforced via owner / createRegistrar).
+  const registrar = createRegistrar("my-extension");
+  registrar.registerGroup("myext", {
+    mcp: { "github:": "allow", "": "ask" },
+  });
+}
+```
+
+Use `registerTypes([...])` to register multiple policy types atomically. `registerGroup(name, definition, { owner })` requires a non-empty string or symbol `owner` (or use `createRegistrar(owner)`), enforcing at most one group per extension. Registered definitions are cloned and frozen on registration; inspect them via `listTypes()` and `listGroups()`, which return frozen snapshots.
+
+### Registration via `pi.events`
+
+If your extension does not import `@brglng/pi-permission-groups/api` directly, use Pi's event bus:
+
+- **Initial registration:** Listen for `"pi-permission-groups:ready"` (emitted once on the first `session_start` before policy loading), which passes `{ registerType, registerTypes, registerGroup, createRegistrar, getActivePolicy, getEnforcement, getLiveEnforcement, isTypeEnforced }`. Using `"pi-permission-groups:ready"` avoids extension load-order dependencies.
+- **Post-`ready` / late registration:** Emit `"pi-permission-groups:register"` after `"pi-permission-groups:ready"` has fired with `{ owner?: string | symbol, types?: PolicyTypeDefinition[], group?: { name: string, definition: PolicyGroupInput } }` (`owner` is required whenever `group` is provided); the active policy is reloaded automatically (and rolled back if validation fails).
+
+### Evaluating Policies and Querying Runtime State
+
+Third-party extensions can query the active policy and enforcement state via `@brglng/pi-permission-groups/api` (or the `"pi-permission-groups:ready"` payload):
+
+- `getActivePolicy()` — returns the currently loaded policy (with `defaultGroup`, `evaluate`, and `evaluateTarget`), or `undefined` before load / on load error.
+- `getLiveEnforcement(signal?)` — async, fail-closed query that fetches live parent enforcement flags in child sessions (use this for authorization decisions).
+- `getEnforcement()` / `isTypeEnforced(typeName)` — synchronous snapshots of the last known enforcement flags (including custom types toggled via `/permission-groups <type> yolo|enforce`).
+
+- `policy.evaluate(typeName, input, options?)` — evaluates `"<defaultGroup>.<typeName>"` (or the type's registered `defaultTarget` for custom types) and returns `{ target, isTerminal, targetType?, specificity, policy?, metadata? }`. Unmatched or omitted rules default to `{ target: "ask", isTerminal: true, specificity: [] }` (or `{ target: "<defaultGroup>.sandbox" | "sandbox", isTerminal: false, targetType: "sandbox", specificity: [] }` for `userShell`). Pass `{ session }` in `options` to include session overrides for built-in types (`tool`, `sandbox`).
+- `policy.evaluateTarget(target, input, options?)` — evaluates a specific `"<group>.<type>"` policy target directly.
+- For `sandbox` policies, pass `{ resource: "network" | "filesystem" | "unixSockets" | "unauthenticatedSocksProxy", value: string | string[], access?: "read" | "write", native?: boolean }` as `input`.
+- **Slash command support for extension types:** Any registered type `<type>` automatically appears in `/permission-groups` completions and supports `/permission-groups <type> yolo|enforce`. Optionally provide `slashCommand: { completions?(prefix), execute(words, ctx) }` on `PolicyTypeDefinition` to handle custom subcommands for your type.
 
 ## Version History and License
 

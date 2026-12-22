@@ -17,6 +17,7 @@
 - [审批](#审批)
 - [子 Agent 审批](#子-agent-审批)
 - [pi2.nvim 集成](#pi2nvim-集成)
+- [第三方扩展 API](#第三方扩展-api)
 - [版本历史与许可证](#版本历史与许可证)
 
 ## 安装
@@ -45,12 +46,12 @@
 **规则判定流程：**
 
 1. **会话规则优先：** 只要命中了临时会话规则，就一定覆盖配置文件中的规则。
-2. **确定入口组：** 否则从入口组开始评估——优先取受信任项目中的 `defaultGroup`；项目未指定时回退到全局配置的 `defaultGroup`；两者都未指定时使用内置的 `default` 组。
-3. **跨分支按具体程度裁决：** 从入口组出发，收集所有可达且命中的分支里的终结规则并统一比较。最具体的规则胜出，哪怕另一条更宽泛的规则是 `deny`。如果没有任何终结规则命中，结果回退为 `ask`——不会隐式尝试其他入口组。
+2. **入口组选择：** `defaultGroup` 指定当前生效的入口组：受信任项目中的 `defaultGroup` 覆盖全局配置中的 `defaultGroup`，全局配置再覆盖 `"default"`。评估任意策略类型 `<type>` 时从 `"<defaultGroup>.<type>"` 开始（例如 `default.tool`、`default.userShell`、`default.sandbox`）。
+3. **同类型可达分支按具体程度裁决：** 在同一策略类型内，会沿同类型 `<group>.<type>` 引用递归遍历，并将所有可达且命中的候选结果按具体程度统一比较，最具体的规则胜出（哪怕另一条更宽泛的规则是 `deny`）。跨类型引用（例如 `tool` 规则指向一个 `<group>.sandbox` 策略）对发起类型来说就是终结结果——最先到达的跨类型目标胜出，而更具体的同类型规则仍优先于较宽泛的跨类型路由。如果没有任何规则命中（或当前 `defaultGroup` 省略了该策略类型），则默认回退为 `ask`——唯独 `userShell` 默认回退为 `sandbox`（即当前组的 `sandbox` 策略，若未定义则为空沙箱且所有资源默认 `ask`）。除非显式引用，否则规则绝不会隐式回退到 `default.<type>`。
 4. **具体程度相同时的决胜顺序：**
-   - **动作优先级：** `deny` > `ask` > `pass` / `passRead` > `allow` / `allowRead`（在 `sandbox.filesystem` 中，`passRead` 读取时解析为 `pass`、`allowRead` 读取时解析为 `allow`，写入时两者均解析为 `deny`）
-   - **层级优先级：** 项目 > 全局 > 内置（按该条规则本身定义在哪个层级计算，而非它所属的组在哪里被引用）
-   - **遍历顺序：** 若以上仍完全相同，则按稳定的遍历顺序决定。
+   - **动作 / 路由优先级：** `deny` > `ask` > 跨类型策略路由（如 `"default.sandbox"`）> `allow` / `allowRead`（在 `sandbox` 的 `filesystem` 中，`allowRead` 读取时解析为 `allow`、写入时解析为 `deny`）
+   - **层级优先级：** 项目 > 全局 > 内置 / 第三方（按该条规则本身定义在哪个层级计算，而非它所属的目标在哪里被引用）
+   - **遍历顺序：** 若以上仍完全相同（以及同等具体程度的跨类型路由竞争），则按稳定的遍历顺序决定。
 5. **允许项目规则在平局时放宽全局限制：** 在**全局**配置中设置 `"allowProjectPolicyLooseningGlobal": true`（默认 `false`），即可在具体程度打平时让项目级的终结规则优先于非项目级规则，即使项目规则更宽松（例如同等具体程度下，项目的 `allow` 可以盖过全局的 `ask` 或 `deny`）。该选项不会改变全局与内置之间的平局规则，也只影响规则排序，不影响独立的安全校验和沙箱限制。
 
 配置示例：
@@ -60,45 +61,49 @@
   "defaultGroup": "workspace",
   "groups": {
     "workspace": {
-      "tools": {
-        "read": { "private/**": "deny", "docs/**": "allow" },
+      "tool": {
+        "read": { "private/**": "deny", "docs/**": "workspace.sandbox" },
         "write": { "generated/**": "allow" },
         "edit": { "vendor/**": "deny" },
-        "bash": { "git status": "allow" },
+        "bash": { "git status": "allow", "**": "workspace.sandbox" },
         "powershell": { "Get-Location": "allow" },
         "list-*": "allow"
       },
-      "userShell": "pass",
+      "userShell": "workspace.sandbox",
       "sandbox": {
-        "network": { "*.example.com": "pass", "private.example.com": "deny" },
-        "filesystem": { "/**": "default", "./**": "pass", "./.env": "deny" }
+        "network": { "*.example.com": "allow", "private.example.com": "deny" },
+        "filesystem": { "": "default.sandbox", "./**": "allow", "./.env": "deny" }
       }
     }
   }
 }
 ```
 
-### 组选择
+### 组、策略类型、命名空间与不可变性
 
-- **默认入口：** 省略 `defaultGroup` 会把入口选择权交给下一层。显式设置的 `defaultGroup` 可以指向 `default` 或任意可见的组。如果只是想切换到一个已经定义好的组，可以省略 `groups`。
-- **跨层可见性：** 受信任的项目配置可以在 `defaultGroup` 和规则中引用全局组，但不能重定义它们；全局配置不能引用项目组。
-- **配置校验：** 重复定义组名、引用不存在的组或出现循环引用，都会触发配置错误。
-- **内置 `default` 组：** 内置的 `default` 组不可重定义。如果你在迁移旧配置中的外部 `groups.default`，请先改名，再把 `defaultGroup` 指向新名称。
+`groups` 下的每个条目都声明一个具名**组（group）**，直接将各**策略类型（type）**映射到对应的类型 Schema，并可选地附带 `allowedEnvironmentVariables` 数组：
 
-### 工具规则动作
+- **内置策略类型：** `tool`、`userShell`、`sandbox`（策略类型名在所有组之间全局唯一）。
+- **策略目标（`<group>.<type>` 与 `<type>` 简写）：** 通过 `"<group>.<type>"` 引用任意策略（如 `"default.tool"`、`"default.userShell"`、`"default.sandbox"`）。当规则动作写成不含 `.` 的已知策略类型名 `"<type>"`（例如在 `"workspace.tool"` 或 `"workspace.userShell"` 中写 `"sandbox"`）时，自动解析为同一组下的 `"<group>.<type>"`。组名和策略类型名均不得包含 `.`。
+- **独立命名空间：** 组名与策略类型名处于相互独立的命名空间中——你可以定义一个名为 `"tool"` 或 `"sandbox"` 的组，而不会与内置策略类型 `"tool"` 或 `"sandbox"` 冲突。
+- **默认入口（`defaultGroup`）：** 省略 `defaultGroup` 会把入口选择权交给下一层。如果只是想切换到已经定义好的组，可以省略 `groups`。
+- **跨层可见性与不可变性：** 内置策略类型（`tool`、`userShell`、`sandbox`）、内置 `"default"` 组、第三方注册的策略类型与组以及全局组均**不可变**——在后续注册或下层配置中尝试重定义或扩展已有组都会报错。受信任的项目配置可以引用全局、第三方和内置的 `"<group>.<type>"` 目标；全局配置不能引用项目组。
+- **路由限制与配置校验：** 重复定义、引用不存在的目标、未知策略类型或循环引用都会触发配置错误。内置 `sandbox` 策略不得路由到 `tool` 或 `userShell`（无论直接还是间接），但可路由到 `sandbox` 或自定义策略类型；`userShell` 策略只能路由到 `userShell` 或 `sandbox`；`tool` 策略只能路由到 `tool` 或 `sandbox`（且仅受支持的沙箱工具才能路由到 `sandbox`）。通过 API 注册的自定义类型由扩展自行校验路由约束，可引用内置或自定义目标。
 
-以下动作属于终结决策，不能用作 `groups` 下的组名：
+### 工具规则结果
 
-| 动作 | 含义 |
+工具规则可以解析为终结动作（`allow`、`ask`、`deny`）、同类型 `tool` 组（委托），或跨类型 `sandbox` 组（沙箱执行）。终结动作名（`allow`、`deny`、`ask`、`allowRead`）不能用作 `groups` 下的组名：
+
+| 结果 | 含义 |
 | --- | --- |
-| `allow` | 允许当前规则并在此终止判定——不再考虑后续尚未到达的规则。 |
-| `pass` | 允许当前规则但继续判定——后续其他规则仍然生效。 |
-| `ask` | 要求人工审批，通过后继续执行适用的后续规则。 |
+| `allow` | 允许此次调用，并对原名工具**绕过沙箱**。 |
+| `<sandbox-group>` | 跳过工具审批，并在该 `sandbox` 组的沙箱约束下**受限运行**（例如 `"default.sandbox"`）。 |
+| `ask` | 要求人工审批，通过后继续执行适用的沙箱限制（使用当前 `defaultGroup` 的 `sandbox` 策略）。 |
 | `deny` | 在执行前直接拦截。 |
 
-- **`allow` 与 `pass` 和沙箱的关系：** `allow` 和 `pass` 本身并不表示「绕过沙箱」或「不绕过沙箱」——是否绕过沙箱只是「判定在此终止」还是「继续检查后续规则」带来的结果。对于原名的文件、Shell 和搜索工具（`read`、`write`、`edit`、`bash`、`powershell`、`grep`、`find`、`ls`、`fffind`、`ffgrep`、`fff-multi-grep`），`allow` 在工具规则处终止判定并绕过沙箱，而 `pass` 会将调用路由到沙箱规则。
 - **沙箱别名（`sandbox_*`）：** 调用 `sandbox_*` 别名本身即显式要求受限执行，因此原始工具上的 `allow` 只会跳过别名的工具审批提示，而不会绕过其沙箱检查。
-- **不支持 `pass` 的路由：** 在配置文件或 `/permission-groups tool pass` 中为没有受支持后续沙箱路由的工具选择器（包括 `codemode`、任意扩展工具、别名名称或 `*`/`**` 等 glob）配置 `pass` 属于配置错误。如果配置为 `pass` 的受支持工具在调用时没有启用的沙箱路由（例如执行了 `/permission-groups sandbox filesystem yolo` 之后），调用会直接报错，绝不会退回到无沙箱执行。
+- **受支持的沙箱路由：** 将工具选择器路由到 `sandbox` 组（在配置文件或 `/permission-groups tool <sandbox-group>` 中）仅对支持沙箱路由的精确工具名有效（`read`、`write`、`edit`、`bash`、`powershell`、`grep`、`find`、`ls`、`fffind`、`ffgrep`、`fff-multi-grep`）——对 `codemode`、任意扩展工具、别名名称或 `*` / `**` 等 glob 指向 `sandbox` 组属于配置错误。如果路由到 `sandbox` 组的工具在调用时没有启用的沙箱路由（例如执行了 `/permission-groups sandbox filesystem yolo` 之后），调用会直接报错，绝不会退回到无沙箱执行。
+- **已移除旧版 `pass` / `passRead`：** 请用具体的 `sandbox` 组名（如 `"default.sandbox"`）替代工具规则中的 `"pass"`，在沙箱资源规则中用 `"allow"` 替代 `"pass"`，用 `"allowRead"` 替代 `"passRead"`。
 
 ### 参数匹配
 
@@ -126,7 +131,7 @@
   "defaultGroup": "workspace",
   "groups": {
     "workspace": {
-      "tools": { "codemode": { "text(1);\ntext(2);": "allow" } }
+      "tool": { "codemode": { "text(1);\ntext(2);": "allow" } }
     }
   }
 }
@@ -136,8 +141,8 @@
 
 #### 优先级与 Glob 语法
 
-- **`tools` 对象：** 规则键必须是工具名或 glob 字符串，不支持数组。
-- **整工具规则：** 像 `"read": "allow"`、`"write": "deny"`、`"ffgrep": "ask"` 这类规则无视路径，对整个工具生效。通用沙箱路径规则建议写在 `sandbox.filesystem` 里，特定工具的路径 glob 写在 `tools` 里。
+- **`tool` 对象：** 规则键必须是工具名或 glob 字符串，不支持数组。
+- **整工具规则：** 像 `"read": "allow"`、`"write": "deny"`、`"read": "default.sandbox"`、`"ffgrep": "ask"` 这类规则无视路径，对整个工具生效。通用沙箱路径规则建议写在 `sandbox` 组里，特定工具的路径 glob 写在 `tool` 组里。
 - **具体程度排序：**
   1. **工具选择器：** 精确工具名 > 工具名 glob。
   2. **参数匹配（同一工具选择器级别内）：** 精确参数 > 参数 glob > 整工具规则。
@@ -159,25 +164,25 @@
 - **工作区边界：** 项目内的符号链接可以命中项目内的目标（例如存在 `c -> d` 时，`*/e` 可以命中 `d/e`）。但如果项目内的符号链接指向工作区外部，即使按原始拼写也无法获得匹配放行。当然，如果路径本身明确写在工作区外且不涉及越界符号链接，依然可以正常匹配。
 - **故障关闭保护：** 通过有效链接触及的 `deny` 规则优先拦截。如果该工具存在任何可能落到 `deny` 或 `ask` 的路径规则，非法路径遍历会直接失败关闭；否则视为不命中路径规则。请求路径中出现符号链接循环时一律失败关闭。
 
-### 组回退与委托
+### 策略回退与委托
 
-命中的选择器既可以直接给出终结动作，也可以把这次调用委托给另一个组：
+命中的选择器既可以直接给出终结动作，也可以把这次调用委托给另一个 `"<group>.<type>"` 策略目标：
 
-- **只管可达性，不管优先级：** 引用组只决定哪些分支可达，不改变最终规则的具体程度排名。如果被委托的分支里没有明确命中的规则，它不会产生任何效果（哪怕那个组里定义了沙箱规则）。只有整棵可达树都没命中时，结果才会回退为 `ask`。前述符号链接与非法路径保护依然有效。
-- **通用回退键（`""`）：** 使用空字符串 `""` 作为回退项，既可委托给另一个组，也可直接指定回退终结动作：
+- **只管可达性，不管优先级：** 引用目标只决定哪些分支可达，不改变最终规则的具体程度排名。如果被委托的分支里没有明确命中的规则，它不会产生任何效果（哪怕对应组定义了沙箱规则）。只有整棵可达树都没命中时，结果才会回退为 `ask`。前述符号链接与非法路径保护依然有效。
+- **通用回退键（`""`）：** 使用空字符串 `""` 作为回退项，既可委托给另一个策略目标，也可直接指定回退终结动作：
 
 | 作用域 | `""` 的行为 |
 | --- | --- |
-| `groups.<name>.tools`（顶层工具映射） | 等同于 `"**"`（匹配任意工具名，包括含 `/` 的名称，具体程度同为 `[1, 1, 0, 0]`；值可以是组名、终结动作或参数映射对象）。 |
-| `tools.<tool>` 参数映射（路径工具、`bash` / `powershell`、`codemode`） | 通用回退。值可以是组名或终结动作（`allow`、`deny`、`ask`、`pass`；回退具体程度为 `[2]`，与字符串简写平级）。 |
-| `sandbox.network`、`sandbox.filesystem`、`sandbox.unixSockets`、`sandbox.unauthenticatedSocksProxy` | 通用回退。值可以是组名或终结动作（`allow`、`deny`、`ask`、`pass`，`sandbox.filesystem` 还支持 `allowRead` 和 `passRead`；回退具体程度为 `[2]`）。 |
+| `tool` 策略（顶层工具映射） | 等同于 `"**"`（匹配任意工具名，包括含 `/` 的名称，具体程度同为 `[1, 1, 0, 0]`；值可以是同类型 `<group>.tool` 目标、终结动作或参数映射对象）。 |
+| `tool` 参数映射（路径工具、`bash` / `powershell`、`codemode`） | 通用回退。值可以是策略目标或终结动作（`allow`、`deny`、`ask`，或在受支持工具上指向 `<group>.sandbox` 目标；回退具体程度为 `[2]`，与字符串简写平级）。 |
+| `sandbox` 资源映射（`network`、`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`） | 通用回退。值可以是 `<group>.sandbox` 目标或终结动作（`allow`、`deny`、`ask`，`filesystem` 还支持 `allowRead`；回退具体程度为 `[2]`）。 |
 
-- **保留键与直接竞争：** `""`、`"**"` 和 `"*"` 都不能作为组名，纯空白键（如 `"   "`）在任何位置都会被拒绝。`""` 回退在所属作用域内始终可达，它带入的终结规则会与本地规则直接按具体程度竞争——并不是「本地没命中时才去试」。由于 `""` 与路径模式互不冲突，你可以在同一个映射里同时组合委托与根目录规则，比如 `"filesystem": { "": "default", "/**": "allowRead" }` 就能在保留内置文件系统基线和凭据保护的同时，让其他未匹配路径变为只读。
+- **保留键与直接竞争：** `""`、`"**"` 和 `"*"` 都不能作为组名或策略类型名，纯空白键（如 `"   "`）在任何位置都会被拒绝。`""` 回退在所属作用域内始终可达，它带入的终结规则会与本地规则直接按具体程度竞争——并不是「本地没命中时才去试」。由于 `""` 与路径模式互不冲突，你可以在同一个映射里同时组合委托与根目录规则，比如 `"filesystem": { "": "default.sandbox", "/**": "allowRead" }` 就能在保留内置文件系统基线和凭据保护的同时，让其他未匹配路径变为只读。
 - **`*` 和 `**` 仅作模式语法：** 两者都不是特殊的命名回退键：
-  - 在 `tools` 和命令参数中，`*` 不跨 `/`（匹配含 `/` 的名称请用 `""` 或 `"**"`）。
-  - 在 `sandbox.filesystem` 中，`"*"` 和 `"**"` 保持沙箱运行时的 glob 语义（`"**"` 匹配当前工作目录下的文件）。
+  - 在 `tool` 规则和命令参数中，`*` 不跨 `/`（匹配含 `/` 的名称请用 `""` 或 `"**"`）。
+  - 在 `sandbox` 的 `filesystem` 规则中，`"*"` 和 `"**"` 保持沙箱运行时的 glob 语义（`"**"` 匹配当前工作目录下的文件）。
   - 在 `codemode` 中，除 `""` 外的所有源码键都严格按字面量匹配（包括 `"*"`）。
-- **直接复用全局组：** 直接写出组名即可。对于顶层 `userShell`、简写的 `sandbox` 或简写的 `sandbox.<resource>`，直接填目标组名就行——例如 `"userShell": "default"`、`"sandbox": "default"`（通过 `""` 委托全部四项沙箱资源，不影响 `userShell`），或在 `sandbox` 内写 `"network": "default"`。
+- **直接复用全局组：** 显式写出 `"<group>.<type>"` 目标即可。对于 `userShell`、简写的 `sandbox` 或简写的 `sandbox` 资源项，直接填目标即可——例如 `"userShell": "default.sandbox"`、`"sandbox": "default.sandbox"` 或 `"network": "default.sandbox"`。
 
 举个例子，假设全局配置如下（无项目策略、无符号链接）：
 
@@ -186,17 +191,17 @@
   "defaultGroup": "workspace",
   "groups": {
     "workspace": {
-      "tools": {
+      "tool": {
         "write": {
-          "docs/index.md": "generated",
-          "docs/generated/**": "generated",
+          "docs/index.md": "generated.tool",
+          "docs/generated/**": "generated.tool",
           "docs/*.md": "ask",
           "docs/**": "deny"
         }
       }
     },
     "generated": {
-      "tools": { "write": { "docs/generated/**": "allow" } }
+      "tool": { "write": { "docs/generated/**": "allow" } }
     }
   }
 }
@@ -211,20 +216,19 @@
 
 ### 内置策略
 
-不可修改的[内置配置](extensions/default-config.json)会在两个配置文件都未指定入口组时启用，也可以通过显式委托进入。其中可选的已验证 Unix 套接字规则和托管 SOCKS 监听规则，不会隐式授予其他入口组。
+不可修改的[内置配置](extensions/default-config.json)定义了 `default.tool`、`default.userShell` 和 `default.sandbox`，会在两个配置文件都未覆盖 `defaultGroup` 时启用，也可以通过显式委托进入。其中可选的已验证 Unix 套接字规则和托管 SOCKS 监听规则，不会隐式授予其他沙箱组。
 
-| 工具 | 默认判定 |
+| 工具（`default.tool`） | 默认判定 |
 | --- | --- |
-| `read`、`grep`、`find`、`ls`、`ffgrep`、`fffind` | 位于项目根目录或其子目录内时为 `pass`；否则在通过校验的前提下为 `ask`。 |
+| `read`、`grep`、`find`、`ls`、`ffgrep`、`fffind` | 路由至 `default.sandbox`（跳过工具审批，在 `default.sandbox` 约束下运行）。 |
 | `codemode` | `allow`；扩展本身不会对 `codemode` 调用加沙箱。 |
 | `write`、`edit`、`fff-multi-grep` 及其他原始工具 | `ask`。 |
 
-沙箱别名继承对应原始工具的策略。
+`default.userShell` 将手动执行的 `!` / `!!` 命令路由至 `default.sandbox`。沙箱别名继承对应原始工具的策略。
 
-- **`pass` 的路径条件：** 未传路径的搜索默认以项目根目录为准。项目外路径（包括符号链接逃逸）和无法确定范围的调用都不符合 `pass` 条件。为没有受支持后续沙箱路由的工具选择器（包括 `codemode`、任意扩展工具或 glob）配置 `pass` 属于配置错误；在没有启用受限路由时调用 `pass` 规则会直接报错，而不会退回到无沙箱执行。
-- **内置文件系统基线：** `pass` 只跳过工具审批，不跳过适用的沙箱检查。启用沙箱时，内置文件系统策略的行为如下：
-  - 对项目子树和 `/tmp` 放行读写（`"./**": "pass"`、`"/tmp": "pass"`），其余路径默认 `ask`（明确拒绝的凭据路径如 `./.env`、`./.netrc`、`~/.ssh` 除外），除非用户或项目组显式配置了 `"/**": "allowRead"` / `"/**": "passRead"`，或手动批准了根目录读取授权。
-  - 仅在主目录 `~/.ssh` 的拒绝规则中开出少数精确的 `passRead` 例外，包括 `authorized_keys`、`known_hosts` 和指定公钥文件。每个例外都要求配置路径上存在真实普通文件，且不能是符号链接或硬链接。项目内的 `.ssh` 仍保持拒绝，除非它本身就是主目录的 `.ssh`。
+- **内置文件系统基线（`default.sandbox`）：** 路由至 `default.sandbox` 只跳过工具审批，不跳过适用的沙箱检查。启用沙箱时，`default.sandbox` 的行为如下：
+  - 对项目子树和 `/tmp` 放行读写（`"./**": "allow"`、`"/tmp": "allow"`），其余路径默认 `ask`（明确拒绝的凭据路径如 `./.env`、`./.netrc`、`~/.ssh` 除外），除非用户或项目组显式配置了 `"/**": "allowRead"`，或手动批准了根目录读取授权。
+  - 仅在主目录 `~/.ssh` 的拒绝规则中开出少数精确的 `allowRead` 例外，包括 `authorized_keys`、`known_hosts` 和指定公钥文件。每个例外都要求配置路径上存在真实普通文件，且不能是符号链接或硬链接。项目内的 `.ssh` 仍保持拒绝，除非它本身就是主目录的 `.ssh`。
 - **凭据拒绝的适用范围：** 内置规则不是递归按文件名过滤凭据——嵌套目录里的凭据或变体文件名（例如 `./service/.env`、`./.env.staging`）需要另行配置规则。宽泛的自定义放行规则不会覆盖更具体的内置凭据拒绝；只有开启 `allowProjectPolicyLooseningGlobal` 时，同等具体程度的项目规则才能胜出，且独立的沙箱校验依然生效。
 
 ## 斜杠命令
@@ -242,27 +246,27 @@
 
 切回 `enforce` 会恢复对应层的强制执行，并保留已有的会话规则和会话授权。
 
-- **仅工具层开启 YOLO：** 沙箱工具仍会在所选沙箱中运行，这不等同于配置中的 `pass` 规则。
+- **仅工具层开启 YOLO：** 沙箱工具仍会在所选沙箱中运行，这不等同于配置中的 `allow` 绕过。
 - **只关闭一个沙箱资源层：** 另一层若仍启用，就会继续约束沙箱内的 Shell 调用，且仍需要可用的操作系统后端；Shell 调用绝不会退回到无沙箱执行。文件系统层处于 YOLO 时，工具参数中的内联文件系统权限申请无法生效。
 - **关闭两个沙箱资源层：** 原始 Shell 和搜索工具回归普通工具策略，沙箱别名则停止运行。即便三层全部关闭，Pi 自身的工具校验以及其他扩展仍然照常生效。
-- **用户 Shell 开关：** `userShell yolo` 会跳过配置中的 `userShell` 规则，让手动执行的 `!` / `!!` 命令在沙箱外运行；`userShell enforce` 会恢复按配置执行 `userShell` 规则（按原样遵循配置中的 `allow`、`pass` 和 `deny`）。`userShell` 的两种切换都不影响 Agent 的 `bash` 或 `powershell`，全局切换或 `sandbox` 联合切换也不会重置它。如果两层沙箱都已关闭，无论此开关如何设置，用户 Shell 都会在沙箱外运行。启动或重新加载会话后，`userShell` 恢复为强制执行。
+- **用户 Shell 开关：** `userShell yolo` 会跳过配置中的 `userShell` 规则，让手动执行的 `!` / `!!` 命令在沙箱外运行；`userShell enforce` 会恢复按配置执行 `userShell` 规则（按原样遵循配置中的 `allow`、`deny` 或 `sandbox` 组路由）。`userShell` 的两种切换都不影响 Agent 的 `bash` 或 `powershell`，全局切换或 `sandbox` 联合切换也不会重置它。如果两层沙箱都已关闭，无论此开关如何设置，用户 Shell 都会在沙箱外运行。启动或重新加载会话后，`userShell` 恢复为强制执行。
 
 ### 会话规则
 
 不用改策略文件，就能给当前会话添加临时规则：
 
 ```text
-/permission-groups tool allow|deny|pass <tool-pattern> [<argument-pattern> ...]
-/permission-groups sandbox filesystem allow|allowRead|deny|pass|passRead <path-pattern> ...
-/permission-groups sandbox network allow|deny|pass <domain-pattern> ...
-/permission-groups sandbox unixSockets allow|deny|pass <path-pattern> ...
-/permission-groups sandbox unauthenticatedSocksProxy allow|deny|pass <listener-endpoint-glob> ...
+/permission-groups tool allow|deny|<sandbox-group> <tool-pattern> [<argument-pattern> ...]
+/permission-groups sandbox filesystem allow|allowRead|deny <path-pattern> ...
+/permission-groups sandbox network allow|deny <domain-pattern> ...
+/permission-groups sandbox unixSockets allow|deny <path-pattern> ...
+/permission-groups sandbox unauthenticatedSocksProxy allow|deny <listener-endpoint-glob> ...
 ```
 
 示例：
 
 ```text
-/permission-groups tool pass read "release notes/**" docs/**
+/permission-groups tool default.sandbox read "release notes/**" docs/**
 /permission-groups tool deny bash 'git push *'
 /permission-groups sandbox filesystem allowRead "release notes/**" docs
 /permission-groups sandbox network allow '*.example.com' api.example.net
@@ -292,11 +296,11 @@
 | `fffind`、`ffgrep`、`fff-multi-grep` | `sandbox_fffind`、`sandbox_ffgrep`、`sandbox_fff-multi-grep` | 无受保护原名路由；启用文件系统隔离时请改用别名（仅当注册表中存在对应 FFF 工具时提供） |
 
 - **启动绑定：** 会话启动或重载后，扩展只接管由 Pi 原生提供的工具（即 `builtin`，未被第三方扩展覆盖）。绑定发生在首个 `before_agent_start` 阶段——此时所有 `session_start` 和 `resources_discover` 处理器均已完成，且早于 Pi 为该次请求筛选工具列表。
-- **已接管 vs 未接管的原名路由：** 已接管的原名工具直接支持 `filesystemAccess`，不会重定向到 `sandbox_*`。未接管的原名工具在相关沙箱层启用且工具策略解析为 `pass` 或 `ask`（或工具层已关闭）时会被拦截，并引导改用对应的 `sandbox_*` 别名及完整参数结构，而不会让模型重试原名工具。显式的工具 `allow` 会绕过沙箱，让原名工具直接无沙箱运行。
+- **已接管 vs 未接管的原名路由：** 已接管的原名工具直接支持 `filesystemAccess`，不会重定向到 `sandbox_*`。未接管的原名工具在相关沙箱层启用且工具策略解析为 `sandbox` 组或 `ask`（或工具层已关闭）时会被拦截，并引导改用对应的 `sandbox_*` 别名及完整参数结构，而不会让模型重试原名工具。显式的工具 `allow` 会绕过沙箱，让原名工具直接无沙箱运行。
 - **始终可用的别名：** 全部 11 个受支持工具（`bash`、`powershell`、`grep`、`find`、`ls`、`read`、`write`、`edit`、`fffind`、`ffgrep`、`fff-multi-grep`）无论原名工具是否被接管，都会提供对应的 `sandbox_*` 别名（FFF 工具仅在注册表中存在时支持）。相关沙箱层关闭后，归属明确的工具回归普通工具策略。只要所需的沙箱不可用，两条路由都绝不会降级为无沙箱执行。
 - **操作系统隔离 vs 原生路径检查：** 受保护的 Shell 和搜索工具与对应的原生别名使用相同的检查逻辑，两者都遵循原始工具的策略。`ls` 和文件工具（`read`、`write`、`edit`）采用原生路径检查而非操作系统进程隔离，因此无法针对并发文件系统变更提供原子级防护。
 - **Pi 1.8.0 归属检测限制：** SDK 会把通过 `baseToolsOverride` 传入的自定义工具也标记为 `builtin`，因此本扩展无法将其与原生工具区分，可能会将其替换。由于公开 API 不保证 Pi 最终分发的是哪一份实现，注册表归属检查属于尽力而为。模型运行必须等待启动绑定或重载完成——不支持在发现阶段或等待绑定/重载完成前启动运行。其他扩展应在发现阶段结束前完成对受保护原名工具和 `sandbox_*` 的注册；发现阶段之后（包括后续 `before_agent_start` 处理器中）的注册不受支持。
-- **`pass` 不支持的路由：** 为没有受支持后续沙箱路由的工具选择器（如 `codemode`、任意第三方扩展工具、别名名称或 glob）配置 `pass` 属于配置错误。对于 FFF 工具（`fffind`、`ffgrep`、`fff-multi-grep`），配置中的 `pass` 是合法的，并经由对应的 `sandbox_*` 别名路由，而不是原始工具名。
+- **不支持的沙箱组路由：** 为没有受支持后续沙箱路由的工具选择器（如 `codemode`、任意第三方扩展工具、别名名称或 glob）配置 `sandbox` 组目标属于配置错误。对于 FFF 工具（`fffind`、`ffgrep`、`fff-multi-grep`），配置中的 `sandbox` 组目标是合法的，并经由对应的 `sandbox_*` 别名路由，而不是原始工具名。
 
 ### 别名可用性与选项
 
@@ -335,46 +339,46 @@
 
 ### 用户 Shell（`!` 与 `!!`）
 
-Pi 中手动执行的 `!` / `!!` 命令默认在操作系统沙箱内运行。它会应用当前启用的沙箱层以及命令命中的策略组，但不会触发 Agent 工具审批。`!!` 依然不会把输出送入 Agent 上下文。
+Pi 中手动执行的 `!` / `!!` 命令由独立的 `userShell` 策略类型控制（默认入口为 `default.userShell`，指向 `default.sandbox`）。在自定义 `defaultGroup` 中省略时，默认回退为 `sandbox`（即当前组的 `sandbox` 策略，若未定义则为空沙箱且所有资源默认 `ask`）。它会应用当前启用的沙箱层，但不会触发 Agent 工具审批。`!!` 依然不会把输出送入 Agent 上下文。
 
 | `userShell` 取值 | 效果 |
 | --- | --- |
-| `pass` | 不弹窗，直接在沙箱内运行（省略时的默认行为）。 |
+| `<group>.sandbox` 或 `sandbox` | 不弹窗，在指定的 `sandbox` 策略约束下运行（默认 `sandbox`）。 |
+| `ask` | 弹窗要求单次命令审批（`Allow` / `Deny`）；选择 `Allow` 后仍在沙箱约束下受限运行。 |
 | `deny` | 直接拦截。 |
 | `allow` | 在沙箱外运行。 |
-| 可见组名 | 解析该组的 `userShell` 规则，不引入它的沙箱资源规则。 |
+| `<group>.userShell` | 委托给另一个可见的 `userShell` 策略。 |
 
-- **优先级：** 所有适用的 `userShell` 规则视为同等具体，按统一的动作优先级和层级优先级决胜。省略 `userShell` 时默认回退到 `pass`；将 `userShell` 解析为 `ask` 属于配置错误。会话级的用户 Shell 开关保持最高优先权。
+- **校验与优先级：** 将 `userShell` 配置为 `allowRead` 或直接/间接路由到 `tool` 策略均属于配置错误。会话级的 `userShell` 开关保持最高优先权。
 - **审批或沙箱不可用时：** 绝不会退回到无沙箱执行。需要额外审批的网络访问如果未被已有会话主机授权覆盖，会直接拒绝——不会弹第二次审批框。
-- **旧版布尔值迁移：** 用 `pass` 代替 `true`，用 `allow` 代替 `false`。
 
 ### 沙箱资源规则
 
-在 `groups.<name>` 中，`sandbox` 既可以写成包含各项资源的对象（`network`、`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`），也可以写成简写字符串。同样地，对象形式 `sandbox` 下的每项资源既可以是「模式 -> 目标」映射，也可以是简写字符串：
+在组的 `sandbox` 项中，取值既可以写成包含各项资源的对象（`network`、`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`），也可以写成简写字符串。同样地，对象形式 `sandbox` 下的每项资源既可以是「模式 -> 目标」映射，也可以是简写字符串：
 
 | 写法 | 行为 |
 | --- | --- |
-| `sandbox: "<action>"`（`allow`、`deny`、`ask`、`pass`） | 作为四项资源的最宽泛兜底规则生效（`network: "*"`、`filesystem: "/"`、`unauthenticatedSocksProxy: "127.0.0.1:*"` 以及全匹配 `unixSockets` 通配符）。不影响顶层 `userShell`。此处不允许写 `allowRead` 或 `passRead`。 |
-| `sandbox: "<group>"` | 通过 `""` 将全部四项沙箱资源委托给该可见组，不影响 `userShell`。 |
-| `sandbox.<resource>: "<action>"` | 作为该项资源的最宽泛兜底规则生效。`allowRead` 和 `passRead` 仅允许写在 `sandbox.filesystem` 上；写在 `network`、`unixSockets`、`unauthenticatedSocksProxy` 上会在解析时报错。 |
-| `sandbox.<resource>: "<group>"` | 通过 `""` 将该项资源委托给指定可见组，不影响 `userShell`（例如 `"network": "default"` 或 `"filesystem": "default"`）。 |
-| `sandbox.<resource>: { ... }` | 模式到目标的映射，值可填 `pass`、`allow`、`deny`、`ask`、其他可见组名（`filesystem` 还支持 `allowRead` 和 `passRead`）。 |
+| `sandbox: "<action>"`（`allow`、`deny`、`ask`） | 作为四项资源的最宽泛兜底规则生效（`network: "*"`、`filesystem: "/"`、`unauthenticatedSocksProxy: "127.0.0.1:*"` 以及全匹配 `unixSockets` 通配符）。此处不允许写 `allowRead`。 |
+| `sandbox: "<group>.sandbox"` | 通过 `""` 将全部四项沙箱资源委托给该可见的 `sandbox` 策略。 |
+| `sandbox.<resource>: "<action>"` | 作为该项资源的最宽泛兜底规则生效。`allowRead` 仅允许写在 `filesystem` 上；写在 `network`、`unixSockets`、`unauthenticatedSocksProxy` 上会在解析时报错。 |
+| `sandbox.<resource>: "<group>.sandbox"` | 通过 `""` 将该项资源委托给指定可见的 `sandbox` 策略（例如 `"network": "default.sandbox"` 或 `"filesystem": "default.sandbox"`）。 |
+| `sandbox.<resource>: { ... }` | 模式到目标的映射，值可填 `allow`、`deny`、`ask`、其他可见 `sandbox` 策略目标（`filesystem` 还支持 `allowRead`）。 |
 
-- **省略资源不会隐式回退：** 任何省略的资源键（`network`、`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`）都**不会**自动回退到 `"default"` 或当前全局组。未命中的查询默认回退到 `ask`，Unix 套接字和无认证 SOCKS 在未明确放行时一律拦截。如需复用，请用简写或 `""` 式委托（例如 `"network": "default"`、`"network": { "": "default" }`、`"filesystem": { "": "default", "/**": "allowRead" }` 或 `"sandbox": "default"`）。
-- **动作语义：** 在所有规则类型中，`allow` 的含义都是「允许当前规则并在此终止判定，不再考虑后续尚未到达的规则」；`pass` 的含义则是「允许当前规则但继续判定，后续其他规则仍然生效」（为没有受支持后续沙箱路由的工具选择器配置 `pass` 属于配置错误）。沙箱中的 `pass` 和 `allow` 只授予对应的资源权限；在文件系统规则里，两者都同时允许读和写。`allowRead` 在读取时允许并直接终止判定（读解析为 `allow`、写解析为 `deny` 且不弹窗），而 `passRead` 在读取时允许当前规则并继续判定（读解析为 `pass`、写解析为 `deny` 且不弹窗）。`allowRead` 和 `passRead` 均为保留字（不能作组名），只允许最终解析到 `sandbox.filesystem` 时生效。如果在 `tools`、`userShell` 或其他沙箱资源上配了 `allowRead` / `passRead`，只有在实际判定落到该规则时才报配置错误，被覆盖或不可达时不会报错；而为不支持的工具选择器配置 `pass` 会在加载配置时立即报错。
-- **多组叠加：** 只要某个匹配的工具分支到达了包含 `sandbox` 的组，哪怕该分支没有赢得最终的工具判定，它的沙箱规则也会和入口组一起参与评估。资源引用本身只起门控作用，具体程度由最终命中的资源模式决定。工具审批与沙箱审批始终相互独立。
+- **省略资源不会隐式回退：** 任何省略的资源键（`network`、`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`）都**不会**自动回退到 `"default.sandbox"` 或当前全局组。未命中的查询默认回退到 `ask`，Unix 套接字和无认证 SOCKS 在未明确放行时一律拦截。如需复用，请用简写或 `""` 委托（例如 `"network": "default.sandbox"`、`"network": { "": "default.sandbox" }`、`"filesystem": { "": "default.sandbox", "/**": "allowRead" }` 或 `"sandbox": "default.sandbox"`）。
+- **动作语义：** 在 `sandbox` 策略内，`allow` 授予对应的资源权限（在 `filesystem` 中同时允许读和写），`ask` 弹窗审批，`deny` 拦截。`allowRead` 是仅限 `filesystem` 的保留动作，读取时解析为 `allow`、写入时解析为 `deny` 且不弹窗；在 `tool`、`userShell` 或非 `filesystem` 沙箱资源中使用 `allowRead` 会在加载配置时报错。
+- **生效的沙箱策略：** 当 `tool` 规则直接路由到某个 `sandbox` 策略时，本次调用评估该沙箱策略；否则使用当前 `defaultGroup` 的 `sandbox` 策略。资源引用本身只起门控作用，具体程度由最终命中的资源模式决定。工具审批与沙箱审批始终相互独立。
 
-#### 网络（`sandbox.network`）
+#### 网络（`network`）
 
-- **模式语法：** 支持精确主机名/地址、`*.example.com`（匹配任意深度的子域名，不含根域名本身；`*.` 后至少要有两段标签），或用 `""` 做回退（组名或终结动作）。在对象映射和会话规则中，裸 `"*"` **只能**搭配 `"deny"` 使用（对应 `@brglng/sandbox-runtime` 的 `deniedDomains` 与 `allowedDomains` 架构），搭配 `allow`、`pass`、`ask` 或组名均会被拒绝；裸 `"**"` 一律拒绝。如需兜底动作，请使用字符串简写（`"network": "pass"` / `"allow"` / `"ask"` / `"deny"`）或 `""`。
+- **模式语法：** 支持精确主机名/地址、`*.example.com`（匹配任意深度的子域名，不含根域名本身；`*.` 后至少要有两段标签），或用 `""` 做回退（组名或终结动作）。在对象映射和会话规则中，裸 `"*"` **只能**搭配 `"deny"` 使用（对应 `@brglng/sandbox-runtime` 的 `deniedDomains` 与 `allowedDomains` 架构），搭配 `allow`、`ask` 或组名均会被拒绝；裸 `"**"` 一律拒绝。如需兜底动作，请使用字符串简写（`"network": "allow"` / `"ask"` / `"deny"`）或 `""`。
 - **优先级：** 精确匹配 > 更长的后缀匹配 > 兜底规则。
 - **格式要求：** 仅支持 ASCII 主机名（国际化域名请转为 punycode），不支持端口、URL 协议头、路径或其他通配符语法。
-- **内置行为：** 内置的 `"network": "pass"` 规则允许未另行匹配的合法目标通过运行时代理访问，但不开放直连外网。
+- **内置行为：** `default.sandbox` 中内置的 `"network": "allow"` 规则允许未另行匹配的合法目标通过运行时代理访问，但不开放直连外网。
 - **审批：** 配置为 `ask` 的域名仍需审批；若审批通道不可用则直接拒绝。会话级授权只覆盖精确的主机名。
 
-#### 文件系统（`sandbox.filesystem`）
+#### 文件系统（`filesystem`）
 
-- **路径语法：** 支持字面路径（目录自动涵盖其子树）、以 `/**` 显式指明子树、glob 模式（`*`、`**`、`?`、`[...]`，包括带末尾 `/**` 的 glob 如 `src/*/**`），以及用于回退的 `""`（组名或终结动作，包括 `allowRead` 和 `passRead`）。路径可以是绝对路径、项目相对路径或 `~/` 开头。不支持变量替换和 `..`（此限制不影响 `tools` 参数 glob）。
+- **路径语法：** 支持字面路径（目录自动涵盖其子树）、以 `/**` 显式指明子树、glob 模式（`*`、`**`、`?`、`[...]`，包括带末尾 `/**` 的 glob 如 `src/*/**`），以及用于回退的 `""`（组名或终结动作，包括 `allowRead`）。路径可以是绝对路径、项目相对路径或 `~/` 开头。不支持变量替换和 `..`（此限制不影响 `tool` 参数 glob）。
 - **优先级：** 字面规则按最近匹配的祖先路径优先，内置根目录兜底排在最后。受支持的复杂 glob 优先于字面祖先，并在 glob 之间按具体程度排序。任意已解析路径拼写只要命中拒绝规则，访问就会被拦截。
 - **原生检查：** 原生工具还会校验别名路径的文件系统身份（包括新建路径的已有父目录）；当未解析的拼写可能是别名时，会保守执行限制。
 
@@ -384,11 +388,11 @@ Pi 中手动执行的 `!` / `!!` 命令默认在操作系统沙箱内运行。�
 
 只要启用了网络层，Unix 套接字默认全部拦截，除非规则明确放行。
 
-- **模式语法：** 支持具体套接字路径、以 `/**` 结尾的显式子树（如 `/path/to/dir/**`），或用于回退的 `""`（组名或终结动作）。对象映射中不允许裸 `"*"`、`"**"`、`"/**"` 及其他 glob；兜底规则请用字符串简写（`"unixSockets": "allow"|"deny"|"ask"|"pass"`）或 `""`。
+- **模式语法：** 支持具体套接字路径、以 `/**` 结尾的显式子树（如 `/path/to/dir/**`），或用于回退的 `""`（组名或终结动作）。对象映射中不允许裸 `"*"`、`"**"`、`"/**"` 及其他 glob；兜底规则请用字符串简写（`"unixSockets": "allow"|"deny"|"ask"`）或 `""`。
 - **macOS：** 搭配支持的运行时，字面路径可放行单个套接字，锁定的运行时还支持显式 `/**` 子树。相对路径基于项目解析，`~/` 基于主目录解析。经过别名的路径，以及后端无法表达「子树放行内嵌拒绝」的规则会被拒绝。字面套接字优先于子树，更窄的子树优先于更宽的子树。
 - **Linux、Android 与 Windows：** 不支持按路径放行单个 Unix 套接字。
-- **全放行（`allowAllUnixSockets`）：** 当字符串形式的 `sandbox` 或 `sandbox.unixSockets` 将 Unix 套接字解析为 `allow` 或 `pass` 时，运行时会在 macOS 和 Linux 上启用 `allowAllUnixSockets`（在 Linux 上还会同时解除 `AF_VSOCK` 限制）。由于后端白名单无法在全放行里抠出拒绝项，任何与之重叠的显式 `deny` 或 `ask` 规则都会被拒绝。
-- **规则校验：** `allowRead` 和 `passRead` 仅对文件系统有效——Unix 套接字规则若最终解析为 `allowRead` 或 `passRead` 属于配置错误（放行套接字并不能让它的协议变成只读）。用户自定义规则不支持环境变量模式，也不会被静默忽略。
+- **全放行（`allowAllUnixSockets`）：** 当字符串形式的 `sandbox` 或 `sandbox.unixSockets` 将 Unix 套接字解析为 `allow` 时，运行时会在 macOS 和 Linux 上启用 `allowAllUnixSockets`（在 Linux 上还会同时解除 `AF_VSOCK` 限制）。由于后端白名单无法在全放行里抠出拒绝项，任何与之重叠的显式 `deny` 或 `ask` 规则都会被拒绝。
+- **规则校验：** `allowRead` 仅对文件系统有效——Unix 套接字规则若最终解析为 `allowRead` 属于配置错误（放行套接字并不能让它的协议变成只读）。用户自定义规则不支持环境变量模式，也不会被静默忽略。
 - **内置 SSH Agent 例外：** 宿主 Pi 进程的 `SSH_AUTH_SOCK` 已显式列入内置组的 `allowedEnvironmentVariables`。它必须指向一个已存在的、绝对路径且无别名的套接字。如果该变量未设置、不可用、被策略限制或后端不支持精确套接字放行，只会忽略这一条内置例外，且该规则绝不会把环境变量注入隔离的工具环境中。
   - **安全提示：** 开放 Agent 套接字意味着沙箱内的命令可以请求使用 Agent 中已加载的密钥进行签名——请确保 Agent 里只加载了你打算委托的密钥。默认策略既不授予私钥文件读取权限，也不允许直接出网；通过 SSH 使用 Git 仍需要支持代理的传输方式和受信任的主机密钥（例如放在已放行的 `known_hosts` 中）。
 
@@ -399,11 +403,11 @@ Pi 中手动执行的 `!` / `!!` 命令默认在操作系统沙箱内运行。�
 - **端点写法：** 支持字面量（`127.0.0.1:45678`）、回环监听 glob（`127.0.0.1:*` 或 `127.0.0.1:45[0-9]??`）或用于回退的 `""`（组名或终结动作）。通配符支持 `*`、`?` 和简单数字字符集。`localhost:` 会直接规范化为 `127.0.0.1:`，不做 DNS 查询。主机和端口缺一不可；对象映射中拒绝裸 `"*"` 和 `"**"`（兜底规则请用字符串简写或 `""`）。
 - **配置迁移：** 仅含目标域名的模式（如 `*.example.com`）会被拒绝。请将其移至 `sandbox.network`，只在确实需要免认证访问时再单独配监听端点规则。
 - **各平台监听方式：** macOS 直接使用宿主机监听端口；Linux 上工作负载命名空间内的本地监听（端口 1080）通过 Unix 套接字桥接转发，但规则依然匹配分配的宿主机端点，而不是端口 1080 或桥接套接字路径。
-- **内置规则：** 在支持的 macOS 和 Linux 运行时上，`"${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}": "pass"` 用于放行托管监听端点。这个整模式变量必须列入声明组的 `allowedEnvironmentVariables`；它只从运行时的监听端点解析，既不读取进程环境变量，也不写入进程环境。会话规则只接受字面端点或 glob，不支持变量。
+- **内置规则：** 在支持的 macOS 和 Linux 运行时上，`"${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}": "allow"` 用于放行托管监听端点。这个整模式变量必须列入声明组的 `allowedEnvironmentVariables`；它只从运行时的监听端点解析，既不读取进程环境变量，也不写入进程环境。会话规则只接受字面端点或 glob，不支持变量。
 - **优先级与网络规则交互：** 对已验证的无认证 CONNECT 监听端点，按以下顺序选出唯一一条端点决策：精确字面量 > 运行时变量 > glob（字面字符越多越优先，其次通配符越少越优先），并沿用相同的会话覆盖与平局规则。
   - 缺少 SOCKS 决策、SOCKS 为 `deny` 或 `ask`，或遇到未知监听端点，都不会允许无认证访问。
-  - SOCKS 为 `allow` 或 `pass` 时放行该监听端点，除非 `sandbox.network` 中针对该主机配置了同等或更具体的规则（精确网络主机与精确 SOCKS 端点平级；网络 `*` 低于端点规则）。
-  - 当 `sandbox.network` 规则胜出时：`deny` 拦截该次无认证 CONNECT，`allow` 或 `pass` 放行监听端点，`ask` 触发监听端点审批。
+  - SOCKS 为 `allow` 时放行该监听端点，除非 `sandbox.network` 中针对该主机配置了同等或更具体的规则（精确网络主机与精确 SOCKS 端点平级；网络 `*` 低于端点规则）。
+  - 当 `sandbox.network` 规则胜出时：`deny` 拦截该次无认证 CONNECT，`allow` 放行监听端点，`ask` 触发监听端点审批。
 - **审批范围：** **Allow** 仅覆盖单次 CONNECT；**Allow in this session** 仅覆盖相同的 SOCKS 选择器、胜出的网络 `ask` 规则和工具策略作用域——如果同一个选择器依然命中，它可以覆盖新分配的已验证托管端口，但精确端口绝不会授权给其他端口。两种选择都不会顺带批准目标域名，且实时拒绝规则会覆盖早先的批准。
 - **强制要求认证：** 若想让所有托管端口都必须认证，请在声明组的 `allowedEnvironmentVariables` 中加入 `PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT`，并将其整模式选择器设为 `deny`。配置的端点 glob 压不过内置运行时选择器，但精确端点规则仍比它更优先。
 - **适用范围与运行时说明：**
@@ -421,11 +425,11 @@ Pi 中手动执行的 `!` / `!!` 命令默认在操作系统沙箱内运行。�
 | `sandbox.filesystem` 字面路径或末尾 `/**` | 原生 Seatbelt `subpath` 规则（覆盖路径及其子树） | 原生 bind-mount（`--bind` / `--ro-bind`）与 `tmpfs` / `/dev/null` 遮罩 | 规范化具体路径 + ACL / 沙箱规则 |
 | `sandbox.filesystem` 中的 `*`、`**`、`?`、`[...]`（含带末尾 `/**` 的 glob，如 `src/*/**`） | 实时 Seatbelt `regex` 规则（动态匹配新建文件）；`deny` / `ask` glob 同时覆盖其子树 | 启动时遍历静态基准目录展开为已存在的具体路径（启动时刻快照） | 仅 `*` 和 `?` 是 glob 元字符（`[` 和 `]` 视为普通文件名字符）；启动时不区分大小写展开 |
 | `sandbox.network` 精确主机、`*.example.com`、裸 `*`（仅 `deny`）、字符串简写 | 基于代理的主机过滤（`*` 仅限 `deniedDomains`；拒绝 `**`） | 基于代理的主机过滤（`*` 仅限 `deniedDomains`；拒绝 `**`） | 基于代理的主机过滤（`*` 仅限 `deniedDomains`；拒绝 `**`） |
-| `sandbox.unixSockets` 字面路径、`/dir/**`、字符串简写 | 字面路径（`allowUnixSocketPaths`）、子树（`allowUnixSockets`）或全放行（`allowAllUnixSockets`）；拒绝裸 `*` / `**` | 拒绝按路径授权（`seccomp` 无法按路径过滤）；字符串简写 `allow` / `pass` 开启 `allowAllUnixSockets`（同时解除 `AF_VSOCK` 限制）；拒绝裸 `*` / `**` | 拒绝按路径授权；拒绝裸 `*` / `**` |
-| `sandbox.unauthenticatedSocksProxy` `127.0.0.1:<port>`、`127.0.0.1:*`、字符串简写 | 匹配宿主机回环监听（支持 `*`、`?`、数字字符集）；拒绝裸 `*` / `**` | 匹配命名空间桥接背后的宿主机分配回环监听；拒绝裸 `*` / `**` | 未使用（无受限无认证 SOCKS 监听路径）；拒绝裸 `*` / `**` |
-| 任意沙箱资源映射中的 `""` | 通用回退（组名或终结动作；`filesystem` 支持 `allowRead` 和 `passRead`） | 通用回退（组名或终结动作；`filesystem` 支持 `allowRead` 和 `passRead`） | 通用回退（组名或终结动作；`filesystem` 支持 `allowRead` 和 `passRead`） |
+| `unixSockets` 字面路径、`/dir/**`、字符串简写 | 字面路径（`allowUnixSocketPaths`）、子树（`allowUnixSockets`）或全放行（`allowAllUnixSockets`）；拒绝裸 `*` / `**` | 拒绝按路径授权（`seccomp` 无法按路径过滤）；字符串简写 `allow` 开启 `allowAllUnixSockets`（同时解除 `AF_VSOCK` 限制）；拒绝裸 `*` / `**` | 拒绝按路径授权；拒绝裸 `*` / `**` |
+| `unauthenticatedSocksProxy` `127.0.0.1:<port>`、`127.0.0.1:*`、字符串简写 | 匹配宿主机回环监听（支持 `*`、`?`、数字字符集）；拒绝裸 `*` / `**` | 匹配命名空间桥接背后的宿主机分配回环监听；拒绝裸 `*` / `**` | 未使用（无受限无认证 SOCKS 监听路径）；拒绝裸 `*` / `**` |
+| 任意沙箱资源映射中的 `""` | 通用回退（组名或终结动作；`filesystem` 支持 `allowRead`） | 通用回退（组名或终结动作；`filesystem` 支持 `allowRead`） | 通用回退（组名或终结动作；`filesystem` 支持 `allowRead`） |
 
-- **各平台 Glob 语义：** 沙箱文件系统 glob 解析遵循当前运行平台的沙箱后端规则。在 POSIX 平台（macOS、Linux、Android）上，`*` 匹配单个路径段内字符，`**` 跨路径段（`**/` 匹配零个或多个目录），`?` 匹配单个非分隔符字符，`[...]` 匹配字符集（`[...]` 内的 `^`、`!`、`*`、`?` 均按字面字符处理，非法或未闭合的方括号也按普通文本处理）。在 macOS 上，`deny` / `ask` glob 覆盖其子树，且不会放大 `allow` / `pass` / `allowRead` / `passRead` 的读取权限。在 Windows 上，`[` 和 `]` 是字面字符，只有 `*` 和 `?` 会触发 glob 展开。
+- **各平台 Glob 语义：** 沙箱文件系统 glob 解析遵循当前运行平台的沙箱后端规则。在 POSIX 平台（macOS、Linux、Android）上，`*` 匹配单个路径段内字符，`**` 跨路径段（`**/` 匹配零个或多个目录），`?` 匹配单个非分隔符字符，`[...]` 匹配字符集（`[...]` 内的 `^`、`!`、`*`、`?` 均按字面字符处理，非法或未闭合的方括号也按普通文本处理）。在 macOS 上，`deny` / `ask` glob 覆盖其子树，且不会放大 `allow` / `allowRead` 的读取权限。在 Windows 上，`[` 和 `]` 是字面字符，只有 `*` 和 `?` 会触发 glob 展开。
 - **macOS Glob 约束：** 运行时会拒绝存在冲突的 glob 重叠、可能与拒绝规则相交的放行规则，以及与更窄写入授权冲突的只读规则。
 - **Linux / Android 挂载机制：** 由于 bubblewrap 无法在运行时计算正则，glob 会在启动时对照文件系统一次性展开。挂载遮罩之外新出现的宿主机路径在下次启动前不会持续监控。已验证的 SSH 文件和受支持的只读快照会以只读方式单独挂载，不会顺带暴露所在目录的其他内容。
 - **所有后端通用规则：** 若某个命名文件系统分支把复杂 glob 和另一条路径模式组合在一起，它们与门控的交集必须能确定地表达出来——支持完全相同的 glob 或包裹它的字面祖先门控；需要构造新模式的部分重叠或歧义门控会在编译期被拒绝。在无法保留优先级的情况下，字面拒绝子树内部的 `allow` 会被拒绝（前述已验证的内置精确公开 SSH 文件和受支持的 Linux / Android 快照除外）。与必需运行时路径冲突的限制一律失败关闭，无法表达的策略绝不会静默降级为更宽松的权限。
@@ -448,8 +452,8 @@ Pi 中手动执行的 `!` / `!!` 命令默认在操作系统沙箱内运行。�
 
 ### Shell 访问行为
 
-- **读取：** 在内置默认策略下，根目录读取解析为 `ask`（见[后端对授权组合的限制](#后端对授权组合的限制)），因此在通过 `filesystemAccess` 批准 `{ "path": "/", "kind": "read", ... }` 或显式配置根目录只读规则（如 `"/**": "allowRead"` 或 `"/**": "passRead"`）之前，沙箱 Shell 无法启动。根目录读取获准后，Shell 可读取项目外的普通路径；当前后端无法对工作区外的所有读取统一实施 `ask`，请按需为具体路径配置限制。
-- **写入：** 除了运行时临时工作目录（如 `/tmp/agents`）和必需设备外，Shell 写入必须命中已放行路径。内置 `default` 组默认对 `/tmp`（macOS 上含 `/private/tmp`）放行读写；未委托给 `default` 的自定义组不会隐式获得 `/tmp` 写入授权。显式限制必须能被执行，否则拒绝运行。这些例外仅适用于 Shell 调用，不适用于原生路径工具。
+- **读取：** 在内置默认策略下，根目录读取解析为 `ask`（见[后端对授权组合的限制](#后端对授权组合的限制)），因此在通过 `filesystemAccess` 批准 `{ "path": "/", "kind": "read", ... }` 或显式配置根目录只读规则（如 `"/**": "allowRead"`）之前，沙箱 Shell 无法启动。根目录读取获准后，Shell 可读取项目外的普通路径；当前后端无法对工作区外的所有读取统一实施 `ask`，请按需为具体路径配置限制。
+- **写入：** 除了运行时临时工作目录（如 `/tmp/agents`）和必需设备外，Shell 写入必须命中已放行路径。内置 `default.sandbox` 组默认对 `/tmp`（macOS 上含 `/private/tmp`）放行读写；未委托给 `default.sandbox` 的自定义沙箱组不会隐式获得 `/tmp` 写入授权。显式限制必须能被执行，否则拒绝运行。这些例外仅适用于 Shell 调用，不适用于原生路径工具。
 - **拒绝与重试引导：** 操作系统拦截文件系统访问时**不会**同步弹出审批框。在 macOS 和 Linux 上，当沙箱执行器报错或拒绝文件系统访问（包括非零退出并附带 macOS `kernel-denial` 或 Linux `possible-blocked-write` 路径提示）时，工具会返回：
   - 失败路径或路径提示（如有）
   - 执行器错误码与完整报错信息
@@ -470,12 +474,12 @@ Pi 中手动执行的 `!` / `!!` 命令默认在操作系统沙箱内运行。�
 }
 ```
 
-工具审批与文件系统审批彼此独立。`filesystemAccess` 不会改变工具策略对命令、搜索参数或操作路径的匹配方式，在无沙箱路由上会被直接拒绝。收到包含 `filesystemAccess` 的调用时，扩展会先按策略评估（`deny` 拦截、`ask` 在扩展内弹窗审批、`allow` / `pass` 放行），再把获批的请求直接交给沙箱执行器，不做能否编译或成功的预检；如果执行器因任何原因再次失败，会返回同样的重试/别名指引。
+工具审批与文件系统审批彼此独立。`filesystemAccess` 不会改变工具策略对命令、搜索参数或操作路径的匹配方式，在无沙箱路由上会被直接拒绝。收到包含 `filesystemAccess` 的调用时，扩展会先按策略评估（`deny` 拦截、`ask` 在扩展内弹窗审批、`allow` 放行），再把获批的请求直接交给沙箱执行器，不做能否编译或成功的预检；如果执行器因任何原因再次失败，会返回同样的重试/别名指引。
 
 - **沙箱内 Shell 调用：** 审批在启动前完成。请求里不要写 glob。每项不同的 `ask` 请求都需要单独审批，`allow` 路径不会弹窗。Shell 的目录授权覆盖其子树——能申请单文件时尽量申请单文件。
 - **沙箱内 `grep` 与 `find`（原生及 Pi2 伴生）：** 接受一个或多个面向 `ask` 路径的 `filesystemAccess` 请求（不限于匹配 `input.path`，即使省略 `path` 也可以传）。
 - **受保护的 `ls`、`read`、`write`、`edit`（原名工具及 `sandbox_*` 别名）：** 通过工具自身的文件系统审批弹窗接受 `filesystemAccess` 请求（包括省略 `path` 的 `ls` 和 `write` 所需的父目录）。
-- **拒绝处理：** 只有 `ask` 级别的访问会弹窗——硬性 `deny` 和对 `allowRead` / `passRead` 路径的写入无法审批通过。被拒请求会终止该次操作。选择 **Deny with Reason**（在 Pi TUI / 选择器中）或在 `pi2.nvim` 的 `ask` 浮窗中输入自定义内容，会把你的理由直接反馈给 Agent。
+- **拒绝处理：** 只有 `ask` 级别的访问会弹窗——硬性 `deny` 和对 `allowRead` 路径的写入无法审批通过。被拒请求会终止该次操作。选择 **Deny with Reason**（在 Pi TUI / 选择器中）或在 `pi2.nvim` 的 `ask` 浮窗中输入自定义内容，会把你的理由直接反馈给 Agent。
 
 #### 沙箱内 FFF 的权限申请
 
@@ -495,7 +499,7 @@ Pi 中手动执行的 `!` / `!!` 命令默认在操作系统沙箱内运行。�
 
 以下策略与授权组合无法安全编译：
 
-- 文件系统根目录读取最终落为 `deny`，或落为未获批的 `ask`（包括省略 `"/**": "allowRead"` / `"/**": "passRead"` 的内置默认配置）。当根目录读取解析为 `ask` 时，通过 `filesystemAccess` 显式申请 `{ "path": "/", "kind": "read" }` 会在扩展内弹窗，批准后即可满足只读根基线且不放宽显式拒绝；若既无批准授权也无显式 `"/**": "allowRead"` / `"/**": "passRead"` 规则，编译器会以 `Failed path: "/"` 失败关闭。通配符委托不能为沙箱内 FFF 提供精确文件审批来源。
+- 文件系统根目录读取最终落为 `deny`，或落为未获批的 `ask`（包括省略 `"/**": "allowRead"` 的内置默认配置）。当根目录读取解析为 `ask` 时，通过 `filesystemAccess` 显式申请 `{ "path": "/", "kind": "read" }` 会在扩展内弹窗，批准后即可满足只读根基线且不放宽显式拒绝；若既无批准授权也无显式 `"/**": "allowRead"` 规则，编译器会以 `Failed path: "/"` 失败关闭。通配符委托不能为沙箱内 FFF 提供精确文件审批来源。
 - 位于显式 `deny` 或 `ask` 根目录之下的授权。
 - 包含显式限制或写入授权的只读目录授权。
 - 覆盖了必需运行时写入路径的限制规则。
@@ -572,7 +576,7 @@ Pi 可能会在一批工具调用实际开始前就先把它们全部批准。
 
 - **转发的文件审查：** 对于转发的 `edit` 和 `write` 审查，Neovim 打开的是一份临时副本。你只能按原样接受或拒绝——编辑差异后再接受无法授权该调用。只有子会话在重新核对原始路径和基础内容后，才能把获批修改落盘到真实目标。
 - **超时与断连：** 在全局权限 JSON 中设置 `"approvalTimeoutMs"` 可以限制转发请求的最长等待时间（默认 `0`，不超时）。父会话断开或子会话取消都会使请求无法获得授权。转发机制不是沙箱，无法防备以同一操作系统用户身份运行的其他进程。
-- **无头运行：** 在受支持的路由上配置 `pass` 以跳过工具审批同时保留沙箱检查，使用受保护工具或其 `sandbox_*` 别名，并尽量把资源授权范围收窄。
+- **无头运行：** 将受支持的工具路由到 `sandbox` 组（例如 `"default.sandbox"`）以跳过工具审批同时保留沙箱检查，使用受保护工具或其 `sandbox_*` 别名，并尽量把资源授权范围收窄。
 
 ## pi2.nvim 集成
 
@@ -592,6 +596,74 @@ Pi 可能会在一批工具调用实际开始前就先把它们全部批准。
 
 - `bash` 和 `powershell` 只显示命令本身，不带 `command:` 前缀；其他工具按 `{key: value}` 形式展示参数。两类预览都会把换行替换为空格。
 - 若要附带理由拒绝，请选择内置的「自己输入…」。输入的文字会作为拒绝理由发回给 Agent，绝不会放行调用。如果禁用了自由输入，仍可直接点 **Deny** 无理由拒绝；取消弹窗同样会拦截调用。
+
+## 第三方扩展 API
+
+第三方 Pi 扩展可以注册自定义的策略类型（type），且每个扩展最多可注册一个不可变的组（group），使用户可以在全局和项目 `config.json` 中与内置的 `tool`、`userShell`、`sandbox` 策略统一配置。
+
+### 通过 ESM 注册
+
+从 `@brglng/pi-permission-groups/api` 导入，并在扩展工厂函数内（或 `"pi-permission-groups:ready"` 监听器内）注册——不要在模块顶层注册——以确保 Pi 会话重建或重载时能干净地重新注册最新回调：
+
+```ts
+import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import {
+  registerType,
+  registerTypes,
+  registerGroup,
+  createRegistrar,
+} from "@brglng/pi-permission-groups/api";
+
+export default function myExtension(_pi: ExtensionAPI) {
+  registerType({
+    name: "mcp",
+    defaultTarget: "myext.mcp",
+    terminalActions: ["allow", "deny", "ask"],
+    validateRules(rules, ctx) {
+      // 校验规则与路由约束，返回 { compiled, references? }
+      const entries = Object.entries(rules as Record<string, string>);
+      return {
+        compiled: entries,
+        references: entries.map(([, target]) => target).filter((t) => !ctx.isTerminalAction(t)),
+      };
+    },
+    evaluate(compiled, input) {
+      // 返回候选 { target, specificity, metadata? } 列表
+      return compiled
+        .filter(([prefix]) => prefix === "" || String(input).startsWith(prefix))
+        .map(([prefix, target]) => ({ target, specificity: prefix === "" ? [2] : [1, -prefix.length] }));
+    },
+  });
+
+  // 每个扩展仅允许注册一个组（通过 owner / createRegistrar 强制限制）。
+  const registrar = createRegistrar("my-extension");
+  registrar.registerGroup("myext", {
+    mcp: { "github:": "allow", "": "ask" },
+  });
+}
+```
+
+使用 `registerTypes([...])` 可原子化地批量注册多个策略类型。`registerGroup(name, definition, { owner })` 必须传入非空字符串或 `symbol` 类型的 `owner`（或使用 `createRegistrar(owner)`），以强制限制每个扩展最多注册一个组。已注册的定义会在注册时被深拷贝并冻结；可通过 `listTypes()` 和 `listGroups()` 读取只读快照。
+
+### 通过 `pi.events` 注册
+
+如果不直接导入 `@brglng/pi-permission-groups/api`，也可以通过 Pi 的事件总线注册：
+
+- **初始注册：** 监听 `"pi-permission-groups:ready"`（会在首次 `session_start` 加载策略前触发一次），回调参数提供 `{ registerType, registerTypes, registerGroup, createRegistrar, getActivePolicy, getEnforcement, getLiveEnforcement, isTypeEnforced }`。使用 `"pi-permission-groups:ready"` 可避免扩展加载顺序依赖。
+- **就绪后 / 延迟注册：** 在 `"pi-permission-groups:ready"` 触发后发射 `"pi-permission-groups:register"`，传入 `{ owner?: string | symbol, types?: PolicyTypeDefinition[], group?: { name: string, definition: PolicyGroupInput } }`（注册 `group` 时必须提供 `owner`）；生效中的策略会自动重新加载（校验失败时自动回滚）。
+
+### 评估策略与查询运行时状态
+
+第三方扩展可通过 `@brglng/pi-permission-groups/api`（或 `"pi-permission-groups:ready"` 回调参数）查询当前生效的策略和强制执行状态：
+
+- `getActivePolicy()` — 返回当前已加载的策略对象（含 `defaultGroup`、`evaluate` 和 `evaluateTarget`）；加载前或配置错误时返回 `undefined`。
+- `getLiveEnforcement(signal?)` — 异步、故障关闭（fail-closed）查询，在子会话中会向父会话拉取实时强制执行状态（用于实际权限裁决）。
+- `getEnforcement()` / `isTypeEnforced(typeName)` — 返回最近一次已知强制执行状态的同步快照（含通过 `/permission-groups <type> yolo|enforce` 切换的自定义策略类型）。
+
+- `policy.evaluate(typeName, input, options?)` — 评估 `"<defaultGroup>.<typeName>"`（或自定义类型注册的 `defaultTarget`），返回 `{ target, isTerminal, targetType?, specificity, policy?, metadata? }`。未命中或省略的规则默认返回 `{ target: "ask", isTerminal: true, specificity: [] }`（`userShell` 默认返回 `{ target: "<defaultGroup>.sandbox" | "sandbox", isTerminal: false, targetType: "sandbox", specificity: [] }`）。可在 `options` 中传入 `{ session }`，为内置策略类型（`tool`、`sandbox`）叠加会话覆盖规则。
+- `policy.evaluateTarget(target, input, options?)` — 直接评估指定的 `"<group>.<type>"` 策略目标。
+- 评估 `sandbox` 策略时，`input` 格式为 `{ resource: "network" | "filesystem" | "unixSockets" | "unauthenticatedSocksProxy", value: string | string[], access?: "read" | "write", native?: boolean }`。
+- **斜杠命令对扩展类型的支持：** 任何已注册的策略类型 `<type>` 都会自动出现在 `/permission-groups` 补全中，并支持 `/permission-groups <type> yolo|enforce`。也可在 `PolicyTypeDefinition` 中可选提供 `slashCommand: { completions?(prefix), execute(words, ctx) }` 以支持自定义子命令。
 
 ## 版本历史与许可证
 

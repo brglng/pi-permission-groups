@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { isAbsolute } from "node:path";
+import type { PolicyTypeDefinition } from "./api.ts";
 import { isRecord, isSessionRules, isSocksListenerEndpoint, type SessionRules } from "./policy.ts";
 import { ancestorDistance, domainHost, filesystemPaths, isWithin, nativeFilesystemPaths } from "./sandbox-policy.ts";
 
 export type ToolGrant = { tool: string; subject: string | null; cwd?: string; glob?: "*" | "**" };
 export type SessionGrant = { kind: "tool"; key: ToolGrant } | { kind: "filesystem" | "network" | "socksListener"; key: string };
-export type Enforcement = { tool: boolean; filesystem: boolean; network: boolean; userShell?: boolean };
+export type Enforcement = { tool: boolean; filesystem: boolean; network: boolean; userShell?: boolean; custom?: Record<string, boolean> };
 export type SessionState = { enforcement: Enforcement; epoch: string; version: string; rules: SessionRules; grants: SessionGrant[];
   canonicalAuthority?: string; canonicalAdmissionClosed?: true; approvalUnavailable?: true };
 
@@ -19,30 +20,56 @@ const enforcementScopes = {
   userShell: ["userShell"],
 } as const satisfies Record<string, readonly (keyof Enforcement)[]>;
 
-export function updateEnforcement(current: Enforcement, words: string[]): Enforcement | undefined {
+export function updateEnforcement(current: Enforcement, words: string[], customTypes?: ReadonlySet<string>): Enforcement | undefined {
   const mode = words.at(-1);
   if (mode !== "yolo" && mode !== "enforce") return;
   const scope = words.slice(0, -1);
   if (scope.some((word) => !word || /\s/u.test(word))) return;
   const prefix = scope.join(" ");
-  if (!Object.hasOwn(enforcementScopes, prefix)) return;
-  const next = { ...current };
-  for (const layer of enforcementScopes[prefix as keyof typeof enforcementScopes]) next[layer] = mode === "enforce";
-  return next;
+  if (Object.hasOwn(enforcementScopes, prefix)) {
+    const next = { ...current };
+    for (const layer of enforcementScopes[prefix as keyof typeof enforcementScopes]) next[layer] = mode === "enforce";
+    return next;
+  }
+  if (scope.length === 1 && customTypes?.has(scope[0])) {
+    return { ...current, custom: { ...current.custom, [scope[0]]: mode === "enforce" } };
+  }
 }
 
-export function permissionCommandCompletions(prefix: string): { value: string; label: string }[] | null {
+export function permissionCommandCompletions(
+  prefix: string,
+  sandboxGroups?: Iterable<string>,
+  customTypes?: ReadonlyMap<string, PolicyTypeDefinition<any, any>>,
+): { value: string; label: string }[] | null {
   const parts = prefix.trimStart().split(/\s+/u);
   const partial = parts.pop()!;
   const scope = parts.join(" ");
-  const choices = scope === "" ? ["tool", "sandbox", "userShell", "yolo", "enforce"]
-    : scope === "tool" ? ["allow", "deny", "pass", "yolo", "enforce"]
+  if (parts.length >= 1 && customTypes?.has(parts[0])) {
+    const typeName = parts[0];
+    const typeDef = customTypes.get(typeName)!;
+    const subPrefix = prefix.trimStart().slice(typeName.length).trimStart();
+    const customChoices = typeDef.slashCommand?.completions?.(subPrefix) ?? [];
+    const normalized = customChoices.map((item) => typeof item === "string"
+      ? { value: scope ? `${scope} ${item}` : `${typeName} ${item}`, label: item }
+      : { value: item.value.startsWith(`${typeName} `) ? item.value : `${typeName} ${item.value}`, label: item.label });
+    if (parts.length === 1) {
+      for (const word of ["yolo", "enforce"]) {
+        if (word.startsWith(partial) && !normalized.some((item) => item.label === word)) {
+          normalized.push({ value: `${typeName} ${word}`, label: word });
+        }
+      }
+    }
+    const filtered = normalized.filter((item) => item.label.startsWith(partial));
+    return filtered.length ? filtered : null;
+  }
+  const choices = scope === "" ? ["tool", "sandbox", "userShell", ...(customTypes ? [...customTypes.keys()] : []), "yolo", "enforce"]
+    : scope === "tool" ? ["allow", "deny", ...(sandboxGroups ? [...sandboxGroups] : []), "yolo", "enforce"]
     : scope === "userShell" ? ["yolo", "enforce"]
     : scope === "sandbox" ? ["filesystem", "network", "unixSockets", "unauthenticatedSocksProxy", "yolo", "enforce"]
-    : scope === "sandbox filesystem" ? ["allow", "allowRead", "deny", "pass", "passRead", "yolo", "enforce"]
-    : scope === "sandbox unixSockets" ? process.platform === "darwin" ? ["allow", "deny", "pass"] : ["deny"]
-    : scope === "sandbox unauthenticatedSocksProxy" ? ["allow", "deny", "pass"]
-    : scope === "sandbox network" ? ["allow", "deny", "pass", "yolo", "enforce"] : [];
+    : scope === "sandbox filesystem" ? ["allow", "allowRead", "deny", "yolo", "enforce"]
+    : scope === "sandbox unixSockets" ? process.platform === "darwin" ? ["allow", "deny"] : ["deny"]
+    : scope === "sandbox unauthenticatedSocksProxy" ? ["allow", "deny"]
+    : scope === "sandbox network" ? ["allow", "deny", "yolo", "enforce"] : [];
   const matches = choices.filter((choice) => choice.startsWith(partial))
     .map((choice) => ({ value: scope ? `${scope} ${choice}` : choice, label: choice }));
   return matches.length ? matches : null;
@@ -50,7 +77,7 @@ export function permissionCommandCompletions(prefix: string): { value: string; l
 export type FilesystemApprovalScope = { kind: "filesystem"; tool: string; path: string; selection: string; policy: string;
   fffAccess?: "explicit" | "index" };
 export type SocksListenerApprovalScope = { kind: "socksListener"; endpoint: string; tool: string; policy: string; selection: string; rules: string };
-export type ApprovalScope = { kind: "tool"; path?: string } | FilesystemApprovalScope | { kind: "network" } | SocksListenerApprovalScope;
+export type ApprovalScope = { kind: "tool"; path?: string } | FilesystemApprovalScope | { kind: "network" } | { kind: "userShell" } | SocksListenerApprovalScope;
 
 export function socksListenerGrantKey(scope: SocksListenerApprovalScope, cwd: string): string {
   // The selected rule chain includes any exact port constraints. Runtime port
@@ -132,7 +159,7 @@ export function selectionKey(value: unknown): value is string {
   if (typeof value !== "string") return false;
   try {
     const groups: unknown = JSON.parse(value);
-    return Array.isArray(groups) && groups.length > 0 && groups.every((group) => typeof group === "string" && group.trim());
+    return Array.isArray(groups) && groups.every((group) => typeof group === "string" && group.trim());
   } catch { return false; }
 }
 
@@ -155,6 +182,7 @@ export function isApprovalScope(value: unknown): value is ApprovalScope {
     case "filesystem": return pathText(value.tool) && pathText(value.path) && selectionKey(value.selection) && policyDigest(value.policy) &&
       (value.fffAccess === undefined || isFffAccess(value.fffAccess));
     case "network": return true;
+    case "userShell": return true;
     case "socksListener": return isSocksListenerEndpoint(value.endpoint) && pathText(value.tool) && policyDigest(value.policy) &&
       selectionKey(value.selection) && pathText(value.rules);
     default: return false;
@@ -189,6 +217,7 @@ export function isSessionState(value: unknown): value is SessionState {
   return isRecord(value) && isRecord(value.enforcement) && typeof value.enforcement.tool === "boolean" &&
     typeof value.enforcement.filesystem === "boolean" && typeof value.enforcement.network === "boolean" &&
     (value.enforcement.userShell === undefined || typeof value.enforcement.userShell === "boolean") &&
+    (value.enforcement.custom === undefined || (isRecord(value.enforcement.custom) && Object.values(value.enforcement.custom).every((v) => typeof v === "boolean"))) &&
     typeof value.epoch === "string" && typeof value.version === "string" &&
     (value.canonicalAuthority === undefined || typeof value.canonicalAuthority === "string" && Boolean(value.canonicalAuthority)) &&
     (value.canonicalAdmissionClosed === undefined || value.canonicalAdmissionClosed === true) &&

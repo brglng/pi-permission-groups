@@ -1,0 +1,964 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { afterEach, beforeEach, test } from "node:test";
+import {
+  _setEnforcementRefresher,
+  BUILTIN_GROUPS,
+  BUILTIN_POLICY_TYPES,
+  createRegistrar,
+  getActivePolicy,
+  getEnforcement,
+  getLiveEnforcement,
+  isTypeEnforced,
+  listGroups,
+  listTypes,
+  registerGroup,
+  registerType,
+  registerTypes,
+} from "../extensions/api.ts";
+import permission from "../extensions/permission.ts";
+import { requestScopedApproval, serveApprovals } from "../extensions/approval-relay.ts";
+import { emptySessionRules, loadPolicy, PolicyConfigurationError, updateSessionRules } from "../extensions/policy.ts";
+import { isApprovalScope, selectionKey } from "../extensions/session-state.ts";
+
+const agentDirKey = "PI_CODING_AGENT_DIR";
+const originalAgentDir = process.env[agentDirKey];
+let dirs;
+
+function clearRegistry() {
+  const sym = Symbol.for("@brglng/pi-permission-groups:registry");
+  const registry = globalThis[sym];
+  if (registry) {
+    registry.types.clear();
+    registry.groups.clear();
+    registry.groupOwners.clear();
+    registry.activePolicy = undefined;
+    registry.activeEnforcement = undefined;
+  }
+}
+
+beforeEach((t) => {
+  clearRegistry();
+  for (const key of ["PI_NVIM_SCOPE_FILE", "PI_NVIM_PICKER_FILE", agentDirKey, "PI_SUBAGENT_CHILD", "PI_SUBAGENT_PARENT_SESSION"]) {
+    const previous = process.env[key];
+    delete process.env[key];
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+  }
+  const resolvedTmp = realpathSync(tmpdir());
+  const tempBase = resolvedTmp === "/tmp" || resolvedTmp.startsWith("/tmp/") || resolvedTmp === "/private/tmp" || resolvedTmp.startsWith("/private/tmp/")
+    ? homedir() : tmpdir();
+  const root = realpathSync(mkdtempSync(join(tempBase, ".pi-permission-groups-api-")));
+  dirs = { agent: join(root, "agent"), project: join(root, "project") };
+  mkdirSync(dirs.project, { recursive: true });
+  process.env[agentDirKey] = dirs.agent;
+  t.after(() => {
+    clearRegistry();
+    rmSync(root, { recursive: true, force: true });
+  });
+});
+
+afterEach(() => {
+  if (originalAgentDir === undefined) delete process.env[agentDirKey];
+  else process.env[agentDirKey] = originalAgentDir;
+});
+
+function config(scope, value) {
+  const root = scope === "global" ? dirs.agent : join(dirs.project, ".pi");
+  const path = join(root, "extensions", "pi-permission-groups", "config.json");
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, typeof value === "string" ? value : JSON.stringify(value));
+}
+
+function createPrefixType(name, defaultTarget) {
+  return {
+    name,
+    ...(defaultTarget !== undefined ? { defaultTarget } : {}),
+    terminalActions: ["allow", "deny", "ask"],
+    validateRules(rules, ctx) {
+      if (typeof rules !== "object" || rules === null || Array.isArray(rules)) {
+        throw new Error(`${ctx.location}: expected an object`);
+      }
+      const entries = [];
+      const references = [];
+      for (const [prefix, target] of Object.entries(rules)) {
+        if (typeof target !== "string" || !target.trim()) {
+          throw new Error(`${ctx.location}.${prefix}: expected a target string`);
+        }
+        entries.push([prefix, target]);
+        if (!ctx.isTerminalAction(target)) references.push(target);
+      }
+      return { compiled: entries, references };
+    },
+    evaluate(compiled, input) {
+      const subject = typeof input === "string" ? input : "";
+      const candidates = [];
+      for (const [prefix, target] of compiled) {
+        if (prefix === "") {
+          candidates.push({ target, specificity: [2], metadata: { matchedPrefix: "" } });
+        } else if (subject === prefix) {
+          candidates.push({ target, specificity: [0], metadata: { matchedPrefix: prefix } });
+        } else if (subject.startsWith(prefix)) {
+          candidates.push({ target, specificity: [1, -prefix.length], metadata: { matchedPrefix: prefix } });
+        }
+      }
+      return candidates;
+    },
+  };
+}
+
+test("group names and policy type names occupy separate namespaces", () => {
+  config("global", {
+    defaultGroup: "tool",
+    groups: {
+      tool: {
+        tool: { read: "sandbox.sandbox", bash: "allow" },
+        userShell: "sandbox.sandbox",
+      },
+      sandbox: {
+        sandbox: { network: "deny", filesystem: { "./**": "allow" } },
+      },
+    },
+  });
+  const policy = loadPolicy(dirs.project, false);
+  assert.equal(policy.defaultGroup, "tool");
+  assert.equal(policy("read", { path: "a.txt" }), "sandbox.sandbox");
+  assert.equal(policy("bash", { command: "echo hi" }), "allow");
+  assert.equal(policy.userShell(), "sandbox.sandbox");
+  assert.equal(policy.sandboxTarget("sandbox.sandbox").domain("example.com"), "deny");
+
+  registerType(createPrefixType("mcp", "mcp.mcp"));
+  registerGroup("mcp", { mcp: { "github:": "allow", "": "ask" } }, { owner: "mcp-ext" });
+  const reloaded = loadPolicy(dirs.project, false);
+  assert.equal(reloaded.evaluate("mcp", "github:list")?.target, "allow");
+  assert.equal(reloaded.evaluate("mcp", "other:list")?.target, "ask");
+});
+
+test("group and type names reject dots and retired schema keys are rejected", () => {
+  assert.throws(() => registerType(createPrefixType("bad.type")), /must not contain "\."/);
+  assert.throws(() => registerGroup("bad.group", { tool: {} }, { owner: "bad-ext" }), /must not contain "\."/);
+  assert.throws(() => registerType(createPrefixType("allowedEnvironmentVariables")), /reserved key/);
+  assert.throws(() => registerType(createPrefixType("filesystem")), /reserved key/);
+  assert.throws(() => registerType(createPrefixType("network")), /reserved key/);
+
+  config("global", { defaultGroups: { tool: "default.tool" }, groups: {} });
+  assert.throws(() => loadPolicy(dirs.project, false), /unknown key "defaultGroups"/);
+
+  config("global", {
+    defaultGroup: "bad.name",
+    groups: { "bad.name": { tool: {} } },
+  });
+  assert.throws(() => loadPolicy(dirs.project, false), /must not contain "\."/);
+});
+
+test("immutability prevents redefining or extending built-in, 3rd-party, or global groups and types", () => {
+  assert.equal(BUILTIN_POLICY_TYPES.has("tool"), true);
+  assert.equal(BUILTIN_POLICY_TYPES.has("userShell"), true);
+  assert.equal(BUILTIN_POLICY_TYPES.has("sandbox"), true);
+  assert.equal(BUILTIN_GROUPS.has("default"), true);
+
+  assert.throws(() => registerType(createPrefixType("tool")), /cannot redefine policy type "tool"/);
+  assert.throws(() => registerType(createPrefixType("userShell")), /cannot redefine policy type "userShell"/);
+  assert.throws(() => registerType(createPrefixType("sandbox")), /cannot redefine policy type "sandbox"/);
+  assert.throws(() => registerGroup("default", { tool: {} }, { owner: "dup-default" }), /cannot redefine group "default"/);
+
+  registerType(createPrefixType("ext", "extgrp.ext"));
+  assert.throws(() => registerType(createPrefixType("ext")), /cannot redefine policy type "ext"/);
+  registerGroup("extgrp", { ext: { "": "allow" } }, { owner: "extgrp-owner-1" });
+  assert.throws(() => registerGroup("extgrp", { ext: { "": "deny" } }, { owner: "extgrp-owner-2" }), /cannot redefine group "extgrp"/);
+
+  config("global", { groups: { default: { tool: {} } } });
+  assert.throws(() => loadPolicy(dirs.project, false), /cannot redefine group "default"/);
+
+  config("global", { groups: { extgrp: { tool: {} } } });
+  assert.throws(() => loadPolicy(dirs.project, false), /cannot redefine group "extgrp"/);
+
+  config("global", {
+    defaultGroup: "corp",
+    groups: { corp: { tool: { read: "default.sandbox" } } },
+  });
+  config("project", {
+    groups: { corp: { sandbox: "default.sandbox" } },
+  });
+  assert.throws(() => loadPolicy(dirs.project, true), /cannot redefine group "corp"/);
+});
+
+test("an extension is limited to registering only one group", () => {
+  const ext = createRegistrar("my-extension");
+  ext.registerTypes([createPrefixType("t1"), createPrefixType("t2")]);
+  ext.registerGroup("myext", { t1: { "": "allow" }, t2: { "": "deny" } });
+  assert.throws(
+    () => ext.registerGroup("myext2", { t1: { "": "ask" } }),
+    /already registered group "myext".*only one group/,
+  );
+
+  const owner = Symbol("ext-owner");
+  registerGroup("g1", { t1: { "": "allow" } }, { owner });
+  assert.throws(
+    () => registerGroup("g2", { t1: { "": "deny" } }, { owner }),
+    /already registered group "g1".*only one group/,
+  );
+
+  // Ownerless group registration is rejected on all public paths.
+  assert.throws(() => registerGroup("noOwner", { t1: { "": "allow" } }), /expected a non-empty string or symbol owner/);
+  assert.throws(() => registerGroup("noOwner2", { t1: { "": "allow" } }, {}), /expected a non-empty string or symbol owner/);
+  assert.throws(() => createRegistrar(""), /expected a non-empty string or symbol owner/);
+});
+
+test("built-in policies reject routes to unsupported target types while custom types validate their own routes", () => {
+  // Direct sandbox -> tool / userShell
+  config("global", { groups: { bad: { sandbox: { network: "default.tool" } } } });
+  assert.throws(() => loadPolicy(dirs.project, false), /sandbox cannot route to tool/);
+  config("global", { groups: { bad: { sandbox: { network: "default.userShell" } } } });
+  assert.throws(() => loadPolicy(dirs.project, false), /sandbox cannot route to userShell/);
+
+  // Direct userShell -> tool
+  config("global", { groups: { bad: { userShell: "default.tool" } } });
+  assert.throws(() => loadPolicy(dirs.project, false), /userShell cannot route to tool/);
+
+  // Indirect sandbox -> custom -> tool / userShell is still a configuration error
+  registerType(createPrefixType("bridge"));
+  config("global", {
+    groups: {
+      hopToTool: { bridge: { "": "default.tool" } },
+      badSb: { sandbox: { network: "hopToTool.bridge" } },
+    },
+  });
+  assert.throws(() => loadPolicy(dirs.project, false), /sandbox cannot route to tool/);
+
+  config("global", {
+    groups: {
+      hopToShell: { bridge: { "": "default.userShell" } },
+      badSb2: { sandbox: { network: "hopToShell.bridge" } },
+    },
+  });
+  assert.throws(() => loadPolicy(dirs.project, false), /sandbox cannot route to userShell/);
+
+  // Built-in userShell and tool cannot route to custom types
+  config("global", {
+    groups: {
+      hopToTool: { bridge: { "": "default.tool" } },
+      badShell: { userShell: "hopToTool.bridge" },
+    },
+  });
+  assert.throws(() => loadPolicy(dirs.project, false), /userShell cannot route to bridge/);
+
+  config("global", {
+    groups: {
+      hopToSandbox: { bridge: { "": "default.sandbox" } },
+      badTool: { tool: { read: "hopToSandbox.bridge" } },
+    },
+  });
+  assert.throws(() => loadPolicy(dirs.project, false), /tool rule cannot target bridge/);
+
+  // Sandbox network and unauthenticatedSocksProxy CAN route to custom types (including multi-hop chains and custom SOCKS fallback)
+  const makeValueFilterType = (name) => ({
+    name,
+    validateRules(rules, ctx) {
+      const entries = Object.entries(rules);
+      const refs = [];
+      for (const [, rawTarget] of entries) {
+        const dest = ctx.resolveTarget(rawTarget);
+        if (!ctx.isTerminalAction(dest)) refs.push(dest);
+      }
+      return { compiled: entries.map(([k, v]) => [k, ctx.resolveTarget(v)]), references: refs };
+    },
+    evaluate(compiled, input) {
+      const value = typeof input === "object" && input !== null ? String(input.value ?? "") : String(input ?? "");
+      return compiled
+        .filter(([prefix]) => prefix === "" || value.startsWith(prefix))
+        .map(([prefix, target]) => ({ target, specificity: prefix === "" ? [2] : [1, -prefix.length] }));
+    },
+  });
+  registerTypes([makeValueFilterType("netFilter"), makeValueFilterType("hopFilter")]);
+  // OS-compiled sandbox resources (filesystem, unixSockets) reject custom routes so OS confinement cannot lose custom rules.
+  config("global", {
+    defaultGroup: "badFsCustom",
+    groups: { badFsCustom: { hopFilter: { "": "allow" }, sandbox: { filesystem: "hopFilter" } } },
+  });
+  assert.throws(() => loadPolicy(dirs.project, false), /sandbox\.filesystem cannot route to custom policy type "hopFilter"/);
+  config("global", {
+    defaultGroup: "badSockCustom",
+    groups: { badSockCustom: { hopFilter: { "": "allow" }, sandbox: { unixSockets: "hopFilter" } } },
+  });
+  assert.throws(() => loadPolicy(dirs.project, false), /sandbox\.unixSockets cannot route to custom policy type "hopFilter"/);
+
+  config("global", {
+    defaultGroup: "sbCustom",
+    groups: {
+      fallbackSb: {
+        sandbox: {
+          network: { "chained.example": "allow", "": "deny" },
+          unauthenticatedSocksProxy: { "127.0.0.1:4100": "allow" },
+        },
+      },
+      sbCustom: {
+        hopFilter: { "": "sbCustom.netFilter" },
+        netFilter: { "ok.": "allow", "bad.": "deny", "chained.": "fallbackSb.sandbox", "127.0.0.1:4100": "fallbackSb.sandbox", "": "fallbackSb.sandbox" },
+        sandbox: {
+          network: "hopFilter",
+          unauthenticatedSocksProxy: "hopFilter",
+        },
+      },
+    },
+  });
+  const sbPolicy = loadPolicy(dirs.project, false);
+  const sb = sbPolicy.defaultSandbox();
+  assert.equal(sb.domain("ok.example"), "allow");
+  assert.equal(sb.domain("bad.example"), "deny");
+  assert.equal(sb.domain("chained.example"), "allow");
+  assert.equal(sb.domain("other.example"), "deny");
+  // Custom SOCKS fallback produces an endpoint evaluator and chains through custom -> sandbox.
+  const decideSocks = sb.unauthenticatedSocksEndpointDecision();
+  assert.equal(typeof decideSocks, "function");
+  assert.equal(decideSocks("127.0.0.1:4100").action, "allow");
+
+  // Custom extension type itself may route to tool/userShell/sandbox (extension validates its own routes)
+  config("global", {
+    defaultGroup: "ok",
+    groups: {
+      ok: { bridge: { "a:": "default.tool", "b:": "default.userShell", "c:": "default.sandbox" } },
+    },
+  });
+  const policy = loadPolicy(dirs.project, false);
+  assert.equal(policy.evaluate("bridge", "a:1")?.target, "default.tool");
+  assert.equal(policy.evaluate("bridge", "b:1")?.target, "default.userShell");
+  assert.equal(policy.evaluate("bridge", "c:1")?.target, "default.sandbox");
+});
+
+test("cross-type routing: same-type specificity beats less-specific cross-type route and first reached cross-type wins", () => {
+  config("global", {
+    defaultGroup: "entry",
+    groups: {
+      entry: {
+        tool: {
+          read: "sb1.sandbox",
+          "**": "corp.tool",
+        },
+        sandbox: "sb2.sandbox",
+      },
+      corp: {
+        tool: {
+          read: { "secret/**": "deny", "docs/**": "sb2.sandbox" },
+        },
+      },
+      sb1: { sandbox: { network: "deny", filesystem: { "./**": "allow" } } },
+      sb2: { sandbox: { network: "allow", filesystem: { "./**": "allow" } } },
+    },
+  });
+  const policy = loadPolicy(dirs.project, false);
+  assert.equal(policy("read", { path: "secret/a.txt" }), "deny");
+  assert.equal(policy("read", { path: "docs/guide.md" }), "sb2.sandbox");
+  assert.equal(policy.sandbox("read", { path: "docs/guide.md" }).domain("example.com"), "allow");
+  assert.equal(policy("read", { path: "src/app.ts" }), "sb1.sandbox");
+  assert.equal(policy.sandbox("read", { path: "src/app.ts" }).domain("example.com"), "deny");
+});
+
+test("equal-specificity competing cross-type routes preserve first reached target regardless of layer priority", () => {
+  config("global", {
+    defaultGroup: "globalp",
+    groups: {
+      globalp: { tool: { read: "sbGlobal.sandbox" } },
+      sbGlobal: { sandbox: { network: "allow" } },
+    },
+  });
+  config("project", {
+    defaultGroup: "projp",
+    groups: {
+      projp: { tool: { "r*": "globalp.tool", "*d": "projOther.tool" } },
+      projOther: { tool: { read: "sbProj.sandbox" } },
+      sbProj: { sandbox: { network: "deny" } },
+    },
+  });
+  const policy = loadPolicy(dirs.project, true);
+  assert.equal(policy("read", { path: "file.txt" }), "sbGlobal.sandbox");
+  assert.equal(policy.sandbox("read", { path: "file.txt" }).domain("example.com"), "allow");
+});
+
+test("session tool rules do not shadow __session__ group and fail closed on non-sandbox or unknown targets", () => {
+  config("global", {
+    defaultGroup: "__session__",
+    groups: {
+      __session__: {
+        tool: { read: "default.sandbox" },
+        sandbox: { network: "deny", filesystem: { "./**": "allow" } },
+      },
+    },
+  });
+  const policy = loadPolicy(dirs.project, false);
+  assert.equal(policy("read", { path: "a.txt" }), "default.sandbox");
+
+  const badSession = {
+    ...emptySessionRules(dirs.project),
+    tools: [
+      ["read", "missing.sandbox"],
+      ["bash", "__session__.tool"],
+      ["grep", "__session__.sandbox"],
+    ],
+  };
+  assert.equal(policy("read", { path: "a.txt" }, badSession), "deny");
+  assert.equal(policy("bash", { command: "echo hi" }, badSession), "deny");
+  assert.equal(policy("grep", { path: "." }, badSession), "__session__.sandbox");
+
+  const updated = updateSessionRules(emptySessionRules(dirs.project), ["tool", "__session__.sandbox", "read"], {
+    sandboxTargets: policy.sandboxTargets(),
+  });
+  assert.equal(policy("read", { path: "a.txt" }, updated), "__session__.sandbox");
+});
+
+test("policy.evaluate and policy.evaluateTarget support built-in and custom types plus options.session", () => {
+  registerTypes([
+    createPrefixType("http", "ext.http"),
+    createPrefixType("audit", "ext.audit"),
+  ]);
+  registerGroup("ext", {
+    http: { "https://safe.example/": "allow", "https://audit.example/": "ext.audit", "": "deny" },
+    audit: { "": "ask" },
+  }, { owner: "http-ext" });
+  config("global", {
+    defaultGroup: "custom",
+    groups: {
+      custom: {
+        tool: { read: "custom.sandbox", bash: "allow" },
+        userShell: "custom.sandbox",
+        sandbox: { network: { "example.com": "allow", "": "deny" }, filesystem: { "./**": "allow" } },
+        http: { "https://project.example/": "allow", "": "ext.http" },
+      },
+    },
+  });
+  const policy = loadPolicy(dirs.project, false);
+
+  assert.equal(policy.evaluate("tool", { tool: "read", input: { path: "a.txt" } })?.target, "custom.sandbox");
+  const session = updateSessionRules(emptySessionRules(dirs.project), ["tool", "deny", "read"]);
+  assert.equal(policy.evaluate("tool", { tool: "read", input: { path: "a.txt" } }, { session })?.target, "deny");
+  assert.equal(policy.evaluate("userShell", {})?.target, "custom.sandbox");
+  assert.equal(policy.evaluate("sandbox", { resource: "network", value: "example.com" })?.target, "allow");
+  assert.equal(policy.evaluate("sandbox", { resource: "network", value: "other.com" })?.target, "deny");
+  const netSession = updateSessionRules(emptySessionRules(dirs.project), ["sandbox", "network", "allow", "other.com"]);
+  assert.equal(policy.evaluate("sandbox", { resource: "network", value: "other.com" }, { session: netSession })?.target, "allow");
+
+  assert.equal(policy.evaluate("http", "https://project.example/api")?.target, "allow");
+  assert.equal(policy.evaluate("http", "https://safe.example/x")?.target, "allow");
+  const cross = policy.evaluate("http", "https://audit.example/x");
+  assert.equal(cross?.target, "ext.audit");
+  assert.equal(cross?.isTerminal, false);
+  assert.equal(cross?.targetType, "audit");
+  assert.equal(policy.evaluateTarget("ext.audit", "anything")?.target, "ask");
+  assert.equal(policy.evaluate("audit", "anything")?.target, "ask");
+});
+
+test("custom evaluator rejects runtime cycles and undeclared non-terminal targets", () => {
+  let dynamicTargets = [];
+  registerType({
+    name: "cyclic",
+    defaultTarget: "cyc.cyclic",
+    terminalActions: ["allow", "deny"],
+    validateRules(rules) {
+      return { compiled: rules, references: Array.isArray(rules?.refs) ? rules.refs : [] };
+    },
+    evaluate() {
+      return dynamicTargets;
+    },
+  });
+  registerGroup("cyc", { cyclic: { refs: [] } }, { owner: "cyc-ext" });
+  const policy = loadPolicy(dirs.project, false);
+  dynamicTargets = [{ target: "cyc.cyclic", specificity: [0] }];
+  assert.throws(() => policy.evaluate("cyclic", "x"), PolicyConfigurationError);
+});
+
+test("pi.events registration handles early and late ready listeners, single-group enforcement, and late reloads", () => {
+  const eventListeners = new Map();
+  const events = {
+    on(name, fn) {
+      if (!eventListeners.has(name)) eventListeners.set(name, []);
+      eventListeners.get(name).push(fn);
+    },
+    emit(name, payload) {
+      for (const fn of eventListeners.get(name) ?? []) fn(payload);
+    },
+  };
+
+  let earlyCount = 0;
+  let lateCount = 0;
+  events.on("pi-permission-groups:ready", (api) => {
+    earlyCount++;
+    assert.equal(api.getActivePolicy(), undefined);
+    assert.equal(api.getEnforcement().sandbox, true);
+    api.registerType(createPrefixType("early", "earlygrp.early"));
+    api.registerGroup("earlygrp", { early: { "": "allow" } }, { owner: "early-ext" });
+  });
+
+  const hooks = new Map();
+  permission({
+    events,
+    on(name, fn) {
+      if (!hooks.has(name)) hooks.set(name, []);
+      hooks.get(name).push(fn);
+    },
+    registerCommand() {},
+    registerToolRenderer() {},
+    registerTool() {},
+    getAllTools: () => [],
+    getActiveTools: () => [],
+    setActiveTools() {},
+  });
+
+  events.on("pi-permission-groups:ready", (api) => {
+    lateCount++;
+    api.registerType(createPrefixType("late", "lategrp.late"));
+    api.registerGroup("lategrp", { late: { "": "deny" } }, { owner: "late-ext" });
+  });
+
+  assert.equal(earlyCount, 0);
+  assert.equal(lateCount, 0);
+
+  const ctx = { cwd: dirs.project, hasUI: false, ui: { notify() {} }, isProjectTrusted: () => false };
+  for (const fn of hooks.get("session_start") ?? []) fn({ reason: "startup" }, ctx);
+  assert.equal(earlyCount, 1);
+  assert.equal(lateCount, 1);
+  assert.equal(getActivePolicy()?.evaluate("early", "x")?.target, "allow");
+  assert.equal(getActivePolicy()?.evaluate("late", "x")?.target, "deny");
+
+  for (const fn of hooks.get("session_start") ?? []) fn({ reason: "reload" }, ctx);
+  assert.equal(earlyCount, 1);
+  assert.equal(lateCount, 1);
+
+  events.emit("pi-permission-groups:register", {
+    owner: "after-start-ext",
+    types: [createPrefixType("afterStart", "aftergrp.afterStart")],
+    group: { name: "aftergrp", definition: { afterStart: { "ok:": "allow", "": "ask" } } },
+  });
+  // Verify the live reloaded policy directly via getActivePolicy() without calling loadPolicy().
+  assert.equal(getActivePolicy()?.evaluate("afterStart", "ok:1")?.target, "allow");
+
+  assert.throws(
+    () => events.emit("pi-permission-groups:register", {
+      owner: "after-start-ext",
+      group: { name: "aftergrp2", definition: { afterStart: { "": "deny" } } },
+    }),
+    /already registered group "aftergrp"/,
+  );
+
+  assert.throws(
+    () => events.emit("pi-permission-groups:register", { types: [createPrefixType("early")] }),
+    /cannot redefine policy type/,
+  );
+  // Malformed event fields are rejected rather than silently discarded.
+  assert.throws(
+    () => events.emit("pi-permission-groups:register", { types: "not-an-array" }),
+    /expected types to be an array/,
+  );
+  assert.throws(
+    () => events.emit("pi-permission-groups:register", { owner: 123, types: [createPrefixType("numOwnerType")] }),
+    /expected a non-empty string or symbol owner/,
+  );
+  assert.equal(listTypes().has("numOwnerType"), false);
+  assert.throws(
+    () => events.emit("pi-permission-groups:register", {
+      owner: "date-ext",
+      group: { name: "dateGrp", definition: new Date() },
+    }),
+    /expected group to be \{ name: string, definition: object \}/,
+  );
+  assert.equal(listGroups().has("dateGrp"), false);
+  assert.throws(
+    () => events.emit("pi-permission-groups:register", {
+      owner: "bad-late-ext",
+      types: [createPrefixType("badLate")],
+      group: { name: "badLateGrp", definition: { badLate: { "": "missing.target" } } },
+    }),
+    /unknown policy target "missing\.target"/,
+  );
+  // Failed late registration rolls back registry and preserves the live policy.
+  assert.equal(listTypes().has("badLate"), false);
+  assert.equal(listGroups().has("badLateGrp"), false);
+  assert.equal(getActivePolicy()?.evaluate("afterStart", "ok:1")?.target, "allow");
+
+  assert.throws(
+    () => events.emit("pi-permission-groups:register", {
+      types: [createPrefixType("atomicType")],
+      group: { name: "ownerlessgrp", definition: { atomicType: {} } },
+    }),
+    /expected a non-empty string or symbol owner/,
+  );
+  // Failed event registration must not leave partial types behind; retrying with a valid owner succeeds.
+  assert.equal(listTypes().has("atomicType"), false);
+  events.emit("pi-permission-groups:register", {
+    owner: "atomic-ext",
+    types: [createPrefixType("atomicType", "atomicgrp.atomicType")],
+    group: { name: "atomicgrp", definition: { atomicType: { "": "allow" } } },
+  });
+  assert.equal(getActivePolicy()?.evaluate("atomicType", "x")?.target, "allow");
+  assert.throws(
+    () => events.emit("pi-permission-groups:register", { owner: "dup-early", group: { name: "earlygrp", definition: { early: {} } } }),
+    /cannot redefine group/,
+  );
+});
+
+test("registered group definitions are deep-cloned and snapshots cannot mutate the registry", () => {
+  registerType(createPrefixType("snap", "snapgrp.snap"));
+  const rulesInput = { "allow:": "allow", "": "deny" };
+  const envInput = ["MY_VAR"];
+  registerGroup("snapgrp", {
+    allowedEnvironmentVariables: envInput,
+    snap: rulesInput,
+  }, { owner: "snap-ext" });
+
+  rulesInput["allow:"] = "deny";
+  rulesInput["injected:"] = "allow";
+  envInput.push("EVIL_VAR");
+
+  const snapGroups = listGroups();
+  const stored = snapGroups.get("snapgrp");
+  assert.deepEqual(stored.snap, { "allow:": "allow", "": "deny" });
+  assert.deepEqual(stored.allowedEnvironmentVariables, ["MY_VAR"]);
+  assert.equal(Object.isFrozen(stored), true);
+  assert.equal(Object.isFrozen(stored.allowedEnvironmentVariables), true);
+
+  snapGroups.clear();
+  stored.snap["allow:"] = "deny";
+  assert.equal(listGroups().has("snapgrp"), true);
+  assert.deepEqual(listGroups().get("snapgrp").snap, { "allow:": "allow", "": "deny" });
+
+  const snapTypes = listTypes();
+  const storedType = snapTypes.get("snap");
+  assert.equal(Object.isFrozen(storedType), true);
+  assert.equal(Object.isFrozen(storedType.terminalActions), true);
+  snapTypes.clear();
+  assert.equal(listTypes().has("snap"), true);
+
+  const policy = loadPolicy(dirs.project, false);
+  assert.equal(policy.evaluate("snap", "allow:1")?.target, "allow");
+  assert.equal(policy.evaluate("snap", "injected:1")?.target, "deny");
+});
+
+test("bare <type> action shorthand expands to <group>.<type> within the same group", () => {
+  registerTypes([createPrefixType("http"), createPrefixType("audit")]);
+  config("global", {
+    defaultGroup: "workspace",
+    groups: {
+      workspace: {
+        tool: { read: "sandbox", bash: { "git *": "sandbox", "": "deny" } },
+        userShell: "sandbox",
+        sandbox: { network: { "example.com": "allow", "": "deny" }, filesystem: { "./**": "allow" } },
+        http: { "https://audit.example/": "audit", "": "allow" },
+        audit: { "": "ask" },
+      },
+    },
+  });
+  const policy = loadPolicy(dirs.project, false);
+  assert.equal(policy("read", { path: "a.txt" }), "workspace.sandbox");
+  assert.equal(policy("bash", { command: "git status" }), "workspace.sandbox");
+  assert.equal(policy.sandbox("read", { path: "a.txt" }).domain("example.com"), "allow");
+  assert.equal(policy.sandbox("read", { path: "a.txt" }).domain("other.com"), "deny");
+  assert.equal(policy.userShell(), "workspace.sandbox");
+  const cross = policy.evaluate("http", "https://audit.example/v1");
+  assert.equal(cross?.target, "workspace.audit");
+  assert.equal(cross?.targetType, "audit");
+  assert.equal(policy.evaluateTarget("workspace.audit", "x")?.target, "ask");
+});
+
+test("/permission-groups slash command supports extension-registered types for completions, yolo/enforce, and custom subcommands", async () => {
+  const executed = [];
+  registerType({
+    ...createPrefixType("mcp", "ext.mcp"),
+    slashCommand: {
+      completions(prefix) {
+        return ["allow", "deny"].filter((c) => c.startsWith(prefix));
+      },
+      execute(words, ctx) {
+        executed.push({ words: [...words], cwd: ctx.cwd, mcpEnforced: ctx.enforcement.mcp });
+        return `MCP rule updated: ${words.join(" ")}`;
+      },
+    },
+  });
+  registerGroup("ext", { mcp: { "": "ask" } }, { owner: "mcp-slash-ext" });
+
+  const commands = new Map();
+  const hooks = new Map();
+  permission({
+    on(name, fn) {
+      if (!hooks.has(name)) hooks.set(name, []);
+      hooks.get(name).push(fn);
+    },
+    registerCommand(name, def) {
+      commands.set(name, def);
+    },
+    registerToolRenderer() {},
+    registerTool() {},
+    getAllTools: () => [],
+    getActiveTools: () => [],
+    setActiveTools() {},
+  });
+
+  const cmd = commands.get("permission-groups");
+  const topCompletions = cmd.getArgumentCompletions("");
+  assert.ok(topCompletions.some((c) => c.label === "mcp"));
+  const mcpCompletions = cmd.getArgumentCompletions("mcp ");
+  assert.deepEqual(mcpCompletions.map((c) => c.label), ["allow", "deny", "yolo", "enforce"]);
+
+  const notifications = [];
+  const ctx = {
+    cwd: dirs.project,
+    hasUI: true,
+    ui: { notify: (msg, level) => notifications.push([msg, level]) },
+    isProjectTrusted: () => false,
+  };
+  for (const fn of hooks.get("session_start") ?? []) fn({ reason: "startup" }, ctx);
+
+  await cmd.handler("mcp yolo", ctx);
+  assert.match(notifications.at(-1)[0], /YOLO mode: mcp enforcement is off/);
+  assert.equal(isTypeEnforced("mcp"), false);
+  assert.equal(getEnforcement().mcp, false);
+  await cmd.handler("mcp allow github:*", ctx);
+  assert.equal(executed.length, 1);
+  assert.deepEqual(executed[0].words, ["allow", "github:*"]);
+  assert.equal(executed[0].mcpEnforced, false);
+  assert.equal(notifications.at(-1)[0], "MCP rule updated: allow github:*");
+
+  await cmd.handler("mcp enforce", ctx);
+  assert.match(notifications.at(-1)[0], /Enforcing mcp permissions/);
+  assert.equal(isTypeEnforced("mcp"), true);
+  assert.equal(getEnforcement().mcp, true);
+  await cmd.handler("mcp deny evil:*", ctx);
+  assert.equal(executed[1].mcpEnforced, true);
+
+  // Aggregate sandbox enforcement reflects sandbox yolo / enforce (both sync snapshot and live async query).
+  assert.equal(isTypeEnforced("sandbox"), true);
+  await cmd.handler("sandbox yolo", ctx);
+  assert.equal(isTypeEnforced("sandbox"), false);
+  assert.equal(getEnforcement().sandbox, false);
+  assert.equal((await getLiveEnforcement()).sandbox, false);
+  await cmd.handler("sandbox enforce", ctx);
+  assert.equal(isTypeEnforced("sandbox"), true);
+  assert.equal((await getLiveEnforcement()).sandbox, true);
+});
+
+test("allowProjectPolicyLooseningGlobal does not let project allow beat a tied global sandbox route", () => {
+  config("global", {
+    allowProjectPolicyLooseningGlobal: true,
+    defaultGroup: "corp",
+    groups: {
+      corp: { tool: { bash: "default.sandbox" } },
+    },
+  });
+  config("project", {
+    defaultGroup: "proj",
+    groups: {
+      proj: { tool: { bash: "allow", "": "corp.tool" } },
+    },
+  });
+  const policy = loadPolicy(dirs.project, true);
+  assert.equal(policy("bash", { command: "echo hi" }), "default.sandbox");
+
+  // Three-way tie (global deny + global sandbox route + project allow) must never return unsandboxed allow in any traversal order.
+  for (const corpOrder of [
+    { denyFirst: { tool: { bash: "deny", "": "sbSecond.tool" } }, sbSecond: { tool: { bash: "default.sandbox" } } },
+    { denyFirst: { tool: { bash: "default.sandbox", "": "sbSecond.tool" } }, sbSecond: { tool: { bash: "deny" } } },
+  ]) {
+    config("global", {
+      allowProjectPolicyLooseningGlobal: true,
+      defaultGroup: "denyFirst",
+      groups: corpOrder,
+    });
+    config("project", {
+      defaultGroup: "proj3",
+      groups: {
+        proj3: { tool: { bash: "allow", "": "denyFirst.tool" } },
+      },
+    });
+    assert.equal(loadPolicy(dirs.project, true)("bash", { command: "echo hi" }), "default.sandbox");
+    assert.equal(loadPolicy(dirs.project, false)("bash", { command: "echo hi" }), "deny");
+  }
+});
+
+test("omitted rules default to ask (and userShell to sandbox) without falling back to default.<type>", () => {
+  registerType(createPrefixType("custom"));
+  config("global", {
+    defaultGroup: "minimal",
+    groups: {
+      minimal: {
+        tool: { read: "allow" },
+      },
+    },
+  });
+  const policy = loadPolicy(dirs.project, false);
+  assert.equal(policy("read", { path: "a.txt" }), "allow");
+  // Unmatched tool defaults to ask (does NOT fall back to default.tool where bash -> default.sandbox).
+  assert.equal(policy("bash", { command: "echo hi" }), "ask");
+  assert.equal(policy.evaluate("tool", { tool: "bash", input: { command: "echo hi" } })?.target, "ask");
+  // Omitted sandbox defaults to ask across all resources (does NOT fall back to default.sandbox).
+  assert.equal(policy.defaultSandbox().domain("example.com"), "ask");
+  assert.equal(selectionKey(policy.defaultSandbox().selection), true);
+  assert.equal(policy.evaluate("sandbox", { resource: "network", value: "example.com" })?.target, "ask");
+  assert.equal(policy.evaluate("sandbox", { resource: "filesystem", value: "a.txt" })?.target, "ask");
+  assert.equal(policy.evaluate("sandbox", { resource: "unixSockets", value: "/tmp/test.sock" })?.target, "ask");
+  assert.equal(policy.evaluate("sandbox", { resource: "unauthenticatedSocksProxy", value: "127.0.0.1:45678" })?.target, "ask");
+  // Omitted userShell defaults to "sandbox" (does NOT fall back to default.sandbox).
+  assert.equal(policy.userShell(), "sandbox");
+  assert.equal(policy.evaluate("userShell", {})?.target, "sandbox");
+  // Omitted custom type defaults to ask.
+  assert.equal(policy.evaluate("custom", "anything")?.target, "ask");
+});
+
+test("fresh extension factory instance on reload resets registry on session_shutdown and preserves ESM + ready registrations", () => {
+  const ctx = { cwd: dirs.project, hasUI: false, ui: { notify() {} }, isProjectTrusted: () => false };
+  const makeBus = () => {
+    const listeners = new Map();
+    return {
+      on(name, fn) {
+        if (!listeners.has(name)) listeners.set(name, []);
+        listeners.get(name).push(fn);
+      },
+      emit(name, payload) {
+        for (const fn of listeners.get(name) ?? []) fn(payload);
+      },
+    };
+  };
+  const mount = (bus, readyValue, esmValue) => {
+    const hooks = new Map();
+    // Simulate an ESM extension registering during factory initialization (before session_start).
+    registerType(createPrefixType("esmType", "esmGrp.esmType"));
+    registerGroup("esmGrp", { esmType: { "": esmValue } }, { owner: "esm-ext" });
+    bus.on("pi-permission-groups:ready", (api) => {
+      api.registerType(createPrefixType("reloadedType", "reloadedGrp.reloadedType"));
+      api.registerGroup("reloadedGrp", { reloadedType: { "": readyValue } }, { owner: "reload-ext" });
+    });
+    permission({
+      events: bus,
+      on(name, fn) {
+        if (!hooks.has(name)) hooks.set(name, []);
+        hooks.get(name).push(fn);
+      },
+      registerCommand() {},
+      registerToolRenderer() {},
+      registerTool() {},
+      getAllTools: () => [],
+      getActiveTools: () => [],
+      setActiveTools() {},
+    });
+    return hooks;
+  };
+
+  const hooks1 = mount(makeBus(), "allow", "allow");
+  for (const fn of hooks1.get("session_start") ?? []) fn({ reason: "startup" }, ctx);
+  assert.equal(getActivePolicy()?.evaluate("reloadedType", "x")?.target, "allow");
+  assert.equal(getActivePolicy()?.evaluate("esmType", "x")?.target, "allow");
+
+  // Pi emits session_shutdown({ reason: "reload" }) before constructing the new extension factories.
+  for (const fn of hooks1.get("session_shutdown") ?? []) fn({ reason: "reload" }, ctx);
+
+  const hooks2 = mount(makeBus(), "deny", "deny");
+  for (const fn of hooks2.get("session_start") ?? []) fn({ reason: "reload" }, ctx);
+  assert.equal(getActivePolicy()?.evaluate("reloadedType", "x")?.target, "deny");
+  assert.equal(getActivePolicy()?.evaluate("esmType", "x")?.target, "deny");
+});
+
+test("userShell ask approval request passes through approval relay with userShell scope", async (t) => {
+  assert.equal(isApprovalScope({ kind: "userShell" }), true);
+  const alias = `user-shell-relay-${process.pid}-${Date.now()}`;
+  const seen = [];
+  const stop = serveApprovals([alias], 5000, async (req) => {
+    seen.push(req);
+    return req.scope?.kind === "userShell" && req.tool === "userShell" ? "Allow" : undefined;
+  });
+  t.after(stop);
+  const reply = await requestScopedApproval(alias, {
+    cwd: dirs.project,
+    tool: "userShell",
+    input: { command: "echo hi" },
+    scope: { kind: "userShell" },
+    sessionDescription: "",
+    version: "v1",
+  }, 5000);
+  assert.equal(reply, "Allow");
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].scope?.kind, "userShell");
+  assert.equal(seen[0].input.command, "echo hi");
+});
+
+test("getLiveEnforcement fails closed to all-enforced defaults when signal is aborted before or during query", async (t) => {
+  registerType(createPrefixType("mcp", "ext.mcp"));
+  registerGroup("ext", { mcp: { "": "ask" } }, { owner: "mcp-abort-ext" });
+
+  const commands = new Map();
+  const hooks = new Map();
+  permission({
+    on(name, fn) {
+      if (!hooks.has(name)) hooks.set(name, []);
+      hooks.get(name).push(fn);
+    },
+    registerCommand(name, def) {
+      commands.set(name, def);
+    },
+    registerToolRenderer() {},
+    registerTool() {},
+    getAllTools: () => [],
+    getActiveTools: () => [],
+    setActiveTools() {},
+  });
+
+  const ctx = {
+    cwd: dirs.project,
+    hasUI: true,
+    ui: { notify() {} },
+    isProjectTrusted: () => false,
+  };
+  for (const fn of hooks.get("session_start") ?? []) fn({ reason: "startup" }, ctx);
+  t.after(() => {
+    for (const fn of hooks.get("session_shutdown") ?? []) fn({ reason: "exit" }, ctx);
+    _setEnforcementRefresher(undefined);
+  });
+
+  const cmd = commands.get("permission-groups");
+  await cmd.handler("sandbox yolo", ctx);
+  await cmd.handler("mcp yolo", ctx);
+
+  const live = await getLiveEnforcement();
+  assert.equal(live.sandbox, false);
+  assert.equal(live.filesystem, false);
+  assert.equal(live.network, false);
+  assert.equal(live.mcp, false);
+
+  const expectedAllEnforced = {
+    tool: true,
+    sandbox: true,
+    filesystem: true,
+    network: true,
+    userShell: true,
+    mcp: true,
+  };
+
+  // Already-aborted signal fails closed before calling refresher.
+  const preAborted = new AbortController();
+  preAborted.abort();
+  assert.deepEqual(await getLiveEnforcement(preAborted.signal), expectedAllEnforced);
+
+  // Signal aborted while real session refresher is pending fails closed.
+  const pendingSession = new AbortController();
+  const pendingSessionQuery = getLiveEnforcement(pendingSession.signal);
+  pendingSession.abort();
+  assert.deepEqual(await pendingSessionQuery, expectedAllEnforced);
+
+  // Signal aborted while an async refresher that returns permissive flags is pending still fails closed.
+  let resolveRefresher;
+  _setEnforcementRefresher(() => new Promise((resolve) => {
+    resolveRefresher = resolve;
+  }));
+  const pendingCustom = new AbortController();
+  const pendingCustomQuery = getLiveEnforcement(pendingCustom.signal);
+  pendingCustom.abort();
+  resolveRefresher(Object.freeze({
+    tool: false,
+    sandbox: false,
+    filesystem: false,
+    network: false,
+    userShell: false,
+    mcp: false,
+  }));
+  assert.deepEqual(await pendingCustomQuery, expectedAllEnforced);
+});

@@ -3,13 +3,39 @@ import { lstatSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, posix, resolve as resolvePath, sep } from "node:path";
 import defaultConfig from "./default-config.json" with { type: "json" };
+import {
+  BUILTIN_POLICY_TYPES,
+  listTypes,
+  listGroups,
+  type EvaluateCandidate,
+  type EvaluationResult,
+  type PolicyTypeDefinition,
+  type Specificity,
+} from "./api.ts";
 import { pathGlobMatcher } from "./path-globs.ts";
+import {
+  ancestorDistance,
+  domainHost,
+  domainPattern,
+  expandHome,
+  filesystemPaths,
+  filesystemPattern,
+  isSandboxGlob,
+  isWithin,
+  matchesDomain,
+  nativePathMatcher,
+  nativePathSpelling,
+  nativePathVariants,
+  sandboxFilesystemPattern,
+  sandboxGlobBase,
+  sandboxGlobMatcher,
+  unaliasedPath,
+  unaliasedRegularFile,
+} from "./sandbox-policy.ts";
 
-import { ancestorDistance, domainHost, domainPattern, expandHome, filesystemPaths, filesystemPattern, isSandboxGlob, isWithin, matchesDomain, nativePathMatcher, nativePathSpelling, nativePathVariants, sandboxFilesystemPattern, sandboxGlobBase, sandboxGlobMatcher, unaliasedPath, unaliasedRegularFile } from "./sandbox-policy.ts";
-
-const actions = ["allow", "deny", "ask", "pass"] as const;
+const actions = ["allow", "deny", "ask"] as const;
 export type Action = typeof actions[number];
-type ResolvedAction = Action | "allowRead" | "passRead";
+type ResolvedAction = Action | "allowRead";
 
 export class PolicyConfigurationError extends Error {
   constructor(message: string) {
@@ -22,17 +48,38 @@ type Rules<T> = Map<string, T>;
 type ToolRule = string | { raw: Rules<string>; paths?: [string, string][] };
 const resources = ["network", "filesystem", "unixSockets", "unauthenticatedSocksProxy"] as const;
 type Resource = typeof resources[number];
-type Group = { tools: Rules<ToolRule>; sandbox: Record<Resource, Rules<string>>; userShell?: string; unixSocketsWildcard?: Action; filesystemSubtrees?: ReadonlySet<string> };
 
-function emptySandbox(): Group["sandbox"] {
+type ToolGroup = {
+  type: "tool";
+  tools: Rules<ToolRule>;
+};
+type UserShellGroup = {
+  type: "userShell";
+  target: string;
+};
+type SandboxGroup = {
+  type: "sandbox";
+  sandbox: Record<Resource, Rules<string>>;
+  unixSocketsWildcard?: Action;
+  filesystemSubtrees?: ReadonlySet<string>;
+};
+type CustomGroup = {
+  type: string;
+  compiled: unknown;
+  references: readonly string[];
+};
+type Group = ToolGroup | UserShellGroup | SandboxGroup | CustomGroup;
+
+function emptySandbox(): SandboxGroup["sandbox"] {
   return { network: new Map(), filesystem: new Map(), unixSockets: new Map(), unauthenticatedSocksProxy: new Map() };
 }
+
 type SocksListenerDecision = { action: Exclude<Action, "ask"> } | { action: "ask"; rules: string };
 export type SandboxPolicy = {
   selection: string;
-  userShell: Exclude<Action, "ask">;
   unixSocketPaths(optionalEnvironment?: NodeJS.ProcessEnv): { literal: string[]; subtree: string[]; allowAll: boolean };
-  unauthenticatedSocksEndpointDecision(includeShipped?: boolean): ((endpoint: string) => SocksListenerDecision) | undefined;
+  unixSocket(socketPath: string, defaultAction?: Action): Action;
+  unauthenticatedSocksEndpointDecision(includeShipped?: boolean, defaultAction?: Action): ((endpoint: string) => SocksListenerDecision) | undefined;
   domain(host: string): Action;
   path(paths: string[], native?: boolean, access?: "read" | "write"): Action;
   literalPath(paths: string[], native?: boolean, access?: "read" | "write"): Action;
@@ -43,20 +90,23 @@ export type SandboxPolicy = {
   verifiedFilesystemReadException(path: string, restrictions: string[]): boolean;
   filesystemGlobRules(): { pattern: string; read: Action; write: Action }[];
 };
+
 type Config = {
-  // Only explicitly selected entries participate in entry selection.
   defaultGroup?: string;
+  groupNames: ReadonlySet<string>;
   groups: ReadonlyMap<string, Group>;
   allowProjectPolicyLooseningGlobal: boolean;
   approvalTimeoutMs: number;
   sourceDigest?: string;
 };
+
 type SessionAction = Exclude<Action, "ask">;
-type SessionArgument = [pattern: string, action: SessionAction, pathPattern?: string];
+type SessionToolTarget = SessionAction | string;
+type SessionArgument = [pattern: string, action: SessionToolTarget, pathPattern?: string];
 export type SessionRules = {
   cwd: string;
-  tools: [pattern: string, rule: SessionAction | SessionArgument[]][];
-  filesystem: [pattern: string, action: SessionAction | "allowRead" | "passRead"][];
+  tools: [pattern: string, rule: SessionToolTarget | SessionArgument[]][];
+  filesystem: [pattern: string, action: SessionAction | "allowRead"][];
   filesystemSubtrees?: string[];
   network: [pattern: string, action: SessionAction][];
   unixSockets: [pattern: string, action: SessionAction][];
@@ -95,8 +145,8 @@ function socksEndpointPattern(pattern: string): string | undefined {
   const [, host, port] = match;
   if (/^\d+$/.test(port) && socksListenerEndpoint(Number(port)) !== `${socksLoopback}:${port}`) return;
   try {
-    // Reject malformed digit ranges (e.g. [9-0]) before loading a rule.
     for (const part of [host, port]) {
+      if (/\[[^\]]*$/.test(part) || /\[\]/.test(part)) return;
       for (const [bracket] of part.matchAll(/\[[^\]]*\]/g)) new RegExp(bracket);
     }
     if (sandboxGlobMatcher(host, { platform: "linux" }).test(socksLoopback)) return normalized;
@@ -121,9 +171,9 @@ function resourcePatternError(kind: Resource, pattern: string): string {
 
 function resourceActionError(kind: Resource, pattern: string, action: string): string | undefined {
   if (kind === "network" && pattern === "*" && action !== "deny") {
-    return 'network wildcard "*" is only valid for "deny"; use string shorthand (e.g. "network": "pass") or "" for fallback';
+    return 'network wildcard "*" is only valid for "deny"; use string shorthand (e.g. "network": "allow") or "" for fallback';
   }
-  if (kind === "unixSockets" && process.platform !== "darwin" && (action === "allow" || action === "pass")) {
+  if (kind === "unixSockets" && process.platform !== "darwin" && action === "allow") {
     return "Unix socket path grants are only supported on macOS";
   }
 }
@@ -132,19 +182,20 @@ function isAction(name: string): name is Action {
   return actions.some((action) => action === name);
 }
 
-function isReadOnlyAction(name: unknown): name is "allowRead" | "passRead" {
-  return name === "allowRead" || name === "passRead";
+function isReadOnlyAction(name: unknown): name is "allowRead" {
+  return name === "allowRead";
 }
 
 function isTerminalAction(name: string): name is ResolvedAction {
   return isAction(name) || isReadOnlyAction(name);
 }
 
-function requireSupportedAction(action: ResolvedAction, targetDescription: string): Action {
-  if (isReadOnlyAction(action)) {
-    throw new PolicyConfigurationError(`${action} is only valid in sandbox filesystem rules, not ${targetDescription}.`);
-  }
-  return action;
+function typeTerminalActions(typeName: string, registryTypes: ReadonlyMap<string, PolicyTypeDefinition<any, any>>): ReadonlySet<string> {
+  if (typeName === "tool") return new Set(["allow", "deny", "ask"]);
+  if (typeName === "userShell") return new Set(["allow", "deny", "ask"]);
+  if (typeName === "sandbox") return new Set(["allow", "deny", "ask", "allowRead"]);
+  const custom = registryTypes.get(typeName);
+  return new Set(custom?.terminalActions ?? ["allow", "deny", "ask"]);
 }
 
 function invalid(location: string, message: string): never {
@@ -164,7 +215,7 @@ function entries(value: unknown, location: string, allowedKeys?: string[], allow
 }
 
 function target(value: unknown, location: string): string {
-  if (typeof value !== "string" || !value.trim()) invalid(location, "expected a group name");
+  if (typeof value !== "string" || !value.trim() || value.includes("\0")) invalid(location, "expected a group name");
   return value;
 }
 
@@ -201,75 +252,73 @@ function hasPathSelector(pattern: string) {
   return [...fileTools, ...searchTools].some((tool) => matchesToolSelector(tool, pattern));
 }
 
-function supportsPassSelector(pattern: string): boolean {
+function supportsSandboxRouteSelector(pattern: string): boolean {
   return sandboxTools.has(pattern);
 }
 
 function toolValue(value: unknown, pattern: string, location: string, allowedEnvironmentVariables: ReadonlySet<string>): ToolRule {
-  if (!isRecord(value)) {
+  if (typeof value === "string") {
     const destination = target(value, location);
-    if (destination === "pass" && !supportsPassSelector(pattern)) {
-      invalid(location, `pass requires a tool with a supported sandbox route, not ${JSON.stringify(pattern)}`);
-    }
+    if (isReadOnlyAction(destination)) invalid(location, `${destination} is only valid in sandbox filesystem rules`);
     return destination;
   }
-  const hasPaths = hasPathSelector(pattern);
-  const hasCommands = [...commandTools].some((tool) => matchesToolSelector(tool, pattern));
-  const hasSource = matchesToolSelector("codemode", pattern);
-  if (!hasPaths && !hasCommands && !hasSource) {
-    invalid(location, "object rules must match at least one path, command, or source tool");
-  }
+  if (!isRecord(value)) invalid(location, "expected a group name or argument rules object");
+  if (!supportsArgumentSelector(pattern)) invalid(location, "object rules must match at least one path, command, or source tool");
   const raw = targets(value, location, true);
-  if (!supportsPassSelector(pattern)) {
-    for (const [argument, destination] of raw) {
-      if (destination === "pass") {
-        invalid(`${location}.${argument}`, `pass requires a tool with a supported sandbox route, not ${JSON.stringify(pattern)}`);
-      }
-    }
+  if (!raw.size) invalid(location, "argument rules cannot be empty");
+  for (const [argument, destination] of raw) {
+    if (isReadOnlyAction(destination)) invalid(`${location}.${argument}`, `${destination} is only valid in sandbox filesystem rules`);
   }
-  const paths = hasPaths ? [...raw].map(([glob, name]): [string, string] =>
-    [glob === "" ? "" : expandPathGlob(glob, location, allowedEnvironmentVariables), name]) : undefined;
+  const hasPaths = hasPathSelector(pattern);
+  const paths = hasPaths ? [...raw].map(([argument, destination]): [string, string] =>
+    [argument === "" ? "" : expandPathGlob(argument, `${location}.${argument}`, allowedEnvironmentVariables), destination]) : undefined;
   return { raw, paths };
 }
 
-export function emptySessionRules(cwd: string): SessionRules {
-  return { cwd, tools: [], filesystem: [], network: [], unixSockets: [], unauthenticatedSocksProxy: [] };
-}
-
-function sessionAction(value: unknown): value is SessionAction {
-  return value === "allow" || value === "deny" || value === "pass";
+function supportsArgumentSelector(pattern: string) {
+  return [...sandboxTools, "codemode"].some((tool) => matchesToolSelector(tool, pattern));
 }
 
 function validPattern(value: unknown): value is string {
   return typeof value === "string" && Boolean(value.trim()) && !value.includes("\0");
 }
 
-function validSessionPathGlob(pattern: unknown, expanded: unknown): boolean {
-  if (!validPattern(pattern) || !validPattern(expanded)) return false;
-  try { return expandPathGlob(pattern, "Session rule") === expanded; }
-  catch { return false; }
+function sessionAction(value: unknown): value is SessionAction {
+  return value === "allow" || value === "deny";
 }
 
-function supportsArgumentSelector(pattern: string): boolean {
-  return hasPathSelector(pattern) || [...commandTools, "codemode"].some((tool) => matchesToolSelector(tool, pattern));
+function validSessionToolTarget(value: unknown, pattern: string): value is SessionToolTarget {
+  if (sessionAction(value)) return true;
+  if (!validPattern(value)) return false;
+  if (value === "ask" || value === "pass" || value === "passRead" || value === "allowRead" || value === "*" || value === "**") return false;
+  return supportsSandboxRouteSelector(pattern);
 }
 
-function uniqueEntries(value: unknown, valid: (entry: unknown[]) => boolean): boolean {
-  if (!Array.isArray(value)) return false;
-  const seen = new Set<string>();
-  for (const entry of value) {
-    if (!Array.isArray(entry) || !validPattern(entry[0]) || seen.has(entry[0]) || !valid(entry)) return false;
-    seen.add(entry[0]);
-  }
-  return true;
+export function emptySessionRules(cwd: string): SessionRules {
+  return { cwd, tools: [], filesystem: [], network: [], unixSockets: [], unauthenticatedSocksProxy: [] };
+}
+
+function validSessionPathGlob(argument: unknown, pathPattern: unknown): boolean {
+  if (!validPattern(argument) || typeof pathPattern !== "string" || !pathPattern || pathPattern.includes("\0")) return false;
+  if (!argument.startsWith("~") && !argument.includes("${")) return pathPattern === argument;
+  try { return pathPattern === expandPathGlob(argument, "Session rule"); } catch { return false; }
 }
 
 export function isSessionRules(value: unknown): value is SessionRules {
+  const uniqueEntries = (list: unknown, check: (entry: unknown[]) => boolean) => {
+    if (!Array.isArray(list)) return false;
+    const keys = new Set<string>();
+    for (const entry of list) {
+      if (!Array.isArray(entry) || !validPattern(entry[0]) || keys.has(entry[0]) || !check(entry)) return false;
+      keys.add(entry[0]);
+    }
+    return true;
+  };
   return isRecord(value) && typeof value.cwd === "string" && isAbsolute(value.cwd) && !value.cwd.includes("\0") &&
     uniqueEntries(value.tools, ([pattern, rule, ...rest]) => !rest.length && typeof pattern === "string" && (
-      (sessionAction(rule) && (rule !== "pass" || supportsPassSelector(pattern))) || (supportsArgumentSelector(pattern) &&
+      validSessionToolTarget(rule, pattern) || (supportsArgumentSelector(pattern) &&
         Array.isArray(rule) && rule.length > 0 && uniqueEntries(rule, ([argument, action, pathPattern, ...extra]) => !extra.length &&
-          sessionAction(action) && (action !== "pass" || supportsPassSelector(pattern)) &&
+          validSessionToolTarget(action, pattern) &&
           (hasPathSelector(pattern) ? validSessionPathGlob(argument, pathPattern) : pathPattern === undefined))))) &&
     uniqueEntries(value.filesystem, ([pattern, action, ...rest]) => !rest.length && typeof pattern === "string" &&
       sandboxFilesystemPattern(pattern) === pattern && (sessionAction(action) || isReadOnlyAction(action)) &&
@@ -293,13 +342,17 @@ function formatSessionRuleMessage(scope: string, targets: string[], action: stri
   return `Permission ${noun} updated for this session: ${scope}${target} -> ${action}.`;
 }
 
-export function applySessionRuleUpdate(current: SessionRules, [kind, second, third, ...patterns]: string[]): { rules: SessionRules; message: string } {
+export function applySessionRuleUpdate(
+  current: SessionRules,
+  [kind, second, third, ...patterns]: string[],
+  options?: { sandboxTargets?: ReadonlySet<string> },
+): { rules: SessionRules; message: string } {
   const at = "Session rule";
   const [action, selector] = kind === "sandbox" ? [third, second] : [second, third];
   if (!validPattern(selector) || !patterns.every(validPattern)) invalid(at, "expected non-empty patterns without NUL characters");
-  if (kind === "tool" && sessionAction(action)) {
-    if (action === "pass" && !supportsPassSelector(selector)) {
-      invalid(at, `pass requires a tool with a supported sandbox route, not ${JSON.stringify(selector)}`);
+  if (kind === "tool" && (sessionAction(action) || (validPattern(action) && options?.sandboxTargets?.has(action)))) {
+    if (!sessionAction(action) && !supportsSandboxRouteSelector(selector)) {
+      invalid(at, `sandbox policy ${JSON.stringify(action)} requires a tool with a supported sandbox route, not ${JSON.stringify(selector)}`);
     }
     const tools = new Map(current.tools);
     const targets: string[] = [];
@@ -367,14 +420,14 @@ export function applySessionRuleUpdate(current: SessionRules, [kind, second, thi
       message: formatSessionRuleMessage(`sandbox ${selector}`, [...targets], action),
     };
   }
-  invalid(at, "expected tool allow|deny|pass <tool-pattern> [<argument-pattern> ...], sandbox filesystem allow|allowRead|deny|pass|passRead <path-pattern> ..., or sandbox network|unixSockets|unauthenticatedSocksProxy allow|deny|pass <pattern> ...");
+  invalid(at, "expected tool allow|deny|<sandbox-group> <tool-pattern> [<argument-pattern> ...], sandbox filesystem allow|allowRead|deny <path-pattern> ..., or sandbox network|unixSockets|unauthenticatedSocksProxy allow|deny <pattern> ...");
 }
 
-export function updateSessionRules(current: SessionRules, words: string[]): SessionRules {
-  return applySessionRuleUpdate(current, words).rules;
+export function updateSessionRules(current: SessionRules, words: string[], options?: { sandboxTargets?: ReadonlySet<string> }): SessionRules {
+  return applySessionRuleUpdate(current, words, options).rules;
 }
 
-function sessionToolConfig(session: SessionRules): Pick<Config, "groups" | "defaultGroup"> {
+function sessionToolGroup(session: SessionRules): ToolGroup {
   const tools = new Map<string, ToolRule>();
   for (const [selector, rule] of session.tools) {
     if (typeof rule === "string") tools.set(selector, rule);
@@ -384,10 +437,301 @@ function sessionToolConfig(session: SessionRules): Pick<Config, "groups" | "defa
       tools.set(selector, { raw: new Map(rule.map(([pattern, action]) => [pattern, action])), paths: [...paths] });
     }
   }
-  return { defaultGroup: "default", groups: new Map([["default", { tools, sandbox: emptySandbox() }]]) };
+  return { type: "tool", tools };
 }
 
-function parseConfig(value: unknown, global: boolean, inherited?: Config["groups"]): Config {
+function parseTypedPolicy(
+  groupName: string,
+  policyType: string,
+  rulesValue: unknown,
+  location: string,
+  allowedEnvironmentVariables: ReadonlySet<string>,
+  shipped: boolean,
+  registryTypes: ReadonlyMap<string, PolicyTypeDefinition<any, any>>,
+): Group {
+  const targetId = `${groupName}.${policyType}`;
+  if (!BUILTIN_POLICY_TYPES.has(policyType) && !registryTypes.has(policyType)) {
+    invalid(location, `unknown policy type ${JSON.stringify(policyType)}`);
+  }
+  const terminals = typeTerminalActions(policyType, registryTypes);
+  const expandTarget = (dest: string): string => {
+    if (terminals.has(dest) || isReadOnlyAction(dest) || dest.includes(".")) return dest;
+    if (BUILTIN_POLICY_TYPES.has(dest) || registryTypes.has(dest)) return `${groupName}.${dest}`;
+    return dest;
+  };
+
+  if (policyType === "tool") {
+    const tools = new Map<string, ToolRule>(
+      entries(rulesValue, location, undefined, true).map(([pattern, rule]) => {
+        const parsed = toolValue(rule, pattern, `${location}.${pattern}`, allowedEnvironmentVariables);
+        if (typeof parsed === "string") return [pattern, expandTarget(parsed)];
+        return [pattern, {
+          raw: new Map([...parsed.raw].map(([k, v]) => [k, expandTarget(v)])),
+          ...(parsed.paths ? { paths: parsed.paths.map(([p, v]): [string, string] => [p, expandTarget(v)]) } : {}),
+        }];
+      }),
+    );
+    return { type: "tool", tools };
+  }
+
+  if (policyType === "userShell") {
+    const destination = expandTarget(target(rulesValue, location));
+    if (isReadOnlyAction(destination)) invalid(location, `${destination} is only valid in sandbox filesystem rules`);
+    return { type: "userShell", target: destination };
+  }
+
+  if (policyType === "sandbox") {
+    const sandbox = emptySandbox();
+    const filesystemSubtrees = new Set<string>();
+    let unixSocketsWildcard: Action | undefined;
+    const applySandboxString = (kind: Resource, rawDestination: string, at: string) => {
+      const destination = expandTarget(rawDestination);
+      if (isReadOnlyAction(destination)) {
+        if (kind !== "filesystem") invalid(at, `${destination} is a reserved filesystem action`);
+        sandbox.filesystem.set("/", destination);
+      } else if (isAction(destination)) {
+        if (kind === "network") sandbox.network.set("*", destination);
+        else if (kind === "filesystem") sandbox.filesystem.set("/", destination);
+        else if (kind === "unauthenticatedSocksProxy") sandbox.unauthenticatedSocksProxy.set("127.0.0.1:*", destination);
+        else unixSocketsWildcard = destination;
+      } else {
+        sandbox[kind].set("", destination);
+      }
+    };
+    if (isRecord(rulesValue)) {
+      const sections = new Map(entries(rulesValue, location, [...resources]));
+      for (const kind of resources) {
+        if (!sections.has(kind)) continue;
+        const at = `${location}.${kind}`;
+        const sectionValue = sections.get(kind);
+        if (isRecord(sectionValue)) {
+          for (const [pattern, rawDestination] of targets(sectionValue, at, true)) {
+            const destination = expandTarget(rawDestination);
+            if (pattern === "") {
+              sandbox[kind].set("", destination);
+              continue;
+            }
+            const variable = environmentVariablePattern.exec(pattern)?.[1];
+            const socketVariable = shipped && targetId === `${defaultConfig.defaultGroup}.sandbox` && kind === "unixSockets" ? variable : undefined;
+            const socksVariable = kind === "unauthenticatedSocksProxy" ? variable : undefined;
+            if (socketVariable && !allowedEnvironmentVariables.has(socketVariable)) {
+              invalid(at, `environment variable ${socketVariable} is not allowed for optional socket rules`);
+            }
+            if (socksVariable && (socksVariable !== socksEndpointVariable || !allowedEnvironmentVariables.has(socksVariable))) {
+              invalid(at, `runtime endpoint variable ${socksVariable} is not allowed for unauthenticatedSocksProxy rules`);
+            }
+            const optionalSocket = socketVariable !== undefined;
+            const normalized = optionalSocket || socksVariable ? pattern : resourcePattern(kind, pattern);
+            if (normalized === undefined) invalid(at, resourcePatternError(kind, pattern));
+            const error = optionalSocket ? undefined : resourceActionError(kind, normalized, destination);
+            if (error) invalid(at, error);
+            if (sandbox[kind].has(normalized)) invalid(at, `duplicate pattern ${JSON.stringify(pattern)}`);
+            sandbox[kind].set(normalized, destination);
+            if (kind === "filesystem" && !isSandboxGlob(normalized) && pattern.endsWith("/**")) filesystemSubtrees.add(normalized);
+          }
+        } else {
+          applySandboxString(kind, target(sectionValue, at), at);
+        }
+      }
+    } else {
+      const destination = expandTarget(target(rulesValue, location));
+      if (isReadOnlyAction(destination)) invalid(location, `${destination} is a reserved filesystem action`);
+      for (const kind of resources) applySandboxString(kind, destination, location);
+    }
+    return { type: "sandbox", sandbox, unixSocketsWildcard, filesystemSubtrees };
+  }
+
+  const customType = registryTypes.get(policyType)!;
+  const validated = customType.validateRules(rulesValue, {
+    location,
+    target: targetId,
+    group: groupName,
+    type: policyType,
+    allowedEnvironmentVariables,
+    isTerminalAction: (candidate) => terminals.has(candidate),
+    resolveTarget: expandTarget,
+  });
+  if (!isRecord(validated) || !Object.hasOwn(validated, "compiled")) {
+    invalid(location, `policy type ${JSON.stringify(policyType)} validateRules must return { compiled, references? }`);
+  }
+  const refs: string[] = [];
+  if (validated.references !== undefined) {
+    for (const rawRef of validated.references) {
+      if (typeof rawRef !== "string" || !rawRef.trim() || rawRef.includes("\0")) {
+        invalid(location, `invalid policy target reference ${JSON.stringify(rawRef)}`);
+      }
+      const ref = expandTarget(rawRef);
+      if (!terminals.has(ref)) refs.push(ref);
+    }
+  }
+  return { type: policyType, compiled: validated.compiled, references: refs };
+}
+
+function parseGroupBlock(
+  groupName: string,
+  definition: unknown,
+  location: string,
+  shipped: boolean,
+  registryTypes: ReadonlyMap<string, PolicyTypeDefinition<any, any>>,
+): Map<string, Group> {
+  if (groupName.includes(".")) invalid(location, `group name ${JSON.stringify(groupName)} must not contain "."`);
+  if (groupName === "*" || groupName === "**") invalid(location, "wildcard fallback keys cannot be group names");
+  if (isReadOnlyAction(groupName)) invalid(location, `${groupName} is a reserved filesystem action`);
+  if (isAction(groupName)) invalid(location, "built-in terminal actions cannot be declared as groups");
+  const group = new Map(entries(definition, location));
+  const allowedEnvironmentVariables = new Set<string>();
+  if (group.has("allowedEnvironmentVariables")) {
+    const allowed = group.get("allowedEnvironmentVariables");
+    if (!Array.isArray(allowed) || !allowed.every((entry) => typeof entry === "string" && environmentName.test(entry))) {
+      invalid(`${location}.allowedEnvironmentVariables`, "expected an array of shell environment variable names");
+    }
+    for (const entry of allowed) allowedEnvironmentVariables.add(entry);
+  }
+  const compiled = new Map<string, Group>();
+  for (const [policyType, rulesValue] of group) {
+    if (policyType === "allowedEnvironmentVariables") continue;
+    const at = `${location}.${policyType}`;
+    if (policyType.includes(".")) invalid(at, `policy type name ${JSON.stringify(policyType)} must not contain "."`);
+    const entry = parseTypedPolicy(groupName, policyType, rulesValue, at, allowedEnvironmentVariables, shipped, registryTypes);
+    compiled.set(`${groupName}.${policyType}`, entry);
+  }
+  return compiled;
+}
+
+function groupReferences(group: Group): string[] {
+  if (group.type === "tool") {
+    const refs: string[] = [];
+    for (const [, rule] of (group as ToolGroup).tools) {
+      if (typeof rule === "string") {
+        if (!isAction(rule)) refs.push(rule);
+      } else {
+        for (const next of rule.raw.values()) if (!isAction(next)) refs.push(next);
+      }
+    }
+    return refs;
+  }
+  if (group.type === "userShell") {
+    const next = (group as UserShellGroup).target;
+    return next === "allow" || next === "deny" || next === "ask" ? [] : [next];
+  }
+  if (group.type === "sandbox") {
+    const refs: string[] = [];
+    for (const rules of Object.values((group as SandboxGroup).sandbox)) {
+      for (const next of rules.values()) if (!isTerminalAction(next)) refs.push(next);
+    }
+    return refs;
+  }
+  return [...(group as CustomGroup).references];
+}
+
+function validateGroupsGraph(
+  groups: ReadonlyMap<string, Group>,
+  registryTypes: ReadonlyMap<string, PolicyTypeDefinition<any, any>>,
+  skipNames?: ReadonlySet<string>,
+): void {
+  for (const [name, group] of groups) {
+    if (skipNames?.has(name)) continue;
+    const location = `groups.${name}`;
+    if (group.type === "tool") {
+      const checkToolTarget = (pattern: string, dest: string, at: string) => {
+        if (isAction(dest)) return;
+        if (isReadOnlyAction(dest)) invalid(at, `${dest} is only valid in sandbox filesystem rules`);
+        const targetGroup = groups.get(dest);
+        if (!targetGroup) invalid(at, `unknown policy target ${JSON.stringify(dest)}`);
+        if (targetGroup.type === "tool") return;
+        if (targetGroup.type === "sandbox") {
+          if (!supportsSandboxRouteSelector(pattern)) {
+            invalid(at, `sandbox policy ${JSON.stringify(dest)} requires a tool with a supported sandbox route, not ${JSON.stringify(pattern)}`);
+          }
+          return;
+        }
+        invalid(at, `tool rule cannot target ${targetGroup.type} policy ${JSON.stringify(dest)}`);
+      };
+      for (const [pattern, rule] of (group as ToolGroup).tools) {
+        const at = `${location}.${pattern}`;
+        if (typeof rule === "string") checkToolTarget(pattern, rule, at);
+        else for (const [arg, dest] of rule.raw) checkToolTarget(pattern, dest, `${at}.${arg}`);
+      }
+    } else if (group.type === "userShell") {
+      const dest = (group as UserShellGroup).target;
+      const at = location;
+      if (dest !== "allow" && dest !== "deny" && dest !== "ask") {
+        const targetGroup = groups.get(dest);
+        if (!targetGroup) invalid(at, `unknown policy target ${JSON.stringify(dest)}`);
+        if (targetGroup.type !== "userShell" && targetGroup.type !== "sandbox") {
+          invalid(at, `userShell cannot route to ${targetGroup.type} policy ${JSON.stringify(dest)}`);
+        }
+      }
+    } else if (group.type === "sandbox") {
+      const sb = (group as SandboxGroup).sandbox;
+      for (const kind of resources) {
+        for (const [, dest] of sb[kind]) {
+          if (isTerminalAction(dest)) {
+            if (isReadOnlyAction(dest) && kind !== "filesystem") {
+              invalid(`${location}.${kind}`, `${dest} is only valid in sandbox filesystem rules`);
+            }
+            continue;
+          }
+          const targetGroup = groups.get(dest);
+          if (!targetGroup) invalid(`${location}.${kind}`, `unknown policy target ${JSON.stringify(dest)}`);
+          if (targetGroup.type === "tool" || targetGroup.type === "userShell") {
+            invalid(`${location}.${kind}`, `sandbox cannot route to ${targetGroup.type} policy ${JSON.stringify(dest)}`);
+          }
+          if (targetGroup.type !== "sandbox" && (kind === "filesystem" || kind === "unixSockets")) {
+            invalid(`${location}.${kind}`, `sandbox.${kind} cannot route to custom policy type ${JSON.stringify(targetGroup.type)}; custom sandbox routes are only supported for network and unauthenticatedSocksProxy`);
+          }
+        }
+      }
+    } else {
+      const terminals = typeTerminalActions(group.type, registryTypes);
+      for (const ref of (group as CustomGroup).references) {
+        if (!terminals.has(ref) && !groups.has(ref)) {
+          invalid(location, `unknown policy target ${JSON.stringify(ref)}`);
+        }
+      }
+    }
+  }
+
+  const visiting = new Set<string>();
+  const visited = new Set<string>();
+  function visit(name: string): void {
+    if (visited.has(name)) return;
+    if (visiting.has(name)) invalid("groups", `cycle involving ${JSON.stringify(name)}`);
+    const group = groups.get(name);
+    if (!group) return;
+    visiting.add(name);
+    for (const next of groupReferences(group)) visit(next);
+    visiting.delete(name);
+    visited.add(name);
+  }
+  for (const name of groups.keys()) visit(name);
+
+  // Enforce transitive routing restrictions for built-in sandbox policies:
+  // sandbox cannot route to tool or userShell (directly or indirectly via custom types).
+  for (const [name, group] of groups) {
+    if (skipNames?.has(name) || group.type !== "sandbox") continue;
+    const seen = new Set<string>();
+    const stack = [...groupReferences(group)];
+    while (stack.length) {
+      const next = stack.pop()!;
+      if (seen.has(next)) continue;
+      seen.add(next);
+      const targetGroup = groups.get(next);
+      if (!targetGroup) continue;
+      if (targetGroup.type === "tool" || targetGroup.type === "userShell") {
+        invalid(`groups.${name}`, `sandbox cannot route to ${targetGroup.type} policy ${JSON.stringify(next)}`);
+      }
+      for (const ref of groupReferences(targetGroup)) stack.push(ref);
+    }
+  }
+}
+
+function parseConfig(
+  value: unknown,
+  global: boolean,
+  inherited: { groupNames: ReadonlySet<string>; groups: ReadonlyMap<string, Group> } | undefined,
+  registryTypes: ReadonlyMap<string, PolicyTypeDefinition<any, any>>,
+): Config {
   const shipped = value === defaultConfig;
   const keys = ["groups", "defaultGroup"];
   if (global) keys.push("allowProjectPolicyLooseningGlobal", "approvalTimeoutMs");
@@ -400,113 +744,33 @@ function parseConfig(value: unknown, global: boolean, inherited?: Config["groups
   if (root.has("allowProjectPolicyLooseningGlobal") && typeof root.get("allowProjectPolicyLooseningGlobal") !== "boolean") {
     invalid("config.allowProjectPolicyLooseningGlobal", "expected a boolean");
   }
-  const groups = new Map(inherited);
-  for (const [name, definition] of root.has("groups") ? entries(root.get("groups"), "groups") : []) {
-    const location = `groups.${name}`;
-    if (name === "*" || name === "**") invalid(location, "wildcard fallback keys cannot be group names");
-    if (isReadOnlyAction(name)) invalid(location, `${name} is a reserved filesystem action`);
-    if (groups.has(name)) invalid(location, `cannot redefine group ${JSON.stringify(name)}`);
-    if (isAction(name)) invalid(location, "built-in terminal actions cannot be declared as groups");
-    const group = new Map(entries(definition, location, ["tools", "sandbox", "userShell", "allowedEnvironmentVariables"]));
-    const allowedEnvironmentVariables = new Set<string>();
-    if (group.has("allowedEnvironmentVariables")) {
-      const allowed = group.get("allowedEnvironmentVariables");
-      if (!Array.isArray(allowed) || !allowed.every((name) => typeof name === "string" && environmentName.test(name))) {
-        invalid(`${location}.allowedEnvironmentVariables`, "expected an array of shell environment variable names");
-      }
-      for (const name of allowed) allowedEnvironmentVariables.add(name);
-    }
-    const value = group.get("tools");
-    const toolsLocation = `${location}.tools`;
-    const tools = new Map<string, ToolRule>(group.has("tools") ? entries(value, toolsLocation, undefined, true).map(([pattern, rule]) =>
-      [pattern, toolValue(rule, pattern, `${toolsLocation}.${pattern}`, allowedEnvironmentVariables)]) : []);
-    const userShell = group.has("userShell") ? target(group.get("userShell"), `${location}.userShell`) : undefined;
-    const sandbox = emptySandbox();
-    const filesystemSubtrees = new Set<string>();
-    let unixSocketsWildcard: Action | undefined;
-    if (group.has("sandbox")) {
-      const sandboxLocation = `${location}.sandbox`;
-      const sandboxValue = group.get("sandbox");
-      const applySandboxString = (kind: Resource, destination: string, at: string) => {
-        if (isReadOnlyAction(destination)) {
-          if (kind !== "filesystem") invalid(at, `${destination} is a reserved filesystem action`);
-          sandbox.filesystem.set("/", destination);
-        } else if (isAction(destination)) {
-          if (kind === "network") sandbox.network.set("*", destination);
-          else if (kind === "filesystem") sandbox.filesystem.set("/", destination);
-          else if (kind === "unauthenticatedSocksProxy") sandbox.unauthenticatedSocksProxy.set("127.0.0.1:*", destination);
-          else unixSocketsWildcard = destination;
-        } else {
-          sandbox[kind].set("", destination);
-        }
-      };
-      if (isRecord(sandboxValue)) {
-        const sections = new Map(entries(sandboxValue, sandboxLocation, [...resources]));
-        for (const kind of resources) {
-          if (!sections.has(kind)) continue;
-          const at = `${sandboxLocation}.${kind}`;
-          const sectionValue = sections.get(kind);
-          if (isRecord(sectionValue)) {
-            for (const [pattern, destination] of targets(sectionValue, at, true)) {
-              if (pattern === "") {
-                sandbox[kind].set("", destination);
-                continue;
-              }
-              const variable = environmentVariablePattern.exec(pattern)?.[1];
-              const socketVariable = shipped && name === "default" && kind === "unixSockets" ? variable : undefined;
-              const socksVariable = kind === "unauthenticatedSocksProxy" ? variable : undefined;
-              if (socketVariable && !allowedEnvironmentVariables.has(socketVariable)) {
-                invalid(at, `environment variable ${socketVariable} is not allowed for optional socket rules`);
-              }
-              if (socksVariable && (socksVariable !== socksEndpointVariable || !allowedEnvironmentVariables.has(socksVariable))) {
-                invalid(at, `runtime endpoint variable ${socksVariable} is not allowed for unauthenticatedSocksProxy rules`);
-              }
-              const optionalSocket = socketVariable !== undefined;
-              const normalized = optionalSocket || socksVariable ? pattern : resourcePattern(kind, pattern);
-              if (normalized === undefined) invalid(at, resourcePatternError(kind, pattern));
-              const error = optionalSocket ? undefined : resourceActionError(kind, normalized, destination);
-              if (error) invalid(at, error);
-              if (sandbox[kind].has(normalized)) invalid(at, `duplicate pattern ${JSON.stringify(pattern)}`);
-              sandbox[kind].set(normalized, destination);
-              if (kind === "filesystem" && !isSandboxGlob(normalized) && pattern.endsWith("/**")) filesystemSubtrees.add(normalized);
-            }
-          } else {
-            applySandboxString(kind, target(sectionValue, at), at);
-          }
-        }
-      } else {
-        const destination = target(sandboxValue, sandboxLocation);
-        if (isReadOnlyAction(destination)) invalid(sandboxLocation, `${destination} is a reserved filesystem action`);
-        for (const kind of resources) applySandboxString(kind, destination, sandboxLocation);
-      }
-    }
-    groups.set(name, { tools, sandbox, userShell, unixSocketsWildcard, filesystemSubtrees });
+  const groupNames = new Set(inherited?.groupNames);
+  const groups = new Map(inherited?.groups);
+  for (const [groupName, definition] of root.has("groups") ? entries(root.get("groups"), "groups") : []) {
+    const location = `groups.${groupName}`;
+    if (groupNames.has(groupName)) invalid(location, `cannot redefine group ${JSON.stringify(groupName)}`);
+    const compiled = parseGroupBlock(groupName, definition, location, shipped, registryTypes);
+    groupNames.add(groupName);
+    for (const [targetId, entry] of compiled) groups.set(targetId, entry);
   }
 
-  const defaultGroup = root.has("defaultGroup") ? target(root.get("defaultGroup"), "config.defaultGroup") : undefined;
-  if (isReadOnlyAction(defaultGroup)) invalid("config.defaultGroup", `${defaultGroup} is a reserved filesystem action`);
-  if (defaultGroup !== undefined && !groups.has(defaultGroup)) invalid("config.defaultGroup", `unknown group ${JSON.stringify(defaultGroup)}`);
-
-  const visiting = new Set<string>();
-  const visited = new Set(inherited?.keys());
-  function visit(name: string): void {
-    if (isTerminalAction(name) || visited.has(name)) return;
-    if (visiting.has(name)) invalid("groups", `cycle involving ${JSON.stringify(name)}`);
-    const group = groups.get(name);
-    if (!group) invalid("groups", `unknown group ${JSON.stringify(name)}`);
-    visiting.add(name);
-    for (const [, rule] of group.tools) {
-      if (typeof rule === "string") visit(rule);
-      else for (const next of rule.raw.values()) visit(next);
-    }
-    if (group.userShell !== undefined) visit(group.userShell);
-    for (const rules of Object.values(group.sandbox)) for (const next of rules.values()) visit(next);
-    visiting.delete(name);
-    visited.add(name);
+  let defaultGroup: string | undefined;
+  if (root.has("defaultGroup")) {
+    const at = "config.defaultGroup";
+    defaultGroup = target(root.get("defaultGroup"), at);
+    if (isReadOnlyAction(defaultGroup)) invalid(at, `${defaultGroup} is a reserved filesystem action`);
+    if (!groupNames.has(defaultGroup)) invalid(at, `unknown group ${JSON.stringify(defaultGroup)}`);
   }
-  for (const name of groups.keys()) visit(name);
-  return { defaultGroup, groups, allowProjectPolicyLooseningGlobal: allowProjectPolicyLooseningGlobal === true,
-    approvalTimeoutMs: timeout };
+
+  validateGroupsGraph(groups, registryTypes, inherited ? new Set(inherited.groups.keys()) : undefined);
+
+  return {
+    defaultGroup,
+    groupNames,
+    groups,
+    allowProjectPolicyLooseningGlobal: allowProjectPolicyLooseningGlobal === true,
+    approvalTimeoutMs: timeout,
+  };
 }
 
 function globRank(pattern: string): readonly [number, number, number] {
@@ -534,14 +798,28 @@ function globRank(pattern: string): readonly [number, number, number] {
   return [globstars, wildcards, -literals];
 }
 
-type Specificity = readonly number[];
 const builtinOrigin = 0;
 const globalOrigin = 1;
 const projectOrigin = 2;
 const sessionOrigin = 3;
 type Origin = typeof builtinOrigin | typeof globalOrigin | typeof projectOrigin | typeof sessionOrigin;
-type RankedDecision = { action: ResolvedAction; specificity: Specificity; origin: Origin };
-const actionPriority: Record<ResolvedAction, number> = { deny: 0, ask: 1, pass: 2, passRead: 2, allowRead: 3, allow: 3 };
+
+type RankedDecision = {
+  target: string;
+  isTerminal: boolean;
+  targetType?: string;
+  specificity: Specificity;
+  origin: Origin;
+  group?: string;
+  metadata?: Record<string, unknown>;
+};
+
+function decisionPriority(decision: Pick<RankedDecision, "target" | "isTerminal">): number {
+  if (!decision.isTerminal) return 2;
+  if (decision.target === "deny") return 0;
+  if (decision.target === "ask") return 1;
+  return 3;
+}
 
 function compareSpecificity(a: Specificity, b: Specificity): number {
   for (let i = 0; i < Math.max(a.length, b.length); i++) {
@@ -551,15 +829,56 @@ function compareSpecificity(a: Specificity, b: Specificity): number {
 }
 
 function compareDecisions(a: RankedDecision, b: RankedDecision, preferProject: boolean): number {
+  const specificity = compareSpecificity(a.specificity, b.specificity);
+  if (specificity !== 0) return specificity;
+  if (!a.isTerminal && !b.isTerminal) return 0;
   const project = Number(b.origin === projectOrigin) - Number(a.origin === projectOrigin);
-  const action = actionPriority[a.action] - actionPriority[b.action];
-  return compareSpecificity(a.specificity, b.specificity) || (preferProject ? project : 0) ||
-    action || b.origin - a.origin;
+  const priority = decisionPriority(a) - decisionPriority(b);
+  const preferProjectTie = preferProject && a.isTerminal && b.isTerminal;
+  return (preferProjectTie ? project : 0) || priority || b.origin - a.origin;
+}
+
+type DecisionBucket = { terminal?: RankedDecision; route?: RankedDecision };
+
+function addToBucket(bucket: DecisionBucket, candidate: RankedDecision | undefined, preferProject: boolean, firstWins = false): void {
+  if (!candidate) return;
+  const current = bucket.terminal ?? bucket.route;
+  if (current) {
+    const spec = compareSpecificity(candidate.specificity, current.specificity);
+    if (spec > 0) return;
+    if (spec < 0) {
+      bucket.terminal = undefined;
+      bucket.route = undefined;
+    } else if (firstWins) {
+      return;
+    }
+  }
+  if (candidate.isTerminal) {
+    if (!bucket.terminal || compareDecisions(candidate, bucket.terminal, preferProject) < 0) {
+      bucket.terminal = candidate;
+    }
+  } else if (!bucket.route) {
+    bucket.route = candidate;
+  }
+}
+
+function mergeBucket(into: DecisionBucket, from: DecisionBucket | undefined, preferProject: boolean, firstWins = false): void {
+  if (!from) return;
+  addToBucket(into, from.terminal, preferProject, firstWins);
+  addToBucket(into, from.route, preferProject, firstWins);
+}
+
+function pickBucket(bucket: DecisionBucket | undefined): RankedDecision | undefined {
+  if (!bucket) return undefined;
+  if (!bucket.terminal) return bucket.route;
+  if (!bucket.route) return bucket.terminal;
+  return decisionPriority(bucket.terminal) <= decisionPriority(bucket.route) ? bucket.terminal : bucket.route;
 }
 
 const exactSpecificity: Specificity = [0];
 const globSpecificity = (pattern: string): Specificity => [1, ...globRank(pattern)];
 const unconditionalSpecificity = [2] as const;
+
 function matches<T>(rules: Rules<T>, value: string, applicable: (rule: T) => boolean = () => true,
   fallback: (pattern: string, rule: T) => boolean = () => false,
   fallbackSpecificity: Specificity = globSpecificity("**")) {
@@ -593,12 +912,17 @@ function shippedPathMatcher(cwd: string, tool: string, input: Record<string, unk
 }
 
 type GroupOrigins = ReadonlyMap<Group, Origin>;
-type ToolSelection = { decision?: RankedDecision; safetyDeny: boolean; sandboxGroups: string[] };
 
-function resolveTools(config: Pick<Config, "groups" | "defaultGroup"> | undefined, tool: string, input: Record<string, unknown>,
-  cwd: string, origins: GroupOrigins, preferProject: boolean, session?: SessionRules): ToolSelection {
-  const entry = config?.defaultGroup;
-  const sandboxGroups = new Set<string>();
+function resolveTools(
+  groups: ReadonlyMap<string, Group>,
+  entry: string | ToolGroup | undefined,
+  tool: string,
+  input: Record<string, unknown>,
+  cwd: string,
+  origins: GroupOrigins,
+  preferProject: boolean,
+  session?: SessionRules,
+): { decision?: RankedDecision; safetyDeny: boolean } {
   const hasPath = supportsPathRules(tool);
   const hasSource = tool === "codemode";
   const hasSubject = hasPath || hasSource || commandTools.has(tool);
@@ -606,15 +930,20 @@ function resolveTools(config: Pick<Config, "groups" | "defaultGroup"> | undefine
   let matcher: ReturnType<typeof pathGlobMatcher> | undefined;
   let shippedMatcher: ReturnType<typeof pathGlobMatcher> | undefined;
   function matcherFor(group: Group) {
-    if (group === builtinEntry) return shippedMatcher ??= shippedPathMatcher(cwd, tool, input);
+    if (group === builtinToolEntry) return shippedMatcher ??= shippedPathMatcher(cwd, tool, input);
     if (typeof subject !== "string" || !subject || subject.includes("\0")) return { valid: false } as const;
     return matcher ??= pathGlobMatcher(cwd, subject);
   }
-  const toolRules = (group: Group) => matches(group.tools, tool, (rule) => hasSubject || typeof rule === "string",
-    (pattern) => pattern === "");
   let safetyDeny = false;
+  const groupNames = new Map([...groups].map(([name, group]) => [group, name]));
+
+  function toolRules(group: ToolGroup) {
+    return matches(group.tools, tool, (rule) => hasSubject || typeof rule === "string",
+      (pattern) => pattern === "");
+  }
+
   type Target = { name: string; specificity: Specificity; alias?: boolean };
-  function toolTargets(group: Group, rule: ToolRule): Target[] {
+  function toolTargets(group: ToolGroup, rule: ToolRule): Target[] {
     if (typeof rule === "string") return [{ name: rule, specificity: unconditionalSpecificity }];
     if (hasSource) {
       const matched: Target[] = [];
@@ -635,78 +964,359 @@ function resolveTools(config: Pick<Config, "groups" | "defaultGroup"> | undefine
         .map(({ rule, specificity }) => ({ name: rule, specificity }));
     }
     if (!rule.paths?.length) return [];
-    const matcher = matcherFor(group);
-    if (!matcher.valid) {
+    const pathMatcher = matcherFor(group);
+    if (!pathMatcher.valid) {
       // An invalid argument cannot fall through a reachable path restriction.
       if (rule.paths.some(([, name]) => potentialRestriction(name))) safetyDeny = true;
       return [];
     }
     return [...rule.paths].flatMap(([pattern, name]) => {
       if (pattern === "") return [{ name, alias: false, specificity: unconditionalSpecificity }];
-      const { direct, linked } = matcher.match(pattern, session?.cwd);
+      const { direct, linked } = pathMatcher.match(pattern, session?.cwd);
       const exact = session ? pattern === subject && (session.cwd === cwd || isAbsolute(pattern)) :
         !/[*?\[\]{}()]/.test(pattern) || pattern === subject;
       return direct || linked ? [{ name, alias: !direct, specificity: exact ? exactSpecificity : globSpecificity(pattern) }] : [];
     }).sort((a, b) => compareSpecificity(a.specificity, b.specificity));
   }
+
   const restrictions = new Map<string, boolean>();
   function potentialRestriction(name: string): boolean {
-    if (isTerminalAction(name)) return name === "deny" || name === "ask";
+    if (isAction(name)) return name === "deny" || name === "ask";
     const cached = restrictions.get(name);
     if (cached !== undefined) return cached;
-    const group = config?.groups.get(name);
-    const result = group !== undefined && toolRules(group).some(({ rule }) => typeof rule === "string"
-      ? potentialRestriction(rule) : rule.paths !== undefined && rule.paths.some(([, name]) => potentialRestriction(name)));
+    const group = groups.get(name);
+    const result = group !== undefined && group.type === "tool" && toolRules(group as ToolGroup).some(({ rule }) =>
+      typeof rule === "string" ? potentialRestriction(rule) : rule.paths !== undefined && rule.paths.some(([, next]) => potentialRestriction(next)));
     restrictions.set(name, result);
     return result;
   }
-  type ToolDecisions = { decision?: RankedDecision; strictDecision?: RankedDecision };
+
+  type ToolDecisions = { decision: DecisionBucket; strictDecision: DecisionBucket };
   // A group may be reachable through both direct and linked argument matches.
   // Memoize them separately so a named reference cannot erase link provenance.
   const directGroups = new Map<string, ToolDecisions>();
   const linkedGroups = new Map<string, ToolDecisions>();
-  let bestStrictDirect: RankedDecision | undefined;
+  const bestStrictDirect: DecisionBucket = {};
   let matchedLink = false;
-  function best(previous: RankedDecision | undefined, next: RankedDecision | undefined, preferProject: boolean) {
-    return next && (!previous || (!session && compareDecisions(next, previous, preferProject) < 0)) ? next : previous;
-  }
-  function choose(name: string, overlay: boolean, throughLink = false): ToolDecisions | undefined {
-    const cache = throughLink ? linkedGroups : directGroups;
-    if (cache.has(name)) return cache.get(name);
-    const group = config?.groups.get(name);
-    if (!group) return;
-    const origin = session ? sessionOrigin : origins.get(group)!;
-    if (overlay && (group.userShell !== undefined || group.unixSocketsWildcard !== undefined || resources.some((kind) => group.sandbox[kind].size))) sandboxGroups.add(name);
-    const selected: ToolDecisions = {};
+  const singleBucket = (decision: RankedDecision): DecisionBucket =>
+    decision.isTerminal ? { terminal: decision } : { route: decision };
+
+  function chooseGroup(group: ToolGroup, throughLink = false, isSessionGroup = false): ToolDecisions {
+    const origin = isSessionGroup ? sessionOrigin : origins.get(group)!;
+    const selected: ToolDecisions = { decision: {}, strictDecision: {} };
     for (const { rule, specificity: selector } of toolRules(group)) {
       const targets = toolTargets(group, rule);
-      const decisions = targets.map(({ name: target, specificity: argument, alias }) => {
+      const decisions = targets.map(({ name: dest, specificity: argument, alias }) => {
         const linked = throughLink || alias === true;
         matchedLink ||= linked;
-        if (!isTerminalAction(target)) return choose(target, true, linked);
-        // Pad the selector so argument rank is compared only after the whole selector rank.
         const specificity = [selector[0], selector[1] ?? 0, selector[2] ?? 0, selector[3] ?? 0, ...argument];
-        const decision = { action: target, specificity, origin };
-        if (linked) safetyDeny ||= target === "deny";
-        else bestStrictDirect = best(bestStrictDirect, decision, false);
-        return { decision, strictDecision: decision };
+        if (isSessionGroup) {
+          if (isAction(dest)) {
+            const decision: RankedDecision = {
+              target: dest,
+              isTerminal: true,
+              specificity,
+              origin: sessionOrigin,
+            };
+            if (linked) safetyDeny ||= dest === "deny";
+            else addToBucket(bestStrictDirect, decision, false, Boolean(session));
+            const bucket = singleBucket(decision);
+            return { decision: bucket, strictDecision: bucket };
+          }
+          const targetGroup = groups.get(dest);
+          if (targetGroup && targetGroup.type === "sandbox") {
+            const decision: RankedDecision = {
+              target: dest,
+              isTerminal: false,
+              targetType: "sandbox",
+              specificity,
+              origin: sessionOrigin,
+            };
+            if (!linked) addToBucket(bestStrictDirect, decision, false, Boolean(session));
+            const bucket = singleBucket(decision);
+            return { decision: bucket, strictDecision: bucket };
+          }
+          // Session tool rules targeting a non-existent or non-sandbox group fail closed.
+          const decision: RankedDecision = {
+            target: "deny",
+            isTerminal: true,
+            specificity,
+            origin: sessionOrigin,
+          };
+          if (linked) safetyDeny = true;
+          else addToBucket(bestStrictDirect, decision, false, Boolean(session));
+          const bucket = singleBucket(decision);
+          return { decision: bucket, strictDecision: bucket };
+        }
+        const targetGroup = !isAction(dest) ? groups.get(dest) : undefined;
+        // Same-type (tool -> tool): follow reference and compare by specificity.
+        if (targetGroup && targetGroup.type === "tool") return choose(dest, linked);
+        // Terminal action OR cross-type reference (tool -> sandbox): terminal outcome for tool type.
+        const isTerminal = isAction(dest);
+        const decision: RankedDecision = {
+          target: dest,
+          isTerminal,
+          ...(targetGroup ? { targetType: targetGroup.type } : {}),
+          specificity,
+          origin,
+          group: groupNames.get(group),
+        };
+        if (linked) safetyDeny ||= dest === "deny";
+        else addToBucket(bestStrictDirect, decision, false, Boolean(session));
+        const bucket = singleBucket(decision);
+        return { decision: bucket, strictDecision: bucket };
       });
       // The independent alias guard must not use the project preference.
       if (targets.some(({ alias }) => alias)) {
         const ordinary = targets.findIndex(({ alias }) => !alias);
-        safetyDeny ||= ordinary !== -1 && decisions[ordinary]?.strictDecision?.action === "deny";
+        safetyDeny ||= ordinary !== -1 && pickBucket(decisions[ordinary]?.strictDecision)?.target === "deny";
       }
       for (const next of decisions) {
-        selected.decision = best(selected.decision, next?.decision, preferProject);
-        selected.strictDecision = best(selected.strictDecision, next?.strictDecision, false);
+        mergeBucket(selected.decision, next?.decision, preferProject, Boolean(session));
+        mergeBucket(selected.strictDecision, next?.strictDecision, false, Boolean(session));
       }
     }
+    return selected;
+  }
+
+  function choose(name: string, throughLink = false): ToolDecisions | undefined {
+    const cache = throughLink ? linkedGroups : directGroups;
+    if (cache.has(name)) return cache.get(name);
+    const group = groups.get(name);
+    if (!group || group.type !== "tool") return;
+    const selected = chooseGroup(group as ToolGroup, throughLink, false);
     cache.set(name, selected);
     return selected;
   }
-  const decision = entry === undefined ? undefined : choose(entry, false)?.decision;
-  safetyDeny ||= matchedLink && bestStrictDirect?.action === "deny";
-  return { decision, safetyDeny, sandboxGroups: [...sandboxGroups] };
+
+  const decision = pickBucket(
+    entry === undefined
+      ? undefined
+      : typeof entry === "string"
+        ? choose(entry)?.decision
+        : chooseGroup(entry, false, true).decision,
+  );
+  safetyDeny ||= matchedLink && pickBucket(bestStrictDirect)?.target === "deny";
+  return { decision, safetyDeny };
+}
+
+function evaluateSandboxInput(cwd: string, sp: SandboxPolicy, input: unknown, policyName?: string): EvaluationResult {
+  if (!isRecord(input) || typeof input.resource !== "string" || !resources.includes(input.resource as Resource)) {
+    invalid("evaluateTarget", `sandbox evaluation requires { resource: ${resources.map((r) => JSON.stringify(r)).join(" | ")}, value: string | string[], access?: "read" | "write", native?: boolean }`);
+  }
+  const resource = input.resource as Resource;
+  let targetAction: Action;
+  if (resource === "network") {
+    if (typeof input.value !== "string") invalid("evaluateTarget", "sandbox network evaluation requires a string value");
+    targetAction = sp.domain(input.value);
+  } else if (resource === "filesystem") {
+    if (input.access !== undefined && input.access !== "read" && input.access !== "write") {
+      invalid("evaluateTarget", 'sandbox filesystem evaluation access must be "read" or "write"');
+    }
+    const access = input.access === "write" ? "write" : "read";
+    const native = input.native === true;
+    const paths = Array.isArray(input.value)
+      ? input.value.filter((v): v is string => typeof v === "string" && v.length > 0)
+      : typeof input.value === "string" && input.value.length > 0
+        ? filesystemPaths(cwd, input.value)
+        : [];
+    if (!paths.length) invalid("evaluateTarget", "sandbox filesystem evaluation requires a non-empty string or string[] value");
+    targetAction = sp.path(paths, native, access);
+  } else if (resource === "unixSockets") {
+    if (typeof input.value !== "string" || !input.value.trim()) {
+      invalid("evaluateTarget", "sandbox unixSockets evaluation requires a non-empty string value");
+    }
+    targetAction = sp.unixSocket(input.value, "ask");
+  } else {
+    if (typeof input.value !== "string") {
+      invalid("evaluateTarget", "sandbox unauthenticatedSocksProxy evaluation requires a string value");
+    }
+    const decideSocks = sp.unauthenticatedSocksEndpointDecision(true, "ask");
+    targetAction = decideSocks ? decideSocks(input.value).action : "ask";
+  }
+  return {
+    target: targetAction,
+    isTerminal: true,
+    specificity: [],
+    ...(policyName ? { policy: policyName } : {}),
+  };
+}
+
+function evaluatePolicyTarget(
+  groups: ReadonlyMap<string, Group>,
+  origins: GroupOrigins,
+  registryTypes: ReadonlyMap<string, PolicyTypeDefinition<any, any>>,
+  entryName: string,
+  input: unknown,
+  cwd: string,
+  preferProject: boolean,
+  session?: SessionRules,
+): EvaluationResult | undefined {
+  const entryGroup = groups.get(entryName);
+  if (!entryGroup) invalid("evaluateTarget", `unknown policy target ${JSON.stringify(entryName)}`);
+  const typeName = entryGroup.type;
+  const terminals = typeTerminalActions(typeName, registryTypes);
+
+  if (typeName === "tool") {
+    const toolInput = isRecord(input) ? input : {};
+    const toolName = typeof toolInput.tool === "string" ? toolInput.tool : "";
+    const args = isRecord(toolInput.input) ? toolInput.input : {};
+    if (session?.tools.length) {
+      const override = resolveTools(groups, sessionToolGroup(session), toolName, args, cwd, origins, preferProject, session);
+      if (override.safetyDeny) {
+        return { target: "deny", isTerminal: true, specificity: [] };
+      }
+      if (override.decision) {
+        return {
+          target: override.decision.target,
+          isTerminal: override.decision.isTerminal,
+          ...(override.decision.targetType ? { targetType: override.decision.targetType } : {}),
+          specificity: override.decision.specificity,
+          ...(override.decision.group ? { policy: override.decision.group } : {}),
+        };
+      }
+    }
+    const { decision, safetyDeny } = resolveTools(groups, entryName, toolName, args, cwd, origins, preferProject);
+    if (safetyDeny) {
+      return { target: "deny", isTerminal: true, specificity: [], policy: entryName };
+    }
+    if (!decision) return undefined;
+    return {
+      target: decision.target,
+      isTerminal: decision.isTerminal,
+      ...(decision.targetType ? { targetType: decision.targetType } : {}),
+      specificity: decision.specificity,
+      ...(decision.group ? { policy: decision.group } : {}),
+    };
+  }
+
+  if (typeName === "sandbox") {
+    const sp = sandboxPolicy(cwd, groups, origins, registryTypes, [entryName], preferProject, session);
+    return evaluateSandboxInput(cwd, sp, input, entryName);
+  }
+
+  if (typeName === "userShell") {
+    const visited = new Set<string>();
+    function resolveShell(name: string): RankedDecision | undefined {
+      if (visited.has(name)) return undefined;
+      visited.add(name);
+      const group = groups.get(name);
+      if (!group || group.type !== "userShell") return undefined;
+      const dest = (group as UserShellGroup).target;
+      if (dest === "allow" || dest === "deny" || dest === "ask") {
+        return { target: dest, isTerminal: true, specificity: [], origin: origins.get(group)!, group: name };
+      }
+      const next = groups.get(dest);
+      if (!next) return undefined;
+      if (next.type === "userShell") return resolveShell(dest);
+      return {
+        target: dest,
+        isTerminal: false,
+        targetType: next.type,
+        specificity: [],
+        origin: origins.get(group)!,
+        group: name,
+      };
+    }
+    const decision = resolveShell(entryName);
+    if (!decision) return undefined;
+    return {
+      target: decision.target,
+      isTerminal: decision.isTerminal,
+      ...(decision.targetType ? { targetType: decision.targetType } : {}),
+      specificity: decision.specificity,
+      ...(decision.group ? { policy: decision.group } : {}),
+    };
+  }
+
+  const customType = registryTypes.get(typeName);
+  if (!customType) {
+    invalid("evaluateTarget", `unknown policy type ${JSON.stringify(typeName)}`);
+  }
+
+  const cache = new Map<string, DecisionBucket>();
+  const visiting = new Set<string>();
+  function resolveCustom(name: string): DecisionBucket {
+    if (cache.has(name)) return cache.get(name)!;
+    if (visiting.has(name)) {
+      throw new PolicyConfigurationError(`Policy type ${JSON.stringify(typeName)} encountered a runtime cycle involving ${JSON.stringify(name)}.`);
+    }
+    const group = groups.get(name);
+    if (!group || group.type !== typeName) return {};
+    const customGroup = group as CustomGroup;
+    const declaredRefs = new Set(customGroup.references);
+    const origin = origins.get(group)!;
+    const dot = name.indexOf(".");
+    const groupName = dot >= 0 ? name.slice(0, dot) : name;
+    visiting.add(name);
+    try {
+      const candidates: readonly EvaluateCandidate[] = customType!.evaluate(customGroup.compiled, input, {
+        cwd,
+        target: name,
+        group: groupName,
+        type: typeName,
+        origin,
+      });
+      const selected: DecisionBucket = {};
+      for (const candidate of candidates) {
+        const rawDest = candidate.target;
+        const dest = !terminals.has(rawDest) && !isReadOnlyAction(rawDest) && !rawDest.includes(".") &&
+          (BUILTIN_POLICY_TYPES.has(rawDest) || registryTypes.has(rawDest))
+          ? `${groupName}.${rawDest}` : rawDest;
+        if (terminals.has(dest)) {
+          addToBucket(selected, {
+            target: dest,
+            isTerminal: true,
+            specificity: candidate.specificity,
+            origin,
+            group: name,
+            ...(candidate.metadata !== undefined ? { metadata: candidate.metadata } : {}),
+          }, preferProject);
+        } else {
+          if (!declaredRefs.has(dest)) {
+            throw new PolicyConfigurationError(
+              `Policy ${JSON.stringify(name)} evaluator returned undeclared target ${JSON.stringify(dest)}.`,
+            );
+          }
+          const next = groups.get(dest);
+          if (!next) {
+            throw new PolicyConfigurationError(
+              `Policy ${JSON.stringify(name)} evaluator returned unknown target ${JSON.stringify(dest)}.`,
+            );
+          }
+          if (next.type === typeName) {
+            mergeBucket(selected, resolveCustom(dest), preferProject);
+          } else {
+            // Cross-type reference: terminal outcome for this type.
+            addToBucket(selected, {
+              target: dest,
+              isTerminal: false,
+              targetType: next.type,
+              specificity: candidate.specificity,
+              origin,
+              group: name,
+              ...(candidate.metadata !== undefined ? { metadata: candidate.metadata } : {}),
+            }, preferProject);
+          }
+        }
+      }
+      cache.set(name, selected);
+      return selected;
+    } finally {
+      visiting.delete(name);
+    }
+  }
+
+  const decision = pickBucket(resolveCustom(entryName));
+  if (!decision) return undefined;
+  return {
+    target: decision.target,
+    isTerminal: decision.isTerminal,
+    ...(decision.targetType ? { targetType: decision.targetType } : {}),
+    specificity: decision.specificity,
+    ...(decision.group ? { policy: decision.group } : {}),
+    ...(decision.metadata !== undefined ? { metadata: decision.metadata } : {}),
+  };
 }
 
 export function supportsPathRules(tool: string): boolean {
@@ -720,22 +1330,33 @@ export function pathSubject(tool: string, input: Record<string, unknown>): strin
   return typeof path === "string" ? path : undefined;
 }
 
-const builtinConfig = parseConfig(defaultConfig, true);
-const builtinEntry = builtinConfig.groups.get("default")!;
+const emptyRegistryTypes: ReadonlyMap<string, PolicyTypeDefinition<any, any>> = new Map();
+const builtinConfig = parseConfig(defaultConfig, true, undefined, emptyRegistryTypes);
+const builtinToolEntry = builtinConfig.groups.get(`${defaultConfig.defaultGroup}.tool`) as ToolGroup;
+const builtinSandboxEntry = builtinConfig.groups.get(`${defaultConfig.defaultGroup}.sandbox`) as SandboxGroup;
 
 function isMissing(error: unknown): boolean {
   return isRecord(error) && error.code === "ENOENT";
 }
 
-function parseConfigSource(source: string, global: boolean, inherited: Config["groups"]): Config {
+function parseConfigSource(
+  source: string,
+  global: boolean,
+  inherited: { groupNames: ReadonlySet<string>; groups: ReadonlyMap<string, Group> },
+  registryTypes: ReadonlyMap<string, PolicyTypeDefinition<any, any>>,
+): Config {
   const value: unknown = JSON.parse(source);
   // JSON.parse discards duplicate keys. Look at decoded member names in the
-  // root and groups objects before accepting the parsed configuration.
+  // root, groups, and group objects before accepting the parsed configuration.
   const stack: { location?: string; keys: Set<string>; key?: string }[] = [];
   for (const [token, member] of source.matchAll(/("(?:\\[\s\S]|[^"\\])*")[\t\n\r ]*:|"(?:\\[\s\S]|[^"\\])*"|[{}\[\]]/g)) {
     const parent = stack.at(-1);
     if (token === "{" || token === "[") {
-      const location = token !== "{" ? undefined : !parent ? "config" : parent.location === "config" && parent.key === "groups" ? "groups" : undefined;
+      const location = token !== "{" ? undefined
+        : !parent ? "config"
+        : parent.location === "config" && parent.key === "groups" ? "groups"
+        : parent.location === "groups" && parent.key !== undefined ? `groups.${parent.key}`
+        : undefined;
       stack.push({ location, keys: new Set() });
     } else if (token === "}" || token === "]") stack.pop();
     else if (member !== undefined && parent?.location !== undefined) {
@@ -745,10 +1366,15 @@ function parseConfigSource(source: string, global: boolean, inherited: Config["g
       parent.key = key;
     }
   }
-  return parseConfig(value, global, inherited);
+  return parseConfig(value, global, inherited, registryTypes);
 }
 
-function readConfig(path: string, global: boolean, inherited: Config["groups"]): Config | undefined {
+function readConfig(
+  path: string,
+  global: boolean,
+  inherited: { groupNames: ReadonlySet<string>; groups: ReadonlyMap<string, Group> },
+  registryTypes: ReadonlyMap<string, PolicyTypeDefinition<any, any>>,
+): Config | undefined {
   try {
     let source: string;
     try {
@@ -764,28 +1390,49 @@ function readConfig(path: string, global: boolean, inherited: Config["groups"]):
       }
       throw error;
     }
-    return { ...parseConfigSource(source, global, inherited), sourceDigest: createHash("sha256").update(source).digest("hex") };
+    return { ...parseConfigSource(source, global, inherited, registryTypes), sourceDigest: createHash("sha256").update(source).digest("hex") };
   } catch (error) {
     throw new Error(`${path}: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 
-function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrigins, entries: string[],
-  preferProject: boolean, session?: SessionRules): SandboxPolicy {
+function sandboxPolicy(
+  cwd: string,
+  groups: ReadonlyMap<string, Group>,
+  origins: GroupOrigins,
+  registryTypes: ReadonlyMap<string, PolicyTypeDefinition<any, any>>,
+  entries: string[],
+  preferProject: boolean,
+  session?: SessionRules,
+): SandboxPolicy {
   const sessionFilesystem = new Map<string, string>(session?.filesystem);
   const sessionNetwork = new Map<string, string>(session?.network);
   const sessionUnixSockets = new Map<string, string>(session?.unixSockets);
   const sessionSocks = new Map<string, string>(session?.unauthenticatedSocksProxy);
-  const sessionGroup: Group = { tools: new Map(), filesystemSubtrees: new Set(session?.filesystemSubtrees),
-    sandbox: { filesystem: sessionFilesystem, network: sessionNetwork, unixSockets: sessionUnixSockets, unauthenticatedSocksProxy: sessionSocks } };
-  const roots = [...new Set(entries)].map((name) => groups.get(name)!);
+  const sessionGroup: SandboxGroup = {
+    type: "sandbox",
+    filesystemSubtrees: new Set(session?.filesystemSubtrees),
+    sandbox: {
+      filesystem: sessionFilesystem,
+      network: sessionNetwork,
+      unixSockets: sessionUnixSockets,
+      unauthenticatedSocksProxy: sessionSocks,
+    },
+  };
+  const roots = [...new Set(entries)].map((name) => {
+    const group = groups.get(name);
+    if (!group || group.type !== "sandbox") invalid("sandbox", `unknown sandbox group ${JSON.stringify(name)}`);
+    return group as SandboxGroup;
+  });
+
   type ResourceCandidate = { name: string; specificity: Specificity; uncertain?: true; exactLiteral?: boolean; pattern?: string };
   type ResourceCandidates = (rules: Rules<string>, subtrees?: ReadonlySet<string>, unixSocketsWildcard?: Action) => ResourceCandidate[];
   type Access = "read" | "write";
   type RuleSelector = readonly [group: string | null, pattern: string];
-  type ResourceDecision = RankedDecision & { exactLiteral?: boolean; selectors?: readonly RuleSelector[] };
+  type ResourceDecision = RankedDecision & { action: ResolvedAction; exactLiteral?: boolean; selectors?: readonly RuleSelector[] };
   const groupNames = new Map([...groups].map(([name, group]) => [group, name]));
-  const permits = (action: ResolvedAction | undefined) => action === "allow" || action === "pass";
+  const permits = (action: ResolvedAction | undefined) => action === "allow";
+
   function bestResource(selected: ResourceDecision | undefined, decision: ResourceDecision): ResourceDecision {
     if (!selected) return decision;
     const best = compareDecisions(decision, selected, preferProject) < 0 ? decision : selected;
@@ -795,9 +1442,10 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
         (!selected.exactLiteral || !decision.exactLiteral)) return { ...best, exactLiteral: false };
     return best;
   }
-  function resourceResolver(kind: Resource, candidates: ResourceCandidates, access: Access) {
-    const cache = [new Map<Group, ResourceDecision | undefined>(), new Map<Group, ResourceDecision | undefined>()];
-    function resolve(group: Group, uncertain = false): ResourceDecision | undefined {
+
+  function resourceResolver(kind: Resource, candidates: ResourceCandidates, access: Access, resourceInput?: unknown) {
+    const cache = [new Map<SandboxGroup, ResourceDecision | undefined>(), new Map<SandboxGroup, ResourceDecision | undefined>()];
+    function resolve(group: SandboxGroup, uncertain = false): ResourceDecision | undefined {
       const seen = cache[Number(uncertain)];
       if (seen.has(group)) return seen.get(group);
       let selected: ResourceDecision | undefined;
@@ -808,28 +1456,89 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
       seen.set(group, selected);
       return selected;
     }
-    function target(group: Group, next: ResourceCandidate, uncertain = false): ResourceDecision | undefined {
+    function target(group: SandboxGroup, next: ResourceCandidate, uncertain = false): ResourceDecision | undefined {
       const { name, specificity, exactLiteral, pattern } = next;
       uncertain ||= next.uncertain === true;
       const origin = group === sessionGroup ? sessionOrigin : origins.get(group)!;
-      const action: ResolvedAction | undefined = kind === "filesystem" && isReadOnlyAction(name)
-        ? (access === "read" ? (name === "allowRead" ? "allow" : "pass") : "deny")
-        : isTerminalAction(name) ? name : undefined;
+      const toAction = (raw: string): ResolvedAction | undefined => kind === "filesystem" && isReadOnlyAction(raw)
+        ? (access === "read" ? "allow" : "deny")
+        : isTerminalAction(raw) ? raw : undefined;
+      const action = toAction(name);
       const selector: RuleSelector | undefined = pattern === undefined ? undefined : [groupNames.get(group) ?? null, pattern];
       if (action) return uncertain && permits(action) ? undefined : {
-        action, origin, specificity, exactLiteral: !uncertain && exactLiteral, selectors: selector && [selector],
+        target: action,
+        isTerminal: true,
+        action,
+        origin,
+        specificity,
+        exactLiteral: !uncertain && exactLiteral,
+        selectors: selector && [selector],
       };
       const named = groups.get(name);
-      const decision = named && resolve(named, uncertain);
+      if (!named) return;
+      let decision: ResourceDecision | undefined;
+      if (named.type === "sandbox") {
+        decision = resolve(named as SandboxGroup, uncertain);
+      } else {
+        let currentTarget = name;
+        const seenCustom = new Set<string>();
+        while (true) {
+          if (seenCustom.has(currentTarget)) {
+            throw new PolicyConfigurationError(`Sandbox route encountered a cycle involving ${JSON.stringify(currentTarget)}.`);
+          }
+          seenCustom.add(currentTarget);
+          const evaluated = evaluatePolicyTarget(groups, origins, registryTypes, currentTarget, resourceInput ?? { resource: kind }, cwd, preferProject, session);
+          if (!evaluated) break;
+          if (evaluated.isTerminal) {
+            const customAction = toAction(evaluated.target) ?? "deny";
+            const decidingGroup = (evaluated.policy ? groups.get(evaluated.policy) : undefined) ?? groups.get(currentTarget);
+            const decidingOrigin = (decidingGroup ? origins.get(decidingGroup) : undefined) ?? origin;
+            decision = uncertain && permits(customAction) ? undefined : {
+              target: customAction,
+              isTerminal: true,
+              action: customAction,
+              origin: decidingOrigin,
+              specificity,
+              exactLiteral: !uncertain && exactLiteral,
+              selectors: selector && [selector],
+            };
+            break;
+          }
+          if (evaluated.targetType === "sandbox") {
+            const chained = groups.get(evaluated.target);
+            decision = chained && chained.type === "sandbox" ? resolve(chained as SandboxGroup, uncertain) : undefined;
+            break;
+          }
+          const nextCustom = groups.get(evaluated.target);
+          if (nextCustom && nextCustom.type !== "sandbox" && !BUILTIN_POLICY_TYPES.has(nextCustom.type)) {
+            currentTarget = evaluated.target;
+            continue;
+          }
+          decision = {
+            target: "deny",
+            isTerminal: true,
+            action: "deny",
+            origin,
+            specificity,
+            exactLiteral: !uncertain && exactLiteral,
+            selectors: selector && [selector],
+          };
+          break;
+        }
+      }
       if (!decision) return;
       if (!selector && !(decision.exactLiteral && !exactLiteral)) return decision;
-      return { ...decision, exactLiteral: decision.exactLiteral && exactLiteral,
-        selectors: selector && decision.selectors ? [selector, ...decision.selectors] : decision.selectors };
+      return {
+        ...decision,
+        exactLiteral: decision.exactLiteral && exactLiteral,
+        selectors: selector && decision.selectors ? [selector, ...decision.selectors] : decision.selectors,
+      };
     }
     return { resolve, target };
   }
-  function decideResource(kind: Resource, candidates: ResourceCandidates, access: Access): ResourceDecision | undefined {
-    const { resolve } = resourceResolver(kind, candidates, access);
+
+  function decideResource(kind: Resource, candidates: ResourceCandidates, access: Access, resourceInput?: unknown): ResourceDecision | undefined {
+    const { resolve } = resourceResolver(kind, candidates, access, resourceInput);
     const override = resolve(sessionGroup);
     if (override) return override;
     let selected: ResourceDecision | undefined;
@@ -839,38 +1548,60 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
     }
     return selected;
   }
-  function decide(kind: Resource, candidates: ResourceCandidates, access: Access = "read"): ResolvedAction | undefined {
-    return decideResource(kind, candidates, access)?.action;
+
+  function decide(kind: Resource, candidates: ResourceCandidates, access: Access = "read", resourceInput?: unknown): ResolvedAction | undefined {
+    return decideResource(kind, candidates, access, resourceInput)?.action;
   }
-  function reachesGroup(kind: Resource, sought: Group, candidates: ResourceCandidates): boolean {
+
+  function reachesGroup(kind: Resource, sought: SandboxGroup, candidates: ResourceCandidates): boolean {
     const visited = new Set<Group>();
     function visit(group: Group): boolean {
       if (group === sought) return true;
       if (visited.has(group)) return false;
       visited.add(group);
-      return candidates(group.sandbox[kind], group.filesystemSubtrees, group.unixSocketsWildcard).some(({ name, uncertain }) => {
-        const target = groups.get(name);
-        return !uncertain && target !== undefined && visit(target);
-      });
+      if (group.type === "sandbox") {
+        const sb = group as SandboxGroup;
+        return candidates(sb.sandbox[kind], sb.filesystemSubtrees, sb.unixSocketsWildcard).some(({ name, uncertain }) => {
+          const next = groups.get(name);
+          return !uncertain && next !== undefined && visit(next);
+        });
+      }
+      if (!BUILTIN_POLICY_TYPES.has(group.type)) {
+        return (group as CustomGroup).references.some((ref) => {
+          const next = groups.get(ref);
+          return next !== undefined && visit(next);
+        });
+      }
+      return false;
     }
     return roots.some(visit);
   }
+
   function resourcePatterns(kind: Resource, follow?: (pattern: string, rules: Rules<string>) => boolean) {
-    const result: [pattern: string, group: Group, subtree: boolean][] = [];
+    const result: [pattern: string, group: SandboxGroup, subtree: boolean][] = [];
     const visited = new Set<Group>();
     function collect(group: Group) {
       if (visited.has(group)) return;
       visited.add(group);
-      const rules = group.sandbox[kind];
-      for (const [pattern, next] of rules) {
-        result.push([pattern, group, kind === "filesystem" && group.filesystemSubtrees?.has(pattern) === true]);
-        const named = groups.get(next);
-        if (named && (!follow || follow(pattern, rules))) collect(named);
+      if (group.type === "sandbox") {
+        const sb = group as SandboxGroup;
+        const rules = sb.sandbox[kind];
+        for (const [pattern, next] of rules) {
+          result.push([pattern, sb, kind === "filesystem" && sb.filesystemSubtrees?.has(pattern) === true]);
+          const named = groups.get(next);
+          if (named && (!follow || follow(pattern, rules))) collect(named);
+        }
+      } else if (!BUILTIN_POLICY_TYPES.has(group.type)) {
+        for (const ref of (group as CustomGroup).references) {
+          const named = groups.get(ref);
+          if (named) collect(named);
+        }
       }
     }
     for (const group of [sessionGroup, ...roots]) collect(group);
     return result;
   }
+
   function hostCandidates(host: string): ResourceCandidates {
     return (rules) => [...rules].flatMap(([pattern, name]) => {
       if (pattern === "") return [{ name, pattern, specificity: [2] }];
@@ -880,22 +1611,10 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
       return [];
     });
   }
-  function resolveUserShell(group: Group): RankedDecision | undefined {
-    const name = group.userShell;
-    if (name === undefined) return;
-    if (isTerminalAction(name)) return { action: name, specificity: [], origin: origins.get(group)! };
-    const named = groups.get(name);
-    return named && resolveUserShell(named);
-  }
-  let shell: RankedDecision | undefined;
-  for (const group of roots) {
-    const decision = resolveUserShell(group);
-    if (decision && (!shell || compareDecisions(decision, shell, preferProject) < 0)) shell = decision;
-  }
-  const shellAction: ResolvedAction = shell?.action ?? "pass";
+
   let paths: Map<string, string[]> | undefined;
   function rulePaths(pattern: string, rules: Rules<string>): string[] {
-    const base = rules === sessionFilesystem || rules === sessionUnixSockets ? session!.cwd : cwd;
+    const base = rules === sessionFilesystem ? session!.cwd : cwd;
     paths ??= new Map();
     const key = JSON.stringify([base, pattern]);
     if (!paths.has(key)) {
@@ -910,9 +1629,8 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
     }
     return paths.get(key)!;
   }
-  // The shipped root rule is a baseline, not a custom restriction to mount
-  // over the filesystem. Keep it below every other built-in root.
-  const builtinRoots = builtinEntry.sandbox.filesystem;
+
+  const builtinRoots = builtinSandboxEntry.sandbox.filesystem;
   // Only shipped, literal read-only children of a shipped home denial can
   // be re-exposed as exact files by the sandbox compiler.
   const credentialReadExceptions = new Map([...(builtinRoots ?? [])]
@@ -937,8 +1655,9 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
   }))];
   const blocksReadException = (pattern: string, root: string, path: string) =>
     isWithin(path, root) && (root !== dirname(path) || resolvePath(cwd, expandHome(pattern)) !== root);
-  const credentialRoots = () => resourcePatterns("filesystem").some(([, group]) => group === builtinEntry) ? [...builtinRoots]
+  const credentialRoots = () => resourcePatterns("filesystem").some(([, group]) => group === builtinSandboxEntry) ? [...builtinRoots]
     .flatMap(([pattern, action]) => action === "deny" ? rulePaths(pattern, builtinRoots) : []) : [];
+
   function filesystemCandidates(path: string, native: boolean, symbolic: boolean, literalOnly: boolean): ResourceCandidates {
     const subject = symbolic ? sandboxGlobBase(path) : path;
     const match = native ? nativePathMatcher(subject) : (root: string): ReturnType<ReturnType<typeof nativePathMatcher>> => {
@@ -970,20 +1689,9 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
       });
     });
   }
-  function filesystemDecision(path: string, native: boolean, access: Access, symbolic: boolean, literalOnly: boolean) {
-    return decideResource("filesystem", filesystemCandidates(path, native, symbolic, literalOnly), access);
-  }
-  function pathDecision(path: string, native: boolean, access: Access, symbolic = false, literalOnly = false): Action {
-    return (filesystemDecision(path, native, access, symbolic, literalOnly)?.action as Action | undefined) ?? "ask";
-  }
-  function subjectDecision(subjects: string[], native: boolean, access: Access, literalOnly = false): Action {
-    const decisions = subjects.map((path) => pathDecision(path, native, access, false, literalOnly));
-    if (decisions.includes("deny")) return "deny";
-    if (!decisions.length || decisions.includes("ask")) return "ask";
-    return decisions.includes("pass") ? "pass" : "allow";
-  }
-  const socksKind = "unauthenticatedSocksProxy";
-  const shippedSocks = builtinEntry.sandbox.unauthenticatedSocksProxy;
+
+  const pathDecision = (path: string, native: boolean, access: Access, symbolic = false, literalOnly = false): Action =>
+    (decide("filesystem", filesystemCandidates(path, native, symbolic, literalOnly), access, { resource: "filesystem", value: path, access, native }) ?? "ask") as Action;
   function compiledGlobPatterns(): Set<string> {
     type Scope = { path: string; glob: boolean; base: string };
     const patterns = new Set<string>();
@@ -1006,12 +1714,12 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
       }
       if (narrow.glob) patterns.add(narrow.path);
     }
-    function visit(group: Group, scopes: Scope[]) {
+    function visit(group: SandboxGroup, scopes: Scope[]) {
       const rules = group.sandbox.filesystem;
       for (const [pattern, name] of rules) {
         if (pattern === "") {
           const target = groups.get(name);
-          if (target) visit(target, scopes);
+          if (target?.type === "sandbox") visit(target, scopes);
           else record(scopes);
           continue;
         }
@@ -1021,7 +1729,7 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
           if (scopes.some((parent) => relation(scope, parent) === "disjoint")) continue;
           const next = [...scopes, scope];
           const target = groups.get(name);
-          if (target) visit(target, next);
+          if (target?.type === "sandbox") visit(target, next);
           else record(next);
         }
       }
@@ -1029,53 +1737,54 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
     for (const group of [sessionGroup, ...roots]) visit(group, []);
     return patterns;
   }
+  const subjectDecision = (subjects: string[], native: boolean, access: Access, literalOnly = false): Action => {
+    const decisions = subjects.map((path) => pathDecision(path, native, access, false, literalOnly));
+    return decisions.includes("deny") ? "deny" : decisions.includes("ask") ? "ask" : decisions[0] ?? "ask";
+  };
+  const shippedSocks = builtinSandboxEntry.sandbox.unauthenticatedSocksProxy;
+
   return {
-    get userShell(): Exclude<Action, "ask"> {
-      const action = requireSupportedAction(shellAction, "userShell");
-      if (action === "ask") throw new PolicyConfigurationError("ask is not supported for userShell.");
-      return action;
-    },
-    unixSocketPaths(optionalEnvironment) {
-      const kind = "unixSockets";
-      const socketRule = (pattern: string, rules: Rules<string>) => {
+    selection: JSON.stringify([...new Set(entries)]),
+    unixSocketPaths(optionalEnvironment = process.env) {
+      const kind = "unixSockets" as const;
+      const optionalRule = (pattern: string, rules: Rules<string>) =>
+        rules === builtinSandboxEntry.sandbox.unixSockets && environmentVariablePattern.test(pattern);
+      const entries = [...new Map(resourcePatterns(kind, (pattern, rules) => !optionalRule(pattern, rules)).flatMap(([pattern, group]) => {
+        if (pattern === "" || optionalRule(pattern, group.sandbox[kind])) return [];
         const subtree = pattern.endsWith("/**");
-        const path = resolvePath(rules === sessionUnixSockets ? session!.cwd : cwd, expandHome(subtree ? pattern.slice(0, -3) : pattern));
-        if (!filesystemPattern(path) || path === "/" || !unaliasedPath(path)) {
-          invalid("Sandbox Unix sockets", `requires an unaliased path below the filesystem root: ${JSON.stringify(pattern)}`);
-        }
-        return { path, subtree };
-      };
-      const shippedRules = builtinEntry.sandbox.unixSockets;
-      const optionalRule = (pattern: string, rules: Rules<string>) => rules === shippedRules && environmentVariablePattern.test(pattern);
-      const entries = resourcePatterns(kind).flatMap(([pattern, group]) => {
-        const rules = group.sandbox[kind];
-        return pattern === "" || optionalRule(pattern, rules) ? [] : [socketRule(pattern, rules)];
-      });
-      const candidates = (path: string, subtree: boolean, optionalPattern?: string): ResourceCandidates => (rules, _subtrees, wildcard) => {
+        const base = group.sandbox[kind] === sessionUnixSockets ? session!.cwd : cwd;
+        return filesystemPaths(base, subtree ? pattern.slice(0, -3) : pattern)
+          .map((path) => [`${subtree ? "subtree" : "literal"}:${path}`, { path, subtree }] as const);
+      })).values()];
+      const candidates = (path: string, subtree: boolean, optionalPattern?: string): ResourceCandidates => (rules, _, wildcard) => {
         const match = nativePathMatcher(path);
-        const matched: ResourceCandidate[] = [...rules].flatMap(([pattern, name]) => {
-          if (optionalRule(pattern, rules)) return pattern === optionalPattern ? [{ name, specificity: exactSpecificity }] : [];
+        const list = [...rules].flatMap<ResourceCandidate>(([pattern, name]) => {
           if (pattern === "") return [{ name, specificity: [2] }];
-          const root = socketRule(pattern, rules);
-          const result = match(root.path);
-          return result && (root.subtree || (!subtree && result.distance === 0))
-            ? [{ name, uncertain: result.uncertain, specificity: root.subtree ? [1, result.distance] : exactSpecificity }] : [];
+          if (optionalRule(pattern, rules)) {
+            return pattern === optionalPattern ? [{ name, specificity: [1, 0] }] : [];
+          }
+          const ruleSubtree = pattern.endsWith("/**");
+          const base = rules === sessionUnixSockets ? session!.cwd : cwd;
+          return filesystemPaths(base, ruleSubtree ? pattern.slice(0, -3) : pattern).flatMap((root) => {
+            const result = match(root);
+            if (!result) return [];
+            if (!ruleSubtree && (subtree || result.distance > 0)) return [];
+            return [{ name, uncertain: result.uncertain, specificity: [1, result.distance, Number(ruleSubtree)] }];
+          });
         });
-        if (wildcard !== undefined) matched.push({ name: wildcard, specificity: [2] });
-        return matched;
+        if (wildcard) list.push({ name: wildcard, specificity: [2] });
+        return list;
       };
-      const wildcardCandidates: ResourceCandidates = (rules, _subtrees, wildcard) => {
-        const matched: ResourceCandidate[] = [...rules].flatMap(([pattern, name]) =>
-          pattern === "" ? [{ name, specificity: [2] }] : []);
-        if (wildcard !== undefined) matched.push({ name: wildcard, specificity: [2] });
-        return matched;
-      };
-      const wildcardAction = decide(kind, wildcardCandidates);
+      const wildcardCandidates: ResourceCandidates = (rules, _, wildcard) => [
+        ...(rules.has("") ? [{ name: rules.get("")!, specificity: [2] }] : []),
+        ...(wildcard ? [{ name: wildcard, specificity: [2] }] : []),
+      ];
+      const wildcardAction = decide(kind, wildcardCandidates, "read", { resource: kind, value: "*" });
       if (isReadOnlyAction(wildcardAction)) {
         throw new PolicyConfigurationError(`Unix socket access cannot be restricted to read-only; ${wildcardAction} is only valid in sandbox filesystem rules.`);
       }
       const allowAll = permits(wildcardAction);
-      const decisions = entries.map(({ path, subtree }) => ({ path, subtree, action: decide(kind, candidates(path, subtree)) }));
+      const decisions = entries.map(({ path, subtree }) => ({ path, subtree, action: decide(kind, candidates(path, subtree), "read", { resource: kind, value: path }) }));
       for (const { action, path } of decisions) {
         if (isReadOnlyAction(action)) {
           throw new PolicyConfigurationError(`Unix socket access cannot be restricted to read-only; ${action} is only valid in sandbox filesystem rules (resolved for ${JSON.stringify(path)}).`);
@@ -1106,8 +1815,8 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
         } catch { return []; }
         if (!permits(subjectDecision([path], true, "read"))) return [];
         const matched = candidates(path, false, pattern);
-        if (!reachesGroup(kind, builtinEntry, matched)) return [];
-        const action = decide(kind, matched);
+        if (!reachesGroup(kind, builtinSandboxEntry, matched)) return [];
+        const action = decide(kind, matched, "read", { resource: kind, value: path });
         if (isReadOnlyAction(action)) {
           throw new PolicyConfigurationError(`Unix socket access cannot be restricted to read-only; ${action} is only valid in sandbox filesystem rules (resolved for ${JSON.stringify(path)}).`);
         }
@@ -1119,10 +1828,44 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
         allowAll,
       };
     },
-    unauthenticatedSocksEndpointDecision(includeShipped = true) {
+    unixSocket(socketPath, defaultAction: Action = "deny") {
+      const kind = "unixSockets" as const;
+      const optionalRule = (pattern: string, rules: Rules<string>) =>
+        rules === builtinSandboxEntry.sandbox.unixSockets && environmentVariablePattern.test(pattern);
+      const candidates = (path: string): ResourceCandidates => (rules, _, wildcard) => {
+        const match = nativePathMatcher(path);
+        const list = [...rules].flatMap<ResourceCandidate>(([pattern, name]) => {
+          if (pattern === "") return [{ name, specificity: [2] }];
+          if (optionalRule(pattern, rules)) return [];
+          const ruleSubtree = pattern.endsWith("/**");
+          const base = rules === sessionUnixSockets ? session!.cwd : cwd;
+          return filesystemPaths(base, ruleSubtree ? pattern.slice(0, -3) : pattern).flatMap((root) => {
+            const result = match(root);
+            if (!result) return [];
+            if (!ruleSubtree && result.distance > 0) return [];
+            return [{ name, uncertain: result.uncertain, specificity: [1, result.distance, Number(ruleSubtree)] }];
+          });
+        });
+        if (wildcard) list.push({ name: wildcard, specificity: [2] });
+        return list;
+      };
+      const decisions = filesystemPaths(cwd, socketPath).map((path) => {
+        const action = decide(kind, candidates(path), "read", { resource: kind, value: path });
+        if (isReadOnlyAction(action)) {
+          throw new PolicyConfigurationError(`Unix socket access cannot be restricted to read-only; ${action} is only valid in sandbox filesystem rules (resolved for ${JSON.stringify(path)}).`);
+        }
+        return (action ?? defaultAction) as Action;
+      });
+      return decisions.includes("deny") ? "deny" : decisions.includes("ask") ? "ask" : decisions[0] ?? defaultAction;
+    },
+    unauthenticatedSocksEndpointDecision(includeShipped = true, defaultAction: Action = "deny") {
+      const socksKind = "unauthenticatedSocksProxy" as const;
       if (!resourcePatterns(socksKind).some(([pattern, group]) => {
         const rules = group.sandbox[socksKind];
-        return (pattern !== "" || isTerminalAction(rules.get(pattern)!)) && (includeShipped || rules !== shippedSocks);
+        const dest = rules.get(pattern)!;
+        const destGroup = groups.get(dest);
+        const hasCustomDest = destGroup !== undefined && destGroup.type !== "sandbox";
+        return (pattern !== "" || isTerminalAction(dest) || hasCustomDest) && (includeShipped || rules !== shippedSocks);
       })) return;
       return (endpoint) => {
         if (!isSocksListenerEndpoint(endpoint)) return { action: "deny" };
@@ -1138,55 +1881,46 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
             return [{ name, pattern, specificity: [2, literals, wildcards] }];
           });
         };
-        const socks = decideResource(socksKind, candidates, "read");
+        const socks = decideResource(socksKind, candidates, "read", { resource: socksKind, value: endpoint });
         if (socks && isReadOnlyAction(socks.action)) {
           throw new PolicyConfigurationError(`${socks.action} is only valid in sandbox filesystem rules, not sandbox.unauthenticatedSocksProxy (${endpoint}).`);
         }
-        if (!socks || (socks.action !== "allow" && socks.action !== "pass")) return { action: "deny" };
+        if (!socks) return defaultAction === "ask" ? { action: "ask", rules: "[]" } : { action: defaultAction };
+        if (socks.action === "ask") return defaultAction === "ask" ? { action: "ask", rules: JSON.stringify([socks.selectors ?? [], []]) } : { action: "deny" };
+        if (socks.action !== "allow") return { action: "deny" };
         // Compare only configured decisions for the listener, never the CONNECT destination.
-        const network = decideResource("network", hostCandidates(socksLoopback), "read");
+        const network = decideResource("network", hostCandidates(socksLoopback), "read", { resource: "network", value: socksLoopback });
         if (!network || compareSpecificity(network.specificity, socks.specificity) > 0) return { action: socks.action };
         if (isReadOnlyAction(network.action)) {
           throw new PolicyConfigurationError(`${network.action} is only valid in sandbox filesystem rules, not sandbox.network (${socksLoopback}).`);
         }
-        if (network.action !== "ask") return { action: network.action };
-        return { action: "ask", rules: JSON.stringify([socks.selectors, network.selectors]) };
+        if (network.action === "deny") return { action: "deny" };
+        if (network.action === "ask") return { action: "ask", rules: JSON.stringify([socks.selectors ?? [], network.selectors ?? []]) };
+        return { action: socks.action };
       };
     },
-    selection: JSON.stringify([...new Set(entries)]),
     domain(host) {
       const canonical = domainHost(host);
       if (canonical === undefined) return "deny";
-      return requireSupportedAction(decide("network", hostCandidates(canonical)) ?? "ask", `sandbox.network (${canonical})`);
+      const decision = decide("network", hostCandidates(canonical), "read", { resource: "network", value: canonical });
+      if (decision && isReadOnlyAction(decision)) {
+        throw new PolicyConfigurationError(`${decision} is only valid in sandbox filesystem rules, not sandbox.network (${canonical}).`);
+      }
+      return (decision ?? "ask") as Action;
     },
     path: (subjects, native = false, access = "read") => subjectDecision(subjects, native, access),
     literalPath: (subjects, native = false, access = "read") => subjectDecision(subjects, native, access, true),
     hasExactLiteralReadAsk(path) {
-      const exactAsk = [false, true].every((literalOnly) => {
-        const selected = filesystemDecision(path, true, "read", false, literalOnly);
-        return selected?.action === "ask" && selected.exactLiteral === true;
-      });
-      if (!exactAsk) return false;
-      // A matching subtree restriction can share the exact rule's normalized
-      // root, so it need not survive as a separate compiled restriction.
-      const candidates = filesystemCandidates(path, true, false, true);
-      const matches = nativePathMatcher(path);
-      const mayReach = (pattern: string, rules: Rules<string>) => {
-        if (pattern === "" || isSandboxGlob(pattern)) return true;
-        // The compiled restriction covers descendants too. Only prune a named
-        // edge if every spelling is disjoint in both directions.
-        return rulePaths(pattern, rules).some((root) => {
-          if (/[^\x00-\x7f]/.test(root + path) || !unaliasedPath(root)) return true;
-          const a = root.toUpperCase();
-          const b = path.toUpperCase();
-          return isWithin(a, b) || isWithin(b, a) || Boolean(matches(root) || nativePathMatcher(root)(path));
-        });
-      };
-      return !resourcePatterns("filesystem", mayReach).some(([pattern, group, subtree]) => {
+      const candidates = filesystemCandidates(path, true, false, false);
+      const decision = decideResource("filesystem", candidates, "read", { resource: "filesystem", value: path, access: "read", native: true });
+      if (decision?.action !== "ask" || !decision.exactLiteral) return false;
+      const symbolic = compiledGlobPatterns();
+      return !resourcePatterns("filesystem").some(([pattern, group]) => {
+        if (!isSandboxGlob(pattern)) return false;
         const rules = group.sandbox.filesystem;
-        const target = rules.get(pattern)!;
-        if (pattern === "" || !subtree || (pattern === "/" && (isReadOnlyAction(target) || !isTerminalAction(target))) || !rulePaths(pattern, rules).some((root) => matches(root))) return false;
-        const destination = { name: target, specificity: [] };
+        const matched = rulePaths(pattern, rules).find((root) => symbolic.has(root) && sandboxGlobMatcher(root).test(path));
+        if (!matched) return false;
+        const destination: ResourceCandidate = { name: rules.get(pattern)!, specificity: [0, ...globRank(matched)] };
         const read = resourceResolver("filesystem", candidates, "read").target(group, destination)?.action;
         const write = resourceResolver("filesystem", candidates, "write").target(group, destination)?.action;
         return read === "ask" || read === "deny" || write === "deny";
@@ -1210,24 +1944,33 @@ function sandboxPolicy(cwd: string, groups: Config["groups"], origins: GroupOrig
     filesystemCredentialRoots: credentialRoots,
     verifiedFilesystemReadException(path, restrictions) {
       return credentialReadExceptions.has(path) && restrictions.length > 0 &&
-        reachesGroup("filesystem", builtinEntry, filesystemCandidates(path, true, false, true)) &&
+        reachesGroup("filesystem", builtinSandboxEntry, filesystemCandidates(path, true, false, true)) &&
         restrictions.every((root) => root === dirname(path)) &&
         ![...(builtinRoots ?? [])].some(([pattern, action]) => action === "deny" &&
           rulePaths(pattern, builtinRoots!).some((root) => blocksReadException(pattern, root, path))) &&
         unaliasedRegularFile(path);
     },
     filesystemGlobRules() {
-      return [...compiledGlobPatterns()].map((pattern) => ({ pattern,
-        read: pathDecision(pattern, false, "read", true), write: pathDecision(pattern, false, "write", true) }));
+      return [...compiledGlobPatterns()].map((pattern) => ({
+        pattern,
+        read: pathDecision(pattern, false, "read", true),
+        write: pathDecision(pattern, false, "write", true),
+      }));
     },
   };
 }
 
-export type Policy = ((tool: string, input: Record<string, unknown>, session?: SessionRules) => Action) & {
+export type Policy = ((tool: string, input: Record<string, unknown>, session?: SessionRules) => string) & {
   approvalTimeoutMs: number;
   grantPolicy: string;
+  defaultGroup: string;
+  sandboxTargets(): ReadonlySet<string>;
+  userShell(): string;
   sandbox(tool: string, input: Record<string, unknown>, session?: SessionRules): SandboxPolicy;
+  sandboxTarget(target: string, session?: SessionRules): SandboxPolicy;
   defaultSandbox(session?: SessionRules): SandboxPolicy;
+  evaluate(typeName: string, input: unknown, options?: { session?: SessionRules }): EvaluationResult | undefined;
+  evaluateTarget(target: string, input: unknown, options?: { session?: SessionRules }): EvaluationResult | undefined;
 };
 
 function userConfigPath(): string {
@@ -1239,33 +1982,152 @@ function userConfigPath(): string {
 }
 
 export function loadPolicy(cwd: string, trusted: boolean): Policy & { approvalTimeoutMs: number } {
-  const global = readConfig(userConfigPath(), true, builtinConfig.groups);
-  const project = trusted ? readConfig(join(cwd, ".pi", ...configPath), false, global?.groups ?? builtinConfig.groups) : undefined;
-  const origins = new Map<Group, Origin>();
-  for (const [origin, config] of [[builtinOrigin, builtinConfig], [globalOrigin, global], [projectOrigin, project]] as const) {
-    for (const group of config?.groups.values() ?? []) if (!origins.has(group)) origins.set(group, origin);
+  const registryTypes = listTypes();
+  const registryGroups = listGroups();
+
+  // Compile 3rd-party registered groups on top of built-in groups.
+  const baseGroupNames = new Set<string>(builtinConfig.groupNames);
+  const baseGroups = new Map<string, Group>(builtinConfig.groups);
+  const thirdPartyDigestEntries: [string, unknown][] = [];
+  for (const [groupName, definition] of registryGroups) {
+    const location = `groups.${groupName}`;
+    if (baseGroupNames.has(groupName)) invalid(location, `cannot redefine group ${JSON.stringify(groupName)}`);
+    const compiled = parseGroupBlock(groupName, definition, location, false, registryTypes);
+    baseGroupNames.add(groupName);
+    for (const [targetId, group] of compiled) baseGroups.set(targetId, group);
+    thirdPartyDigestEntries.push([groupName, definition]);
   }
-  const groups = project?.groups ?? global?.groups ?? builtinConfig.groups;
+  validateGroupsGraph(baseGroups, registryTypes, new Set(builtinConfig.groups.keys()));
+
+  // Validate 3rd-party type defaultTarget if declared.
+  for (const [typeName, typeDef] of registryTypes) {
+    if (typeDef.defaultTarget !== undefined) {
+      const targetGroup = baseGroups.get(typeDef.defaultTarget);
+      if (!targetGroup) invalid(`policy type ${JSON.stringify(typeName)}.defaultTarget`, `unknown policy target ${JSON.stringify(typeDef.defaultTarget)}`);
+      if (targetGroup.type !== typeName) {
+        invalid(`policy type ${JSON.stringify(typeName)}.defaultTarget`,
+          `policy target ${JSON.stringify(typeDef.defaultTarget)} has type ${JSON.stringify(targetGroup.type)}, expected ${JSON.stringify(typeName)}`);
+      }
+    }
+  }
+
+  const baseInherited = { groupNames: baseGroupNames, groups: baseGroups };
+  const global = readConfig(userConfigPath(), true, baseInherited, registryTypes);
+  const projectInherited = global ? { groupNames: global.groupNames, groups: global.groups } : baseInherited;
+  const project = trusted ? readConfig(join(cwd, ".pi", ...configPath), false, projectInherited, registryTypes) : undefined;
+
+  const origins = new Map<Group, Origin>();
+  for (const group of baseGroups.values()) origins.set(group, builtinOrigin);
+  for (const group of global?.groups.values() ?? []) if (!origins.has(group)) origins.set(group, globalOrigin);
+  for (const group of project?.groups.values() ?? []) if (!origins.has(group)) origins.set(group, projectOrigin);
+
+  const groups = project?.groups ?? global?.groups ?? baseGroups;
   const preferProject = global?.allowProjectPolicyLooseningGlobal ?? builtinConfig.allowProjectPolicyLooseningGlobal;
-  const entry = project?.defaultGroup ?? global?.defaultGroup ?? builtinConfig.defaultGroup!;
-  const config = { groups, defaultGroup: entry };
-  const select = (tool: string, input: Record<string, unknown>) => resolveTools(config, tool, input, cwd, origins, preferProject);
-  return Object.assign((tool: string, input: Record<string, unknown>, session?: SessionRules): Action => {
+
+  const defaultGroup = project?.defaultGroup ?? global?.defaultGroup ?? builtinConfig.defaultGroup!;
+  const toolEntry = groups.has(`${defaultGroup}.tool`) ? `${defaultGroup}.tool` : undefined;
+  const userShellEntry = groups.has(`${defaultGroup}.userShell`) ? `${defaultGroup}.userShell` : undefined;
+  const sandboxEntry = groups.has(`${defaultGroup}.sandbox`) ? `${defaultGroup}.sandbox` : undefined;
+
+  const sandboxTargetNames = new Set<string>();
+  for (const [name, group] of groups) {
+    if (group.type === "sandbox") sandboxTargetNames.add(name);
+  }
+
+  const select = (tool: string, input: Record<string, unknown>) =>
+    toolEntry !== undefined
+      ? resolveTools(groups, toolEntry, tool, input, cwd, origins, preferProject)
+      : { decision: undefined, safetyDeny: false };
+
+  function evaluateTool(tool: string, input: Record<string, unknown>, session?: SessionRules): string {
     if (session?.tools.length) {
-      const override = resolveTools(sessionToolConfig(session), tool, input, cwd, origins, preferProject, session);
+      const override = resolveTools(groups, sessionToolGroup(session), tool, input, cwd, origins, preferProject, session);
       if (override.safetyDeny) return "deny";
-      if (override.decision) return requireSupportedAction(override.decision.action, `tool ${JSON.stringify(tool)}`);
+      if (override.decision) return override.decision.target;
     }
     const { decision, safetyDeny } = select(tool, input);
     if (safetyDeny) return "deny";
-    return requireSupportedAction(decision?.action ?? "ask", `tool ${JSON.stringify(tool)}`);
-  }, {
-    approvalTimeoutMs: global?.approvalTimeoutMs ?? builtinConfig.approvalTimeoutMs,
-    grantPolicy: createHash("sha256").update(JSON.stringify([defaultConfig, global?.sourceDigest, project?.sourceDigest])).digest("hex"),
-    defaultSandbox: (session?: SessionRules) => sandboxPolicy(cwd, groups, origins, [entry], preferProject, session),
-    sandbox(tool: string, input: Record<string, unknown>, session?: SessionRules) {
-      const { sandboxGroups } = select(tool, input);
-      return sandboxPolicy(cwd, groups, origins, [...sandboxGroups, entry], preferProject, session);
+    return decision?.target ?? "ask";
+  }
+
+  const defaultUserShellTarget = sandboxEntry ?? "sandbox";
+
+  function evaluateUserShell(): string {
+    if (userShellEntry === undefined) return defaultUserShellTarget;
+    const result = evaluatePolicyTarget(groups, origins, registryTypes, userShellEntry, {}, cwd, preferProject);
+    return result?.target ?? defaultUserShellTarget;
+  }
+
+  const defaultSandboxRoots = sandboxEntry !== undefined ? [sandboxEntry] : [];
+
+  return Object.assign(
+    (tool: string, input: Record<string, unknown>, session?: SessionRules): string => evaluateTool(tool, input, session),
+    {
+      approvalTimeoutMs: global?.approvalTimeoutMs ?? builtinConfig.approvalTimeoutMs,
+      grantPolicy: createHash("sha256")
+        .update(JSON.stringify([defaultConfig, thirdPartyDigestEntries, global?.sourceDigest, project?.sourceDigest]))
+        .digest("hex"),
+      defaultGroup,
+      sandboxTargets: (): ReadonlySet<string> => sandboxTargetNames,
+      userShell: evaluateUserShell,
+      defaultSandbox: (session?: SessionRules) => sandboxPolicy(cwd, groups, origins, registryTypes, defaultSandboxRoots, preferProject, session),
+      sandboxTarget: (targetName: string, session?: SessionRules) => sandboxPolicy(cwd, groups, origins, registryTypes, [targetName], preferProject, session),
+      sandbox(tool: string, input: Record<string, unknown>, session?: SessionRules) {
+        const decision = evaluateTool(tool, input, session);
+        const targetRoots = sandboxTargetNames.has(decision) ? [decision] : defaultSandboxRoots;
+        return sandboxPolicy(cwd, groups, origins, registryTypes, targetRoots, preferProject, session);
+      },
+      evaluate(typeName: string, input: unknown, options?: { session?: SessionRules }): EvaluationResult | undefined {
+        if (!BUILTIN_POLICY_TYPES.has(typeName) && !registryTypes.has(typeName)) {
+          throw new PolicyConfigurationError(`Unknown policy type ${JSON.stringify(typeName)}.`);
+        }
+        const candidate = `${defaultGroup}.${typeName}`;
+        if (typeName === "tool") {
+          if (groups.has(candidate)) {
+            return evaluatePolicyTarget(groups, origins, registryTypes, candidate, input, cwd, preferProject, options?.session)
+              ?? { target: "ask", isTerminal: true, specificity: [] };
+          }
+          const toolInput = isRecord(input) ? input : {};
+          const toolName = typeof toolInput.tool === "string" ? toolInput.tool : "";
+          const args = isRecord(toolInput.input) ? toolInput.input : {};
+          if (options?.session?.tools.length) {
+            const override = resolveTools(groups, sessionToolGroup(options.session), toolName, args, cwd, origins, preferProject, options.session);
+            if (override.safetyDeny) return { target: "deny", isTerminal: true, specificity: [] };
+            if (override.decision) {
+              return {
+                target: override.decision.target,
+                isTerminal: override.decision.isTerminal,
+                ...(override.decision.targetType ? { targetType: override.decision.targetType } : {}),
+                specificity: override.decision.specificity,
+                ...(override.decision.group ? { policy: override.decision.group } : {}),
+              };
+            }
+          }
+          return { target: "ask", isTerminal: true, specificity: [] };
+        }
+        if (typeName === "sandbox") {
+          if (groups.has(candidate)) {
+            return evaluatePolicyTarget(groups, origins, registryTypes, candidate, input, cwd, preferProject, options?.session);
+          }
+          return evaluateSandboxInput(cwd, sandboxPolicy(cwd, groups, origins, registryTypes, [], preferProject, options?.session), input);
+        }
+        if (typeName === "userShell") {
+          if (groups.has(candidate)) {
+            return evaluatePolicyTarget(groups, origins, registryTypes, candidate, input, cwd, preferProject, options?.session)
+              ?? { target: defaultUserShellTarget, isTerminal: false, targetType: "sandbox", specificity: [] };
+          }
+          return { target: defaultUserShellTarget, isTerminal: false, targetType: "sandbox", specificity: [] };
+        }
+        const entryName = groups.has(candidate)
+          ? candidate
+          : registryTypes.get(typeName)?.defaultTarget;
+        if (entryName === undefined) return { target: "ask", isTerminal: true, specificity: [] };
+        return evaluatePolicyTarget(groups, origins, registryTypes, entryName, input, cwd, preferProject, options?.session)
+          ?? { target: "ask", isTerminal: true, specificity: [] };
+      },
+      evaluateTarget(targetName: string, input: unknown, options?: { session?: SessionRules }): EvaluationResult | undefined {
+        return evaluatePolicyTarget(groups, origins, registryTypes, targetName, input, cwd, preferProject, options?.session);
+      },
     },
-  });
+  );
 }
