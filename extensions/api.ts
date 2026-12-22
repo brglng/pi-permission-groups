@@ -75,10 +75,110 @@ export type ActivePolicyView = {
   evaluateTarget(target: string, input: unknown, options?: { session?: unknown }): EvaluationResult | undefined;
 };
 
+export type ValidateReviewerConfigContext = {
+  location: string;
+  name: string;
+};
+
+export type ReviewRequest =
+  | {
+      kind: "tool";
+      cwd: string;
+      tool: string;
+      toolCallId?: string;
+      input: Record<string, unknown>;
+      forwarded?: boolean;
+      reviewTarget?: string;
+    }
+  | {
+      kind: "sandbox.filesystem";
+      cwd: string;
+      tool: string;
+      path: string;
+      access: "read" | "write";
+      selection: string;
+    }
+  | {
+      kind: "sandbox.network";
+      cwd: string;
+      tool: string;
+      host: string;
+      selection: string;
+    }
+  | {
+      kind: "sandbox.unixSockets";
+      cwd: string;
+      tool: string;
+      socketPath: string;
+      selection: string;
+    }
+  | {
+      kind: "sandbox.unauthenticatedSocksProxy";
+      cwd: string;
+      tool: string;
+      endpoint: string;
+      selection: string;
+    }
+  | {
+      kind: "userShell";
+      cwd: string;
+      command: string;
+    }
+  | {
+      kind: "custom";
+      cwd: string;
+      type: string;
+      input: unknown;
+      policy?: string;
+      metadata?: Record<string, unknown>;
+    };
+
+export type ReviewContext = {
+  cwd: string;
+  signal?: AbortSignal;
+  hasUI: boolean;
+  mode?: string;
+  ui?: {
+    select(title: string, options: string[], opts?: { signal?: AbortSignal; timeout?: number }): Promise<string | undefined>;
+    notify(message: string, level?: "info" | "warning" | "error"): void;
+  };
+  internal?: Record<string, unknown>;
+};
+
+export type ReviewOutcome =
+  | { decision: "allow"; reason?: string; applied?: boolean; appliedResult?: { content: { type: "text"; text: string }[]; details?: unknown } }
+  | { decision: "deny"; reason?: string }
+  | { decision: "fallback" };
+
+export type ReviewChainResult =
+  | { decision: "allow"; reason?: string; reviewer?: string; applied?: boolean; appliedResult?: { content: { type: "text"; text: string }[]; details?: unknown } }
+  | { decision: "deny"; reason?: string; reviewer?: string }
+  | { decision: "ask" }
+  | { decision: "route"; target: string; targetType?: string };
+
+export type ReviewerDefinition<TConfig = unknown> = {
+  name: string;
+  validateConfig?(config: Record<string, unknown>, ctx: ValidateReviewerConfigContext): TConfig;
+  review(
+    compiledConfig: TConfig,
+    request: ReviewRequest,
+    ctx: ReviewContext,
+  ): ReviewOutcome | Promise<ReviewOutcome>;
+};
+
+export type ReviewOptions = {
+  entry?: string;
+  signal?: AbortSignal;
+};
+
 export type PolicyRegistrationAPI = {
   registerType<TCompiled = unknown, TInput = unknown>(definition: PolicyTypeDefinition<TCompiled, TInput>): void;
   registerTypes(definitions: readonly PolicyTypeDefinition<any, any>[]): void;
   registerGroup(name: string, definition: PolicyGroupInput, options: RegisterGroupOptions): void;
+  registerReviewer<TConfig = unknown>(definition: ReviewerDefinition<TConfig>): void;
+  registerReviewers(definitions: readonly ReviewerDefinition<any>[]): void;
+  listReviewers(): ReadonlyMap<string, ReviewerDefinition<any>>;
+  review(request: ReviewRequest, options?: ReviewOptions): Promise<ReviewChainResult>;
   createRegistrar(owner: string | symbol): ScopedPolicyRegistrationAPI;
   getActivePolicy(): ActivePolicyView | undefined;
   getEnforcement(): Readonly<Record<string, boolean>>;
@@ -90,12 +190,16 @@ export type ScopedPolicyRegistrationAPI = {
   registerType<TCompiled = unknown, TInput = unknown>(definition: PolicyTypeDefinition<TCompiled, TInput>): void;
   registerTypes(definitions: readonly PolicyTypeDefinition<any, any>[]): void;
   registerGroup(name: string, definition: PolicyGroupInput): void;
+  registerReviewer<TConfig = unknown>(definition: ReviewerDefinition<TConfig>): void;
+  registerReviewers(definitions: readonly ReviewerDefinition<any>[]): void;
 };
 
 export const BUILTIN_POLICY_TYPES: ReadonlySet<string> = new Set(["tool", "userShell", "sandbox"]);
 export const BUILTIN_GROUPS: ReadonlySet<string> = new Set(Object.keys(defaultConfig.groups));
-const RESERVED_GROUP_NAMES = new Set(["allow", "deny", "ask", "allowRead", "__proto__", "constructor", "prototype", "*", "**"]);
-const RESERVED_TYPE_KEYS = new Set(["allowedEnvironmentVariables", "allow", "deny", "ask", "allowRead", "filesystem", "network", "__proto__", "constructor", "prototype", "*", "**"]);
+export const BUILTIN_REVIEWERS: ReadonlySet<string> = new Set(["pi2.nvim"]);
+const RESERVED_GROUP_NAMES = new Set(["allow", "deny", "ask", "review", "allowRead", "__proto__", "constructor", "prototype", "*", "**"]);
+const RESERVED_TYPE_KEYS = new Set(["allowedEnvironmentVariables", "allow", "deny", "ask", "review", "allowRead", "filesystem", "network", "__proto__", "constructor", "prototype", "*", "**"]);
+const RESERVED_REVIEWER_NAMES = new Set(["allow", "deny", "ask", "review", "allowRead", "__proto__", "constructor", "prototype", "*", "**"]);
 const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 const REGISTRY_SYMBOL = Symbol.for("@brglng/pi-permission-groups:registry");
@@ -104,9 +208,11 @@ type MutableRegistry = {
   types: Map<string, PolicyTypeDefinition<any, any>>;
   groups: Map<string, PolicyGroupInput>;
   groupOwners: Map<string | symbol, string>;
+  reviewers: Map<string, ReviewerDefinition<any>>;
   activePolicy?: ActivePolicyView;
   activeEnforcement?: Readonly<Record<string, boolean>>;
   refreshEnforcement?: (signal?: AbortSignal) => Promise<Readonly<Record<string, boolean>> | undefined>;
+  reviewRunner?: (request: ReviewRequest, options?: ReviewOptions) => Promise<ReviewChainResult>;
 };
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -138,15 +244,25 @@ function getMutableRegistry(): MutableRegistry {
   const globalStore = globalThis as typeof globalThis & { [REGISTRY_SYMBOL]?: MutableRegistry };
   const existing = globalStore[REGISTRY_SYMBOL];
   if (existing && existing.types instanceof Map && existing.groups instanceof Map && existing.groupOwners instanceof Map) {
+    if (!(existing.reviewers instanceof Map)) existing.reviewers = new Map();
     return existing;
   }
   const created: MutableRegistry = {
     types: new Map(),
     groups: new Map(),
     groupOwners: new Map(),
+    reviewers: new Map(),
   };
   globalStore[REGISTRY_SYMBOL] = created;
   return created;
+}
+
+function cloneReviewerDefinition(def: ReviewerDefinition<any>): ReviewerDefinition<any> {
+  return Object.freeze({
+    name: def.name,
+    ...(def.validateConfig !== undefined ? { validateConfig: def.validateConfig } : {}),
+    review: def.review,
+  });
 }
 
 function cloneTypeDefinition(def: PolicyTypeDefinition<any, any>): PolicyTypeDefinition<any, any> {
@@ -188,6 +304,64 @@ export function listGroups(): ReadonlyMap<string, PolicyGroupInput> {
     snapshot.set(name, cloneGroupDefinition(def));
   }
   return snapshot;
+}
+
+export function listReviewers(): ReadonlyMap<string, ReviewerDefinition<any>> {
+  const registry = getMutableRegistry();
+  const snapshot = new Map<string, ReviewerDefinition<any>>();
+  for (const [name, def] of registry.reviewers) {
+    snapshot.set(name, cloneReviewerDefinition(def));
+  }
+  return snapshot;
+}
+
+function builtinPolicyTargetNames(): Set<string> {
+  const names = new Set<string>();
+  for (const [groupName, groupDef] of Object.entries(defaultConfig.groups)) {
+    if (!isPlainObject(groupDef)) continue;
+    for (const key of Object.keys(groupDef)) {
+      if (key !== "allowedEnvironmentVariables") names.add(`${groupName}.${key}`);
+    }
+  }
+  return names;
+}
+
+function validateReviewerDefinition(definition: unknown, pendingNames?: ReadonlySet<string>): ReviewerDefinition<any> {
+  if (!isPlainObject(definition)) {
+    throw new Error("reviewer definition: expected an object");
+  }
+  const { name, validateConfig, review } = definition;
+  if (typeof name !== "string" || !name.trim() || name.trim() !== name || name.includes("\0")) {
+    throw new Error("reviewer name: expected a non-empty string without leading/trailing whitespace or NUL characters");
+  }
+  if (RESERVED_REVIEWER_NAMES.has(name)) {
+    throw new Error(`reviewer ${JSON.stringify(name)}: reserved name cannot be a reviewer name`);
+  }
+  const registry = getMutableRegistry();
+  if (BUILTIN_REVIEWERS.has(name) || registry.reviewers.has(name) || pendingNames?.has(name)) {
+    throw new Error(`cannot redefine reviewer ${JSON.stringify(name)}`);
+  }
+  if (builtinPolicyTargetNames().has(name)) {
+    throw new Error(`reviewer ${JSON.stringify(name)}: conflicts with built-in policy target ${JSON.stringify(name)}`);
+  }
+  for (const [groupName, groupDef] of registry.groups) {
+    for (const key of Object.keys(groupDef)) {
+      if (key !== "allowedEnvironmentVariables" && `${groupName}.${key}` === name) {
+        throw new Error(`reviewer ${JSON.stringify(name)}: conflicts with registered policy target ${JSON.stringify(name)}`);
+      }
+    }
+  }
+  if (validateConfig !== undefined && typeof validateConfig !== "function") {
+    throw new Error(`reviewer ${JSON.stringify(name)}.validateConfig: expected a function`);
+  }
+  if (typeof review !== "function") {
+    throw new Error(`reviewer ${JSON.stringify(name)}.review: expected a function`);
+  }
+  return cloneReviewerDefinition({
+    name,
+    ...(validateConfig !== undefined ? { validateConfig: validateConfig as ReviewerDefinition<any>["validateConfig"] } : {}),
+    review: review as ReviewerDefinition<any>["review"],
+  });
 }
 
 function validateTypeDefinition(definition: unknown, pendingNames?: ReadonlySet<string>): PolicyTypeDefinition<any, any> {
@@ -265,6 +439,10 @@ function validateGroupDefinition(name: unknown, definition: unknown): [string, P
     if (RESERVED_TYPE_KEYS.has(key)) {
       throw new Error(`groups.${name}.${key}: reserved key cannot be a policy type name`);
     }
+    const targetId = `${name}.${key}`;
+    if (BUILTIN_REVIEWERS.has(targetId) || getMutableRegistry().reviewers.has(targetId)) {
+      throw new Error(`groups.${name}.${key}: conflicts with reviewer ${JSON.stringify(targetId)}`);
+    }
     try {
       copy[key] = structuredClone(value);
     } catch {
@@ -321,6 +499,41 @@ export function registerGroup(
   registry.groupOwners.set(owner, validName);
 }
 
+export function registerReviewer<TConfig = unknown>(
+  definition: ReviewerDefinition<TConfig>,
+): void {
+  const validated = validateReviewerDefinition(definition);
+  getMutableRegistry().reviewers.set(validated.name, validated);
+}
+
+export function registerReviewers(definitions: readonly ReviewerDefinition<any>[]): void {
+  if (!Array.isArray(definitions)) {
+    throw new Error("registerReviewers: expected an array of reviewer definitions");
+  }
+  const pending = new Set<string>();
+  const validated: ReviewerDefinition<any>[] = [];
+  for (const definition of definitions) {
+    const item = validateReviewerDefinition(definition, pending);
+    pending.add(item.name);
+    validated.push(item);
+  }
+  const registry = getMutableRegistry();
+  for (const item of validated) {
+    registry.reviewers.set(item.name, item);
+  }
+}
+
+export async function review(request: ReviewRequest, options?: ReviewOptions): Promise<ReviewChainResult> {
+  const runner = getMutableRegistry().reviewRunner;
+  if (!runner) {
+    if (options?.entry && options.entry !== "review" && options.entry !== "ask") {
+      return { decision: "deny", reason: `Reviewer runtime is unavailable for ${JSON.stringify(options.entry)}.` };
+    }
+    return { decision: "ask" };
+  }
+  return runner(request, options);
+}
+
 export function createRegistrar(owner: string | symbol): ScopedPolicyRegistrationAPI {
   assertValidOwner(owner);
   return Object.freeze({
@@ -329,6 +542,8 @@ export function createRegistrar(owner: string | symbol): ScopedPolicyRegistratio
     registerGroup(name: string, definition: PolicyGroupInput) {
       registerGroup(name, definition, { owner });
     },
+    registerReviewer,
+    registerReviewers,
   });
 }
 
@@ -390,6 +605,18 @@ export function _registerEventPayload(
       validatedTypes.push(item);
     }
   }
+  const pendingReviewers = new Set<string>();
+  const validatedReviewers: ReviewerDefinition<any>[] = [];
+  if (payload.reviewers !== undefined) {
+    if (!Array.isArray(payload.reviewers)) {
+      throw new Error("pi-permission-groups:register: expected reviewers to be an array");
+    }
+    for (const def of payload.reviewers) {
+      const item = validateReviewerDefinition(def, pendingReviewers);
+      pendingReviewers.add(item.name);
+      validatedReviewers.push(item);
+    }
+  }
   let validatedGroup: [string, PolicyGroupInput, string | symbol] | undefined;
   if (payload.group !== undefined) {
     if (!isPlainObject(payload.group) || typeof payload.group.name !== "string" || !isPlainObject(payload.group.definition)) {
@@ -401,10 +628,18 @@ export function _registerEventPayload(
       throw new Error(`extension has already registered group ${JSON.stringify(existing)}; an extension may register only one group`);
     }
     const [validName, validated] = validateGroupDefinition(payload.group.name, payload.group.definition);
+    for (const key of Object.keys(validated)) {
+      if (key !== "allowedEnvironmentVariables" && pendingReviewers.has(`${validName}.${key}`)) {
+        throw new Error(`groups.${validName}.${key}: conflicts with reviewer ${JSON.stringify(`${validName}.${key}`)}`);
+      }
+    }
     validatedGroup = [validName, validated, payload.owner];
   }
   for (const item of validatedTypes) {
     registry.types.set(item.name, item);
+  }
+  for (const item of validatedReviewers) {
+    registry.reviewers.set(item.name, item);
   }
   if (validatedGroup) {
     registry.groups.set(validatedGroup[0], validatedGroup[1]);
@@ -416,6 +651,9 @@ export function _registerEventPayload(
     } catch (error) {
       for (const item of validatedTypes) {
         registry.types.delete(item.name);
+      }
+      for (const item of validatedReviewers) {
+        registry.reviewers.delete(item.name);
       }
       if (validatedGroup) {
         registry.groups.delete(validatedGroup[0]);
@@ -431,15 +669,23 @@ export function _resetRegistryForReload(): void {
   registry.types.clear();
   registry.groups.clear();
   registry.groupOwners.clear();
+  registry.reviewers.clear();
   registry.activePolicy = undefined;
   registry.activeEnforcement = undefined;
   registry.refreshEnforcement = undefined;
+  registry.reviewRunner = undefined;
 }
 
 export function _setEnforcementRefresher(
   refresher: ((signal?: AbortSignal) => Promise<Readonly<Record<string, boolean>> | undefined>) | undefined,
 ): void {
   getMutableRegistry().refreshEnforcement = refresher;
+}
+
+export function _setReviewRunner(
+  runner: ((request: ReviewRequest, options?: ReviewOptions) => Promise<ReviewChainResult>) | undefined,
+): void {
+  getMutableRegistry().reviewRunner = runner;
 }
 
 export function _setActiveRuntimeState(
@@ -467,6 +713,10 @@ export const registrationAPI: PolicyRegistrationAPI = Object.freeze({
   registerType,
   registerTypes,
   registerGroup,
+  registerReviewer,
+  registerReviewers,
+  listReviewers,
+  review,
   createRegistrar,
   getActivePolicy,
   getEnforcement,

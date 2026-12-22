@@ -44,10 +44,12 @@ type CompiledFilesystem = Omit<Filesystem, "denyRead" | "denyWrite" | "allowRead
 };
 export type ExactMacOSFilesystem = CompiledFilesystem & { macOSExactFilesystem: { allowReadFiles: string[]; regularFileReadGrants?: string[] } };
 
+const needsApproval = (action: string) => action !== "allow" && action !== "deny";
+
 export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grants: FilesystemGrant[], platform = process.platform,
   exactMacOS = false, runtimePaths: readonly string[] = getDefaultWritePaths()): CompiledFilesystem & Partial<Pick<ExactMacOSFilesystem, "macOSExactFilesystem">> {
   const rootRead = policy.literalPath(["/"], true, "read");
-  const rootReadGranted = rootRead === "ask" && grants.some(({ path, kind }) => path === "/" && kind === "read");
+  const rootReadGranted = needsApproval(rootRead) && grants.some(({ path, kind }) => path === "/" && kind === "read");
   const canonical = (path: string) => filesystemPaths(cwd, path).at(-1)!;
   // The runtime injects these write allowances independently of our config.
   // Keep its scratch and device access, but suppress optional home log writes.
@@ -63,7 +65,7 @@ export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grant
   const allowRead = new Set<string>();
   const allowWrite = new Set<string>(exactMacOS ? requiredWrites : []);
   const allowReadFiles: string[] = [];
-  if (rootRead === "deny" || (rootRead === "ask" && !rootReadGranted)) {
+  if (rootRead === "deny" || (needsApproval(rootRead) && !rootReadGranted)) {
     denyRead.add("/");
     denyWrite.add("/");
   }
@@ -73,8 +75,8 @@ export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grant
     if (read === "deny") return "deny";
     const write = policy.literalPath(paths, true, "write");
     const matching = withGrants ? grants.filter((grant) => grant.path === path) : [];
-    if (write === "allow" || (write === "ask" && matching.some(({ kind }) => kind === "write"))) return "write";
-    return read !== "ask" || matching.some(({ kind }) => kind === "read") ? "read" : "ask";
+    if (write === "allow" || (needsApproval(write) && matching.some(({ kind }) => kind === "write"))) return "write";
+    return !needsApproval(read) || matching.some(({ kind }) => kind === "read") ? "read" : "ask";
   };
   const roots = new Map([...new Set([...policy.filesystemRoots(exactMacOS), ...grants.map(({ path }) => path)])]
     .map((path) => [path, permission(path)] as const)
@@ -130,7 +132,7 @@ export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grant
     if (sandboxFilesystemPattern(pattern, platform) === undefined) {
       cannotCompile("unsupported glob syntax for backend", pattern);
     }
-    if (read === "deny" || read === "ask") {
+    if (read === "deny" || needsApproval(read)) {
       denyRead.add(pattern);
       denyWrite.add(pattern);
     } else {
@@ -246,7 +248,7 @@ export function sandboxNetworkFilter(policy: SandboxPolicy, ask: (host: string, 
     if (signal.aborted) return false;
     const action = policy.domain(host);
     if (action === "deny") return false;
-    return action !== "ask" || (await ask(host, signal) && !signal.aborted);
+    return action === "allow" || (await ask(host, signal) && !signal.aborted);
   };
 }
 

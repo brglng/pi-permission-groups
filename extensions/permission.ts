@@ -9,7 +9,7 @@ import { isKeyRepeat, matchesKey, Text, truncateToWidth, visibleWidth, type TuiM
 import { Type, type TSchema } from "typebox";
 import { createBashToolDefinition, createPowerShellToolDefinition, SettingsManager, createEditToolDefinition, createWriteToolDefinition, createReadToolDefinition, createFindToolDefinition, createGrepToolDefinition, createLsToolDefinition, detectSupportedImageMimeTypeFromFile, formatReadLineRange, ToolExecutionComponent, type EditToolDetails, type ExtensionAPI, type ExtensionContext, type MessageUpdateEvent, type ToolCallEvent, type ToolCallEventResult, type ToolDefinition, type ToolInfo, type ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { applySessionRuleUpdate, emptySessionRules, isRecord, loadPolicy, pathSubject, PolicyConfigurationError, supportsPathRules, type Policy, type SandboxPolicy } from "./policy.ts";
-import { _registerEventPayload, _resetRegistryForReload, _setActiveRuntimeState, _setEnforcementRefresher, getEnforcement, listTypes, registrationAPI } from "./api.ts";
+import { _registerEventPayload, _resetRegistryForReload, _setActiveRuntimeState, _setEnforcementRefresher, _setReviewRunner, getEnforcement, listReviewers, listTypes, registrationAPI, type ReviewChainResult, type ReviewContext, type ReviewerDefinition, type ReviewOptions, type ReviewOutcome, type ReviewRequest } from "./api.ts";
 
 import { requestCanonicalLease, requestScopedApproval, requestSessionState, serveApprovals, type ApprovalRequest, type CanonicalLeaseRequest, type FilesystemPromptCapabilities, type ScopedApprovalReply } from "./approval-relay.ts";
 import { domainHost, filesystemPattern, filesystemPaths, isWithin, nativeAbsolutePath, nativeFilesystemPaths, nativePathVariants } from "./sandbox-policy.ts";
@@ -1218,46 +1218,175 @@ async function disposablePreview(guard: NativeGuard) {
   }
 }
 
+function isReviewTarget(action: string | undefined, current: Policy | undefined): action is string {
+  return action === "review" || Boolean(action && current?.reviewers.has(action));
+}
+
+function needsApprovalOrReview(action: string | undefined, current: Policy | undefined): boolean {
+  return action === "ask" || isReviewTarget(action, current);
+}
+
+const pi2NvimReviewer: ReviewerDefinition<Record<string, unknown>> = {
+  name: "pi2.nvim",
+  async review(_config, request, ctx): Promise<ReviewOutcome> {
+    const isPi2 = ctx.mode === "rpc" && Boolean(process.env.PI_NVIM_SCOPE_FILE);
+    if (!isPi2 || !ctx.hasUI || request.kind !== "tool" || (request.tool !== "write" && request.tool !== "edit")) {
+      return { decision: "fallback" };
+    }
+    if (request.forwarded) {
+      const forwardedHandler = ctx.internal?.reviewForwardedDiff as (() => Promise<ReviewOutcome>) | undefined;
+      if (!forwardedHandler) return { decision: "fallback" };
+      return forwardedHandler();
+    }
+    if (reviewPath(request.tool, request.input) === undefined) {
+      return { decision: "fallback" };
+    }
+    const directHandler = ctx.internal?.reviewDirectDiff as (() => Promise<ReviewOutcome>) | undefined;
+    if (!directHandler) return { decision: "fallback" };
+    return directHandler();
+  },
+};
+
+async function runReviewerChain(
+  activePolicy: Policy,
+  startTarget: string,
+  request: ReviewRequest,
+  ctx: ReviewContext,
+): Promise<ReviewChainResult> {
+  let current = startTarget === "review" ? activePolicy.reviewerEntry : startTarget;
+  if (current === undefined) return { decision: "ask" };
+  const visited = new Set<string>();
+  const registered = listReviewers();
+  while (true) {
+    if (ctx.signal?.aborted) return { decision: "deny", reason: "Review cancelled." };
+    if (current === "allow") return { decision: "allow" };
+    if (current === "deny") return { decision: "deny" };
+    if (current === "ask") return { decision: "ask" };
+    if (current === "review") {
+      if (!activePolicy.reviewerEntry) return { decision: "ask" };
+      current = activePolicy.reviewerEntry;
+      continue;
+    }
+    const compiled = activePolicy.reviewers.get(current);
+    if (!compiled) {
+      return { decision: "route", target: current, targetType: activePolicy.targetType(current) };
+    }
+    if (visited.has(current)) {
+      return { decision: "deny", reviewer: current, reason: `Reviewer cycle detected at ${JSON.stringify(current)}.` };
+    }
+    visited.add(current);
+    const definition = current === "pi2.nvim" ? pi2NvimReviewer : registered.get(current);
+    if (!definition) {
+      return { decision: "deny", reviewer: current, reason: `Reviewer ${JSON.stringify(current)} is not registered.` };
+    }
+    let outcome: ReviewOutcome;
+    try {
+      outcome = await definition.review(compiled.config, request, ctx);
+    } catch (error) {
+      return {
+        decision: "deny",
+        reviewer: current,
+        reason: `Reviewer ${JSON.stringify(current)} failed: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+    if (!isRecord(outcome) || typeof outcome.decision !== "string") {
+      return { decision: "deny", reviewer: current, reason: `Reviewer ${JSON.stringify(current)} returned an invalid decision.` };
+    }
+    if (outcome.decision === "allow") {
+      return {
+        decision: "allow",
+        reviewer: current,
+        ...(typeof outcome.reason === "string" ? { reason: outcome.reason } : {}),
+        ...(outcome.applied === true ? { applied: true } : {}),
+        ...(outcome.appliedResult !== undefined ? { appliedResult: outcome.appliedResult } : {}),
+      };
+    }
+    if (outcome.decision === "deny") {
+      return {
+        decision: "deny",
+        reviewer: current,
+        ...(typeof outcome.reason === "string" ? { reason: outcome.reason } : {}),
+      };
+    }
+    if (outcome.decision === "fallback") {
+      current = compiled.fallback;
+      continue;
+    }
+    return { decision: "deny", reviewer: current, reason: `Reviewer ${JSON.stringify(current)} returned an invalid decision.` };
+  }
+}
+
 export async function authorizeSocksListener(endpoint: string, tool: string, cwd: string, policy: Policy,
   select: (state: SessionState) => ReturnType<Policy["defaultSandbox"]>, read: () => Promise<SessionState | undefined>,
-  approve: (scope: SocksListenerApprovalScope, version: string) => Promise<ScopedApprovalReply>) {
-  const decision = async () => {
+  approve: (scope: SocksListenerApprovalScope, version: string) => Promise<ScopedApprovalReply>,
+  reviewAction?: (action: string, selection: string) => Promise<ReviewChainResult>) {
+  const decision = async (sandboxOverride?: string) => {
     const state = await read();
     if (!state) return;
-    const rules = select(state);
+    const rules = sandboxOverride ? policy.sandboxTarget(sandboxOverride, state.rules) : select(state);
     const match = rules.unauthenticatedSocksEndpointDecision()?.(endpoint);
     if (!match) return;
-    const scope: SocksListenerApprovalScope | undefined = match.action === "ask" ? {
+    const needsPrompt = needsApprovalOrReview(match.action, policy);
+    const scope: SocksListenerApprovalScope | undefined = needsPrompt && "rules" in match ? {
       kind: "socksListener", endpoint, tool, policy: policy.grantPolicy, selection: rules.selection, rules: match.rules,
     } : undefined;
     const key = scope && socksListenerGrantKey(scope, cwd);
-    return { action: match.action, scope, key, version: state.version,
+    return { action: match.action, selection: rules.selection, scope, key, version: state.version,
       granted: key !== undefined && state.grants.some((entry) => entry.kind === "socksListener" && entry.key === key) };
   };
   const allowed = (action: string) => action === "allow";
-  const initial = await decision();
-  if (!initial) return;
-  let once: { version: string; key: string } | undefined;
-  if (initial.action === "ask" && initial.scope && initial.key && !initial.granted) {
-    const { scope, key, version } = initial;
-    const choice = await approve(scope, version);
-    const commit = typeof choice === "object" && "commit" in choice ? choice.commit : undefined;
-    if (choice !== "Allow" && !commit) return;
-    const latest = await decision();
-    if (latest?.action !== "ask" || latest.key !== key || latest.version !== version) return;
-    if (choice === "Allow") once = { version, key };
-    else {
-      if (!await commit?.()) return;
-      const acknowledged = await decision();
-      if (acknowledged?.version !== version || acknowledged.key !== key || !acknowledged.granted) return;
+  let currentDecision = await decision();
+  if (!currentDecision) return;
+  const initialVersion = currentDecision.version;
+  let once: { version: string; key: string; action: string } | undefined;
+  let routedSandbox: string | undefined;
+  const seenRoutes = new Set<string>();
+  while (isReviewTarget(currentDecision.action, policy)) {
+    if (!reviewAction) return;
+    const reviewed = await reviewAction(currentDecision.action, currentDecision.selection);
+    if (reviewed.decision === "allow") {
+      const latest = await decision(routedSandbox);
+      if (!latest || latest.version !== initialVersion || latest.action !== currentDecision.action) return;
+      once = { version: initialVersion, key: latest.key ?? "", action: latest.action };
+      break;
     }
-  } else if (!allowed(initial.action) && !initial.granted) return;
+    if (reviewed.decision === "deny") return;
+    if (reviewed.decision === "ask") {
+      currentDecision = { ...currentDecision, action: "ask" };
+      break;
+    }
+    if (reviewed.decision === "route" && reviewed.targetType === "sandbox" && !seenRoutes.has(reviewed.target)) {
+      seenRoutes.add(reviewed.target);
+      routedSandbox = reviewed.target;
+      const next = await decision(routedSandbox);
+      if (!next || next.version !== initialVersion) return;
+      currentDecision = next;
+      continue;
+    }
+    return;
+  }
+  if (!once) {
+    if (currentDecision.action === "ask" && currentDecision.scope && currentDecision.key && !currentDecision.granted) {
+      const { scope, key, version } = currentDecision;
+      const choice = await approve(scope, version);
+      const commit = typeof choice === "object" && "commit" in choice ? choice.commit : undefined;
+      if (choice !== "Allow" && !commit) return;
+      const latest = await decision(routedSandbox);
+      if (!latest || !needsApprovalOrReview(latest.action, policy) || latest.key !== key || latest.version !== version) return;
+      if (choice === "Allow") once = { version, key, action: latest.action };
+      else {
+        if (!await commit?.()) return;
+        const acknowledged = await decision(routedSandbox);
+        if (acknowledged?.version !== version || acknowledged.key !== key || !acknowledged.granted) return;
+      }
+    } else if (!allowed(currentDecision.action) && !currentDecision.granted) return;
+  }
   // Grant-only updates preserve the version. Any policy revision invalidates
   // the destination decision even if the listener rule did not change.
   return async () => {
-    const latest = await decision();
-    return latest?.version === initial.version && (allowed(latest.action) || latest.granted ||
-      (latest.action === "ask" && latest.key === once?.key && latest.version === once?.version));
+    const latest = await decision(routedSandbox);
+    return latest?.version === initialVersion && (allowed(latest.action) || latest.granted ||
+      (once !== undefined && latest.action === once.action && (latest.key ?? "") === once.key && latest.version === once.version));
   };
 }
 
@@ -1269,6 +1398,58 @@ export default function permission(pi: ExtensionAPI) {
     return state.enforcement.tool
       ? activePolicy.sandbox(toolName, input, state.rules)
       : activePolicy.defaultSandbox(state.rules);
+  }
+
+  let lastReviewContext: ExtensionContext | undefined;
+
+  function makeReviewContext(ctx: ExtensionContext | undefined, cwd: string, signal?: AbortSignal, internal?: Record<string, unknown>): ReviewContext {
+    return {
+      cwd,
+      signal,
+      hasUI: ctx?.hasUI ?? false,
+      mode: ctx?.mode,
+      ...(ctx?.hasUI ? {
+        ui: {
+          select: (title, options, opts) => ctx.ui.select(title, options, opts),
+          notify: (message, level) => ctx.ui.notify(message, level),
+        },
+      } : {}),
+      ...(internal ? { internal } : {}),
+    };
+  }
+
+  async function resolveReviewTarget(
+    current: Policy,
+    initialAction: string,
+    request: ReviewRequest,
+    ctx: ExtensionContext | undefined,
+    signal?: AbortSignal,
+    reevaluateSandbox?: (sandboxName: string) => string,
+    internal?: Record<string, unknown>,
+  ): Promise<{ outcome: "allow" | "ask"; reason?: string; applied?: boolean; appliedResult?: { content: { type: "text"; text: string }[]; details?: unknown } } | { outcome: "deny"; reason?: string }> {
+    let action = initialAction;
+    const seenRoutes = new Set<string>();
+    while (isReviewTarget(action, current)) {
+      const res = await runReviewerChain(current, action, request, makeReviewContext(ctx, request.cwd, signal, internal));
+      if (res.decision === "allow") {
+        return { outcome: "allow", reason: res.reason, applied: res.applied, appliedResult: res.appliedResult };
+      }
+      if (res.decision === "deny") {
+        return { outcome: "deny", reason: res.reason };
+      }
+      if (res.decision === "ask") {
+        return { outcome: "ask" };
+      }
+      if (res.decision === "route" && res.targetType === "sandbox" && reevaluateSandbox && !seenRoutes.has(res.target)) {
+        seenRoutes.add(res.target);
+        action = reevaluateSandbox(res.target);
+        continue;
+      }
+      return { outcome: "deny", reason: `Reviewer fallback target ${JSON.stringify(res.target)} is not supported for ${request.kind}.` };
+    }
+    if (action === "allow") return { outcome: "allow" };
+    if (action === "ask") return { outcome: "ask" };
+    return { outcome: "deny" };
   }
 
   function reloadPolicy(cwd: string, trusted: boolean, notify?: (msg: string) => void) {
@@ -1284,6 +1465,11 @@ export default function permission(pi: ExtensionAPI) {
       notify?.(policyError);
     }
     _setActiveRuntimeState(policy, isChild ? undefined : sessionState.enforcement);
+    _setReviewRunner(policy ? (request: ReviewRequest, options?: ReviewOptions) => {
+      const active = policy;
+      if (!active) return Promise.resolve({ decision: "ask" });
+      return runReviewerChain(active, options?.entry ?? "review", request, makeReviewContext(lastReviewContext, request.cwd, options?.signal));
+    } : undefined);
   }
 
   pi.events?.on("pi-permission-groups:register", (payload: unknown) => {
@@ -1320,7 +1506,7 @@ export default function permission(pi: ExtensionAPI) {
     for (const { worker } of fffWorkers.values()) worker.close();
     fffWorkers.clear();
   }
-  const shellApprovals = new Map<string, { version: string; calledName: string; input: string; cwd: string; approved: boolean; policy?: Policy }>();
+  const shellApprovals = new Map<string, { version: string; calledName: string; input: string; cwd: string; approved: boolean; policy?: Policy; sandboxTarget?: string }>();
   let policyError: string | undefined;
   let approvalTimeoutMs = 0;
   const approvedDiffs = new Set<string>();
@@ -1895,7 +2081,10 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
           if (choice === "Allow") return choice;
           if (choice === sessionChoice) return { commit: async () => active() &&
             addGrant(version, { kind: "socksListener", key: socksListenerGrantKey(scope, cwd) }) };
-        }));
+        },
+        (action, selection) => runReviewerChain(current, action, {
+          kind: "sandbox.unauthenticatedSocksProxy", cwd, tool, endpoint, selection,
+        }, makeReviewContext(ctx, cwd, signal))));
     };
   }
 
@@ -1905,11 +2094,41 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     const { filesystem, network, userShell } = state.enforcement;
     if ((!filesystem && !network) || userShell === false) return;
     if (!current) throw new Error(policyError ?? "Permission policy is unavailable.");
-    const shellTarget = current.userShell();
+    let shellTarget = current.userShell();
+    const shellSignal = AbortSignal.any([sandboxSession.signal, ...(ctx.signal ? [ctx.signal] : [])]);
+    const seenShellRoutes = new Set<string>();
+    while (isReviewTarget(shellTarget, current)) {
+      const res = await runReviewerChain(current, shellTarget, {
+        kind: "userShell", cwd: event.cwd, command: event.command,
+      }, makeReviewContext(ctx, event.cwd, shellSignal));
+      if (res.decision === "allow") {
+        shellTarget = "allow";
+        break;
+      }
+      if (res.decision === "deny") {
+        throw new Error(res.reason ?? "Permission policy denied the operator shell.");
+      }
+      if (res.decision === "ask") {
+        shellTarget = "ask";
+        break;
+      }
+      if (res.decision === "route" && !seenShellRoutes.has(res.target)) {
+        seenShellRoutes.add(res.target);
+        if (res.targetType === "sandbox") {
+          shellTarget = res.target;
+          break;
+        }
+        if (res.targetType === "userShell") {
+          const next = current.evaluateTarget(res.target, {});
+          shellTarget = next?.target ?? "deny";
+          continue;
+        }
+      }
+      throw new Error("Permission policy denied the operator shell.");
+    }
     if (shellTarget === "deny") throw new Error("Permission policy denied the operator shell.");
     if (shellTarget === "allow") return;
     if (shellTarget === "ask") {
-      const signal = AbortSignal.any([sandboxSession.signal, ...(ctx.signal ? [ctx.signal] : [])]);
       let choice: unknown;
       if (isChild) {
         if (!parent) throw new Error("Permission policy requires a live parent UI to approve the operator shell.");
@@ -1921,13 +2140,13 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
           sessionDescription: "",
           version: state.version,
           route: route(),
-        }, approvalTimeoutMs, signal);
+        }, approvalTimeoutMs, shellSignal);
       } else {
         if (!ctx.hasUI) throw new Error("Permission policy requires interactive UI to approve the operator shell.");
         choice = await queue(() => ctx.ui.select(
           `Allow operator shell command \`${singleLine(event.command)}\`?`,
           ["Allow", "Deny"],
-          { signal, timeout: approvalTimeoutMs || undefined },
+          { signal: shellSignal, timeout: approvalTimeoutMs || undefined },
         ));
       }
       if (choice !== "Allow") throw new Error("Operator shell denied by user.");
@@ -1960,8 +2179,16 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
       if (!latest || policy !== current || active.aborted || !launchCwdUnchanged()) return false;
       if (!latest.enforcement.network) return true;
       const decision = select(latest).domain(canonical);
-      return decision === "allow" || (decision === "ask" &&
-        latest.grants.some(({ kind, key }) => kind === "network" && key === canonical));
+      if (decision === "allow") return true;
+      if (decision === "deny") return false;
+      if (isReviewTarget(decision, current)) {
+        const resolved = await resolveReviewTarget(current, decision, {
+          kind: "sandbox.network", cwd, tool: "operator shell", host: canonical, selection: select(latest).selection,
+        }, ctx, active, (sb) => current.sandboxTarget(sb, latest.rules).domain(canonical));
+        if (resolved.outcome === "allow") return true;
+        if (resolved.outcome === "deny") return false;
+      }
+      return latest.grants.some(({ kind, key }) => kind === "network" && key === canonical);
     }, signal, settings.getShellPath(), process.platform, {
       filesystem, network, beforeLaunch, authorizeSocksListener: authorizeLiveSocksListener(ctx, current, "operator shell", cwd, launchCwdUnchanged, select, (latest) => {
         const next = current.userShell();
@@ -2060,8 +2287,9 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     const stockInput = withoutFilesystemAccess(params);
     const action = tool ? current(shellTool, stockInput, state.rules) : undefined;
     const approved = ticket.approved;
+    const routedSandbox = ticket.sandboxTarget;
     if (action === "deny") throw new Error(`Permission policy denied ${shellTool}.`);
-    if (action === "ask" && !approved && !state.grants.some(({ kind, key }) => kind === "tool" && key.tool === shellTool && key.subject === params.command)) {
+    if (needsApprovalOrReview(action, current) && !approved && !routedSandbox && !state.grants.some(({ kind, key }) => kind === "tool" && key.tool === shellTool && key.subject === params.command)) {
       throw new Error(`No current approval for ${shellTool}.`);
     }
     if (shellTool === "powershell") validatePowerShellTimeout(params.timeout);
@@ -2072,13 +2300,16 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
       appendFilesystemRetryGuidance(error, shellTool, calledName, state, ctx);
       throw error;
     }
-    const rules = sandboxFor(current, shellTool, stockInput, state);
+    const selectShellSandbox = (latest: SessionState) => routedSandbox
+      ? current.sandboxTarget(routedSandbox, latest.rules)
+      : sandboxFor(current, shellTool, stockInput, latest);
+    const rules = selectShellSandbox(state);
     const sessionSignal = sandboxSession.signal;
     const active = AbortSignal.any([sessionSignal, ...(signal ? [signal] : [])]);
     const requests = filesystemAccessRequests(params);
     if (requests.length && !filesystem) throw new Error("Sandbox filesystem enforcement is not active.");
     function checkRequests(latest: SessionState) {
-      const liveRules = sandboxFor(current!, shellTool, stockInput, latest);
+      const liveRules = selectShellSandbox(latest);
       return requests.map(({ path, kind }) => {
         const paths = filesystemPaths(ctx.cwd, path);
         const decision = liveRules.path(paths, true, kind);
@@ -2098,7 +2329,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
         if (new Set(checked.map(({ key }) => key)).size !== checked.length) throw new Error("Duplicate sandbox filesystemAccess request.");
         const filesystemGrants: FilesystemGrant[] = [];
         for (const { decision, grant } of checked) {
-          if (decision === "ask") {
+          if (needsApprovalOrReview(decision, current)) {
             filesystemGrants.push({ ...grant });
           }
         }
@@ -2119,11 +2350,18 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     if (checked.length) await queue(async () => {
       await beforeLaunch();
       for (const { decision, grant, paths, scope, key } of checked) {
-        if (decision !== "ask") continue;
+        if (!needsApprovalOrReview(decision, current)) continue;
         const now = await requireState(active);
         await beforeLaunch();
+        if (isReviewTarget(decision, current)) {
+          const resolved = await resolveReviewTarget(current, decision, {
+            kind: "sandbox.filesystem", cwd: ctx.cwd, tool: calledName, path: grant.path, access: grant.kind, selection: scope.selection,
+          }, ctx, active, (sb) => current.sandboxTarget(sb, now.rules).path(paths, true, grant.kind));
+          if (resolved.outcome === "allow") { once.add(key); continue; }
+          if (resolved.outcome === "deny") throw new Error(resolved.reason ?? `Sandbox ${grant.kind} access denied for ${formatSandboxPath(grant.path)}. No command was started.`);
+        }
         if (once.has(key) || matchesFilesystemGrant(now.grants, scope, cwd, grant.kind, paths, grant.directory)) continue;
-        const liveRules = sandboxFor(current!, shellTool, stockInput, now);
+        const liveRules = selectShellSandbox(now);
         const capabilities = computeFilesystemCapabilities(ctx.cwd, grant.path, paths, liveRules, false);
         const choice = await sandboxApproval(ctx, state, grant.kind, grant.path, scope, active, async () => {
           await beforeLaunch();
@@ -2147,11 +2385,20 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
           const latest = await liveState(active);
           if (!latest || active.aborted || policy !== current || !launchCwdUnchanged()) return false;
           const nextAction = latest.enforcement.tool ? current(shellTool, stockInput, latest.rules) : undefined;
-          if (nextAction === "deny" || (nextAction === "ask" && action !== "ask")) return false;
+          if (nextAction === "deny" || (needsApprovalOrReview(nextAction, current) && !needsApprovalOrReview(action, current))) return false;
           if (!latest.enforcement.network) return true;
-          const domain = sandboxFor(current, shellTool, stockInput, latest).domain(canonical);
+          const liveRules = selectShellSandbox(latest);
+          const domain = liveRules.domain(canonical);
           if (domain === "deny") return false;
-          if (domain !== "ask" || latest.grants.some(({ kind, key }) => kind === "network" && key === canonical)) return true;
+          if (domain === "allow") return true;
+          if (isReviewTarget(domain, current)) {
+            const resolved = await resolveReviewTarget(current, domain, {
+              kind: "sandbox.network", cwd, tool: calledName, host: canonical, selection: liveRules.selection,
+            }, ctx, active, (sb) => current.sandboxTarget(sb, latest.rules).domain(canonical));
+            if (resolved.outcome === "allow") return true;
+            if (resolved.outcome === "deny") return false;
+          }
+          if (latest.grants.some(({ kind, key }) => kind === "network" && key === canonical)) return true;
           const choice = await sandboxApproval(ctx, latest, "network", canonical, { kind: "network" }, active, async () => {
             const now = await liveState(active);
             return now?.version === latest.version && policy === current && launchCwdUnchanged();
@@ -2162,9 +2409,9 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     }, sessionSignal, shellPath, process.platform, {
       filesystem, network, beforeLaunch, processDiagnostics, reportExecutorErrors: true,
       onFilesystemDiagnostics: filesystem && supportsCompanionBackend() ? (report) => { diagnosticsReport = report; } : undefined,
-      authorizeSocksListener: authorizeLiveSocksListener(ctx, current, calledName, cwd, launchCwdUnchanged, (latest) => sandboxFor(current, shellTool, stockInput, latest), (latest) => {
+      authorizeSocksListener: authorizeLiveSocksListener(ctx, current, calledName, cwd, launchCwdUnchanged, (latest) => selectShellSandbox(latest), (latest) => {
         const next = latest.enforcement.tool ? current(shellTool, stockInput, latest.rules) : undefined;
-        return confinedRouteAvailable(shellTool, calledName) && next !== "deny" && (next !== "ask" || action === "ask");
+        return confinedRouteAvailable(shellTool, calledName) && next !== "deny" && (!needsApprovalOrReview(next, current) || needsApprovalOrReview(action, current));
       }),
     });
     const definition = powerShell ? createPowerShellToolDefinition(ctx.cwd, {
@@ -2418,6 +2665,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
 
   // Pi rebinds extensions for new/resumed/forked sessions and on reload.
   pi.on("session_start", (event, ctx) => {
+    lastReviewContext = ctx;
     pi2RpcSession = ctx.mode === "rpc" && Boolean(process.env.PI_NVIM_SCOPE_FILE);
     installCanonicalWrappersOnNextRun = true;
     const manager = ctx.sessionManager;
@@ -2511,16 +2759,32 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
           if (request.scope && !candidate) return;
           const isPi2 = ctx.mode === "rpc" && Boolean(process.env.PI_NVIM_SCOPE_FILE);
           const fileReview = request.tool === "write" || request.tool === "edit";
-          if (isPi2 && fileReview) {
+          if (fileReview && request.reviewTarget !== undefined && policy?.reviewers.has("pi2.nvim")) {
             if (transitionClosed) return;
-            if (request.reviewTarget !== undefined) {
-              const previewPath = reviewPath(request.tool as DiffTool, request.input);
-              if (request.scope?.kind !== "tool" || !candidate || !previewPath || !isAbsolute(previewPath) ||
-                  nativeAbsolutePath(request.cwd, previewPath) === request.reviewTarget) return;
-              const reply = await reviewForwardedDiff(ctx, request, signal, timeout);
-              if (!transitionClosed && version === sessionState.version) return reply;
-              return;
-            }
+            const previewPath = reviewPath(request.tool as DiffTool, request.input);
+            if (request.scope?.kind !== "tool" || !candidate || !previewPath || !isAbsolute(previewPath) ||
+                nativeAbsolutePath(request.cwd, previewPath) === request.reviewTarget) return;
+            const reviewed = await runReviewerChain(policy, "pi2.nvim", {
+              kind: "tool",
+              cwd: request.cwd,
+              tool: request.tool,
+              input: request.input,
+              forwarded: true,
+              reviewTarget: request.reviewTarget,
+            }, makeReviewContext(ctx, request.cwd, signal, {
+              reviewForwardedDiff: async (): Promise<ReviewOutcome> => {
+                const reply = await reviewForwardedDiff(ctx, request, signal, timeout);
+                if (transitionClosed || version !== sessionState.version) return { decision: "deny" };
+                if (reply === "Allow") return { decision: "allow" };
+                if (reply && typeof reply === "object" && "denialReason" in reply) return { decision: "deny", reason: reply.denialReason };
+                return { decision: "deny" };
+              },
+            }));
+            if (reviewed.decision === "allow") return "Allow";
+            if (reviewed.decision === "deny") return reviewed.reason ? { denialReason: reviewed.reason } : undefined;
+            // Fallback to "ask" falls through to selectPermission below.
+          } else if (isPi2 && fileReview && policy?.reviewers.has("pi2.nvim")) {
+            if (transitionClosed) return;
             // The child sends an unscoped generic request only for a replacement
             // whose applicable sandbox is explicitly off.
             if (enforcement.filesystem || request.scope) return;
@@ -2686,22 +2950,28 @@ Registered parameter schema for ${alias}: ${schema}`;
         throw new Error(`Permission state changed for ${toolName}.`);
       }
     }
-    async function permit(toolApproval = false, reviewedInput?: string, confineShell = true) {
+    async function permit(toolApproval = false, reviewedInput?: string, confineShell = true, routedSandboxTarget?: string) {
       if (isGuarded && typeof toolCallId === "string") {
         callVersions.set(toolCallId, { version, calledName, input: inputSnapshot, policy: loaded });
         if (guard) nativeCalls.set(toolCallId, guard);
       }
       if (confineShell && confined && isShellTool(confined) && typeof toolCallId === "string") {
         if (JSON.stringify(event.input) !== inputSnapshot) return rejected(`Tool arguments changed during approval for ${calledName}.`);
-        shellApprovals.set(toolCallId, { version, calledName, input: inputSnapshot, cwd: canonicalCwd(ctx.cwd), approved: toolApproval, policy: loaded });
+        shellApprovals.set(toolCallId, {
+          version, calledName, input: inputSnapshot, cwd: canonicalCwd(ctx.cwd), approved: toolApproval, policy: loaded,
+          ...(routedSandboxTarget ? { sandboxTarget: routedSandboxTarget } : {}),
+        });
       }
       const rejection = await admitOriginal(loaded);
       return rejection ?? (!replacementInputUnchanged() || (reviewedInput !== undefined && reviewedInput !== JSON.stringify(event.input))
         ? rejected(`Tool arguments changed during approval for ${calledName}.`) : undefined);
     }
+    let action: string | undefined;
+    let initialAction: string | undefined;
     try {
-      const action = tool ? loaded!(toolName, stockInput, state.rules) : undefined;
-      const isSandboxRoute = action !== undefined && action !== "allow" && action !== "deny" && action !== "ask";
+      action = tool ? loaded!(toolName, stockInput, state.rules) : undefined;
+      initialAction = action;
+      const isSandboxRoute = action !== undefined && loaded!.sandboxTargets().has(action);
       if (action === "deny") return rejected(`Permission policy denied ${toolName}.`);
       const requests = declared ? filesystemAccessRequests(input) : [];
       if (action === "allow" && !aliasTool) {
@@ -2747,7 +3017,7 @@ Registered parameter schema for ${alias}: ${schema}`;
             return { grant, paths, scope, reason: explanation, decision, key: filesystemGrantKey(scope, canonical, "read", paths, grant.directory) };
           });
           if (new Set(targets.map(({ grant }) => grant.path)).size !== targets.length) throw new Error("Duplicate sandbox filesystemAccess request.");
-          const needingApproval = targets.filter(({ decision }) => decision === "ask");
+          const needingApproval = targets.filter(({ decision }) => needsApprovalOrReview(decision, loaded));
           const grants = needingApproval.map(({ grant }) => grant);
           return { targets, needingApproval, grants };
         };
@@ -2764,8 +3034,15 @@ Registered parameter schema for ${alias}: ${schema}`;
         };
         if (profile.grants.length && stockInput.cursor !== undefined) return rejected(`Confined search cursor cannot be used with temporary filesystem grants. Restart without a cursor.`);
         const once = new Set<string>();
-        for (const { grant, paths, scope, reason, key } of profile.needingApproval) {
+        for (const { decision, grant, paths, scope, reason, key } of profile.needingApproval) {
           const latest = await validate();
+          if (isReviewTarget(decision, loaded)) {
+            const resolved = await resolveReviewTarget(loaded!, decision, {
+              kind: "sandbox.filesystem", cwd, tool: calledName, path: grant.path, access: "read", selection: scope.selection,
+            }, ctx, active, (sb) => loaded!.sandboxTarget(sb, latest.rules).path(paths, true, "read"));
+            if (resolved.outcome === "allow") { once.add(key); continue; }
+            if (resolved.outcome === "deny") return rejected(resolved.reason ?? `Sandbox read access denied for ${formatSandboxPath(grant.path)}. The operation was not started.`);
+          }
           if (once.has(key) || matchesFilesystemGrant(latest.grants, scope, canonical, "read", paths, grant.directory)) continue;
           const liveRules = sandboxFor(loaded!, toolName, stockInput, latest);
           const capabilities = computeFilesystemCapabilities(cwd, grant.path, paths, liveRules, true);
@@ -2791,7 +3068,7 @@ Registered parameter schema for ${alias}: ${schema}`;
           },
         };
       // A tool approval still binds to its original path when filesystem rules are off.
-      } else if (subject !== undefined && (filesystem || action === "ask")) {
+      } else if (subject !== undefined && (filesystem || needsApprovalOrReview(action, loaded))) {
         const cwd = ctx.cwd;
         const canonical = canonicalCwd(cwd);
         const read = toolName === "read";
@@ -2815,7 +3092,7 @@ Registered parameter schema for ${alias}: ${schema}`;
             const decision = liveRules.path(paths, true, kind);
             if (decision === "deny") throw new Error(`Sandbox policy denied ${toolName} ${kind} access to requested path ${formatSandboxPath(paths[0])}.`);
             const scope = filesystemScope(calledName, path, liveRules.selection, loaded!);
-            const grant = search && decision === "ask" ? shellGrantTarget(cwd, path, kind) : undefined;
+            const grant = search && needsApprovalOrReview(decision, loaded) ? shellGrantTarget(cwd, path, kind) : undefined;
             return { paths, decision, scope, kind, grant, key: filesystemGrantKey(scope, canonical, kind, paths, grant?.directory) };
           });
           if (new Set(checked.map(({ key }) => key)).size !== checked.length) throw new Error("Duplicate sandbox filesystemAccess request.");
@@ -2823,7 +3100,7 @@ Registered parameter schema for ${alias}: ${schema}`;
         };
         const checked = getAccess(rules);
         const accessSnapshot = JSON.stringify(checked);
-        const asking = checked.filter(({ decision }) => decision === "ask");
+        const asking = checked.filter(({ decision }) => needsApprovalOrReview(decision, loaded));
         const searchGrants: FilesystemGrant[] = [];
         for (const { grant } of asking) {
           if (grant) {
@@ -2839,7 +3116,7 @@ Registered parameter schema for ${alias}: ${schema}`;
           if (latest.version !== version) throw new Error(`Permission state changed for ${toolName}.`);
           if (policy !== loaded || canonicalCwd(cwd) !== canonical || !originalUnchanged() || (aliasTool && !aliasAvailable(aliasTool)) ||
               ((declared || asking.length) && JSON.stringify(event.input) !== inputSnapshot) || pathForApproval() !== subject ||
-              (tool && loaded!(toolName, stockInput, latest.rules) !== action)) {
+              (tool && loaded!(toolName, stockInput, latest.rules) !== initialAction)) {
             throw new Error(`Sandbox policy changed for ${toolName}.`);
           }
           const current = nativeFilesystemPaths(cwd, subject, read);
@@ -2872,10 +3149,17 @@ Registered parameter schema for ${alias}: ${schema}`;
             return createParents ? missingWriteParents(target, liveRules, (parentPaths) => parentApproved(parentPaths, latest, false)) : [];
           },
         };
-        for (const { kind, paths: entryPaths, scope, key, grant } of asking) {
+        for (const { decision, kind, paths: entryPaths, scope, key, grant } of asking) {
           const { latest, liveRules } = await validate();
-          if (hasGrant(latest, scope, kind, entryPaths, grant?.directory)) continue;
           const requestedPath = grant?.path ?? entryPaths[0];
+          if (isReviewTarget(decision, loaded)) {
+            const resolved = await resolveReviewTarget(loaded!, decision, {
+              kind: "sandbox.filesystem", cwd, tool: calledName, path: requestedPath, access: kind, selection: scope.selection,
+            }, ctx, active, (sb) => loaded!.sandboxTarget(sb, latest.rules).path(entryPaths, true, kind));
+            if (resolved.outcome === "allow") { once.add(key); continue; }
+            if (resolved.outcome === "deny") return rejected(resolved.reason ?? `Sandbox access denied for ${toolName}: ${kind} access to requested path ${formatSandboxPath(requestedPath)}. The operation was not started.`);
+          }
+          if (hasGrant(latest, scope, kind, entryPaths, grant?.directory)) continue;
           if (!canRequestApproval(ctx, state)) return rejected(`An interactive UI is required to approve sandbox access for ${toolName}: ${kind} access to requested path ${formatSandboxPath(requestedPath)}.`);
           const capabilities = computeFilesystemCapabilities(cwd, requestedPath, entryPaths, liveRules!, false);
           const choice = await sandboxApproval(ctx, state, kind, requestedPath, scope, active, async () => Boolean(await validate()), undefined, capabilities);
@@ -2886,7 +3170,7 @@ Registered parameter schema for ${alias}: ${schema}`;
       }
       if (!tool || isSandboxRoute || action === "allow") {
         await guard?.check();
-        if (tool && isSandboxRoute && !supportsSandboxRoute()) return unavailableSandboxRoute(action);
+        if (tool && isSandboxRoute && !supportsSandboxRoute()) return unavailableSandboxRoute(action!);
         if (isFileTool && !tool) previews.allowLiveEdit(event);
         return permit();
       }
@@ -2898,76 +3182,150 @@ Registered parameter schema for ${alias}: ${schema}`;
       }
       return rejected(`Permission policy failed for ${toolName}.`);
     }
-    if (!canRequestApproval(ctx, state)) {
-      return rejected(`An interactive UI is required to approve ${toolName}.`);
+    const seenToolRoutes = new Set<string>();
+    while (isReviewTarget(action, loaded)) {
+      let rawDirectDenial: string | undefined;
+      const directDiffReview = !isChild && ctx.hasUI && path !== undefined
+        ? async (): Promise<ReviewOutcome> => {
+            const noApprovalReason = `No diff review approval for ${path}.`;
+            let preview: Awaited<ReturnType<typeof disposablePreview>> | undefined;
+            try {
+              if (!guard) return { decision: "deny", reason: noApprovalReason };
+              preview = await disposablePreview(guard);
+              const reviewInput = JSON.stringify(input);
+              const request: Record<string, unknown> = JSON.parse(reviewInput);
+              const title = JSON.stringify({ prompt: `${toolName}: ${path}`, toolName, toolInput: { ...withoutFilesystemAccess(request), path: preview.path } });
+              const choice = await ctx.ui.select(title, ["Accept", "Reject"], { signal: active });
+              await checkVersion();
+              if (choice === "Reject" && toolName === "edit" && Array.isArray(input.edits)) {
+                const reason = await diagnoseRejectedEdit(ctx, toolCallId, path, preview.path, input.edits);
+                if (reason) {
+                  rawDirectDenial = reason;
+                  return { decision: "deny", reason };
+                }
+              }
+              if (typeof choice !== "string" || choice === "Accept" || choice === "Reject") return { decision: "deny", reason: noApprovalReason };
+              const response: unknown = JSON.parse(choice);
+              if (!isRecord(response)) return { decision: "deny", reason: noApprovalReason };
+              const notes = formatNotes(response.notes);
+              if (notes === undefined) return { decision: "deny", reason: noApprovalReason };
+              const { result, content } = response;
+              if (result === "Rejected" && content === undefined) {
+                return { decision: "deny", reason: `User rejected ${toolName} to ${path}.${notes}` };
+              }
+              let reason: string;
+              if (result === "Accepted" && content === undefined) {
+                reason = `[accepted] User approved ${toolName} to ${path}. Changes applied as proposed.${notes}`;
+              } else if (result === "AcceptModified" && typeof content === "string") {
+                reason = `[accepted] User approved ${toolName} to ${path} with modifications.${notes}` +
+                  `\n\nCurrent content of ${path}:\n\`\`\`\n${content}\n\`\`\``;
+              } else {
+                return { decision: "deny", reason: noApprovalReason };
+              }
+              const admission = await admitOriginal();
+              if (admission) {
+                rawDirectDenial = admission.reason;
+                return { decision: "deny", reason: admission.reason };
+              }
+              await guard.check();
+              if (!originalUnchanged() || reviewInput !== JSON.stringify(input)) return { decision: "deny", reason: noApprovalReason };
+              const current = snapshotFile(guard.target);
+              if (preview.before === undefined ? current !== undefined : !current?.equals(preview.before)) return { decision: "deny", reason: noApprovalReason };
+              const toolContext = { ...ctx, tools: [], executeTool: async () => { throw new Error("Review cannot call tools"); } };
+              const approvedContent = typeof content === "string" ? content : request.content;
+              let appliedDetails: EditToolDetails | undefined;
+              if ((typeof content === "string" || toolName === "write") && typeof approvedContent === "string") {
+                await guardedWrite(ctx.cwd, guard).execute(toolCallId, { path, content: approvedContent }, ctx.signal, undefined, toolContext);
+              } else if (toolName === "edit" && Array.isArray(request.edits)) {
+                appliedDetails = (await guardedEdit(ctx.cwd, guard).execute(toolCallId, { path, edits: request.edits }, ctx.signal, undefined, toolContext)).details;
+              } else return { decision: "deny", reason: noApprovalReason };
+              return {
+                decision: "allow",
+                applied: true,
+                reason,
+                appliedResult: { content: [{ type: "text", text: reason }], details: appliedDetails },
+              };
+            } catch {
+              return { decision: "deny", reason: noApprovalReason };
+            } finally {
+              preview?.cleanup();
+            }
+          }
+        : undefined;
+      const reviewed = await runReviewerChain(loaded!, action, {
+        kind: "tool",
+        cwd: ctx.cwd,
+        tool: toolName,
+        toolCallId,
+        input: stockInput,
+      }, makeReviewContext(ctx, ctx.cwd, active, directDiffReview ? { reviewDirectDiff: directDiffReview } : undefined));
+      if (reviewed.decision === "allow") {
+        if (reviewed.applied) {
+          const reason = reviewed.reason ?? `[accepted] User approved ${toolName}.`;
+          if (isGuarded && guard && typeof toolCallId === "string") {
+            guard.input = inputSnapshot;
+            guard.approvedResult = (reviewed.appliedResult as NativeGuard["approvedResult"]) ?? { content: [{ type: "text", text: reason }] };
+            callVersions.set(toolCallId, { version, calledName, input: inputSnapshot, policy: loaded });
+            nativeCalls.set(toolCallId, guard);
+            return undefined;
+          }
+          if (!event.parentToolCallId) approvedDiffs.add(toolCallId);
+          return { block: true, reason };
+        }
+        try {
+          await guard?.check();
+          await checkVersion();
+          if (!originalUnchanged() || !replacementInputUnchanged()) {
+            return rejected(`Tool ownership or arguments changed during approval for ${calledName}.`);
+          }
+          return permit(true);
+        } catch (error) {
+          return rejected(error instanceof Error ? error.message : `Permission check failed for ${toolName}.`);
+        }
+      }
+      if (reviewed.decision === "deny") {
+        if (rawDirectDenial !== undefined && reviewed.reason === rawDirectDenial) return { block: true, reason: rawDirectDenial };
+        return rejected(reviewed.reason ?? `Permission denied for ${toolName}.`);
+      }
+      if (reviewed.decision === "ask") {
+        action = "ask";
+        break;
+      }
+      if (reviewed.decision === "route" && !seenToolRoutes.has(reviewed.target)) {
+        seenToolRoutes.add(reviewed.target);
+        if (loaded!.sandboxTargets().has(reviewed.target)) {
+          if (tool && !supportsSandboxRoute()) return unavailableSandboxRoute(reviewed.target);
+          try {
+            await guard?.check();
+            await checkVersion();
+            return permit(true, undefined, true, reviewed.target);
+          } catch (error) {
+            return rejected(error instanceof Error ? error.message : `Sandbox policy failed for ${toolName}.`);
+          }
+        }
+        if (reviewed.targetType === "tool") {
+          const next = loaded!.evaluateTarget(reviewed.target, { tool: toolName, input: stockInput }, { session: state.rules });
+          action = next?.target ?? "ask";
+          if (action === "allow") {
+            await guard?.check();
+            await checkVersion();
+            return permit(true);
+          }
+          if (action === "deny") return rejected(`Permission policy denied ${toolName}.`);
+          if (loaded!.sandboxTargets().has(action)) {
+            if (tool && !supportsSandboxRoute()) return unavailableSandboxRoute(action);
+            await guard?.check();
+            await checkVersion();
+            return permit(true, undefined, true, action);
+          }
+          continue;
+        }
+      }
+      return rejected(`Reviewer fallback target ${JSON.stringify(reviewed.target)} is not supported for ${toolName}.`);
     }
 
-    if (!isChild && ctx.hasUI && isPi2Rpc && path !== undefined) {
-      const noApproval = rejected(`No diff review approval for ${path}.`);
-      let preview: Awaited<ReturnType<typeof disposablePreview>> | undefined;
-      try {
-        if (!guard) return noApproval;
-        preview = await disposablePreview(guard);
-        const reviewInput = JSON.stringify(input);
-        const request: Record<string, unknown> = JSON.parse(reviewInput);
-        const title = JSON.stringify({ prompt: `${toolName}: ${path}`, toolName, toolInput: { ...withoutFilesystemAccess(request), path: preview.path } });
-        const choice = await ctx.ui.select(title, ["Accept", "Reject"], { signal: active });
-        await checkVersion();
-        if (choice === "Reject" && toolName === "edit" && Array.isArray(input.edits)) {
-          // reviewPath already validated each replacement.
-          const reason = await diagnoseRejectedEdit(ctx, toolCallId, path, preview.path, input.edits);
-          if (reason) return { block: true, reason };
-        }
-        // A generic select response is not evidence of native diff approval.
-        if (typeof choice !== "string" || choice === "Accept" || choice === "Reject") return noApproval;
-        const response: unknown = JSON.parse(choice);
-        if (!isRecord(response)) return noApproval;
-        const notes = formatNotes(response.notes);
-        if (notes === undefined) return noApproval;
-
-        const { result, content } = response;
-        if (result === "Rejected" && content === undefined) {
-          return rejected(`User rejected ${toolName} to ${path}.${notes}`);
-        }
-
-        let reason: string;
-        if (result === "Accepted" && content === undefined) {
-          reason = `[accepted] User approved ${toolName} to ${path}. Changes applied as proposed.${notes}`;
-        } else if (result === "AcceptModified" && typeof content === "string") {
-          reason = `[accepted] User approved ${toolName} to ${path} with modifications.${notes}` +
-            `\n\nCurrent content of ${path}:\n\`\`\`\n${content}\n\`\`\``;
-        } else {
-          return noApproval;
-        }
-        const admission = await admitOriginal();
-        if (admission) return admission;
-        await guard.check();
-        if (!originalUnchanged() || reviewInput !== JSON.stringify(input)) return noApproval;
-        const current = snapshotFile(guard.target);
-        if (preview.before === undefined ? current !== undefined : !current?.equals(preview.before)) return noApproval;
-        const toolContext = { ...ctx, tools: [], executeTool: async () => { throw new Error("Review cannot call tools"); } };
-        const approvedContent = typeof content === "string" ? content : request.content;
-        let appliedDetails: EditToolDetails | undefined;
-        if ((typeof content === "string" || toolName === "write") && typeof approvedContent === "string") {
-          await guardedWrite(ctx.cwd, guard).execute(toolCallId, { path, content: approvedContent }, ctx.signal, undefined, toolContext);
-        } else if (toolName === "edit" && Array.isArray(request.edits)) {
-          appliedDetails = (await guardedEdit(ctx.cwd, guard).execute(toolCallId, { path, edits: request.edits }, ctx.signal, undefined, toolContext)).details;
-        } else return noApproval;
-        if (isGuarded && typeof toolCallId === "string") {
-          guard.input = inputSnapshot;
-          guard.approvedResult = { content: [{ type: "text", text: reason }], details: appliedDetails };
-          callVersions.set(toolCallId, { version, calledName, input: inputSnapshot, policy: loaded });
-          nativeCalls.set(toolCallId, guard);
-          return undefined;
-        }
-        // Nested calls do not get their own transcript tool-result messages.
-        if (!event.parentToolCallId) approvedDiffs.add(toolCallId);
-        return { block: true, reason };
-      } catch {
-        return noApproval;
-      } finally {
-        preview?.cleanup();
-      }
+    if (!canRequestApproval(ctx, state)) {
+      return rejected(`An interactive UI is required to approve ${toolName}.`);
     }
 
     try {

@@ -2,20 +2,25 @@
   "allowProjectPolicyLooseningGlobal": false,
   "approvalTimeoutMs": 0,
   "defaultGroup": "default",
+  "reviewers": {
+    "pi2.nvim": {
+      "fallback": "ask"
+    }
+  },
   "groups": {
     "default": {
       "allowedEnvironmentVariables": ["SSH_AUTH_SOCK", "PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT"],
       "tool": {
         "read": "sandbox",
-        "write": "ask",
-        "edit": "ask",
+        "write": "review",
+        "edit": "review",
         "grep": "sandbox",
         "find": "sandbox",
         "ls": "sandbox",
         "ffgrep": "sandbox",
         "fffind": "sandbox",
         "codemode": "allow",
-        "**": "ask"
+        "**": "review"
       },
       "userShell": "sandbox",
       "sandbox": {
@@ -25,6 +30,7 @@
         "filesystem": {
           "./**": "allow",
           "/tmp": "allow",
+          "/private/tmp": "allow",
           "./.env": "deny",
           "./.env.local": "deny",
           "./.env.development.local": "deny",
