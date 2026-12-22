@@ -11,7 +11,7 @@
         "fff-multi-grep": "sandbox",
         "read": "sandbox",
         "codemode": "allow",
-        "": "ask"
+        "": "review"
       },
       "userShell": "sandbox",
       "sandbox": {
@@ -23,7 +23,7 @@
           "./**": "allow",
           "~/.pi/agent/npm": "allowRead",
           "~/.local/share/nvim/lazy/pi2.nvim": "allowRead",
-          "": "ask"
+          "": "review"
         }
       }
     }
