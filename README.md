@@ -67,14 +67,14 @@ Example configuration:
   "groups": {
     "workspace": {
       "tool": {
-        "read": { "private/**": "deny", "docs/**": "workspace.sandbox" },
+        "read": { "private/**": "deny", "docs/**": "sandbox" },
         "write": { "generated/**": "allow" },
         "edit": { "vendor/**": "deny" },
-        "bash": { "git status": "allow", "**": "workspace.sandbox" },
+        "bash": { "git status": "allow", "**": "sandbox" },
         "powershell": { "Get-Location": "allow" },
         "list-*": "allow"
       },
-      "userShell": "workspace.sandbox",
+      "userShell": "sandbox",
       "sandbox": {
         "network": { "*.example.com": "allow", "private.example.com": "deny" },
         "filesystem": { "": "default.sandbox", "./**": "allow", "./.env": "deny" }
