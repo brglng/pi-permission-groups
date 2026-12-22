@@ -2,6 +2,21 @@
 
 每一条记录都汇总了对应版本的需求与设计要点。新版本添加在最上方。
 
+## 0.22.0
+
+- 将策略配置迁移至单数 `defaultGroup` 与带类型键的 `groups.<group>.<type>` 结构（`tool`、`userShell`、`sandbox`），支持 `<group>.<type>` 目标、同组 `<type>` 简写以及独立的组名/策略类型名命名空间，并对内置、第三方与全局层强制不可变性。
+- 移除旧版 `pass` 与 `passRead` 动作：`tool` 与 `userShell` 上的 `allow` 绕过沙箱，路由至 `<group>.sandbox` 受限运行，沙箱资源使用 `allow`/`allowRead`，且交互式审批中的 `Allow` 仅批准单条规则而不绕过沙箱。
+- 支持 `userShell: "ask"`（在沙箱约束下进行单次命令审批，子会话自动转发至父会话审批），并将省略或未命中的规则默认回落为 `ask`（`userShell` 默认回落为当前组的 `sandbox`），不再隐式回落到 `default.<type>`。
+- 强化路由与平局裁决约束：`tool` 仅可指向 `tool` 或受支持的 `sandbox` 路由，`userShell` 仅可指向 `userShell` 或 `sandbox`，`sandbox` 禁止直接或间接路由到 `tool`/`userShell`（允许在 `network`/`unauthenticatedSocksProxy` 上路由到自定义类型，禁止在 OS 编译的 `filesystem`/`unixSockets` 上使用自定义路由），且 `allowProjectPolicyLooseningGlobal` 仅作用于终结规则之间的平局并保证三方平局与遍历顺序无关。
+- 新增第三方扩展 API（`@brglng/pi-permission-groups/api` 与 `pi.events` 的 `pi-permission-groups:ready` / `pi-permission-groups:register`），支持按 `owner` 限制每扩展最多注册一个组、延迟注册校验失败自动回滚、`getActivePolicy()` / `getEnforcement()` / 故障关闭的 `getLiveEnforcement(signal?)`，以及 `/permission-groups` 斜杠命令对扩展注册类型的支持。
+
+## 0.21.0
+
+- 将 `userShell` 提升为顶层 `/permission-groups` 作用域（`/permission-groups userShell yolo|enforce`，取代 `sandbox userShell`），并在 `userShell enforce` 启用时依然遵循配置的 `userShell: "allow"`。
+- 统一沙箱文件系统审批提示文案为 `Allow read from` 与 `Allow read and write in`。
+- 在 `/permission-groups` 会话规则更新通知中显示更新后的目标与动作（例如 `Permission rule updated for this session: tool bash -> allow.`）。
+- 更新 npm 包描述与关键词，并将 `@brglng/sandbox-runtime` 固定为 `0.0.91`。
+
 ## 0.20.1
 
 - 在 `README.md` 与 `README.zh-CN.md` 中更明确地说明 `allow` 与 `pass` 的判定语义（`allow` 允许并在当前规则终止判定；`pass` 允许当前规则并继续流向后续规则）。

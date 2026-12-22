@@ -3,6 +3,14 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.22.0
+
+- Migrate policy configuration to singular `defaultGroup` and typed `groups.<group>.<type>` entries (`tool`, `userShell`, `sandbox`), supporting `<group>.<type>` targets, bare `<type>` same-group shorthand, and separate group/type namespaces with immutability across built-in, third-party, and global layers.
+- Remove legacy `pass` and `passRead` actions: `allow` on `tool` and `userShell` bypasses the sandbox, routing to `<group>.sandbox` runs confined, sandbox resources use `allow`/`allowRead`, and interactive `Allow` prompts approve a single rule without bypassing the sandbox.
+- Support `userShell: "ask"` (confined single-command prompt with parent approval relay in child sessions) and default omitted/unmatched rules to `ask` (except `userShell`, which defaults to the active group's `sandbox`) with no implicit fallback to `default.<type>`.
+- Enforce routing and tie-breaking invariants: `tool` targets only `tool` or supported `sandbox` routes, `userShell` targets only `userShell` or `sandbox`, `sandbox` cannot route to `tool` or `userShell` (directly or indirectly) and allows custom-type routing on `network`/`unauthenticatedSocksProxy` while rejecting custom routes on OS-compiled `filesystem`/`unixSockets`, and `allowProjectPolicyLooseningGlobal` applies only to terminal-vs-terminal ties with order-independent 3-way tie resolution.
+- Add third-party extension API (`@brglng/pi-permission-groups/api` and `pi.events`: `pi-permission-groups:ready` / `pi-permission-groups:register`) with owner-scoped single-group registration, atomic rollback on failed late registration, `getActivePolicy()` / `getEnforcement()` / fail-closed `getLiveEnforcement(signal?)`, and `/permission-groups` slash-command support for extension-registered types.
+
 ## 0.21.0
 
 - Make `userShell` a top-level `/permission-groups` scope (`/permission-groups userShell yolo|enforce`, replacing `sandbox userShell`) and honor configured `userShell: "allow"` even when `userShell enforce` is active.
