@@ -1,5 +1,10 @@
 # @brglng/pi-permission-groups
 
+[![CI](https://github.com/brglng/pi-permission-groups/actions/workflows/release-validation.yml/badge.svg)](https://github.com/brglng/pi-permission-groups/actions/workflows/release-validation.yml)
+[![npm](https://img.shields.io/npm/v/%40brglng%2Fpi-permission-groups)](https://www.npmjs.com/package/@brglng/pi-permission-groups)
+[![Pi Package](https://img.shields.io/badge/Pi-Package-blueviolet)](https://pi.dev)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 **English** | [简体中文](README.zh-CN.md)
 
 A [Pi](https://pi.dev) extension that gives you fine-grained control over which tool calls run automatically, which require approval, and which are blocked—built around highly flexible, granular group fallback rules and OS-level sandboxing where the model can proactively retry blocked calls.

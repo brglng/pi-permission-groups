@@ -1,5 +1,10 @@
 # @brglng/pi-permission-groups
 
+[![CI](https://github.com/brglng/pi-permission-groups/actions/workflows/release-validation.yml/badge.svg)](https://github.com/brglng/pi-permission-groups/actions/workflows/release-validation.yml)
+[![npm](https://img.shields.io/npm/v/%40brglng%2Fpi-permission-groups)](https://www.npmjs.com/package/@brglng/pi-permission-groups)
+[![Pi Package](https://img.shields.io/badge/Pi-Package-blueviolet)](https://pi.dev)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 [English](README.md) | **简体中文**
 
 一个用于 [Pi](https://pi.dev) 的权限控制扩展，提供极为精细且自由度极高的组回退规则与操作系统级沙箱隔离，让你能精确控制哪些工具调用自动放行、哪些需要审批、哪些直接拦截，并在启用沙箱时支持模型主动重试。
