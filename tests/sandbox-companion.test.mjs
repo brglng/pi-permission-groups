@@ -418,6 +418,35 @@ test('compileCompanionFilesystem and compileFffFilesystem accept an approved roo
   }
 });
 
+test('compileFffFilesystem accepts an exact regular-file read grant on macOS when rootRead is ask', (t) => {
+  const { root, cwd } = fixture(t);
+  const agent = join(root, 'agent');
+  environment(t, 'PI_CODING_AGENT_DIR', agent);
+  const path = configPath(agent);
+  mkdirSync(dirname(path), { recursive: true });
+  const reviewFile = join(cwd, 'review.txt');
+  writeFileSync(reviewFile, 'ok\n');
+  writeFileSync(path, JSON.stringify({
+    defaultGroup: 'entry',
+    groups: {
+      entry: {
+        tool: { fffind: 'entry.sandbox', '': 'default.tool' },
+        sandbox: { filesystem: {
+          '.': 'allow', 'review.txt': 'ask',
+        } },
+      },
+    },
+  }));
+  const rules = loadPolicy(cwd, false).sandbox('fffind', {});
+  const fileGrant = { kind: 'read', path: reviewFile, directory: false };
+  const compiled = compileFffFilesystem(rules, cwd, [fileGrant], [], 'darwin');
+  assert.ok(compiled.denyRead.includes('/'));
+  assert.ok(compiled.denyWrite.includes('/'));
+  assert.ok(!compiled.denyRead.includes(reviewFile));
+  assert.ok(!compiled.denyWrite.includes(reviewFile));
+  assert.deepEqual(compiled.macOSExactFilesystem.regularFileReadGrants, [reviewFile]);
+});
+
 test('FFF rejects auxiliary path scopes', () => {
   for (const path of ['../fixture', 'src/../../fixture', '~/fixture', '/tmp/fixture']) {
     assert.throws(() => validateCompanionInput('fffind', { path }), /only search the current workspace/);

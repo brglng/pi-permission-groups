@@ -1827,7 +1827,7 @@ function sandboxPolicy(
         allowAll,
       };
     },
-    unixSocket(socketPath, defaultAction: Action = "deny") {
+    unixSocket(socketPath, defaultAction: Action = "ask") {
       const kind = "unixSockets" as const;
       const optionalRule = (pattern: string, rules: Rules<string>) =>
         rules === builtinSandboxEntry.sandbox.unixSockets && environmentVariablePattern.test(pattern);

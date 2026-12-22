@@ -243,7 +243,7 @@ export function compileFffFilesystem(policy: SandboxPolicy, cwd: string, grants:
     if (kind !== "read" || !unaliasedRegularFile(path) || !policy.hasExactLiteralReadAsk(path) ||
         policy.path([path], true, "write") === "deny" || policy.literalPath([path], true, "write") === "deny" ||
         !denyRead.includes(path) || !denyWrite.includes(path) ||
-        [...denyRead.filter((entry) => entry !== path), ...denyWrite.filter((entry) => entry !== path),
+        [...denyRead.filter((entry) => entry !== "/" && entry !== path), ...denyWrite.filter((entry) => entry !== "/" && entry !== path),
           ...macOSExactFilesystem.allowReadFiles, ...regularFileReadGrants].some((entry) => overlaps(entry, path))) {
       throw new SandboxFilesystemGrantError(`Cannot enforce an exact file-only FFF grant for ${JSON.stringify(path)}.`, { path, kind });
     }
