@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/brglng/pi-permission-groups/actions/workflows/release-validation.yml/badge.svg)](https://github.com/brglng/pi-permission-groups/actions/workflows/release-validation.yml)
 [![npm](https://img.shields.io/npm/v/%40brglng%2Fpi-permission-groups)](https://www.npmjs.com/package/@brglng/pi-permission-groups)
-[![Pi Package](https://img.shields.io/badge/Pi-Package-blueviolet)](https://pi.dev)
+[![Pi Package](https://img.shields.io/npm/dm/%40brglng%2Fpi-permission-groups?label=Pi%20Package&color=blueviolet)](https://pi.dev/packages/@brglng/pi-permission-groups)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
 [English](README.md) | **简体中文**
