@@ -1778,8 +1778,51 @@ export default function permission(pi: ExtensionAPI) {
     }
   }
 
+  const sandboxPromptSectionName = "pi-permission-groups";
+  function buildSandboxOverridePromptSection(state: SessionState): string | undefined {
+    const activeTools = pi.getActiveTools();
+    const registry = pi.getAllTools();
+    const redirected: { tool: ConfinedTool; alias: string; isFff: boolean }[] = [];
+    for (const tool of confinedTools) {
+      if (!activeTools.includes(tool) || !sandboxLayerActive(tool, state)) continue;
+      const info = registry.find((entry) => entry.name === tool);
+      if (foreignToolOwner(info) === undefined || !aliasAvailable(tool)) continue;
+      redirected.push({ tool, alias: sandboxAlias(tool), isFff: isFffTool(tool) });
+    }
+    if (redirected.length === 0) return undefined;
+    const lines = [
+      "Sandbox enforcement is active for the following tools overridden by third-party extensions. Call the sandbox alias directly instead of the original tool:",
+      ...redirected.map(({ tool, alias }) => `- Use \`${alias}\` instead of \`${tool}\`.`),
+    ];
+    if (state.enforcement.filesystem) {
+      lines.push(
+        "If an operation requires filesystem access permission beyond what the active sandbox policy already allows, you MUST pass the `filesystemAccess` parameter with exact literal paths and access kinds (`read` or `write`).",
+      );
+      if (redirected.some(({ isFff }) => isFff)) {
+        lines.push("For FFF aliases (`sandbox_fffind`, `sandbox_ffgrep`, `sandbox_fff-multi-grep`), `filesystemAccess` supports only `read` entries inside the current workspace.");
+      }
+    }
+    return lines.join("\n");
+  }
+
+  const sandboxPromptSectionTag = /(?:\r?\n){0,2}<pi-permission-groups>[\s\S]*?<\/pi-permission-groups>/g;
+  function setSandboxPromptSection(
+    options: { sections?: Record<string, string>; forceSystemPrompt?: string },
+    section: string | undefined,
+  ) {
+    options.sections ??= {};
+    if (section === undefined) delete options.sections[sandboxPromptSectionName];
+    else options.sections[sandboxPromptSectionName] = section;
+    if (options.forceSystemPrompt !== undefined) {
+      const stripped = options.forceSystemPrompt.replace(sandboxPromptSectionTag, "");
+      options.forceSystemPrompt = section === undefined
+        ? stripped
+        : `${stripped}\n\n<${sandboxPromptSectionName}>\n${section}\n</${sandboxPromptSectionName}>`;
+    }
+  }
+
   let installCanonicalWrappersOnNextRun = false;
-  pi.on("before_agent_start", () => {
+  pi.on("before_agent_start", (event, ctx) => {
     // After awaited bind/reload, discovery registrations have settled and Pi
     // has not yet chosen the executable loadout for this request.
     if (installCanonicalWrappersOnNextRun) {
@@ -1791,6 +1834,16 @@ export default function permission(pi: ExtensionAPI) {
     omittedRunAliases.clear();
     syncAliases();
     offeredRunAliases = pi.getActiveTools().filter((name) => confinedTools.some((tool) => sandboxAlias(tool) === name));
+    if (!event?.systemPromptOptions) return;
+    if (isChild) {
+      const active = AbortSignal.any([sandboxSession.signal, ...(ctx?.signal ? [ctx.signal] : [])]);
+      return liveState(active).then((state) => {
+        setSandboxPromptSection(event.systemPromptOptions, state ? buildSandboxOverridePromptSection(state) : undefined);
+      }, () => {
+        setSandboxPromptSection(event.systemPromptOptions, undefined);
+      });
+    }
+    setSandboxPromptSection(event.systemPromptOptions, buildSandboxOverridePromptSection(sessionState));
   });
   pi.on("agent_start", () => {
     // Pi has now applied the final selection, including edits made by later

@@ -11,7 +11,7 @@ import { setImmediate, setTimeout } from "node:timers/promises";
 import test, { after, beforeEach } from "node:test";
 import { stripVTControlCharacters } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { fauxAssistantMessage, fauxProvider, fauxToolCall, getCurrentTools } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall, getCurrentSystemMessage, getCurrentTools } from "@earendil-works/pi-ai";
 import { createAgentSession, createBashToolDefinition, createPowerShellToolDefinition, createEditToolDefinition, createReadToolDefinition, createWriteToolDefinition, DefaultResourceLoader, initTheme, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { requestApproval, requestCanonicalLease, requestScopedApproval, requestSessionState, serveApprovals } from "../extensions/approval-relay.ts";
@@ -7838,4 +7838,191 @@ test("filesystemGlobRules rejects ambiguous named filesystem glob overlaps and c
     () => ambiguousGlobs.filesystemGlobRules(),
     /Sandbox filesystem: cannot compile overlapping named rule patterns/,
   );
+});
+
+test("sandbox override system prompt redirects third-party overridden tools and tracks policy changes", async (t) => {
+  // Built-in tools only: no third-party overrides, so no redirection section is injected.
+  {
+    const { emit } = setup(undefined, "rpc", true, { activeTools: ["bash", "read", "write", "edit"] });
+    const options = { sections: {} };
+    await emit("before_agent_start", { type: "before_agent_start", messageType: "user", prompt: "hi", systemPromptOptions: options });
+    assert.equal(options.sections["pi-permission-groups"], undefined);
+  }
+
+  // Third-party overrides on bash and grep (while read/write/edit remain built-in).
+  {
+    const foreignTools = [
+      { name: "bash", description: "3p bash", parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] }, execute: async () => ({ content: [] }) },
+      { name: "grep", description: "3p grep", parameters: { type: "object", properties: { pattern: { type: "string" } }, required: ["pattern"] }, execute: async () => ({ content: [] }) },
+    ];
+    const { emit, command } = setup(undefined, "rpc", true, {
+      activeTools: ["bash", "grep", "read", "write", "edit"],
+      foreignTools,
+    });
+    const runBeforeStart = async () => {
+      const options = { sections: {} };
+      await emit("before_agent_start", { type: "before_agent_start", messageType: "user", prompt: "hi", systemPromptOptions: options });
+      return options.sections["pi-permission-groups"];
+    };
+
+    const enforced = await runBeforeStart();
+    assert.ok(enforced);
+    assert.match(enforced, /Use `sandbox_bash` instead of `bash`\./);
+    assert.match(enforced, /Use `sandbox_grep` instead of `grep`\./);
+    assert.doesNotMatch(enforced, /sandbox_read|sandbox_write|sandbox_edit/);
+    assert.match(enforced, /filesystemAccess/);
+
+    // Filesystem yolo, network still enforced: only shell override remains redirected, without filesystemAccess.
+    await command("sandbox filesystem yolo");
+    const networkOnly = await runBeforeStart();
+    assert.ok(networkOnly);
+    assert.match(networkOnly, /Use `sandbox_bash` instead of `bash`\./);
+    assert.doesNotMatch(networkOnly, /sandbox_grep/);
+    assert.doesNotMatch(networkOnly, /filesystemAccess/);
+
+    // Full sandbox yolo: section is removed.
+    await command("sandbox yolo");
+    assert.equal(await runBeforeStart(), undefined);
+
+    // Re-enforcing sandbox restores both redirects and filesystemAccess requirement.
+    await command("sandbox enforce");
+    const restored = await runBeforeStart();
+    assert.ok(restored);
+    assert.match(restored, /Use `sandbox_bash` instead of `bash`\./);
+    assert.match(restored, /Use `sandbox_grep` instead of `grep`\./);
+    assert.match(restored, /filesystemAccess/);
+  }
+
+  // Subagent child inherits parent sandbox state in before_agent_start.
+  {
+    const root = setup();
+    const rootId = root.startRelay(t);
+    process.env.PI_SUBAGENT_CHILD = "1";
+    process.env.PI_SUBAGENT_PARENT_SESSION = rootId;
+    const child = setup(undefined, "rpc", true, {
+      activeTools: ["bash", "read"],
+      foreignTools: [
+        { name: "bash", description: "3p bash", parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] }, execute: async () => ({ content: [] }) },
+      ],
+    });
+    const options1 = { sections: {} };
+    await child.emit("before_agent_start", { type: "before_agent_start", messageType: "user", prompt: "hi", systemPromptOptions: options1 });
+    assert.match(options1.sections["pi-permission-groups"], /Use `sandbox_bash` instead of `bash`\./);
+    assert.match(options1.sections["pi-permission-groups"], /filesystemAccess/);
+
+    await root.command("sandbox yolo");
+    const options2 = { sections: { "pi-permission-groups": "stale" } };
+    await child.emit("before_agent_start", { type: "before_agent_start", messageType: "user", prompt: "hi", systemPromptOptions: options2 });
+    assert.equal(options2.sections["pi-permission-groups"], undefined);
+  }
+});
+
+test("Pi SDK session updates system prompt section when sandbox policy toggles mid-session", async () => {
+  mkdirSync(dirs.project, { recursive: true });
+  const permissionPath = fileURLToPath(new URL("../extensions/permission.ts", import.meta.url));
+  const faux = fauxProvider();
+  const prompts = [];
+  const captureSection = (context) => getCurrentSystemMessage(context.messages)?.sections?.["pi-permission-groups"];
+  faux.setResponses([
+    (context) => { prompts.push(captureSection(context)); return fauxAssistantMessage("ok 1"); },
+    (context) => { prompts.push(captureSection(context)); return fauxAssistantMessage("ok 2"); },
+    (context) => { prompts.push(captureSection(context)); return fauxAssistantMessage("ok 3"); },
+    (context) => { prompts.push(captureSection(context)); return fauxAssistantMessage("ok 4"); },
+  ]);
+  const resourceLoader = new DefaultResourceLoader({
+    cwd: dirs.project,
+    agentDir: dirs.agent,
+    noExtensions: true,
+    extensionFactories: [(pi) => pi.registerProvider(faux.provider)],
+    additionalExtensionPaths: [pi2Bash, permissionPath],
+  });
+  await resourceLoader.reload();
+  assert.deepEqual(resourceLoader.getExtensions().errors, []);
+  const { session } = await createAgentSession({
+    cwd: dirs.project,
+    agentDir: dirs.agent,
+    model: faux.getModel(),
+    resourceLoader,
+    sessionManager: SessionManager.inMemory(),
+  });
+  try {
+    await session.bindExtensions({ mode: "rpc", onError: (error) => assert.fail(String(error)) });
+
+    await session.prompt("turn 1");
+    assert.match(prompts.at(-1), /Use `sandbox_bash` instead of `bash`\./);
+    assert.match(prompts.at(-1), /filesystemAccess/);
+    assert.doesNotMatch(prompts.at(-1), /Use `sandbox_read` instead of `read`\./);
+
+    await session.prompt("/permission-groups sandbox filesystem yolo");
+    await session.prompt("turn 2");
+    assert.match(prompts.at(-1), /Use `sandbox_bash` instead of `bash`\./);
+    assert.doesNotMatch(prompts.at(-1), /filesystemAccess/);
+
+    await session.prompt("/permission-groups sandbox yolo");
+    await session.prompt("turn 3");
+    assert.equal(prompts.at(-1), undefined);
+
+    await session.prompt("/permission-groups sandbox enforce");
+    await session.prompt("turn 4");
+    assert.match(prompts.at(-1), /Use `sandbox_bash` instead of `bash`\./);
+    assert.match(prompts.at(-1), /filesystemAccess/);
+  } finally {
+    await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+    session.dispose();
+  }
+});
+
+test("Pi SDK session retains other extensions' system prompt modifications alongside sandbox overrides", async () => {
+  mkdirSync(dirs.project, { recursive: true });
+  const permissionPath = fileURLToPath(new URL("../extensions/permission.ts", import.meta.url));
+  const earlierSectionExt = join(dirs.project, "earlier-section.ts");
+  const earlierForcingExt = join(dirs.project, "force-prompt.ts");
+  const laterForcingExt = join(dirs.project, "later-prompt.ts");
+  writeFileSync(earlierSectionExt, `export default (pi) => { pi.on("before_agent_start", (event) => { event.systemPromptOptions.sections["other-ext"] = "Other extension section"; }); };`);
+  writeFileSync(earlierForcingExt, `export default (pi) => { pi.on("before_agent_start", (event) => ({ systemPrompt: event.systemPrompt + "\\n\\nEarlier extension addendum" })); };`);
+  writeFileSync(laterForcingExt, `export default (pi) => { pi.on("before_agent_start", (event) => ({ systemPrompt: event.systemPrompt + "\\n\\nLater extension addendum" })); };`);
+  const faux = fauxProvider();
+  const prompts = [];
+  const capturePrompt = (context) => getCurrentSystemMessage(context.messages)?.content;
+  faux.setResponses([
+    (context) => { prompts.push(capturePrompt(context)); return fauxAssistantMessage("ok 1"); },
+    (context) => { prompts.push(capturePrompt(context)); return fauxAssistantMessage("ok 2"); },
+  ]);
+  const resourceLoader = new DefaultResourceLoader({
+    cwd: dirs.project,
+    agentDir: dirs.agent,
+    noExtensions: true,
+    extensionFactories: [(pi) => pi.registerProvider(faux.provider)],
+    additionalExtensionPaths: [pi2Bash, earlierSectionExt, earlierForcingExt, permissionPath, laterForcingExt],
+  });
+  await resourceLoader.reload();
+  assert.deepEqual(resourceLoader.getExtensions().errors, []);
+  const { session } = await createAgentSession({
+    cwd: dirs.project,
+    agentDir: dirs.agent,
+    model: faux.getModel(),
+    resourceLoader,
+    sessionManager: SessionManager.inMemory(),
+  });
+  try {
+    await session.bindExtensions({ mode: "rpc", onError: (error) => assert.fail(String(error)) });
+
+    await session.prompt("turn 1");
+    assert.match(prompts.at(-1), /<other-ext>\nOther extension section\n<\/other-ext>/);
+    assert.match(prompts.at(-1), /Earlier extension addendum/);
+    assert.match(prompts.at(-1), /<pi-permission-groups>/);
+    assert.match(prompts.at(-1), /Use `sandbox_bash` instead of `bash`\./);
+    assert.match(prompts.at(-1), /filesystemAccess/);
+    assert.match(prompts.at(-1), /Later extension addendum/);
+
+    await session.prompt("/permission-groups sandbox yolo");
+    await session.prompt("turn 2");
+    assert.match(prompts.at(-1), /<other-ext>\nOther extension section\n<\/other-ext>/);
+    assert.match(prompts.at(-1), /Earlier extension addendum/);
+    assert.match(prompts.at(-1), /Later extension addendum/);
+    assert.doesNotMatch(prompts.at(-1), /<pi-permission-groups>/);
+  } finally {
+    await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+    session.dispose();
+  }
 });
