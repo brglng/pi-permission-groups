@@ -48,7 +48,7 @@ writeFileSync(pi2Bash, `export default (pi) => pi.registerTool({ name: 'bash', l
   async execute() { throw new Error('sandbox_bash must not execute the Pi2 fixture'); },
 });`);
 after(() => rmSync(pi2Install, { recursive: true, force: true }));
-const reviewPolicy = { defaultGroup: "globalEntry", groups: { globalEntry: { tool: { bash: "ask", powershell: "ask", edit: "ask", write: "ask", read: { ".": "ask", "./**": "ask", "**": "ask" }, "**": "ask" }, userShell: "default.userShell", sandbox: "default.sandbox" } } };
+const reviewPolicy = { defaultGroup: "globalEntry", groups: { globalEntry: { tool: { bash: "ask", powershell: "ask", edit: "review", write: "review", read: { ".": "ask", "./**": "ask", "**": "ask" }, "**": "ask" }, userShell: "default.userShell", sandbox: "default.sandbox" } } };
 function assertRetryContract(message, route, parameters) {
   assert.match(message, /Check for partial side effects before retrying/);
   assert.match(message, new RegExp(`explicitly retry ${route} with filesystemAccess`));
@@ -641,9 +641,9 @@ test("a child shell filesystemAccess session grant requires a repeated declarati
       globalEntry: {
         tool: { bash: { [command]: "ask" } },
         userShell: "default.userShell",
-        sandbox: "review.sandbox",
+        sandbox: "reviewGroup.sandbox",
       },
-      review: {
+      reviewGroup: {
         sandbox: { filesystem: { "": "default.sandbox", "/**": "allowRead", "review.txt": "ask" } },
       },
     },
@@ -841,7 +841,7 @@ test("forwarded TUI edit preview uses the child cwd and needs no transcript row"
 test("bare YOLO bypasses tool and sandbox enforcement, and enforce restores Pi2 reviews", { timeout: 2000 }, async () => {
   process.env[scopeKey] = "/mock/pi2-scope.json";
   const { call, command, dialogs, notifications, sessionStart } = setup({
-    defaultGroup: "globalEntry", groups: { globalEntry: { tools: { read: { "notes.txt": "deny" }, write: "ask", bash: "deny" } } },
+    defaultGroup: "globalEntry", groups: { globalEntry: { tools: { read: { "notes.txt": "deny" }, write: "review", bash: "deny" } } },
   });
   const read = () => call("read", { path: "notes.txt" });
   const write = () => call("write", { path: "notes.txt", content: "hello" });
@@ -893,7 +893,7 @@ test("permission-groups completions offer only the current standalone and scoped
 test("sandbox resource YOLO modes retain tool policy, file validation, and saved rules", { timeout: 2000 }, async (t) => {
   process.env[scopeKey] = "/mock/pi2-scope.json";
   const { call, command, nextDialog, workspace } = setup({ defaultGroup: "globalEntry", groups: { globalEntry: {
-    tools: { read: "pass", write: "ask", widget: "deny" },
+    tools: { read: "pass", write: "review", widget: "deny" },
     sandbox: { filesystem: { "notes.txt": "deny" } },
   } } });
   mkdirSync(workspace);
@@ -1072,7 +1072,7 @@ test("Pi2 guarded diff review supports nested parentToolCallId and AcceptModifie
   process.env[scopeKey] = "/mock/pi2-scope.json";
   const { call, dialogs, execute, nextDialog, workspace } = setup({
     defaultGroup: "entry",
-    groups: { entry: { tools: { write: "ask", edit: "ask" }, sandbox: { filesystem: { "./**": "allow" } } } },
+    groups: { entry: { tools: { write: "review", edit: "review" }, sandbox: { filesystem: { "./**": "allow" } } } },
   }, "rpc", true, { installed: ["write", "edit"] });
   mkdirSync(workspace, { recursive: true });
   writeFileSync(join(workspace, "nested.txt"), "before\n");
@@ -2152,7 +2152,7 @@ test("shipped tool defaults route supported tools to default.sandbox", () => {
     assert.equal(policy("codemode", { code: "text(1);" }), "allow");
     for (const tool of ["read_file", "Read", "bash", "powershell", "write", "edit", "fff-multi-grep",
       "sandbox_ls", "sandbox_fffind", "other/tool"]) {
-      assert.equal(policy(tool, { path: "." }), "ask", tool);
+      assert.equal(policy(tool, { path: "." }), "review", tool);
     }
     assert.equal(policy("read", { path: "@docs/leaf" }), "default.sandbox");
     assert.equal(policy("read", { path: "@../outside.txt" }), "default.sandbox");
@@ -2868,7 +2868,7 @@ test("built-in credential rules defeat broad grants and the opt-in leaves global
     assert.equal(loadPolicy(dirs.project, true).defaultSandbox().path(path), "deny");
     const nonProject = loadPolicy(dirs.project, false);
     assert.equal(nonProject.defaultSandbox().path(path), "deny");
-    assert.equal(nonProject("write", { path: "fixture.txt" }), "ask");
+    assert.equal(nonProject("write", { path: "fixture.txt" }), "review");
   }
 });
 
@@ -5377,7 +5377,7 @@ test("sandbox_ls rejects stale approvals when filesystem policy changes", async 
 test("sandbox_find uses named sandbox rules and the original path approval scope", { timeout: 2000 }, async (t) => {
   mkdirSync(dirs.project, { recursive: true });
   writeFileSync(join(dirs.project, "review.txt"), "fixture");
-  const { call, command, nextDialog } = setup({ defaultGroup: "globalEntry", groups: { globalEntry: { tool: { find: { "review.txt": "review.sandbox" } }, sandbox: { filesystem: { "": "default.sandbox" } } }, review: { sandbox: { filesystem: { "": "default.sandbox", "review.txt": "ask" } } } } });
+  const { call, command, nextDialog } = setup({ defaultGroup: "globalEntry", groups: { globalEntry: { tool: { find: { "review.txt": "reviewGroup.sandbox" } }, sandbox: { filesystem: { "": "default.sandbox" } } }, reviewGroup: { sandbox: { filesystem: { "": "default.sandbox", "review.txt": "ask" } } } } });
   const input = { path: "review.txt", pattern: "*.txt" };
   const shown = nextDialog(t.signal);
   const pending = call("sandbox_find", input);
@@ -5890,7 +5890,7 @@ test("pi2.nvim asks once per ask rule and uses diff review for edit and sandbox_
     defaultGroup: "entry",
     groups: {
       entry: {
-        tools: { edit: "ask", read: { "./**": "ask" } },
+        tools: { edit: "review", read: { "./**": "ask" } },
         sandbox: { filesystem: { "./**": "ask" } },
       },
     },
