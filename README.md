@@ -576,13 +576,38 @@ See [Parameter Matching](#parameter-matching) for what a session grant covers.
 - **Timeouts and disconnects:** Set `"approvalTimeoutMs"` in the global permission JSON to cap how long a forwarded request can wait (default `0`, no timeout). A parent disconnect or child cancellation prevents the request from granting permission. The relay is not a sandbox against other processes running as the same OS user.
 - **Headless runs:** Route supported tools to a `sandbox` group (such as `"default.sandbox"`) to skip the tool prompt while keeping sandbox checks, use guarded tools or their `sandbox_*` aliases, and scope resource grants narrowly.
 
+## Reviewers
+
+Policy rules separate `"review"` from `"ask"`:
+
+- `"ask"` opens the interactive permission prompt directly without invoking any reviewer (and is the only path that can grant session approvals).
+- `"review"` invokes the configured reviewer chain starting at the first entry under top-level `"reviewers"`. When `"reviewers"` is empty (`{}`), `"review"` falls straight through to `"ask"`.
+- Policy rules can also target a configured reviewer name directly (for example `"edit": "pi2.nvim"`).
+
+Reviewers are configured as an ordered linked list under top-level `"reviewers"`:
+
+```json
+{
+  "reviewers": {
+    "pi2.nvim": {
+      "fallback": "ask"
+    }
+  }
+}
+```
+
+- The first key in `"reviewers"` is the chain entry. Each reviewer entry holds its own schema plus an optional `"fallback"` target (`null` or omitted means `"ask"`).
+- `"fallback"` may name another configured reviewer, a terminal action (`"allow"`, `"deny"`, `"ask"`, `"review"`), or a `<group>.<type>` policy target (such as `"default.sandbox"`). Reviewers and `<group>.<type>` targets share one namespace and cannot conflict, and cycles are rejected.
+- A reviewer can only approve once, deny (optionally with a reason), or fall back—never grant a session approval. Unhandled reviewer errors fail closed (`deny`).
+- Global `config.json` replaces the built-in `"reviewers"` map. Trusted project `config.json` may define `"reviewers"` only when `"allowProjectPolicyLooseningGlobal"` is `true`.
+
 ## pi2.nvim Integration
 
 This integration requires a pi2.nvim version with the native float, but not its model-callable `ask` tool. No separate policy is needed: `allow` runs without review and `deny` blocks. For detached children, see [Subagent Approval](#subagent-approval).
 
 ### File Diff Review
 
-When pi2.nvim launches Pi in interactive RPC mode, `ask` for an eligible stock `write` or `edit` opens a Neovim diff review instead of the standard dialog. With filesystem enforcement active, filesystem policy must permit the path before review.
+`pi2.nvim` is registered as a built-in reviewer (`"pi2.nvim"`) and is the default entry in `extensions/default-config.json` (with `"fallback": "ask"`). When pi2.nvim launches Pi in interactive RPC mode, `"review"` (or `"pi2.nvim"`) for an eligible stock `write` or `edit` opens a Neovim diff review; all other tools or non-pi2 sessions fall back to the configured `fallback`. With filesystem enforcement active, filesystem policy must permit the path before review.
 
 - Accept the proposal as is, accept it with modifications, or reject it; review notes go back to the agent.
 - Neovim reviews a disposable copy. The extension revalidates the actual target and base contents before applying approval, and checks policy again immediately before native file access. These user-space checks are not atomic protection against concurrent filesystem changes.
@@ -647,8 +672,30 @@ Use `registerTypes([...])` to register multiple policy types atomically. `regist
 
 If your extension does not import `@brglng/pi-permission-groups/api` directly, use Pi's event bus:
 
-- **Initial registration:** Listen for `"pi-permission-groups:ready"` (emitted once on the first `session_start` before policy loading), which passes `{ registerType, registerTypes, registerGroup, createRegistrar, getActivePolicy, getEnforcement, getLiveEnforcement, isTypeEnforced }`. Using `"pi-permission-groups:ready"` avoids extension load-order dependencies.
-- **Post-`ready` / late registration:** Emit `"pi-permission-groups:register"` after `"pi-permission-groups:ready"` has fired with `{ owner?: string | symbol, types?: PolicyTypeDefinition[], group?: { name: string, definition: PolicyGroupInput } }` (`owner` is required whenever `group` is provided); the active policy is reloaded automatically (and rolled back if validation fails).
+- **Initial registration:** Listen for `"pi-permission-groups:ready"` (emitted once on the first `session_start` before policy loading), which passes `{ registerType, registerTypes, registerGroup, registerReviewer, registerReviewers, listReviewers, review, createRegistrar, getActivePolicy, getEnforcement, getLiveEnforcement, isTypeEnforced }`. Using `"pi-permission-groups:ready"` avoids extension load-order dependencies.
+- **Post-`ready` / late registration:** Emit `"pi-permission-groups:register"` after `"pi-permission-groups:ready"` has fired with `{ owner?: string | symbol, types?: PolicyTypeDefinition[], reviewers?: ReviewerDefinition[], group?: { name: string, definition: PolicyGroupInput } }` (`owner` is required whenever `group` is provided); the active policy is reloaded automatically (and rolled back if validation fails).
+
+### Registering and Invoking Reviewers
+
+An extension can register one or more reviewers via `registerReviewer(definition)` / `registerReviewers(definitions)` (also on `createRegistrar(owner)` and `"pi-permission-groups:register"`):
+
+```ts
+import { registerReviewer, review } from "@brglng/pi-permission-groups/api";
+
+registerReviewer({
+  name: "my-ext.reviewer",
+  validateConfig(config, ctx) {
+    // Validate reviewer-specific keys ("fallback" is handled by the core loader)
+    return config;
+  },
+  async review(compiledConfig, request, ctx) {
+    // Return { decision: "allow", reason? }, { decision: "deny", reason? }, or { decision: "fallback" }
+    return { decision: "fallback" };
+  },
+});
+```
+
+Third-party policy types can invoke the active reviewer chain via `await review(request, { entry?, signal? })`, which returns `{ decision: "allow" | "deny" | "ask" | "route", ... }`.
 
 ### Evaluating Policies and Querying Runtime State
 
