@@ -1745,34 +1745,33 @@ function sandboxPolicy(
 
   return {
     selection: JSON.stringify([...new Set(entries)]),
-    unixSocketPaths(optionalEnvironment = process.env) {
+    unixSocketPaths(optionalEnvironment) {
       const kind = "unixSockets" as const;
+      const socketRule = (pattern: string, rules: Rules<string>) => {
+        const subtree = pattern.endsWith("/**");
+        const path = resolvePath(rules === sessionUnixSockets ? session!.cwd : cwd, expandHome(subtree ? pattern.slice(0, -3) : pattern));
+        if (!filesystemPattern(path) || path === "/" || !unaliasedPath(path)) {
+          invalid("Sandbox Unix sockets", `requires an unaliased path below the filesystem root: ${JSON.stringify(pattern)}`);
+        }
+        return { path, subtree };
+      };
       const optionalRule = (pattern: string, rules: Rules<string>) =>
         rules === builtinSandboxEntry.sandbox.unixSockets && environmentVariablePattern.test(pattern);
-      const entries = [...new Map(resourcePatterns(kind, (pattern, rules) => !optionalRule(pattern, rules)).flatMap(([pattern, group]) => {
-        if (pattern === "" || optionalRule(pattern, group.sandbox[kind])) return [];
-        const subtree = pattern.endsWith("/**");
-        const base = group.sandbox[kind] === sessionUnixSockets ? session!.cwd : cwd;
-        return filesystemPaths(base, subtree ? pattern.slice(0, -3) : pattern)
-          .map((path) => [`${subtree ? "subtree" : "literal"}:${path}`, { path, subtree }] as const);
-      })).values()];
-      const candidates = (path: string, subtree: boolean, optionalPattern?: string): ResourceCandidates => (rules, _, wildcard) => {
+      const entries = resourcePatterns(kind, (pattern, rules) => !optionalRule(pattern, rules)).flatMap(([pattern, group]) => {
+        const rules = group.sandbox[kind];
+        return pattern === "" || optionalRule(pattern, rules) ? [] : [socketRule(pattern, rules)];
+      });
+      const candidates = (path: string, subtree: boolean, optionalPattern?: string): ResourceCandidates => (rules, _subtrees, wildcard) => {
         const match = nativePathMatcher(path);
         const list = [...rules].flatMap<ResourceCandidate>(([pattern, name]) => {
+          if (optionalRule(pattern, rules)) return pattern === optionalPattern ? [{ name, specificity: exactSpecificity }] : [];
           if (pattern === "") return [{ name, specificity: [2] }];
-          if (optionalRule(pattern, rules)) {
-            return pattern === optionalPattern ? [{ name, specificity: [1, 0] }] : [];
-          }
-          const ruleSubtree = pattern.endsWith("/**");
-          const base = rules === sessionUnixSockets ? session!.cwd : cwd;
-          return filesystemPaths(base, ruleSubtree ? pattern.slice(0, -3) : pattern).flatMap((root) => {
-            const result = match(root);
-            if (!result) return [];
-            if (!ruleSubtree && (subtree || result.distance > 0)) return [];
-            return [{ name, uncertain: result.uncertain, specificity: [1, result.distance, Number(ruleSubtree)] }];
-          });
+          const root = socketRule(pattern, rules);
+          const result = match(root.path);
+          return result && (root.subtree || (!subtree && result.distance === 0))
+            ? [{ name, uncertain: result.uncertain, specificity: root.subtree ? [1, result.distance] : exactSpecificity }] : [];
         });
-        if (wildcard) list.push({ name: wildcard, specificity: [2] });
+        if (wildcard !== undefined) list.push({ name: wildcard, specificity: [2] });
         return list;
       };
       const wildcardCandidates: ResourceCandidates = (rules, _, wildcard) => [
@@ -1911,18 +1910,34 @@ function sandboxPolicy(
     path: (subjects, native = false, access = "read") => subjectDecision(subjects, native, access),
     literalPath: (subjects, native = false, access = "read") => subjectDecision(subjects, native, access, true),
     hasExactLiteralReadAsk(path) {
-      const candidates = filesystemCandidates(path, true, false, false);
-      const decision = decideResource("filesystem", candidates, "read", { resource: "filesystem", value: path, access: "read", native: true });
-      if (decision?.action !== "ask" || !decision.exactLiteral) return false;
-      const symbolic = compiledGlobPatterns();
-      return !resourcePatterns("filesystem").some(([pattern, group]) => {
-        if (!isSandboxGlob(pattern)) return false;
+      const exactAsk = [false, true].every((literalOnly) => {
+        const selected = decideResource("filesystem", filesystemCandidates(path, true, false, literalOnly), "read",
+          { resource: "filesystem", value: path, access: "read", native: true });
+        return selected?.action === "ask" && selected.exactLiteral === true;
+      });
+      if (!exactAsk) return false;
+      // A matching subtree restriction can share the exact rule's normalized
+      // root, so it need not survive as a separate compiled restriction.
+      const candidates = filesystemCandidates(path, true, false, true);
+      const matches = nativePathMatcher(path);
+      const mayReach = (pattern: string, rules: Rules<string>) => {
+        if (pattern === "" || isSandboxGlob(pattern)) return true;
+        // The compiled restriction covers descendants too. Only prune a named
+        // edge if every spelling is disjoint in both directions.
+        return rulePaths(pattern, rules).some((root) => {
+          if (/[^\x00-\x7f]/.test(root + path) || !unaliasedPath(root)) return true;
+          const a = root.toUpperCase();
+          const b = path.toUpperCase();
+          return isWithin(a, b) || isWithin(b, a) || Boolean(matches(root) || nativePathMatcher(root)(path));
+        });
+      };
+      return !resourcePatterns("filesystem", mayReach).some(([pattern, group, subtree]) => {
         const rules = group.sandbox.filesystem;
-        const matched = rulePaths(pattern, rules).find((root) => symbolic.has(root) && sandboxGlobMatcher(root).test(path));
-        if (!matched) return false;
-        const destination: ResourceCandidate = { name: rules.get(pattern)!, specificity: [0, ...globRank(matched)] };
-        const read = resourceResolver("filesystem", candidates, "read").target(group, destination)?.action;
-        const write = resourceResolver("filesystem", candidates, "write").target(group, destination)?.action;
+        const target = rules.get(pattern)!;
+        if (pattern === "" || !subtree || (pattern === "/" && (isReadOnlyAction(target) || !isTerminalAction(target))) || !rulePaths(pattern, rules).some((root) => matches(root))) return false;
+        const destination = { name: target, specificity: [] };
+        const read = resourceResolver("filesystem", candidates, "read", { resource: "filesystem", value: path, access: "read", native: true }).target(group, destination)?.action;
+        const write = resourceResolver("filesystem", candidates, "write", { resource: "filesystem", value: path, access: "write", native: true }).target(group, destination)?.action;
         return read === "ask" || read === "deny" || write === "deny";
       });
     },

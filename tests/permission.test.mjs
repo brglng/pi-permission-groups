@@ -644,7 +644,7 @@ test("a child shell filesystemAccess session grant requires a repeated declarati
         sandbox: "review.sandbox",
       },
       review: {
-        sandbox: { filesystem: { "": "default.sandbox", "review.txt": "ask" } },
+        sandbox: { filesystem: { "": "default.sandbox", "/**": "allowRead", "review.txt": "ask" } },
       },
     },
   });
@@ -4648,7 +4648,7 @@ test("sandbox_bash keeps stock Pi behavior after a late Pi2 Bash override", { ti
   assertFilesystemAccessSchema(stock.parameters, createBashToolDefinition(dirs.project).parameters);
   assert.ok(sandboxBashTaskNames.every((name) => !pi.getActiveTools().includes(name) && !tools.has(name)));
   assert.equal(pi.getAllTools().find(({ name }) => name === "bash").execute, original.execute);
-  await command("tool pass bash");
+  await command("tool globalEntry.sandbox bash");
   const input = { command: "printf fixture", timeout: 5 };
   const reroute = (await call("bash", input)).reason;
   assert.match(reroute, /Use sandbox_bash.*only built-in Pi Bash features and arguments, not Pi2 Bash features/);
