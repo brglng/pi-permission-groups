@@ -10,9 +10,9 @@ import { Type, type TSchema } from "typebox";
 import { createBashToolDefinition, createPowerShellToolDefinition, SettingsManager, createEditToolDefinition, createWriteToolDefinition, createReadToolDefinition, createFindToolDefinition, createGrepToolDefinition, createLsToolDefinition, detectSupportedImageMimeTypeFromFile, formatReadLineRange, ToolExecutionComponent, type EditToolDetails, type ExtensionAPI, type ExtensionContext, type MessageUpdateEvent, type ToolCallEvent, type ToolCallEventResult, type ToolDefinition, type ToolInfo, type ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { applySessionRuleUpdate, emptySessionRules, isRecord, loadPolicy, pathSubject, PolicyConfigurationError, supportsPathRules, type Policy, type SandboxPolicy } from "./policy.ts";
 import { _registerEventPayload, _resetRegistryForReload, _setActiveRuntimeState, _setEnforcementRefresher, _setReviewRunner, getEnforcement, listReviewers, listSlashCommands, listTypes, registrationAPI, type PermissionDecisionEvent, type PermissionDecisionSource, type ReviewChainResult, type ReviewContext, type ReviewerDefinition, type ReviewOptions, type ReviewOutcome, type ReviewRequest, type SlashCommandDefinition } from "./api.ts";
-import { createModelReviewer, createModelReviewerSlashCommand, extractModelReviewerRecords, MODEL_REVIEWER_DETAILS_KEY, ModelReviewerWidgetController, renderModelReviewerToolResultComponent, type ModelReviewerConfig, type ModelReviewerResultRecord } from "./model-reviewer.ts";
+import { createModelReviewer, createModelReviewerSlashCommand, extractModelReviewerRecords, MODEL_REVIEWER_DETAILS_KEY, ModelReviewerWidgetController, renderModelReviewerToolResultComponent, type ModelReviewerConfig, type ModelReviewerResultRecord, type ModelReviewerWidgetEvent } from "./model-reviewer.ts";
 
-import { requestCanonicalLease, requestScopedApproval, requestSessionState, serveApprovals, type ApprovalRequest, type CanonicalLeaseRequest, type FilesystemPromptCapabilities, type ScopedApprovalReply } from "./approval-relay.ts";
+import { notifyModelReviewerWidget, requestCanonicalLease, requestScopedApproval, requestSessionState, serveApprovals, type ApprovalRequest, type CanonicalLeaseRequest, type FilesystemPromptCapabilities, type ScopedApprovalReply } from "./approval-relay.ts";
 import { domainHost, filesystemPattern, filesystemPaths, isWithin, nativeAbsolutePath, nativeFilesystemPaths, nativePathVariants } from "./sandbox-policy.ts";
 import { filesystemGrantKey, matchesFilesystemGrant, matchesToolGrant, socksListenerGrantKey, permissionCommandCompletions, sessionCommandWords, updateEnforcement, type ApprovalScope, type FilesystemApprovalScope, type SessionGrant, type SessionState, type SocksListenerApprovalScope, type ToolGrant } from "./session-state.ts";
 import { buildSandboxFilesystem, findSandboxPowerShell, requireExactMacOSFilesystem, sandboxedBash, sandboxPowerShellCommand, sandboxFailureDiagnostic, SandboxBackendError, SandboxExecutorError, SandboxFilesystemGrantError, SandboxFilesystemPolicyError, shellGrantTarget, type ExactMacOSFilesystem, type FilesystemGrant, type SandboxFilesystemDiagnostic, type SandboxProcessStatus } from "./sandbox-runtime.ts";
@@ -1243,8 +1243,10 @@ function needsApprovalOrReview(action: string | undefined, current: Policy | und
 
 const modelReviewerWidget = new ModelReviewerWidgetController();
 let activeModelReviewerResultRecorder: ((record: ModelReviewerResultRecord) => void) | undefined;
+let activeModelReviewerWidgetRelay: ((event: ModelReviewerWidgetEvent) => void) | undefined;
 const modelReviewer = createModelReviewer(modelReviewerWidget, {
   recordReviewResult: (record) => activeModelReviewerResultRecorder?.(record),
+  onWidgetEvent: (event) => activeModelReviewerWidgetRelay?.(event),
 });
 
 const pi2NvimReviewer: ReviewerDefinition<Record<string, unknown>> = {
@@ -1910,7 +1912,7 @@ export default function permission(pi: ExtensionAPI) {
     const event: PermissionCall = { toolName: `sandbox ${kind}`,
       input: { ...(scope.kind === "filesystem" ? { tool: scope.tool } : {}), target, ...context }, toolCallId: randomUUID() };
     const request: ApprovalRequest = { cwd: ctx.cwd, tool: event.toolName, input: event.input, scope, version: state.version, sessionDescription: "",
-      ...(filesystemCapabilities ? { filesystemCapabilities } : {}) };
+      ...(filesystemCapabilities ? { filesystemCapabilities } : {}), ...(reviewNote ? { reviewNote } : {}) };
     const candidate = scopedGrantInfo(request);
     if (!candidate) return;
     const isPi2 = ctx.mode === "rpc" && Boolean(process.env.PI_NVIM_SCOPE_FILE);
@@ -3074,6 +3076,9 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
   pi.on("session_start", (event, ctx) => {
     lastReviewContext = ctx;
     pi2RpcSession = ctx.mode === "rpc" && Boolean(process.env.PI_NVIM_SCOPE_FILE);
+    activeModelReviewerWidgetRelay = isChild && parent
+      ? (widgetEvent) => { void notifyModelReviewerWidget(parent, route(), widgetEvent); }
+      : undefined;
     installCanonicalWrappersOnNextRun = true;
     const manager = ctx.sessionManager;
     if (manager) {
@@ -3202,7 +3207,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
             previewInput: request.reviewTarget === undefined ? undefined : request.input };
           const description = candidate?.description ?? request.sessionDescription;
           const choices = candidate?.choices ?? genericPromptChoices(description);
-          const choice = await selectPermission(ctx, event, isPi2, description, choices, undefined, { cwd: request.cwd, signal, timeout });
+          const choice = await selectPermission(ctx, event, isPi2, description, choices, undefined, { cwd: request.cwd, signal, timeout, ...(request.reviewNote ? { reviewNote: request.reviewNote } : {}) });
           if (signal.aborted || version !== sessionState.version || (fileReview && transitionClosed)) return;
           if (!choice) return;
           if ("denialReason" in choice) return choice;
@@ -3230,6 +3235,18 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
         if (!state || isChild) return state;
         return { ...state, canonicalAuthority: canonicalEndpoint(), ...(transitionClosed && { canonicalAdmissionClosed: true as const }),
           ...(!ctx.hasUI && { approvalUnavailable: true as const }) };
+      }, undefined, (widgetEvent, previousRoute) => {
+        if (isChild) {
+          if (parent) void notifyModelReviewerWidget(parent, route(previousRoute), widgetEvent);
+          return;
+        }
+        if (!ctx.hasUI) return;
+        const reviewCtx = makeReviewContext(ctx, ctx.cwd);
+        if (widgetEvent.phase === "begin") {
+          modelReviewerWidget.beginRemote(reviewCtx, widgetEvent.reviewId, widgetEvent.kind, widgetEvent.target, widgetEvent.model);
+        } else {
+          modelReviewerWidget.finishRemote(reviewCtx, widgetEvent.reviewId, widgetEvent);
+        }
       });
     }
     if (isChild && parent) {
@@ -3245,6 +3262,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     _resetRegistryForReload();
     modelReviewerWidget.reset(ctx?.ui);
     activeModelReviewerResultRecorder = undefined;
+    activeModelReviewerWidgetRelay = undefined;
     modelReviewerResults.clear();
     transitionClosed = true;
     if (!isChild) canonicalVersion(canonicalAuthority);
@@ -3856,7 +3874,7 @@ Registered parameter schema for ${alias}: ${schema}`;
         const scope = key && { kind: "tool" as const, path: preview ? path : undefined };
         choice = isChild
           ? await requestScopedApproval(parent!, { cwd: ctx.cwd, tool: toolName, input: previewInput, sessionDescription,
-              reviewTarget: preview && guard?.target, route: route(), ...(scope ? { scope, version: state.version } : {}) }, approvalTimeoutMs, active)
+              reviewTarget: preview && guard?.target, route: route(), ...(scope ? { scope, version: state.version } : {}), ...(toolReviewNote ? { reviewNote: toolReviewNote } : {}) }, approvalTimeoutMs, active)
           : await selectPermission(ctx, { ...event, toolName, input: stockInput, previewInput: preview ? previewInput : undefined },
               isPi2Rpc, sessionDescription, promptChoices, replacementOwner === undefined ? previews.source(event) : undefined, { cwd: ctx.cwd, signal: active, ...(toolReviewNote ? { reviewNote: toolReviewNote } : {}) });
         const promptChoice = typeof choice === "object" && choice !== null && "action" in choice ? choice : undefined;

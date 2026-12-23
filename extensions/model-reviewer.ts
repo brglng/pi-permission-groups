@@ -225,6 +225,7 @@ export type ModelReviewerDeps = {
     controller: AbortController,
   ) => Promise<ClassifierResult>;
   recordReviewResult?: (record: ModelReviewerResultRecord) => void;
+  onWidgetEvent?: (event: ModelReviewerWidgetEvent) => void;
   openInNeovim?: (filePath: string, nvimServer: string) => Promise<void>;
   now?: () => number;
 };
@@ -1591,10 +1592,33 @@ function formatStatusLine(
   return theme.fg("dim", "Model-reviewer · ") + theme.fg(outcomeThemeColor(state), statusLabel) + theme.fg("dim", suffix);
 }
 
+export type ModelReviewerWidgetEvent =
+  | {
+      phase: "begin";
+      reviewId: string;
+      kind: string;
+      target?: string;
+      model: string;
+    }
+  | {
+      phase: "finish";
+      reviewId: string;
+      outcome: "allow" | "deny" | "fallback" | "error";
+      kind: string;
+      target?: string;
+      rationale?: string;
+      model: string;
+      usage?: ModelReviewerUsage;
+      durationMs: number;
+      attempts: number;
+      hideDelayMs?: number;
+    };
+
 export class ModelReviewerWidgetController {
   private generation = 0;
   private dismissTimer: ReturnType<typeof setTimeout> | undefined;
   private lastUi: ReviewContext["ui"] | undefined;
+  private remoteGenerations = new Map<string, number>();
 
   idle(ctx: ReviewContext, modelLabel?: string): void {
     this.generation++;
@@ -1654,9 +1678,40 @@ export class ModelReviewerWidgetController {
     }
   }
 
+  beginRemote(ctx: ReviewContext, reviewId: string, kind: string, target: string | undefined, modelLabel: string): void {
+    const gen = this.begin(ctx, `subagent · ${kind}`, target, modelLabel);
+    if (this.remoteGenerations.size >= 64) {
+      const oldest = this.remoteGenerations.keys().next().value;
+      if (oldest !== undefined) this.remoteGenerations.delete(oldest);
+    }
+    this.remoteGenerations.set(reviewId, gen);
+  }
+
+  finishRemote(
+    ctx: ReviewContext,
+    reviewId: string,
+    info: {
+      outcome: "allow" | "deny" | "fallback" | "error";
+      kind: string;
+      target?: string;
+      rationale?: string;
+      model: string;
+      usage?: ModelReviewerUsage;
+      durationMs: number;
+      attempts: number;
+      hideDelayMs?: number;
+    },
+  ): void {
+    const existing = this.remoteGenerations.get(reviewId);
+    this.remoteGenerations.delete(reviewId);
+    const gen = existing ?? ++this.generation;
+    this.finish(ctx, gen, { ...info, kind: `subagent · ${info.kind}` });
+  }
+
   reset(ui?: ReviewContext["ui"]): void {
     this.generation++;
     this.clearTimer();
+    this.remoteGenerations.clear();
     this.clearWidget(ui ?? this.lastUi);
     this.lastUi = undefined;
   }
@@ -1685,7 +1740,7 @@ export class ModelReviewerWidgetController {
     rationaleLine?: string,
   ): void {
     if (!ctx.hasUI || !ctx.ui || typeof ctx.ui.setWidget !== "function") return;
-    const normalizedTarget = targetLine?.trim() ? `Target: ${targetLine.trim()}` : undefined;
+    const normalizedTarget = targetLine?.trim() ? `Target: ${targetLine.replace(/\s+/g, " ").trim()}` : undefined;
     const normalizedReason = rationaleLine?.trim() ? `Reason: ${compactText(rationaleLine, 400)}` : undefined;
     try {
       if (ctx.mode === "rpc") {
@@ -1698,6 +1753,9 @@ export class ModelReviewerWidgetController {
         ctx.ui.setWidget(MODEL_REVIEWER_WIDGET_KEY, lines, { placement: "aboveEditor" });
         return;
       }
+      // Clear first so the updated widget is always re-inserted at the bottom
+      // of aboveEditor (directly above the editor).
+      ctx.ui.setWidget(MODEL_REVIEWER_WIDGET_KEY, undefined, { placement: "aboveEditor" });
       ctx.ui.setWidget(
         MODEL_REVIEWER_WIDGET_KEY,
         (_tui, theme) => ({
@@ -1707,7 +1765,7 @@ export class ModelReviewerWidgetController {
               truncateToWidth(formatStatusLine(state, statusLabel, suffixParts, theme), safeWidth, "…"),
             ];
             if (normalizedTarget) {
-              out.push(...new Text(theme.fg("dim", normalizedTarget), 0, 0).render(safeWidth));
+              out.push(truncateToWidth(theme.fg("dim", normalizedTarget), safeWidth, "…"));
             }
             if (normalizedReason) {
               out.push(...new Text(theme.fg("dim", normalizedReason), 0, 0).render(safeWidth));
@@ -1737,6 +1795,7 @@ export function createModelReviewer(
   const now = deps.now ?? Date.now;
   let lastConfiguredAuditPath: string | undefined;
 
+  let widgetGenFallbackId = 0;
   const emitReviewResult = (ctx: ReviewContext, record: ModelReviewerResultRecord) => {
     if (deps.recordReviewResult) {
       try {
@@ -1773,7 +1832,14 @@ export function createModelReviewer(
           : undefined;
       const displayModel =
         config.model === "current" && ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : config.model;
-      const widgetGen = widget.begin(ctx, request.kind, target, displayModel);
+      const widgetKind = request.kind === "tool" ? request.tool : request.kind;
+      const reviewId = request.requestId ?? `${started}-${widgetGenFallbackId++}`;
+      const widgetGen = widget.begin(ctx, widgetKind, target, displayModel);
+      try {
+        deps.onWidgetEvent?.({ phase: "begin", reviewId, kind: widgetKind, target, model: displayModel });
+      } catch {
+        // Widget relay is observational and must never disrupt review decisions.
+      }
 
       const deadlineAt = started + config.timeoutMs;
       const controller = new AbortController();
@@ -1800,9 +1866,9 @@ export function createModelReviewer(
         const durationMs = now() - started;
         const rationale = `Model reviewer unavailable (${errorClass}).`;
         const outcomeKind = config.failureMode === "fallback" ? "fallback" : "error";
-        widget.finish(ctx, widgetGen, {
+        const finishPayload = {
           outcome: outcomeKind,
-          kind: request.kind,
+          kind: widgetKind,
           target,
           rationale,
           model: resolvedModelLabel,
@@ -1810,7 +1876,13 @@ export function createModelReviewer(
           durationMs,
           attempts,
           hideDelayMs: config.widgetHideDelayMs,
-        });
+        } as const;
+        widget.finish(ctx, widgetGen, finishPayload);
+        try {
+          deps.onWidgetEvent?.({ phase: "finish", reviewId, ...finishPayload });
+        } catch {
+          // Widget relay is observational and must never disrupt review decisions.
+        }
         emitReviewResult(ctx, {
           ...(toolCallId ? { toolCallId } : {}),
           outcome: outcomeKind,
@@ -1970,9 +2042,9 @@ export function createModelReviewer(
             const durationMs = now() - started;
             const mappedOutcome: "allow" | "deny" | "fallback" =
               decision.outcome === "defer" ? "fallback" : decision.outcome;
-            widget.finish(ctx, widgetGen, {
+            const finishPayload = {
               outcome: mappedOutcome,
-              kind: request.kind,
+              kind: widgetKind,
               target,
               rationale: decision.rationale,
               model: resolvedModelLabel,
@@ -1980,7 +2052,13 @@ export function createModelReviewer(
               durationMs,
               attempts,
               hideDelayMs: config.widgetHideDelayMs,
-            });
+            } as const;
+            widget.finish(ctx, widgetGen, finishPayload);
+            try {
+              deps.onWidgetEvent?.({ phase: "finish", reviewId, ...finishPayload });
+            } catch {
+              // Widget relay is observational and must never disrupt review decisions.
+            }
             emitReviewResult(ctx, {
               ...(toolCallId ? { toolCallId } : {}),
               outcome: mappedOutcome,

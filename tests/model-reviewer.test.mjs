@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
+import { stripVTControlCharacters } from "node:util";
 import {
   BUILTIN_REVIEWERS,
   BUILTIN_SLASH_COMMANDS,
@@ -27,8 +30,9 @@ import {
   sanitizeAuditText,
   validateModelReviewerConfig,
 } from "../extensions/model-reviewer.ts";
+import { notifyModelReviewerWidget, requestSessionState, serveApprovals } from "../extensions/approval-relay.ts";
 import permission from "../extensions/permission.ts";
-import { loadPolicy } from "../extensions/policy.ts";
+import { emptySessionRules, loadPolicy } from "../extensions/policy.ts";
 
 const agentDirKey = "PI_CODING_AGENT_DIR";
 const originalAgentDir = process.env[agentDirKey];
@@ -313,16 +317,15 @@ test("model-reviewer omits rationale from widget, posts outcome/target/rationale
 
   // Widget renders target, reason, and colored status in dim text above editor.
   const mockTheme = { fg: (color, text) => `<${color}>${text}</${color}>` };
-  assert.ok(widgetCalls.length >= 2);
-  assert.equal(typeof widgetCalls[0].lines, "function");
-  assert.equal(typeof widgetCalls[1].lines, "function");
-  const reviewingRendered = widgetCalls[0].lines(null, mockTheme).render(200);
-  const finishedRendered = widgetCalls[1].lines(null, mockTheme).render(200);
+  const renderedCalls = widgetCalls.filter((call) => typeof call.lines === "function");
+  assert.ok(renderedCalls.length >= 2);
+  const reviewingRendered = renderedCalls[0].lines(null, mockTheme).render(200);
+  const finishedRendered = renderedCalls[1].lines(null, mockTheme).render(200);
   assert.equal(reviewingRendered.length, 2);
-  assert.ok(reviewingRendered[0].includes("<dim>Model-reviewer · </dim><accent>reviewing</accent>"));
+  assert.ok(reviewingRendered[0].includes("<dim>Model-reviewer · </dim><accent>reviewing</accent><dim> · bash · "));
   assert.ok(reviewingRendered[1].includes("Target: curl https://example.com"));
   assert.equal(finishedRendered.length, 3);
-  assert.ok(finishedRendered[0].includes("<dim>Model-reviewer · </dim><success>allowed</success>"));
+  assert.ok(finishedRendered[0].includes("<dim>Model-reviewer · </dim><success>allowed</success><dim> · bash · "));
   assert.ok(finishedRendered[0].includes("4 calls"));
   assert.ok(finishedRendered[1].includes("Target: curl https://example.com"));
   assert.ok(finishedRendered[2].includes("Reason: Detailed rationale text"));
@@ -999,4 +1002,156 @@ test("buildModelReviewerPayload enforces configurable maxContextTokens with prio
   assert.equal(reqParsed.request.tool, "write");
   assert.ok(reqParsed.request.input.content.includes("HEAD_"));
   assert.ok(reqParsed.request.input.content.includes("_TAIL"));
+});
+
+test("model-reviewer widget truncates overflowing Target to one line and re-inserts at bottom on update", () => {
+  const widget = new ModelReviewerWidgetController();
+  const mockTheme = { fg: (_color, text) => text };
+  const widgetOrder = new Map();
+  const { ctx, widgetCalls } = makeCtx();
+  ctx.ui.setWidget = (key, lines, opts) => {
+    widgetCalls.push({ key, lines, opts });
+    if (lines === undefined) {
+      widgetOrder.delete(key);
+    } else {
+      // Intentionally simulate a host that does NOT delete before set.
+      widgetOrder.set(key, lines);
+    }
+  };
+
+  widget.idle(ctx, "openai/gpt-5");
+  widgetOrder.set("other-ext", ["other"]);
+  assert.deepEqual([...widgetOrder.keys()], ["model-reviewer", "other-ext"]);
+
+  // Updating the widget must move model-reviewer to the bottom (directly above editor).
+  const gen = widget.begin(ctx, "tool", "echo line1\nline2_" + "x".repeat(120), "openai/gpt-5");
+  assert.deepEqual([...widgetOrder.keys()], ["other-ext", "model-reviewer"]);
+  const renderedBegin = widgetCalls.at(-1).lines(null, mockTheme).render(30);
+  assert.equal(renderedBegin.length, 2);
+  const plainBeginTarget = stripVTControlCharacters(renderedBegin[1]);
+  assert.ok(plainBeginTarget.startsWith("Target: echo line1 line2_"));
+  assert.ok(plainBeginTarget.length <= 30);
+  assert.ok(plainBeginTarget.endsWith("…"));
+
+  widgetOrder.set("another-ext", ["another"]);
+  widget.finish(ctx, gen, {
+    outcome: "allow",
+    kind: "tool",
+    target: "echo " + "y".repeat(120),
+    rationale: "Safe command",
+    model: "openai/gpt-5",
+    durationMs: 10,
+    attempts: 1,
+    hideDelayMs: 0,
+  });
+  assert.deepEqual([...widgetOrder.keys()], ["other-ext", "another-ext", "model-reviewer"]);
+  const renderedFinish = widgetCalls.at(-1).lines(null, mockTheme).render(24);
+  assert.equal(renderedFinish.length, 3);
+  const plainFinishTarget = stripVTControlCharacters(renderedFinish[1]);
+  assert.ok(plainFinishTarget.startsWith("Target: echo y"));
+  assert.ok(plainFinishTarget.length <= 24);
+  assert.ok(plainFinishTarget.endsWith("…"));
+  widget.reset(ctx.ui);
+});
+
+test("approval relay recovers stale Unix sockets and relays subagent model-reviewer widget updates to parent", async (t) => {
+  if (process.platform === "win32" || !process.getuid) {
+    t.skip("Unix-domain relay test requires POSIX");
+    return;
+  }
+  const alias = `test-relay-${process.pid}-${Date.now()}`;
+  const root = `/tmp/pi-permissions-${process.getuid()}`;
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  const sockPath = join(root, createHash("sha256").update(alias).digest("hex").slice(0, 40));
+
+  // Create a stale socket file by binding and closing a server, then leaving a dead socket path.
+  const staleServer = createServer();
+  await new Promise((resolve, reject) => {
+    staleServer.once("error", reject);
+    staleServer.listen(sockPath, resolve);
+  });
+  // Unref + destroy underlying handle via raw close while preserving a stale socket file if unlinked.
+  await new Promise((resolve) => staleServer.close(resolve));
+  // Ensure a real stale socket exists at sockPath by spawning a short-lived listener that exits abruptly.
+  const { spawnSync } = await import("node:child_process");
+  spawnSync(process.execPath, ["-e", `const net=require('net');const s=net.createServer();s.listen(${JSON.stringify(sockPath)},()=>process.kill(process.pid,'SIGKILL'));`]);
+
+  const parentWidget = new ModelReviewerWidgetController();
+  const parentCtx = makeCtx({ ctxExtra: { mode: "rpc" } });
+  const stateSnapshot = {
+    enforcement: { tool: true, filesystem: true, network: true },
+    epoch: "epoch-1",
+    version: "ver-1",
+    rules: emptySessionRules(dirs.project),
+    grants: [],
+  };
+
+  const stop = serveApprovals(
+    [alias],
+    5000,
+    async () => undefined,
+    async () => stateSnapshot,
+    undefined,
+    (event) => {
+      if (event.phase === "begin") {
+        parentWidget.beginRemote(parentCtx.ctx, event.reviewId, event.kind, event.target, event.model);
+      } else {
+        parentWidget.finishRemote(parentCtx.ctx, event.reviewId, event);
+      }
+    },
+  );
+  t.after(() => stop());
+
+  // Wait briefly for stale-socket probe + re-listen to settle.
+  let state;
+  for (let i = 0; i < 20; i++) {
+    state = await requestSessionState(alias, ["child-session-1"]);
+    if (state) break;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.equal(state?.version, "ver-1");
+
+  // Headless subagent runs model-reviewer and relays widget events to parent.
+  const childWidget = new ModelReviewerWidgetController();
+  const childReviewer = createModelReviewer(childWidget, {
+    onWidgetEvent: (event) => {
+      void notifyModelReviewerWidget(alias, ["child-session-1"], event);
+    },
+    callModel: async () => ({
+      stopReason: "stop",
+      content: [{
+        type: "text",
+        text: JSON.stringify({
+          outcome: "allow",
+          risk_level: "low",
+          user_authorization: "high",
+          rationale: "Subagent read-only git inspection",
+        }),
+      }],
+    }),
+  });
+  const childCtx = makeCtx({ ctxExtra: { hasUI: false, ui: undefined } });
+  const cfg = validateModelReviewerConfig(
+    { auditEnabled: false },
+    { location: "reviewers.model-reviewer", name: "model-reviewer" },
+  );
+  const outcome = await childReviewer.review(
+    cfg,
+    { requestId: "sub-req-1", kind: "tool", cwd: dirs.project, tool: "bash", input: { command: "git status" } },
+    childCtx.ctx,
+  );
+  assert.equal(outcome.decision, "allow");
+
+  // Wait for relayed finish widget event to arrive at parent.
+  for (let i = 0; i < 20; i++) {
+    const last = parentCtx.widgetCalls.at(-1);
+    if (Array.isArray(last?.lines) && last.lines[0]?.includes("allowed")) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const parentLines = parentCtx.widgetCalls.at(-1)?.lines;
+  assert.equal(Array.isArray(parentLines), true);
+  assert.match(parentLines[0], /Model-reviewer · allowed · subagent · bash/);
+  assert.equal(parentLines[1], "Target: git status");
+  assert.equal(parentLines[2], "Reason: Subagent read-only git inspection");
+  parentWidget.reset(parentCtx.ctx.ui);
 });
