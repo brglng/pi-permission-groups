@@ -32,7 +32,8 @@ export type ModelReviewerConfig = {
   failureMode: "deny" | "fallback";
   reviewFileEdits: boolean;
   minConfidence?: number;
-  widgetHideDelayMs: number;
+  widgetAutoHide: boolean;
+  widgetIdleDelayMs: number;
   auditEnabled: boolean;
   auditFile?: string;
 };
@@ -49,7 +50,8 @@ export const DEFAULT_MODEL_REVIEWER_CONFIG: Readonly<ModelReviewerConfig> = Obje
   retryDelayMs: 1_000,
   failureMode: "deny",
   reviewFileEdits: false,
-  widgetHideDelayMs: 0,
+  widgetAutoHide: false,
+  widgetIdleDelayMs: 8_000,
   auditEnabled: true,
 });
 
@@ -68,7 +70,8 @@ const VALID_CONFIG_KEYS = new Set([
   "failureMode",
   "reviewFileEdits",
   "minConfidence",
-  "widgetHideDelayMs",
+  "widgetAutoHide",
+  "widgetIdleDelayMs",
   "auditEnabled",
   "auditFile",
 ]);
@@ -341,12 +344,19 @@ export function validateModelReviewerConfig(
     }
     minConfidence = raw.minConfidence;
   }
-  let widgetHideDelayMs = DEFAULT_MODEL_REVIEWER_CONFIG.widgetHideDelayMs;
-  if (raw.widgetHideDelayMs !== undefined) {
-    if (typeof raw.widgetHideDelayMs !== "number" || !Number.isInteger(raw.widgetHideDelayMs) || raw.widgetHideDelayMs < 0 || raw.widgetHideDelayMs > MAX_TIMER_MS) {
-      throw new Error(`${ctx.location}.widgetHideDelayMs: expected a non-negative integer <= ${MAX_TIMER_MS}`);
+  let widgetAutoHide = DEFAULT_MODEL_REVIEWER_CONFIG.widgetAutoHide;
+  if (raw.widgetAutoHide !== undefined) {
+    if (typeof raw.widgetAutoHide !== "boolean") {
+      throw new Error(`${ctx.location}.widgetAutoHide: expected a boolean`);
     }
-    widgetHideDelayMs = raw.widgetHideDelayMs;
+    widgetAutoHide = raw.widgetAutoHide;
+  }
+  let widgetIdleDelayMs = DEFAULT_MODEL_REVIEWER_CONFIG.widgetIdleDelayMs;
+  if (raw.widgetIdleDelayMs !== undefined) {
+    if (typeof raw.widgetIdleDelayMs !== "number" || !Number.isInteger(raw.widgetIdleDelayMs) || raw.widgetIdleDelayMs < 0 || raw.widgetIdleDelayMs > MAX_TIMER_MS) {
+      throw new Error(`${ctx.location}.widgetIdleDelayMs: expected a non-negative integer <= ${MAX_TIMER_MS}`);
+    }
+    widgetIdleDelayMs = raw.widgetIdleDelayMs;
   }
   let auditEnabled = DEFAULT_MODEL_REVIEWER_CONFIG.auditEnabled;
   if (raw.auditEnabled !== undefined) {
@@ -375,7 +385,8 @@ export function validateModelReviewerConfig(
     failureMode,
     reviewFileEdits,
     ...(minConfidence !== undefined ? { minConfidence } : {}),
-    widgetHideDelayMs,
+    widgetAutoHide,
+    widgetIdleDelayMs,
     auditEnabled,
     ...(auditFile ? { auditFile } : {}),
   });
@@ -2144,16 +2155,54 @@ function formatStatusLine(
   state: ModelReviewerDisplayState,
   statusLabel: string,
   modelLabel: string | undefined,
-  suffixParts: readonly (string | undefined)[],
+  kind: string | undefined,
+  target: string | undefined,
+  rightParts: readonly (string | undefined)[],
+  maxWidth?: number,
   theme?: Theme,
 ): string {
   const prefix = modelLabel ? `Model-reviewer · ${modelLabel} · ` : "Model-reviewer · ";
-  const tail = suffixParts.filter((part): part is string => Boolean(part)).join(" · ");
-  const suffix = tail ? ` · ${tail}` : "";
+  const kindSuffix = kind ? ` · ${kind}` : "";
+  const rightTail = rightParts.filter((part): part is string => Boolean(part)).join(" · ");
+  const rightSuffix = rightTail ? ` · ${rightTail}` : "";
+  const normalizedTarget = target?.trim() ? target.replace(/\s+/g, " ").trim() : undefined;
+
   if (!theme) {
-    return compactText(`${prefix}${statusLabel}${suffix}`, 240);
+    const targetPart = normalizedTarget ? ` · ${compactText(normalizedTarget, 120)}` : "";
+    return `${prefix}${statusLabel}${kindSuffix}${targetPart}${rightSuffix}`;
   }
-  return theme.fg("dim", prefix) + theme.fg(outcomeThemeColor(state), statusLabel) + theme.fg("dim", suffix);
+
+  const leftRendered =
+    theme.fg("dim", prefix) +
+    theme.fg(outcomeThemeColor(state), statusLabel) +
+    (kindSuffix ? theme.fg("dim", kindSuffix) : "");
+  const rightRendered = rightSuffix ? theme.fg("dim", rightSuffix) : "";
+
+  if (maxWidth === undefined) {
+    const targetRendered = normalizedTarget ? theme.fg("dim", ` · ${normalizedTarget}`) : "";
+    return `${leftRendered}${targetRendered}${rightRendered}`;
+  }
+
+  const safeWidth = Math.max(1, maxWidth);
+  const leftWidth = visibleWidth(leftRendered);
+  const rightWidth = visibleWidth(rightRendered);
+
+  if (normalizedTarget) {
+    const availableForTarget = safeWidth - leftWidth - rightWidth - 3;
+    if (availableForTarget >= 2) {
+      const truncatedTarget = truncateToWidth(normalizedTarget, availableForTarget, "…");
+      return `${leftRendered}${theme.fg("dim", ` · ${truncatedTarget}`)}${rightRendered}`;
+    }
+  }
+
+  if (leftWidth + rightWidth <= safeWidth) {
+    return `${leftRendered}${rightRendered}`;
+  }
+  if (rightWidth > 0 && rightWidth < safeWidth) {
+    const availableForLeft = safeWidth - rightWidth;
+    return `${truncateToWidth(leftRendered, availableForLeft, "…")}${rightRendered}`;
+  }
+  return truncateToWidth(`${leftRendered}${rightRendered}`, safeWidth, "…");
 }
 
 export type ModelReviewerWidgetEvent =
@@ -2175,7 +2224,8 @@ export type ModelReviewerWidgetEvent =
       usage?: ModelReviewerUsage;
       durationMs: number;
       attempts: number;
-      hideDelayMs?: number;
+      autoHide?: boolean;
+      idleDelayMs?: number;
     };
 
 export class ModelReviewerWidgetController {
@@ -2190,7 +2240,7 @@ export class ModelReviewerWidgetController {
     this.activeReviewing = false;
     this.clearTimer();
     this.lastUi = ctx.ui;
-    this.render(ctx, "idle", "idle", modelLabel ? formatModelLabel(modelLabel) : undefined, []);
+    this.render(ctx, "idle", "idle", modelLabel ? formatModelLabel(modelLabel) : undefined, undefined, undefined, []);
   }
 
   begin(ctx: ReviewContext, kind: string, target: string | undefined, modelLabel: string): number {
@@ -2198,8 +2248,7 @@ export class ModelReviewerWidgetController {
     const gen = ++this.generation;
     this.activeReviewing = true;
     this.lastUi = ctx.ui;
-    const normalizedTarget = target?.trim() ? target.replace(/\s+/g, " ").trim() : undefined;
-    this.render(ctx, "reviewing", "reviewing", formatModelLabel(modelLabel), [kind, normalizedTarget]);
+    this.render(ctx, "reviewing", "reviewing", formatModelLabel(modelLabel), kind, target, []);
     return gen;
   }
 
@@ -2215,22 +2264,22 @@ export class ModelReviewerWidgetController {
       usage?: ModelReviewerUsage;
       durationMs: number;
       attempts: number;
-      hideDelayMs?: number;
+      autoHide?: boolean;
+      idleDelayMs?: number;
     },
   ): void {
     if (gen !== this.generation) return;
     this.activeReviewing = false;
     this.clearTimer();
     this.lastUi = ctx.ui;
-    const normalizedTarget = info.target?.trim() ? info.target.replace(/\s+/g, " ").trim() : undefined;
     this.render(
       ctx,
       info.outcome,
       outcomeVerb(info.outcome),
       formatModelLabel(info.model),
+      info.kind,
+      info.target,
       [
-        info.kind,
-        normalizedTarget,
         formatUsageLine(info.usage),
         formatDuration(info.durationMs),
         info.attempts > 1 ? `${info.attempts} calls` : undefined,
@@ -2238,12 +2287,16 @@ export class ModelReviewerWidgetController {
       info.rationale,
     );
 
-    const hideDelayMs = info.hideDelayMs ?? 0;
-    if (hideDelayMs > 0) {
+    const idleDelayMs = info.idleDelayMs ?? 0;
+    if (idleDelayMs > 0) {
       this.dismissTimer = setTimeout(() => {
         if (gen !== this.generation) return;
-        this.clearWidget(ctx.ui);
-      }, hideDelayMs);
+        if (info.autoHide) {
+          this.clearWidget(ctx.ui);
+        } else {
+          this.idle(ctx, info.model);
+        }
+      }, idleDelayMs);
       this.dismissTimer.unref?.();
     }
   }
@@ -2269,7 +2322,8 @@ export class ModelReviewerWidgetController {
       usage?: ModelReviewerUsage;
       durationMs: number;
       attempts: number;
-      hideDelayMs?: number;
+      autoHide?: boolean;
+      idleDelayMs?: number;
     },
   ): void {
     const existing = this.remoteGenerations.get(reviewId);
@@ -2310,14 +2364,16 @@ export class ModelReviewerWidgetController {
     state: ModelReviewerDisplayState,
     statusLabel: string,
     modelLabel: string | undefined,
-    suffixParts: readonly (string | undefined)[],
+    kind: string | undefined,
+    target: string | undefined,
+    rightParts: readonly (string | undefined)[],
     rationaleLine?: string,
   ): void {
     if (!ctx.hasUI || !ctx.ui || typeof ctx.ui.setWidget !== "function") return;
     const normalizedReason = rationaleLine?.trim() ? compactText(rationaleLine, 400) : undefined;
     try {
       if (ctx.mode === "rpc") {
-        const status = formatStatusLine(state, statusLabel, modelLabel, suffixParts);
+        const status = formatStatusLine(state, statusLabel, modelLabel, kind, target, rightParts);
         ctx.ui.setWidget(MODEL_REVIEWER_WIDGET_KEY, [normalizedReason ?? "", status], { placement: "aboveEditor" });
         return;
       }
@@ -2332,7 +2388,7 @@ export class ModelReviewerWidgetController {
             const out: string[] = normalizedReason
               ? [...new Text(theme.fg("dim", normalizedReason), 0, 0).render(safeWidth)]
               : [""];
-            out.push(truncateToWidth(formatStatusLine(state, statusLabel, modelLabel, suffixParts, theme), safeWidth, "…"));
+            out.push(formatStatusLine(state, statusLabel, modelLabel, kind, target, rightParts, safeWidth, theme));
             return out;
           },
           invalidate() {},
@@ -2437,7 +2493,8 @@ export function createModelReviewer(
           usage: Object.keys(totalUsage).length > 0 ? totalUsage : undefined,
           durationMs,
           attempts,
-          hideDelayMs: config.widgetHideDelayMs,
+          autoHide: config.widgetAutoHide,
+          idleDelayMs: config.widgetIdleDelayMs,
         } as const;
         widget.finish(ctx, widgetGen, finishPayload);
         try {
@@ -2655,7 +2712,8 @@ export function createModelReviewer(
               usage: Object.keys(totalUsage).length > 0 ? totalUsage : undefined,
               durationMs,
               attempts,
-              hideDelayMs: config.widgetHideDelayMs,
+              autoHide: config.widgetAutoHide,
+              idleDelayMs: config.widgetIdleDelayMs,
             } as const;
             widget.finish(ctx, widgetGen, finishPayload);
             try {

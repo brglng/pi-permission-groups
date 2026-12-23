@@ -631,7 +631,8 @@ Reviewers are configured as a strict single linked list under top-level `"review
 | `failureMode` | `"deny" \| "fallback"` | `"deny"` | Outcome when the reviewer is unavailable or fails after retries. |
 | `reviewFileEdits` | `boolean` | `false` | Whether to send `write` and `edit` tool calls to the model. When `false`, immediately returns `fallback` (e.g. to `pi2.nvim` or `ask`). |
 | `minConfidence` | `number` (`0`–`1`) | unset | For decision (`classifier`) models, downgrades `allow` to `fallback` when `outcome` confidence is below this threshold. |
-| `widgetHideDelayMs` | `number` | `0` | Delay in milliseconds before hiding the above-editor widget after a review finishes. `0` (default) keeps the widget visible and displays `idle` when no review is active. |
+| `widgetAutoHide` | `boolean` | `false` | Whether to automatically hide the above-editor widget when idle. When `false` (default), the widget stays visible and shows `idle` when no review is active. |
+| `widgetIdleDelayMs` | `number` | `8000` | Delay in milliseconds after a review finishes before returning the widget to `idle` (or hiding it when `widgetAutoHide` is `true`). `0` keeps the last review visible until the next review. |
 | `auditEnabled` | `boolean` | `true` | Write redacted JSONL audit entries (`0o600`). |
 | `auditFile` | `string` | `~/.pi/agent/extensions/pi-permission-groups/model-reviewer-audit.jsonl` | Custom audit log path. |
 

@@ -33,7 +33,8 @@ export type ModelReviewerWidgetRelayEvent =
       usage?: ModelReviewerWidgetRelayUsage;
       durationMs: number;
       attempts: number;
-      hideDelayMs?: number;
+      autoHide?: boolean;
+      idleDelayMs?: number;
     };
 export type ApprovalRequest = { cwd: string; tool: string; input: Record<string, unknown>; sessionDescription: string; reviewTarget?: string;
   pi2DiffReview?: boolean;
@@ -124,7 +125,8 @@ function validWidgetEvent(value: unknown): value is ModelReviewerWidgetRelayEven
       (value.usage === undefined || validWidgetUsage(value.usage)) &&
       typeof value.durationMs === "number" && Number.isFinite(value.durationMs) && value.durationMs >= 0 &&
       typeof value.attempts === "number" && Number.isInteger(value.attempts) && value.attempts >= 0 &&
-      (value.hideDelayMs === undefined || (typeof value.hideDelayMs === "number" && Number.isInteger(value.hideDelayMs) && value.hideDelayMs >= 0));
+      (value.autoHide === undefined || typeof value.autoHide === "boolean") &&
+      (value.idleDelayMs === undefined || (typeof value.idleDelayMs === "number" && Number.isInteger(value.idleDelayMs) && value.idleDelayMs >= 0));
   }
   return false;
 }

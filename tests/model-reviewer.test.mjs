@@ -137,7 +137,8 @@ test("model-reviewer config defaults (timeoutMs=300000, retries=10) and validati
   assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.modelType, "auto");
   assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.retryDelayMs, 1000);
   assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.reviewFileEdits, false);
-  assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.widgetHideDelayMs, 0);
+  assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.widgetAutoHide, false);
+  assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.widgetIdleDelayMs, 8_000);
 
   const cfg = validateModelReviewerConfig({}, { location: "reviewers.model-reviewer", name: "model-reviewer" });
   assert.deepEqual(cfg, DEFAULT_MODEL_REVIEWER_CONFIG);
@@ -204,15 +205,16 @@ test("model-reviewer config defaults (timeoutMs=300000, retries=10) and validati
   assert.throws(() => validateModelReviewerConfig({ reasoning: "low" }, { location: "reviewers.model-reviewer", name: "model-reviewer" }), /unknown model-reviewer configuration key/);
   assert.throws(() => validateModelReviewerConfig({ thinkingLevel: "invalid" }, { location: "reviewers.model-reviewer", name: "model-reviewer" }), /thinkingLevel: expected one of/);
   assert.equal(
-    validateModelReviewerConfig({ widgetHideDelayMs: 5000 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }).widgetHideDelayMs,
+    validateModelReviewerConfig({ widgetAutoHide: true, widgetIdleDelayMs: 5000 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }).widgetIdleDelayMs,
     5000,
   );
-  assert.throws(() => validateModelReviewerConfig({ widgetHideDelayMs: -1 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }), /widgetHideDelayMs: expected a non-negative integer/);
-  assert.throws(() => validateModelReviewerConfig({ widgetHideDelayMs: 1.5 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }), /widgetHideDelayMs: expected a non-negative integer/);
+  assert.throws(() => validateModelReviewerConfig({ widgetAutoHide: "yes" }, { location: "reviewers.model-reviewer", name: "model-reviewer" }), /widgetAutoHide: expected a boolean/);
+  assert.throws(() => validateModelReviewerConfig({ widgetIdleDelayMs: -1 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }), /widgetIdleDelayMs: expected a non-negative integer/);
+  assert.throws(() => validateModelReviewerConfig({ widgetIdleDelayMs: 1.5 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }), /widgetIdleDelayMs: expected a non-negative integer/);
   assert.throws(() => validateModelReviewerConfig({ retries: -1 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }), /non-negative integer/);
   assert.throws(() => validateModelReviewerConfig({ retryDelayMs: -5 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }), /non-negative integer/);
   assert.equal(
-    validateModelReviewerConfig({ timeoutMs: 2_147_483_647, retryDelayMs: 2_147_483_647, widgetHideDelayMs: 2_147_483_647 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }).timeoutMs,
+    validateModelReviewerConfig({ timeoutMs: 2_147_483_647, retryDelayMs: 2_147_483_647, widgetIdleDelayMs: 2_147_483_647 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }).timeoutMs,
     2_147_483_647,
   );
   assert.throws(
@@ -224,8 +226,8 @@ test("model-reviewer config defaults (timeoutMs=300000, retries=10) and validati
     /retryDelayMs: expected a non-negative integer <= 2147483647/,
   );
   assert.throws(
-    () => validateModelReviewerConfig({ widgetHideDelayMs: 2_147_483_648 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }),
-    /widgetHideDelayMs: expected a non-negative integer <= 2147483647/,
+    () => validateModelReviewerConfig({ widgetIdleDelayMs: 2_147_483_648 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }),
+    /widgetIdleDelayMs: expected a non-negative integer <= 2147483647/,
   );
   assert.throws(() => validateModelReviewerConfig({ failureMode: "ask" }, { location: "reviewers.model-reviewer", name: "model-reviewer" }), /"deny" or "fallback"/);
 
@@ -359,10 +361,10 @@ test("model-reviewer omits rationale from widget, posts outcome/target/rationale
   const finishedRendered = renderedCalls[1].lines(null, mockTheme).render(200);
   assert.equal(reviewingRendered.length, 2);
   assert.equal(reviewingRendered[0], "");
-  assert.ok(reviewingRendered[1].includes("<dim>Model-reviewer · claude-sonnet:low · </dim><accent>reviewing</accent><dim> · tool.bash · curl https://example.com"));
+  assert.ok(reviewingRendered[1].includes("<dim>Model-reviewer · claude-sonnet:low · </dim><accent>reviewing</accent><dim> · tool.bash</dim><dim> · curl https://example.com"));
   assert.equal(finishedRendered.length, 2);
   assert.ok(finishedRendered[0].includes("<dim>Detailed rationale text"));
-  assert.ok(finishedRendered[1].includes("<dim>Model-reviewer · claude-sonnet:low · </dim><success>allowed</success><dim> · tool.bash · curl https://example.com"));
+  assert.ok(finishedRendered[1].includes("<dim>Model-reviewer · claude-sonnet:low · </dim><success>allowed</success><dim> · tool.bash</dim><dim> · curl https://example.com"));
   assert.ok(finishedRendered[1].includes("4 calls"));
 
   // Recorded tool-call review renders as dim inline text attached to tool result.
@@ -664,7 +666,7 @@ test("model-reviewer falls back on write/edit by default and reviews them when r
   assert.equal(recordedResults.length, 3);
 });
 
-test("model-reviewer widget shows idle, target, reason, colored status, and respects widgetHideDelayMs", async () => {
+test("model-reviewer widget shows idle, target, reason, colored status, and respects widgetAutoHide / widgetIdleDelayMs", async () => {
   const widget = new ModelReviewerWidgetController();
   const mockTheme = { fg: (color, text) => `<${color}>${text}</${color}>` };
   const { ctx, widgetCalls, notifyCalls } = makeCtx();
@@ -676,7 +678,7 @@ test("model-reviewer widget shows idle, target, reason, colored status, and resp
   const idleRendered = idleLatest.lines(null, mockTheme).render(200);
   assert.equal(idleRendered.length, 2);
   assert.equal(idleRendered[0], "");
-  assert.equal(idleRendered[1], "<dim>Model-reviewer · gpt-5 · </dim><dim>idle</dim><dim></dim>");
+  assert.equal(idleRendered[1], "<dim>Model-reviewer · gpt-5 · </dim><dim>idle</dim>");
 
   const cases = [
     ["allow", "success", "allowed"],
@@ -700,7 +702,7 @@ test("model-reviewer widget shows idle, target, reason, colored status, and resp
     const rendered = latest.lines(null, mockTheme).render(200);
     assert.equal(rendered.length, 2);
     assert.equal(rendered[0].trim(), `<dim>Reason for ${outcome}</dim>`);
-    assert.ok(rendered[1].includes(`<dim>Model-reviewer · gpt-5 · </dim><${color}>${verb}</${color}><dim> · tool · echo hi`));
+    assert.ok(rendered[1].includes(`<dim>Model-reviewer · gpt-5 · </dim><${color}>${verb}</${color}><dim> · tool</dim><dim> · echo hi</dim>`));
   }
   widget.reset(ctx.ui);
 
@@ -727,7 +729,7 @@ test("model-reviewer widget shows idle, target, reason, colored status, and resp
   assert.deepEqual(rpc.widgetCalls.at(-1).lines, ["", "Model-reviewer · gpt-5 · idle"]);
   widget.reset(rpc.ctx.ui);
 
-  // hideDelayMs=0 keeps widget visible; hideDelayMs>0 hides after delay.
+  // idleDelayMs=0 keeps finished result visible.
   const keepCtx = makeCtx();
   const keepGen = widget.begin(keepCtx.ctx, "tool", "echo keep", "openai/gpt-5");
   widget.finish(keepCtx.ctx, keepGen, {
@@ -738,12 +740,35 @@ test("model-reviewer widget shows idle, target, reason, colored status, and resp
     model: "openai/gpt-5",
     durationMs: 5,
     attempts: 1,
-    hideDelayMs: 0,
+    autoHide: false,
+    idleDelayMs: 0,
   });
   await new Promise((resolve) => setTimeout(resolve, 35));
-  assert.notEqual(keepCtx.widgetCalls.at(-1).lines, undefined);
+  const keepLines = keepCtx.widgetCalls.at(-1).lines(null, mockTheme).render(200);
+  assert.ok(keepLines[1].includes("allowed"));
   widget.reset(keepCtx.ctx.ui);
 
+  // autoHide=false with idleDelayMs>0 transitions to idle after delay.
+  const idleCtx = makeCtx();
+  const idleGen = widget.begin(idleCtx.ctx, "tool", "echo idle", "openai/gpt-5");
+  widget.finish(idleCtx.ctx, idleGen, {
+    outcome: "allow",
+    kind: "tool",
+    target: "echo idle",
+    rationale: "Safe",
+    model: "openai/gpt-5",
+    durationMs: 5,
+    attempts: 1,
+    autoHide: false,
+    idleDelayMs: 20,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  const afterIdleLines = idleCtx.widgetCalls.at(-1).lines(null, mockTheme).render(200);
+  assert.equal(afterIdleLines[0], "");
+  assert.equal(afterIdleLines[1], "<dim>Model-reviewer · gpt-5 · </dim><dim>idle</dim>");
+  widget.reset(idleCtx.ctx.ui);
+
+  // autoHide=true with idleDelayMs>0 hides widget after delay.
   const hideCtx = makeCtx();
   const hideGen = widget.begin(hideCtx.ctx, "tool", "echo hide", "openai/gpt-5");
   widget.finish(hideCtx.ctx, hideGen, {
@@ -754,7 +779,8 @@ test("model-reviewer widget shows idle, target, reason, colored status, and resp
     model: "openai/gpt-5",
     durationMs: 5,
     attempts: 1,
-    hideDelayMs: 20,
+    autoHide: true,
+    idleDelayMs: 20,
   });
   await new Promise((resolve) => setTimeout(resolve, 60));
   assert.equal(hideCtx.widgetCalls.at(-1).lines, undefined);
@@ -1075,18 +1101,21 @@ test("model-reviewer widget truncates overflowing Target to one line and re-inse
     target: "echo " + "y".repeat(120),
     rationale: "Safe command",
     model: "openai/gpt-5",
-    durationMs: 10,
+    usage: { input: 1200, output: 45 },
+    durationMs: 1300,
     attempts: 1,
-    hideDelayMs: 0,
+    autoHide: false,
+    idleDelayMs: 0,
   });
   assert.deepEqual([...widgetOrder.keys()], ["other-ext", "another-ext", "model-reviewer"]);
-  const renderedFinish = widgetCalls.at(-1).lines(null, mockTheme).render(48);
+  const renderedFinish = widgetCalls.at(-1).lines(null, mockTheme).render(80);
   assert.equal(renderedFinish.length, 2);
   assert.equal(stripVTControlCharacters(renderedFinish[0]).trim(), "Safe command");
   const plainFinishStatus = stripVTControlCharacters(renderedFinish[1]);
   assert.ok(plainFinishStatus.startsWith("Model-reviewer · gpt-5 · allowed · tool · echo"));
-  assert.ok(plainFinishStatus.length <= 48);
-  assert.ok(plainFinishStatus.endsWith("…"));
+  assert.ok(plainFinishStatus.includes("…"));
+  assert.ok(plainFinishStatus.endsWith("· 1.2k in · 45 out · 1.3s"));
+  assert.ok(plainFinishStatus.length <= 80);
   widget.reset(ctx.ui);
 });
 

@@ -631,7 +631,8 @@ Pi 可能会在一批工具调用实际开始前就先把它们全部批准。
 | `failureMode` | `"deny" \| "fallback"` | `"deny"` | 模型不可用或重试耗尽时的处理方式。 |
 | `reviewFileEdits` | `boolean` | `false` | 是否将 `write` 和 `edit` 交由模型审批；默认 `false`，直接返回 `fallback`（例如交给 `pi2.nvim` 或 `ask`）。 |
 | `minConfidence` | `number`（`0`–`1`） | 未设置 | 对决策（`classifier`）模型生效：当 `allow` 裁决的 `outcome` 置信度低于该阈值时自动降级为 `fallback`。 |
-| `widgetHideDelayMs` | `number` | `0` | 审批完成后隐藏编辑器上方 Widget 的延迟时间（毫秒）；`0` 表示不隐藏（默认），不隐藏且无审批任务时显示为 `idle`。 |
+| `widgetAutoHide` | `boolean` | `false` | 空闲时是否自动隐藏编辑器上方 Widget；默认 `false`（保持显示为 `idle`）。 |
+| `widgetIdleDelayMs` | `number` | `8000` | 审批完成后延迟多少毫秒回到 `idle` 状态（当 `widgetAutoHide` 为 `true` 时改为隐藏）；`0` 表示保持显示上次审批结果。 |
 | `auditEnabled` | `boolean` | `true` | 是否写入脱敏 JSONL 审计日志（权限 `0o600`）。 |
 | `auditFile` | `string` | `~/.pi/agent/extensions/pi-permission-groups/model-reviewer-audit.jsonl` | 自定义审计日志路径。 |
 

@@ -1694,7 +1694,7 @@ export default function permission(pi: ExtensionAPI) {
 
   function syncModelReviewerWidget(ctx: ExtensionContext | undefined, activePolicy: Policy | undefined): void {
     const compiled = activePolicy?.reviewers.get("model-reviewer")?.config as ModelReviewerConfig | undefined;
-    if (ctx?.hasUI && compiled && compiled.widgetHideDelayMs === 0) {
+    if (ctx?.hasUI && compiled && !compiled.widgetAutoHide) {
       const reviewCtx = makeReviewContext(ctx, ctx.cwd);
       modelReviewerWidget.idle(reviewCtx, resolveModelReviewerDisplayModel(reviewCtx, compiled));
     } else {
