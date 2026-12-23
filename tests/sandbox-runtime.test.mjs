@@ -1013,6 +1013,7 @@ test("shipped optional socket configuration requires its declaring group's envir
   for (const file of ["api.ts", "model-reviewer.ts", "policy.ts", "path-globs.ts", "sandbox-policy.ts"]) {
     copyFileSync(new URL(`../extensions/${file}`, import.meta.url), join(root, file));
   }
+  symlinkSync(new URL("../node_modules", import.meta.url), join(root, "node_modules"));
   const shipped = JSON.parse(readFileSync(new URL("../extensions/default-config.json", import.meta.url), "utf8"));
   assert.ok(shipped.groups.default.allowedEnvironmentVariables.includes("SSH_AUTH_SOCK"));
   delete shipped.groups.default.allowedEnvironmentVariables;
