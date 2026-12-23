@@ -843,11 +843,24 @@ function parseProjectReviewerOverlay(
     const location = `reviewers.${name}`;
     assertProjectReviewerAllowed(compiled, location, inherited, registryReviewers, allowOverride);
     const inheritedNode = inherited?.get(name);
-    if (!allowOverride && inheritedNode && compiled.fallback !== inheritedNode.fallback && compiled.fallback !== "ask" && compiled.fallback !== "deny") {
-      invalid(
-        `${location}.fallback`,
-        `project config cannot redirect reviewer ${JSON.stringify(name)} fallback unless allowProjectPolicyLooseningGlobal is true`,
-      );
+    if (!allowOverride) {
+      if (!inheritedNode) {
+        invalid(
+          location,
+          `project config cannot add reviewer ${JSON.stringify(name)} unless allowProjectPolicyLooseningGlobal is true`,
+        );
+      }
+      if (compiled.fallback !== inheritedNode.fallback) {
+        const allowedTightening =
+          compiled.fallback === "deny" ||
+          (compiled.fallback === "ask" && inheritedNode.fallback !== "deny");
+        if (!allowedTightening) {
+          invalid(
+            `${location}.fallback`,
+            `project config cannot redirect reviewer ${JSON.stringify(name)} fallback unless allowProjectPolicyLooseningGlobal is true`,
+          );
+        }
+      }
     }
   }
   return parsed;
@@ -1092,6 +1105,68 @@ function assertProjectCustomTypesAllowed(
   }
 }
 
+function assertProjectDefaultGroupCustomTypesAllowed(
+  defaultGroup: string,
+  groups: ReadonlyMap<string, Group>,
+  projectCompiledTargets: ReadonlySet<string>,
+  inherited: { defaultGroup?: string; groups: ReadonlyMap<string, Group> },
+  registryTypes: ReadonlyMap<string, PolicyTypeDefinition<any, any>>,
+  allowLoosening: boolean,
+): void {
+  if (allowLoosening) return;
+  const location = "config.defaultGroup";
+  for (const [typeName, typeDef] of registryTypes) {
+    const globalCandidate = inherited.defaultGroup ? `${inherited.defaultGroup}.${typeName}` : undefined;
+    const globalTarget = globalCandidate && inherited.groups.get(globalCandidate)?.type === typeName
+      ? globalCandidate
+      : (typeDef.defaultTarget && inherited.groups.get(typeDef.defaultTarget)?.type === typeName
+          ? typeDef.defaultTarget
+          : undefined);
+    const projectCandidate = `${defaultGroup}.${typeName}`;
+    const projectTarget = groups.get(projectCandidate)?.type === typeName
+      ? projectCandidate
+      : (typeDef.defaultTarget && groups.get(typeDef.defaultTarget)?.type === typeName
+          ? typeDef.defaultTarget
+          : undefined);
+    if (projectTarget === globalTarget) continue;
+    if (projectTarget && projectCompiledTargets.has(projectTarget)) continue;
+    if (projectTarget === undefined) {
+      invalid(
+        location,
+        `project defaultGroup ${JSON.stringify(defaultGroup)} drops global policy for type ${JSON.stringify(typeName)} unless allowProjectPolicyLooseningGlobal is true`,
+      );
+    }
+    if (typeof typeDef.isLooseningGlobal !== "function") {
+      invalid(
+        location,
+        `policy type ${JSON.stringify(typeName)} does not implement isLooseningGlobal; project defaultGroup cannot change its effective target`,
+      );
+    }
+    const projectCompiled = (groups.get(projectTarget) as CustomGroup).compiled;
+    const globalCompiled = globalTarget ? (inherited.groups.get(globalTarget) as CustomGroup).compiled : undefined;
+    let loosens: unknown;
+    try {
+      loosens = typeDef.isLooseningGlobal(projectCompiled, globalCompiled, {
+        location,
+        type: typeName,
+        projectTarget,
+        ...(globalTarget ? { globalTarget } : {}),
+      });
+    } catch (error) {
+      invalid(location, error instanceof Error ? error.message : String(error));
+    }
+    if (typeof loosens !== "boolean") {
+      invalid(location, `policy type ${JSON.stringify(typeName)}.isLooseningGlobal must return a boolean`);
+    }
+    if (loosens) {
+      invalid(
+        location,
+        `project defaultGroup ${JSON.stringify(defaultGroup)} loosens global policy for type ${JSON.stringify(typeName)} unless allowProjectPolicyLooseningGlobal is true`,
+      );
+    }
+  }
+}
+
 function parseConfig(
   value: unknown,
   global: boolean,
@@ -1114,6 +1189,7 @@ function parseConfig(
   }
   const groupNames = new Set(inherited?.groupNames);
   const groups = new Map(inherited?.groups);
+  const projectCompiledTargets = new Set<string>();
   for (const [groupName, definition] of root.has("groups") ? entries(root.get("groups"), "groups") : []) {
     const location = `groups.${groupName}`;
     if (groupNames.has(groupName)) invalid(location, `cannot redefine group ${JSON.stringify(groupName)}`);
@@ -1122,7 +1198,10 @@ function parseConfig(
       assertProjectCustomTypesAllowed(compiled, inherited, registryTypes, allowProjectLoosening);
     }
     groupNames.add(groupName);
-    for (const [targetId, entry] of compiled) groups.set(targetId, entry);
+    for (const [targetId, entry] of compiled) {
+      groups.set(targetId, entry);
+      if (!global) projectCompiledTargets.add(targetId);
+    }
   }
 
   const reviewers = root.has("reviewers")
@@ -1138,6 +1217,9 @@ function parseConfig(
     defaultGroup = target(root.get("defaultGroup"), at);
     if (isReadOnlyAction(defaultGroup)) invalid(at, `${defaultGroup} is a reserved filesystem action`);
     if (!groupNames.has(defaultGroup)) invalid(at, `unknown group ${JSON.stringify(defaultGroup)}`);
+    if (!global && inherited) {
+      assertProjectDefaultGroupCustomTypesAllowed(defaultGroup, groups, projectCompiledTargets, inherited, registryTypes, allowProjectLoosening);
+    }
   }
 
   const allRegisteredReviewers = new Set<string>([...BUILTIN_REVIEWERS, ...registryReviewers.keys()]);
@@ -1917,6 +1999,21 @@ function sandboxPolicy(
               target: customAction,
               isTerminal: true,
               action: customAction,
+              origin: decidingOrigin,
+              specificity,
+              exactLiteral: !uncertain && exactLiteral,
+              selectors: selector && [selector],
+            };
+            break;
+          }
+          if (evaluated.targetType === "reviewer" && reviewers.has(evaluated.target)) {
+            const decidingGroup = (evaluated.policy ? groups.get(evaluated.policy) : undefined) ?? groups.get(currentTarget);
+            const decidingOrigin = (decidingGroup ? origins.get(decidingGroup) : undefined) ?? origin;
+            decision = {
+              target: evaluated.target,
+              isTerminal: false,
+              targetType: "reviewer",
+              action: evaluated.target,
               origin: decidingOrigin,
               specificity,
               exactLiteral: !uncertain && exactLiteral,

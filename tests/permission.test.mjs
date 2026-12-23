@@ -8026,3 +8026,31 @@ test("Pi SDK session retains other extensions' system prompt modifications along
     session.dispose();
   }
 });
+
+test("forwarded explicit ask in TUI parent with pi2.nvim fallback allow still prompts", relayTestOptions, async (t) => {
+  const askPolicy = {
+    defaultGroup: "entry",
+    reviewers: {
+      "pi2.nvim": { fallback: "allow" },
+    },
+    groups: {
+      entry: {
+        tool: { write: "ask", edit: "ask" },
+        sandbox: "default.sandbox",
+      },
+    },
+  };
+  const root = setup(askPolicy, "tui");
+  const parent = root.startRelay(t);
+  const child = localChild(parent, { hasUI: false });
+  mkdirSync(child.workspace);
+  const input = { path: "explicit-ask.txt", content: "should prompt" };
+  const shown = root.nextDialog(t.signal);
+  const pending = child.call("write", input);
+  const dialog = await shown;
+  assert.equal(dialog.kind, "custom", "TUI parent must prompt for forwarded explicit ask instead of auto-allowing via pi2.nvim fallback");
+  dialog.key("d");
+  const result = await pending;
+  assert.equal(result?.block, true);
+  assert.equal(existsSync(join(child.workspace, input.path)), false);
+});

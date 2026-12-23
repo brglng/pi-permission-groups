@@ -28,6 +28,10 @@ import { requestScopedApproval, serveApprovals } from "../extensions/approval-re
 import { emptySessionRules, loadPolicy, PolicyConfigurationError, updateSessionRules } from "../extensions/policy.ts";
 import { isApprovalScope, selectionKey } from "../extensions/session-state.ts";
 
+// Ensure unit tests never connect to a live parent session relay when run inside a subagent.
+delete process.env.PI_SUBAGENT_CHILD;
+delete process.env.PI_SUBAGENT_PARENT_SESSION;
+
 const agentDirKey = "PI_CODING_AGENT_DIR";
 const originalAgentDir = process.env[agentDirKey];
 let dirs;
@@ -1806,4 +1810,515 @@ test("reviewer context, request metadata, fallback reason propagation, and termi
   assert.equal(decisions[0].kind, "custom");
   assert.equal(decisions[0].decision, "allow");
   assert.equal(decisions[0].source, "reviewer");
+});
+
+test("reviewer-selected sandbox is enforced for non-shell tools", async (t) => {
+  registerReviewer({
+    name: "route.strict",
+    isLooseningGlobal: () => false,
+    review: () => ({ decision: "fallback" }),
+  });
+  config("global", {
+    defaultGroup: "entry",
+    reviewers: {
+      "route.strict": { fallback: "strict.sandbox" },
+    },
+    groups: {
+      entry: {
+        tool: { read: "route.strict" },
+        sandbox: {
+          filesystem: { ".": "allow", "**": "allow" },
+        },
+      },
+      strict: {
+        sandbox: {
+          filesystem: { "secret.txt": "deny", "public.txt": "allow" },
+        },
+      },
+    },
+  });
+  writeFileSync(join(dirs.project, "secret.txt"), "top secret");
+  writeFileSync(join(dirs.project, "public.txt"), "hello");
+
+  const hooks = new Map();
+  const registeredTools = new Map();
+  const pi = {
+    on(event, fn) {
+      const list = hooks.get(event) ?? [];
+      list.push(fn);
+      hooks.set(event, list);
+    },
+    registerCommand() {},
+    registerTool(def) { registeredTools.set(def.name, def); },
+    getAllTools: () => [...registeredTools.values()].map((t) => ({ name: t.name, parameters: t.parameters, sourceInfo: { path: realpathSync("extensions/permission.ts") } })),
+    getActiveTools: () => [...registeredTools.keys()],
+    setActiveTools() {},
+    appendEntry() {},
+    events: { on() {}, emit() {} },
+  };
+  permission(pi);
+  const ctx = {
+    cwd: dirs.project,
+    mode: "tui",
+    hasUI: true,
+    ui: { notify() {}, select: async () => "Deny", custom: async () => "Deny" },
+    isProjectTrusted: () => false,
+  };
+  for (const fn of hooks.get("session_start") ?? []) fn({ reason: "startup" }, ctx);
+  t.after(() => {
+    for (const fn of hooks.get("session_shutdown") ?? []) fn({ reason: "exit" }, ctx);
+  });
+
+  const toolCall = async (toolName, input) => {
+    for (const fn of hooks.get("tool_call") ?? []) {
+      const res = await fn({ toolName, toolCallId: `id-${Math.random()}`, input }, ctx);
+      if (res !== undefined) return res;
+    }
+  };
+
+  const denied = await toolCall("sandbox_read", { path: "secret.txt" });
+  assert.equal(denied?.block, true);
+  assert.match(denied?.reason ?? "", /Sandbox policy denied read read access/);
+
+  const allowed = await toolCall("sandbox_read", { path: "public.txt" });
+  assert.equal(allowed, undefined);
+});
+
+test("project reviewer replacement cannot bypass global loosening gate", () => {
+  // Global disables all reviewers; trusted project cannot add pi2.nvim with fallback allow or ask.
+  config("global", {
+    allowProjectPolicyLooseningGlobal: false,
+    reviewers: {},
+  });
+  config("project", {
+    reviewers: { "pi2.nvim": { fallback: "allow" } },
+  });
+  assert.throws(
+    () => loadPolicy(dirs.project, true),
+    /project config cannot add reviewer "pi2\.nvim" unless allowProjectPolicyLooseningGlobal is true/,
+  );
+  config("project", {
+    reviewers: { "pi2.nvim": {} },
+  });
+  assert.throws(
+    () => loadPolicy(dirs.project, true),
+    /project config cannot add reviewer "pi2\.nvim" unless allowProjectPolicyLooseningGlobal is true/,
+  );
+
+  // Global has pi2.nvim with fallback deny; trusted project cannot loosen fallback to ask or allow.
+  config("global", {
+    allowProjectPolicyLooseningGlobal: false,
+    reviewers: { "pi2.nvim": { fallback: "deny" } },
+  });
+  config("project", {
+    reviewers: { "pi2.nvim": { fallback: "ask" } },
+  });
+  assert.throws(
+    () => loadPolicy(dirs.project, true),
+    /project config cannot redirect reviewer "pi2\.nvim" fallback unless allowProjectPolicyLooseningGlobal is true/,
+  );
+  config("project", {
+    reviewers: { "pi2.nvim": { fallback: "allow" } },
+  });
+  assert.throws(
+    () => loadPolicy(dirs.project, true),
+    /project config cannot redirect reviewer "pi2\.nvim" fallback unless allowProjectPolicyLooseningGlobal is true/,
+  );
+  // Keeping deny is allowed.
+  config("project", {
+    reviewers: { "pi2.nvim": { fallback: "deny" } },
+  });
+  assert.equal(loadPolicy(dirs.project, true).reviewers.get("pi2.nvim")?.fallback, "deny");
+});
+
+test("changing project defaultGroup cannot bypass custom-type loosening checks", () => {
+  const regSecret = createRegistrar("ext-secret");
+  regSecret.registerType({
+    name: "secretPolicy",
+    defaultTarget: "extSecret.secretPolicy",
+    validateRules(raw) {
+      return { compiled: { mode: raw.mode } };
+    },
+    evaluate(compiled) {
+      return [{ target: compiled.mode, specificity: [0] }];
+    },
+    isLooseningGlobal(projectCompiled, globalCompiled) {
+      return projectCompiled.mode === "allow" && globalCompiled?.mode === "deny";
+    },
+  });
+  regSecret.registerGroup("extSecret", { secretPolicy: { mode: "allow" } });
+
+  config("global", {
+    allowProjectPolicyLooseningGlobal: false,
+    defaultGroup: "strict",
+    groups: {
+      strict: { secretPolicy: { mode: "deny" } },
+    },
+  });
+  config("project", { defaultGroup: "default" });
+  assert.throws(
+    () => loadPolicy(dirs.project, true),
+    /project defaultGroup "default" loosens global policy for type "secretPolicy" unless allowProjectPolicyLooseningGlobal is true/,
+  );
+
+  // With allowProjectPolicyLooseningGlobal: true, switching defaultGroup is permitted.
+  config("global", {
+    allowProjectPolicyLooseningGlobal: true,
+    defaultGroup: "strict",
+    groups: {
+      strict: { secretPolicy: { mode: "deny" } },
+    },
+  });
+  const allowed = loadPolicy(dirs.project, true);
+  assert.equal(allowed.evaluate("secretPolicy", {})?.target, "allow");
+
+  // Custom type omitting isLooseningGlobal fails closed if defaultGroup changes its effective target.
+  const regOpaque = createRegistrar("ext-opaque");
+  regOpaque.registerType({
+    name: "opaquePolicy",
+    defaultTarget: "extOpaque.opaquePolicy",
+    validateRules(raw) {
+      return { compiled: { mode: raw.mode } };
+    },
+    evaluate(compiled) {
+      return [{ target: compiled.mode, specificity: [0] }];
+    },
+  });
+  regOpaque.registerGroup("extOpaque", { opaquePolicy: { mode: "allow" } });
+  config("global", {
+    allowProjectPolicyLooseningGlobal: false,
+    defaultGroup: "strictOpaque",
+    groups: {
+      strictOpaque: { opaquePolicy: { mode: "deny" } },
+    },
+  });
+  config("project", { defaultGroup: "default" });
+  assert.throws(
+    () => loadPolicy(dirs.project, true),
+    /policy type "opaquePolicy" does not implement isLooseningGlobal/,
+  );
+});
+
+test("sandbox delegation through a custom type preserves named reviewers", () => {
+  registerReviewer({
+    name: "net.rev",
+    isLooseningGlobal: () => false,
+    review: () => ({ decision: "allow" }),
+  });
+  registerType({
+    name: "netGate",
+    validateRules(raw) {
+      return { compiled: { target: raw.target }, references: [raw.target] };
+    },
+    evaluate(compiled) {
+      return [{ target: compiled.target, specificity: [0] }];
+    },
+  });
+  config("global", {
+    defaultGroup: "entry",
+    reviewers: {
+      "net.rev": { fallback: "ask" },
+    },
+    groups: {
+      entry: {
+        netGate: { target: "net.rev" },
+        sandbox: {
+          network: { "example.com": "entry.netGate" },
+        },
+      },
+    },
+  });
+  const policy = loadPolicy(dirs.project, false);
+  assert.equal(policy.defaultSandbox().domain("example.com"), "net.rev");
+});
+
+test("late reviewer registration restores both policy enforcement and review() runner", async (t) => {
+  config("global", {
+    defaultGroup: "entry",
+    reviewers: {
+      "late.rev": { fallback: "ask" },
+    },
+    groups: {
+      entry: {
+        tool: { read: "review" },
+        sandbox: "default.sandbox",
+      },
+    },
+  });
+  const hooks = new Map();
+  const eventHandlers = new Map();
+  const pi = {
+    on(event, fn) {
+      const list = hooks.get(event) ?? [];
+      list.push(fn);
+      hooks.set(event, list);
+    },
+    registerCommand() {},
+    registerTool() {},
+    getAllTools: () => [],
+    getActiveTools: () => [],
+    setActiveTools() {},
+    appendEntry() {},
+    events: {
+      on(name, fn) {
+        const list = eventHandlers.get(name) ?? [];
+        list.push(fn);
+        eventHandlers.set(name, list);
+      },
+      emit(name, payload) {
+        for (const fn of eventHandlers.get(name) ?? []) fn(payload);
+      },
+    },
+  };
+  permission(pi);
+  const ctx = {
+    cwd: dirs.project,
+    mode: "tui",
+    hasUI: true,
+    ui: { notify() {}, select: async () => "Deny", custom: async () => "Deny" },
+    isProjectTrusted: () => false,
+  };
+  for (const fn of hooks.get("session_start") ?? []) fn({ reason: "startup" }, ctx);
+  t.after(() => {
+    for (const fn of hooks.get("session_shutdown") ?? []) fn({ reason: "exit" }, ctx);
+  });
+
+  // Initial load failed because late.rev was not yet registered.
+  assert.equal(getActivePolicy(), undefined);
+
+  // Late registration restores both active policy and review() runner.
+  pi.events.emit("pi-permission-groups:register", {
+    extensionId: "late-ext",
+    reviewers: [{
+      name: "late.rev",
+      isLooseningGlobal: () => false,
+      review: () => ({ decision: "allow", reason: "late ok" }),
+    }],
+  });
+  assert.ok(getActivePolicy());
+  const res = await review({ kind: "custom", cwd: dirs.project, type: "mcp", input: { op: "test" } });
+  assert.deepEqual(res, { decision: "allow", reviewer: "late.rev", reason: "late ok" });
+});
+
+test("in-flight reviewer cancellation and operator shell state revocation fail closed", async (t) => {
+  let resolvePending;
+  let notifyStarted;
+  let reviewerStarted = new Promise((r) => { notifyStarted = r; });
+  registerReviewer({
+    name: "slow.rev",
+    isLooseningGlobal: () => false,
+    review: () => new Promise((resolve) => {
+      resolvePending = () => resolve({ decision: "allow", reason: "late allow" });
+      notifyStarted();
+    }),
+  });
+  config("global", {
+    defaultGroup: "entry",
+    reviewers: {
+      "slow.rev": { fallback: "ask" },
+    },
+    groups: {
+      entry: {
+        tool: { read: "review" },
+        userShell: "review",
+        sandbox: "default.sandbox",
+      },
+    },
+  });
+  const hooks = new Map();
+  const pi = {
+    on(event, fn) {
+      const list = hooks.get(event) ?? [];
+      list.push(fn);
+      hooks.set(event, list);
+    },
+    registerCommand() {},
+    registerTool() {},
+    getAllTools: () => [],
+    getActiveTools: () => [],
+    setActiveTools() {},
+    appendEntry() {},
+    events: { on() {}, emit() {} },
+  };
+  permission(pi);
+  const ctx = {
+    cwd: dirs.project,
+    mode: "tui",
+    hasUI: true,
+    ui: { notify() {}, select: async () => "Deny", custom: async () => "Deny" },
+    isProjectTrusted: () => false,
+  };
+  for (const fn of hooks.get("session_start") ?? []) fn({ reason: "startup" }, ctx);
+  t.after(() => {
+    for (const fn of hooks.get("session_shutdown") ?? []) fn({ reason: "exit" }, ctx);
+  });
+
+  // 1. Aborting signal while reviewer is in flight denies even if reviewer resolves allow.
+  const controller = new AbortController();
+  const reviewPromise = review({ kind: "custom", cwd: dirs.project, type: "mcp", input: {} }, { signal: controller.signal });
+  await reviewerStarted;
+  controller.abort();
+  resolvePending();
+  const abortedResult = await reviewPromise;
+  assert.equal(abortedResult.decision, "deny");
+  assert.match(abortedResult.reason ?? "", /Review cancelled/);
+
+  // 2. State/policy reload while user_bash reviewer is in flight rejects the stale allow.
+  reviewerStarted = new Promise((r) => { notifyStarted = r; });
+  const userBashHook = (hooks.get("user_bash") ?? [])[0];
+  const bashPromise = userBashHook({ command: "echo hi", cwd: dirs.project }, ctx);
+  await reviewerStarted;
+  // Trigger reload to rotate session state version while review is pending.
+  for (const fn of hooks.get("session_start") ?? []) fn({ reason: "reload" }, ctx);
+  resolvePending();
+  await assert.rejects(bashPromise, /Permission state or working directory changed|Review cancelled/);
+});
+
+test("user_bash delayed reviewer fallback to allow userShell group fails closed after state reload", async (t) => {
+  let resolvePending;
+  let notifyStarted;
+  const reviewerStarted = new Promise((r) => { notifyStarted = r; });
+  registerReviewer({
+    name: "slow.fallback.rev",
+    isLooseningGlobal: () => false,
+    review: () => new Promise((resolve) => {
+      resolvePending = () => resolve({ decision: "fallback", reason: "timed out" });
+      notifyStarted();
+    }),
+  });
+  config("global", {
+    defaultGroup: "entry",
+    reviewers: {
+      "slow.fallback.rev": { fallback: "allowShell.userShell" },
+    },
+    groups: {
+      entry: {
+        tool: { read: "review" },
+        userShell: "review",
+        sandbox: "default.sandbox",
+      },
+      allowShell: {
+        userShell: "allow",
+      },
+    },
+  });
+  const hooks = new Map();
+  const pi = {
+    on(event, fn) {
+      const list = hooks.get(event) ?? [];
+      list.push(fn);
+      hooks.set(event, list);
+    },
+    registerCommand() {},
+    registerTool() {},
+    getAllTools: () => [],
+    getActiveTools: () => [],
+    setActiveTools() {},
+    appendEntry() {},
+    events: { on() {}, emit() {} },
+  };
+  permission(pi);
+  const ctx = {
+    cwd: dirs.project,
+    mode: "tui",
+    hasUI: true,
+    ui: { notify() {}, select: async () => "Deny", custom: async () => "Deny" },
+    isProjectTrusted: () => false,
+  };
+  for (const fn of hooks.get("session_start") ?? []) fn({ reason: "startup" }, ctx);
+  t.after(() => {
+    for (const fn of hooks.get("session_shutdown") ?? []) fn({ reason: "exit" }, ctx);
+  });
+
+  const userBashHook = (hooks.get("user_bash") ?? [])[0];
+  const bashPromise = userBashHook({ command: "echo hi", cwd: dirs.project }, ctx);
+  await reviewerStarted;
+  // Rotate session state version while reviewer is in flight before it falls back to allowShell.userShell.
+  for (const fn of hooks.get("session_start") ?? []) fn({ reason: "reload" }, ctx);
+  resolvePending();
+  await assert.rejects(bashPromise, /Permission state or working directory changed|Review cancelled/);
+});
+
+test("public review() without caller signal denies stale allow on session_shutdown and policy reload", async (t) => {
+  let resolvePending;
+  let notifyStarted;
+  let reviewerStarted = new Promise((r) => { notifyStarted = r; });
+  registerReviewer({
+    name: "slow.public.rev",
+    isLooseningGlobal: () => false,
+    review: () => new Promise((resolve) => {
+      resolvePending = () => resolve({ decision: "allow", reason: "stale allow" });
+      notifyStarted();
+    }),
+  });
+  config("global", {
+    defaultGroup: "entry",
+    reviewers: {
+      "slow.public.rev": { fallback: "ask" },
+    },
+    groups: {
+      entry: {
+        tool: { read: "review" },
+        sandbox: "default.sandbox",
+      },
+    },
+  });
+  const hooks = new Map();
+  const emittedDecisions = [];
+  const pi = {
+    on(event, fn) {
+      const list = hooks.get(event) ?? [];
+      list.push(fn);
+      hooks.set(event, list);
+    },
+    registerCommand() {},
+    registerTool() {},
+    getAllTools: () => [],
+    getActiveTools: () => [],
+    setActiveTools() {},
+    appendEntry() {},
+    events: {
+      on() {},
+      emit(name, payload) {
+        if (name === "pi-permission-groups:decision") emittedDecisions.push(payload);
+      },
+    },
+  };
+  permission(pi);
+  const ctx = {
+    cwd: dirs.project,
+    mode: "tui",
+    hasUI: true,
+    ui: { notify() {}, select: async () => "Deny", custom: async () => "Deny" },
+    isProjectTrusted: () => false,
+  };
+  for (const fn of hooks.get("session_start") ?? []) fn({ reason: "startup" }, ctx);
+  t.after(() => {
+    for (const fn of hooks.get("session_shutdown") ?? []) fn({ reason: "exit" }, ctx);
+  });
+
+  // (a) Policy reload / session version change while review(request) (no caller signal) is awaiting denies stale allow.
+  const reloadPromise = review({ kind: "custom", cwd: dirs.project, type: "mcp", input: { op: "reload" } });
+  await reviewerStarted;
+  for (const fn of hooks.get("session_start") ?? []) fn({ reason: "reload" }, ctx);
+  resolvePending();
+  const reloadResult = await reloadPromise;
+  assert.deepEqual(reloadResult, {
+    decision: "deny",
+    reason: "Review cancelled due to permission state change.",
+  });
+  assert.equal(emittedDecisions.some((d) => d.decision === "allow"), false);
+
+  // (b) session_shutdown while review(request) (no caller signal) is awaiting denies stale allow.
+  reviewerStarted = new Promise((r) => { notifyStarted = r; });
+  const shutdownPromise = review({ kind: "custom", cwd: dirs.project, type: "mcp", input: { op: "shutdown" } });
+  await reviewerStarted;
+  for (const fn of hooks.get("session_shutdown") ?? []) fn({ reason: "exit" }, ctx);
+  resolvePending();
+  const shutdownResult = await shutdownPromise;
+  assert.deepEqual(shutdownResult, {
+    decision: "deny",
+    reason: "Review cancelled due to permission state change.",
+  });
+  assert.equal(emittedDecisions.some((d) => d.decision === "allow"), false);
 });

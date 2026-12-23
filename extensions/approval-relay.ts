@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, unlinkSync } from "node:fs";
+import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, unlinkSync } from "node:fs";
 import { createConnection, createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { isRecord } from "./policy.ts";
@@ -36,6 +36,7 @@ export type ModelReviewerWidgetRelayEvent =
       hideDelayMs?: number;
     };
 export type ApprovalRequest = { cwd: string; tool: string; input: Record<string, unknown>; sessionDescription: string; reviewTarget?: string;
+  pi2DiffReview?: boolean;
   route?: string[]; scope?: ApprovalScope; version?: string; filesystemCapabilities?: FilesystemPromptCapabilities; reviewNote?: RelayReviewNote };
 export type ApprovalReply = "Allow" | "Allow read/write" | "Allow in this session" | { denialReason: string } | undefined;
 export type ScopedApprovalReply = ApprovalReply | { commit: () => Promise<boolean>; readWrite?: true };
@@ -132,6 +133,7 @@ function validApproval(value: Record<string, unknown>, aliases: string[]): value
   return typeof value.cwd === "string" && value.cwd.startsWith("/") && !value.cwd.includes("\0") &&
     typeof value.tool === "string" && Boolean(value.tool.trim()) && isRecord(value.input) && typeof value.sessionDescription === "string" &&
     (value.reviewTarget === undefined || typeof value.reviewTarget === "string") &&
+    (value.pi2DiffReview === undefined || typeof value.pi2DiffReview === "boolean") &&
     !("unconfinedOwner" in value) &&
     (value.route === undefined || routeValid(value.route, aliases)) &&
     (value.scope === undefined ? value.version === undefined : isApprovalScope(value.scope) && typeof value.version === "string") &&
@@ -140,16 +142,135 @@ function validApproval(value: Record<string, unknown>, aliases: string[]): value
     (value.reviewNote === undefined || validReviewNote(value.reviewNote));
 }
 
-function unlinkStaleSocket(path: string): boolean {
+type FileIdentity = { dev: number; ino: number };
+const recoveryLockStaleMs = 5000;
+
+function socketIdentity(path: string): FileIdentity | undefined {
   try {
-    if (lstatSync(path).isSocket()) {
-      unlinkSync(path);
-      return true;
-    }
+    const stat = lstatSync(path);
+    return stat.isSocket() ? { dev: stat.dev, ino: stat.ino } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function unlinkFileIfMatches(path: string, expected: FileIdentity): boolean {
+  try {
+    const stat = lstatSync(path);
+    if (stat.dev !== expected.dev || stat.ino !== expected.ino) return false;
+    unlinkSync(path);
+    return true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
   }
   return false;
+}
+
+function unlinkSocketIfMatches(path: string, expected?: FileIdentity): boolean {
+  try {
+    const stat = lstatSync(path);
+    if (!stat.isSocket()) return false;
+    if (expected && (stat.dev !== expected.dev || stat.ino !== expected.ino)) return false;
+    unlinkSync(path);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+  }
+  return false;
+}
+
+function evictStaleRecoveryLock(lockPath: string, observed: FileIdentity): boolean {
+  const evictPath = `${lockPath}.evict`;
+  let evictIdentity: FileIdentity | undefined;
+  let evictFd: number | undefined;
+  try {
+    evictFd = openSync(evictPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
+    const evictStat = fstatSync(evictFd);
+    evictIdentity = { dev: evictStat.dev, ino: evictStat.ino };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      try {
+        const staleEvict = lstatSync(evictPath);
+        if (Date.now() - staleEvict.mtimeMs > recoveryLockStaleMs) {
+          unlinkFileIfMatches(evictPath, { dev: staleEvict.dev, ino: staleEvict.ino });
+        }
+      } catch {
+        // Ignore racing eviction cleanup.
+      }
+    }
+    return false;
+  } finally {
+    if (evictFd !== undefined) {
+      try {
+        closeSync(evictFd);
+      } catch (closeError) {
+        if ((closeError as NodeJS.ErrnoException).code !== "EBADF") throw closeError;
+      }
+    }
+  }
+  try {
+    const current = lstatSync(lockPath);
+    if (
+      current.dev === observed.dev &&
+      current.ino === observed.ino &&
+      Date.now() - current.mtimeMs > recoveryLockStaleMs
+    ) {
+      unlinkFileIfMatches(lockPath, observed);
+      return true;
+    }
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT";
+  } finally {
+    if (evictIdentity) {
+      unlinkFileIfMatches(evictPath, evictIdentity);
+    }
+  }
+}
+
+function acquireRecoveryLock(lockPath: string): (() => void) | undefined {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = openSync(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
+      let lockIdentity: FileIdentity | undefined;
+      try {
+        const stat = fstatSync(fd);
+        lockIdentity = { dev: stat.dev, ino: stat.ino };
+      } finally {
+        try {
+          closeSync(fd);
+        } catch (closeError) {
+          if ((closeError as NodeJS.ErrnoException).code !== "EBADF") throw closeError;
+        }
+      }
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        if (lockIdentity) {
+          unlinkFileIfMatches(lockPath, lockIdentity);
+        }
+      };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") return undefined;
+      if (attempt === 0) {
+        try {
+          const stat = lstatSync(lockPath);
+          if (Date.now() - stat.mtimeMs > recoveryLockStaleMs) {
+            if (evictStaleRecoveryLock(lockPath, { dev: stat.dev, ino: stat.ino })) {
+              continue;
+            }
+          }
+        } catch (statError) {
+          if ((statError as NodeJS.ErrnoException).code === "ENOENT") {
+            continue;
+          }
+        }
+      }
+      return undefined;
+    }
+  }
+  return undefined;
 }
 
 export function serveApprovals(aliases: string[], timeoutMs: number,
@@ -226,22 +347,48 @@ export function serveApprovals(aliases: string[], timeoutMs: number,
     let closed = false;
     let listening = false;
     let retried = false;
+    let boundIdentity: FileIdentity | undefined;
+    let releaseRecoveryLock: (() => void) | undefined;
+    let lockRetryTimer: ReturnType<typeof setTimeout> | undefined;
+    const lockPath = `${path}.lock`;
+    const clearRecoveryLock = () => {
+      const release = releaseRecoveryLock;
+      releaseRecoveryLock = undefined;
+      release?.();
+    };
     const startListening = () => {
-      if (closed) return;
+      if (closed) {
+        clearRecoveryLock();
+        return;
+      }
       // Socket is already protected by the private directory before chmod.
       server.listen(path, () => {
+        boundIdentity = socketIdentity(path);
+        clearRecoveryLock();
         if (closed) {
           server.close();
-          unlinkStaleSocket(path);
+          unlinkSocketIfMatches(path, boundIdentity);
           return;
         }
         listening = true;
         try { chmodSync(path, 0o600); } catch { server.close(); }
       });
     };
-    server.on("error", (error: NodeJS.ErrnoException) => {
-      if (closed || retried || error.code !== "EADDRINUSE") return;
-      retried = true;
+    const recoverStaleSocket = (lockWaitRetriesLeft: number) => {
+      if (closed) return;
+      const release = acquireRecoveryLock(lockPath);
+      if (!release) {
+        if (lockWaitRetriesLeft > 0) {
+          lockRetryTimer = startTimer(() => recoverStaleSocket(lockWaitRetriesLeft - 1), 25);
+        }
+        return;
+      }
+      releaseRecoveryLock = release;
+      const before = socketIdentity(path);
+      if (!before) {
+        startListening();
+        return;
+      }
       // Probe whether another live listener owns the socket before unlinking stale leftovers.
       const probe = createConnection(path);
       let settled = false;
@@ -249,11 +396,14 @@ export function serveApprovals(aliases: string[], timeoutMs: number,
         if (settled) return;
         settled = true;
         probe.destroy();
+        clearRecoveryLock();
       }, 250);
       probe.once("connect", () => {
+        if (settled) return;
         settled = true;
         clearTimeout(probeTimer);
         probe.destroy();
+        clearRecoveryLock();
       });
       probe.once("error", (probeErr: NodeJS.ErrnoException) => {
         if (settled) return;
@@ -261,13 +411,37 @@ export function serveApprovals(aliases: string[], timeoutMs: number,
         clearTimeout(probeTimer);
         probe.destroy();
         if (!closed && (probeErr.code === "ECONNREFUSED" || probeErr.code === "ENOENT")) {
-          if (unlinkStaleSocket(path)) startListening();
+          if (unlinkSocketIfMatches(path, before)) {
+            startListening();
+            return;
+          }
         }
+        clearRecoveryLock();
       });
+    };
+    server.on("error", (error: NodeJS.ErrnoException) => {
+      if (closed) {
+        clearRecoveryLock();
+        return;
+      }
+      if (retried || error.code !== "EADDRINUSE") {
+        clearRecoveryLock();
+        return;
+      }
+      retried = true;
+      recoverStaleSocket(10);
     });
     startListening();
     server.unref();
-    return [{ server, active, path, close() { closed = true; if (listening) { listening = false; unlinkStaleSocket(path); } } }];
+    return [{ server, active, path, close() {
+      closed = true;
+      clearTimeout(lockRetryTimer);
+      clearRecoveryLock();
+      if (listening) {
+        listening = false;
+        unlinkSocketIfMatches(path, boundIdentity);
+      }
+    } }];
   });
   return () => {
     for (const listener of listeners) {

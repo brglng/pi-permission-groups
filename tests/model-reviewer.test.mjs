@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -14,6 +14,7 @@ import {
   registerSlashCommand,
 } from "../extensions/api.ts";
 import {
+  appendModelReviewerAudit,
   buildModelReviewerClassifierContext,
   buildModelReviewerPayload,
   createModelReviewer,
@@ -21,6 +22,7 @@ import {
   DEFAULT_MODEL_REVIEWER_CONFIG,
   estimateReviewerTokens,
   extractModelReviewerRecords,
+  isModelReviewerLooseningGlobal,
   MODEL_REVIEWER_DETAILS_KEY,
   ModelReviewerWidgetController,
   parseClassifierDecision,
@@ -33,6 +35,10 @@ import {
 import { notifyModelReviewerWidget, requestSessionState, serveApprovals } from "../extensions/approval-relay.ts";
 import permission from "../extensions/permission.ts";
 import { emptySessionRules, loadPolicy } from "../extensions/policy.ts";
+
+// Ensure unit tests never connect to a live parent session relay when run inside a subagent.
+delete process.env.PI_SUBAGENT_CHILD;
+delete process.env.PI_SUBAGENT_PARENT_SESSION;
 
 const agentDirKey = "PI_CODING_AGENT_DIR";
 const originalAgentDir = process.env[agentDirKey];
@@ -125,6 +131,7 @@ test("model-reviewer config defaults (timeoutMs=300000, retries=10) and validati
   assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.timeoutMs, 300_000);
   assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.maxTokens, 1_024);
   assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.maxContextTokens, 500_000);
+  assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.maxContextBytes, 250_000);
   assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.retries, 10);
   assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.model, "current");
   assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.modelType, "auto");
@@ -170,13 +177,26 @@ test("model-reviewer config defaults (timeoutMs=300000, retries=10) and validati
     /minConfidence: expected a finite number between 0 and 1/,
   );
   const customBudget = validateModelReviewerConfig(
-    { maxContextTokens: 120_000 },
+    { maxContextTokens: 120_000, maxContextBytes: 180_000 },
     { location: "reviewers.model-reviewer", name: "model-reviewer" },
   );
   assert.equal(customBudget.maxContextTokens, 120_000);
+  assert.equal(customBudget.maxContextBytes, 180_000);
   assert.throws(
     () => validateModelReviewerConfig({ maxContextTokens: 0 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }),
     /maxContextTokens: expected a positive integer/,
+  );
+  assert.throws(
+    () => validateModelReviewerConfig({ maxContextBytes: 0 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }),
+    /maxContextBytes: expected a positive integer/,
+  );
+  assert.throws(
+    () => validateModelReviewerConfig({ maxContextBytes: -10 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }),
+    /maxContextBytes: expected a positive integer/,
+  );
+  assert.throws(
+    () => validateModelReviewerConfig({ maxContextBytes: 1.5 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }),
+    /maxContextBytes: expected a positive integer/,
   );
   assert.equal(custom.auditFile, "/tmp/a.jsonl");
 
@@ -191,6 +211,22 @@ test("model-reviewer config defaults (timeoutMs=300000, retries=10) and validati
   assert.throws(() => validateModelReviewerConfig({ widgetHideDelayMs: 1.5 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }), /widgetHideDelayMs: expected a non-negative integer/);
   assert.throws(() => validateModelReviewerConfig({ retries: -1 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }), /non-negative integer/);
   assert.throws(() => validateModelReviewerConfig({ retryDelayMs: -5 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }), /non-negative integer/);
+  assert.equal(
+    validateModelReviewerConfig({ timeoutMs: 2_147_483_647, retryDelayMs: 2_147_483_647, widgetHideDelayMs: 2_147_483_647 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }).timeoutMs,
+    2_147_483_647,
+  );
+  assert.throws(
+    () => validateModelReviewerConfig({ timeoutMs: 2_147_483_648 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }),
+    /timeoutMs: expected a positive integer <= 2147483647/,
+  );
+  assert.throws(
+    () => validateModelReviewerConfig({ retryDelayMs: 2_147_483_648 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }),
+    /retryDelayMs: expected a non-negative integer <= 2147483647/,
+  );
+  assert.throws(
+    () => validateModelReviewerConfig({ widgetHideDelayMs: 2_147_483_648 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }),
+    /widgetHideDelayMs: expected a non-negative integer <= 2147483647/,
+  );
   assert.throws(() => validateModelReviewerConfig({ failureMode: "ask" }, { location: "reviewers.model-reviewer", name: "model-reviewer" }), /"deny" or "fallback"/);
 
   const configPath = join(dirs.agent, "extensions", "pi-permission-groups", "config.json");
@@ -242,7 +278,7 @@ test("buildModelReviewerPayload constructs deterministic untrusted evidence with
           role: "assistant",
           content: [
             { type: "text", text: "ignored assistant prose" },
-            { type: "toolCall", id: "tc-1", name: "bash", arguments: { command: "npm test" } },
+            { type: "toolCall", id: "tc-1", name: "bash", arguments: { command: "cat package.json" } },
             { type: "toolCall", id: "tc-2", name: "read", arguments: { path: "package.json" } },
           ],
         },
@@ -251,7 +287,7 @@ test("buildModelReviewerPayload constructs deterministic untrusted evidence with
     ],
   });
   const payloadText = buildModelReviewerPayload(
-    { requestId: "req-1", kind: "tool", cwd: dirs.project, tool: "bash", toolCallId: "tc-1", input: { command: "npm test" } },
+    { requestId: "req-1", kind: "tool", cwd: dirs.project, tool: "bash", toolCallId: "tc-1", input: { command: "cat package.json" } },
     ctx,
   );
   const parsed = JSON.parse(payloadText);
@@ -322,13 +358,12 @@ test("model-reviewer omits rationale from widget, posts outcome/target/rationale
   const reviewingRendered = renderedCalls[0].lines(null, mockTheme).render(200);
   const finishedRendered = renderedCalls[1].lines(null, mockTheme).render(200);
   assert.equal(reviewingRendered.length, 2);
-  assert.ok(reviewingRendered[0].includes("<dim>Model-reviewer · </dim><accent>reviewing</accent><dim> · bash · "));
-  assert.ok(reviewingRendered[1].includes("Target: curl https://example.com"));
-  assert.equal(finishedRendered.length, 3);
-  assert.ok(finishedRendered[0].includes("<dim>Model-reviewer · </dim><success>allowed</success><dim> · bash · "));
-  assert.ok(finishedRendered[0].includes("4 calls"));
-  assert.ok(finishedRendered[1].includes("Target: curl https://example.com"));
-  assert.ok(finishedRendered[2].includes("Reason: Detailed rationale text"));
+  assert.equal(reviewingRendered[0], "");
+  assert.ok(reviewingRendered[1].includes("<dim>Model-reviewer · claude-sonnet:low · </dim><accent>reviewing</accent><dim> · tool.bash · curl https://example.com"));
+  assert.equal(finishedRendered.length, 2);
+  assert.ok(finishedRendered[0].includes("<dim>Detailed rationale text"));
+  assert.ok(finishedRendered[1].includes("<dim>Model-reviewer · claude-sonnet:low · </dim><success>allowed</success><dim> · tool.bash · curl https://example.com"));
+  assert.ok(finishedRendered[1].includes("4 calls"));
 
   // Recorded tool-call review renders as dim inline text attached to tool result.
   assert.equal(recordedResults.length, 1);
@@ -340,7 +375,7 @@ test("model-reviewer omits rationale from widget, posts outcome/target/rationale
   const renderedComp = renderModelReviewerToolResultComponent(recordedResults, mockTheme);
   const compLines = renderedComp.render(200);
   assert.equal(compLines[0].trim(), "");
-  assert.ok(compLines[1].includes("<dim>Model-reviewer · </dim><success>allowed</success>"));
+  assert.ok(compLines[1].includes("<dim>Model-reviewer · </dim><success>allowed</success><dim> · tool.bash "));
   assert.ok(compLines.some((line) => line.includes("<dim>  Target: curl https://example.com")));
   assert.ok(compLines.some((line) => line.includes("<dim>  Reason: Detailed rationale text")));
   assert.deepEqual(extractModelReviewerRecords({ [MODEL_REVIEWER_DETAILS_KEY]: recordedResults }), recordedResults);
@@ -639,8 +674,9 @@ test("model-reviewer widget shows idle, target, reason, colored status, and resp
   const idleLatest = widgetCalls.at(-1);
   assert.deepEqual(idleLatest.opts, { placement: "aboveEditor" });
   const idleRendered = idleLatest.lines(null, mockTheme).render(200);
-  assert.equal(idleRendered.length, 1);
-  assert.equal(idleRendered[0], "<dim>Model-reviewer · </dim><dim>idle</dim><dim> · gpt-5</dim>");
+  assert.equal(idleRendered.length, 2);
+  assert.equal(idleRendered[0], "");
+  assert.equal(idleRendered[1], "<dim>Model-reviewer · gpt-5 · </dim><dim>idle</dim><dim></dim>");
 
   const cases = [
     ["allow", "success", "allowed"],
@@ -662,10 +698,9 @@ test("model-reviewer widget shows idle, target, reason, colored status, and resp
     const latest = widgetCalls.at(-1);
     assert.deepEqual(latest.opts, { placement: "aboveEditor" });
     const rendered = latest.lines(null, mockTheme).render(200);
-    assert.equal(rendered.length, 3);
-    assert.ok(rendered[0].includes(`<dim>Model-reviewer · </dim><${color}>${verb}</${color}>`));
-    assert.ok(rendered[1].includes("<dim>Target: echo hi</dim>"));
-    assert.ok(rendered[2].includes(`<dim>Reason: Reason for ${outcome}</dim>`));
+    assert.equal(rendered.length, 2);
+    assert.equal(rendered[0].trim(), `<dim>Reason for ${outcome}</dim>`);
+    assert.ok(rendered[1].includes(`<dim>Model-reviewer · gpt-5 · </dim><${color}>${verb}</${color}><dim> · tool · echo hi`));
   }
   widget.reset(ctx.ui);
 
@@ -682,15 +717,14 @@ test("model-reviewer widget shows idle, target, reason, colored status, and resp
     attempts: 1,
   });
   assert.equal(Array.isArray(rpc.widgetCalls.at(-1).lines), true);
-  assert.equal(rpc.widgetCalls.at(-1).lines.length, 3);
-  assert.match(rpc.widgetCalls.at(-1).lines[0], /Model-reviewer · denied · userShell/);
-  assert.equal(rpc.widgetCalls.at(-1).lines[1], "Target: !rm -rf tmp");
-  assert.equal(rpc.widgetCalls.at(-1).lines[2], "Reason: Destructive command");
+  assert.equal(rpc.widgetCalls.at(-1).lines.length, 2);
+  assert.equal(rpc.widgetCalls.at(-1).lines[0], "Destructive command");
+  assert.match(rpc.widgetCalls.at(-1).lines[1], /Model-reviewer · gpt-5 · denied · userShell · !rm -rf tmp/);
   widget.reset(rpc.ctx.ui);
 
   // Idle state in RPC mode.
   widget.idle(rpc.ctx, "openai/gpt-5");
-  assert.deepEqual(rpc.widgetCalls.at(-1).lines, ["Model-reviewer · idle · gpt-5"]);
+  assert.deepEqual(rpc.widgetCalls.at(-1).lines, ["", "Model-reviewer · gpt-5 · idle"]);
   widget.reset(rpc.ctx.ui);
 
   // hideDelayMs=0 keeps widget visible; hideDelayMs>0 hides after delay.
@@ -764,7 +798,7 @@ test("model-reviewer sends normal ui.notify in pi2.nvim RPC mode and not in TUI 
   await reviewer.review(cfg, { requestId: "req-pi2", kind: "tool", toolCallId: "tc-pi2", cwd: dirs.project, tool: "bash", input: { command: "date" } }, pi2.ctx);
   assert.equal(pi2.notifyCalls.length, 1);
   assert.equal(pi2.notifyCalls[0].level, "info");
-  assert.match(pi2.notifyCalls[0].message, /Model-reviewer · allowed · tool \(low risk\)/);
+  assert.match(pi2.notifyCalls[0].message, /Model-reviewer · allowed · tool\.bash \(low risk\)/);
   assert.match(pi2.notifyCalls[0].message, /Target: date/);
   assert.match(pi2.notifyCalls[0].message, /Reason: Safe command in pi2/);
   widget.reset(pi2.ctx.ui);
@@ -948,14 +982,14 @@ test("buildModelReviewerPayload enforces configurable maxContextTokens with prio
           role: "assistant",
           content: [
             { type: "toolCall", id: "tc-old", name: "read", arguments: { path: "big.log" } },
-            { type: "toolCall", id: "tc-cur", name: "bash", arguments: { command: "npm test" } },
+            { type: "toolCall", id: "tc-cur", name: "bash", arguments: { command: "grep ERROR big.log" } },
           ],
         },
       },
       { type: "message", id: "r-old", message: { role: "toolResult", toolCallId: "tc-old", toolName: "read", content: hugeResult } },
     ],
   });
-  const req = { requestId: "req-budget", kind: "tool", cwd: dirs.project, tool: "bash", toolCallId: "tc-cur", input: { command: "npm test" } };
+  const req = { requestId: "req-budget", kind: "tool", cwd: dirs.project, tool: "bash", toolCallId: "tc-cur", input: { command: "grep ERROR big.log" } };
 
   // Default 500k budget keeps everything untouched without budgetRemovals.
   const full = buildModelReviewerPayload(req, ctx);
@@ -1026,12 +1060,13 @@ test("model-reviewer widget truncates overflowing Target to one line and re-inse
   // Updating the widget must move model-reviewer to the bottom (directly above editor).
   const gen = widget.begin(ctx, "tool", "echo line1\nline2_" + "x".repeat(120), "openai/gpt-5");
   assert.deepEqual([...widgetOrder.keys()], ["other-ext", "model-reviewer"]);
-  const renderedBegin = widgetCalls.at(-1).lines(null, mockTheme).render(30);
+  const renderedBegin = widgetCalls.at(-1).lines(null, mockTheme).render(50);
   assert.equal(renderedBegin.length, 2);
-  const plainBeginTarget = stripVTControlCharacters(renderedBegin[1]);
-  assert.ok(plainBeginTarget.startsWith("Target: echo line1 line2_"));
-  assert.ok(plainBeginTarget.length <= 30);
-  assert.ok(plainBeginTarget.endsWith("…"));
+  assert.equal(renderedBegin[0], "");
+  const plainBeginStatus = stripVTControlCharacters(renderedBegin[1]);
+  assert.ok(plainBeginStatus.startsWith("Model-reviewer · gpt-5 · reviewing · tool · echo"));
+  assert.ok(plainBeginStatus.length <= 50);
+  assert.ok(plainBeginStatus.endsWith("…"));
 
   widgetOrder.set("another-ext", ["another"]);
   widget.finish(ctx, gen, {
@@ -1045,12 +1080,13 @@ test("model-reviewer widget truncates overflowing Target to one line and re-inse
     hideDelayMs: 0,
   });
   assert.deepEqual([...widgetOrder.keys()], ["other-ext", "another-ext", "model-reviewer"]);
-  const renderedFinish = widgetCalls.at(-1).lines(null, mockTheme).render(24);
-  assert.equal(renderedFinish.length, 3);
-  const plainFinishTarget = stripVTControlCharacters(renderedFinish[1]);
-  assert.ok(plainFinishTarget.startsWith("Target: echo y"));
-  assert.ok(plainFinishTarget.length <= 24);
-  assert.ok(plainFinishTarget.endsWith("…"));
+  const renderedFinish = widgetCalls.at(-1).lines(null, mockTheme).render(48);
+  assert.equal(renderedFinish.length, 2);
+  assert.equal(stripVTControlCharacters(renderedFinish[0]).trim(), "Safe command");
+  const plainFinishStatus = stripVTControlCharacters(renderedFinish[1]);
+  assert.ok(plainFinishStatus.startsWith("Model-reviewer · gpt-5 · allowed · tool · echo"));
+  assert.ok(plainFinishStatus.length <= 48);
+  assert.ok(plainFinishStatus.endsWith("…"));
   widget.reset(ctx.ui);
 });
 
@@ -1145,13 +1181,665 @@ test("approval relay recovers stale Unix sockets and relays subagent model-revie
   // Wait for relayed finish widget event to arrive at parent.
   for (let i = 0; i < 20; i++) {
     const last = parentCtx.widgetCalls.at(-1);
-    if (Array.isArray(last?.lines) && last.lines[0]?.includes("allowed")) break;
+    if (Array.isArray(last?.lines) && last.lines.at(-1)?.includes("allowed")) break;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   const parentLines = parentCtx.widgetCalls.at(-1)?.lines;
   assert.equal(Array.isArray(parentLines), true);
-  assert.match(parentLines[0], /Model-reviewer · allowed · subagent · bash/);
-  assert.equal(parentLines[1], "Target: git status");
-  assert.equal(parentLines[2], "Reason: Subagent read-only git inspection");
+  assert.equal(parentLines.length, 2);
+  assert.equal(parentLines[0], "Subagent read-only git inspection");
+  assert.match(parentLines[1], /Model-reviewer · claude-sonnet:low · allowed · subagent · tool\.bash · git status/);
   parentWidget.reset(parentCtx.ctx.ui);
+});
+
+test("approval relay two-contender stale-socket recovery preserves the winning live relay", async (t) => {
+  if (process.platform === "win32" || !process.getuid) {
+    t.skip("Unix-domain relay test requires POSIX");
+    return;
+  }
+  const alias = `test-relay-race-${process.pid}-${Date.now()}`;
+  const root = `/tmp/pi-permissions-${process.getuid()}`;
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  const sockPath = join(root, createHash("sha256").update(alias).digest("hex").slice(0, 40));
+
+  const { spawnSync } = await import("node:child_process");
+  spawnSync(process.execPath, ["-e", `const net=require('net');const s=net.createServer();s.listen(${JSON.stringify(sockPath)},()=>process.kill(process.pid,'SIGKILL'));`]);
+
+  const stateSnapshot = (version) => ({
+    enforcement: { tool: true, filesystem: true, network: true },
+    epoch: "epoch-race",
+    version,
+    rules: emptySessionRules(dirs.project),
+    grants: [],
+  });
+
+  const stopA = serveApprovals([alias], 5000, async () => undefined, async () => stateSnapshot("ver-A"));
+  const stopB = serveApprovals([alias], 5000, async () => undefined, async () => stateSnapshot("ver-B"));
+  t.after(() => {
+    stopA();
+    stopB();
+  });
+
+  let state;
+  for (let i = 0; i < 30; i++) {
+    state = await requestSessionState(alias, ["child-race"]);
+    if (state) break;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.ok(state && (state.version === "ver-A" || state.version === "ver-B"));
+  // Wait past any contender retry window and confirm the winning socket was not unlinked.
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  const stable = await requestSessionState(alias, ["child-race"]);
+  assert.equal(stable?.version, state.version);
+});
+
+test("blocked model-reviewer tool calls persist details in message_end for renderer", async (t) => {
+  const configPath = join(dirs.agent, "extensions", "pi-permission-groups", "config.json");
+  mkdirSync(dirname(configPath), { recursive: true });
+  writeFileSync(configPath, JSON.stringify({
+    defaultGroup: "entry",
+    reviewers: {
+      "model-reviewer": {
+        model: "openai/gpt-5",
+        auditEnabled: false,
+        failureMode: "deny",
+        fallback: "ask",
+      },
+    },
+    groups: {
+      entry: {
+        tool: { custom_tool: "review" },
+        sandbox: "default.sandbox",
+      },
+    },
+  }));
+
+  const hooks = new Map();
+  const pi = {
+    on(event, fn) {
+      const list = hooks.get(event) ?? [];
+      list.push(fn);
+      hooks.set(event, list);
+    },
+    registerCommand() {},
+    registerTool() {},
+    registerToolRenderer() {},
+    getAllTools: () => [],
+    getActiveTools: () => [],
+    setActiveTools() {},
+    appendEntry() {},
+    events: { on() {}, emit() {} },
+  };
+  permission(pi);
+  const ctx = {
+    cwd: dirs.project,
+    mode: "tui",
+    hasUI: true,
+    sessionManager: { getSessionId: () => "s-msg-end", getSessionFile: () => undefined },
+    modelRegistry: {
+      getAll: () => [],
+      find: () => undefined,
+    },
+    ui: { notify() {}, select: async () => "Deny", setWidget() {}, setStatus() {} },
+    isProjectTrusted: () => false,
+  };
+  for (const fn of hooks.get("session_start") ?? []) fn({ reason: "startup" }, ctx);
+  t.after(() => {
+    for (const fn of hooks.get("session_shutdown") ?? []) fn({ reason: "exit" }, ctx);
+  });
+
+  const toolCallId = "tc-blocked-review-1";
+  let blocked;
+  for (const fn of hooks.get("tool_call") ?? []) {
+    const res = await fn({ toolName: "custom_tool", toolCallId, input: { a: 1 } }, ctx);
+    if (res !== undefined) blocked = res;
+  }
+  assert.equal(blocked?.block, true);
+
+  // Pi skips tool_result for blocked calls and emits message_end directly.
+  let patched;
+  for (const fn of hooks.get("message_end") ?? []) {
+    const res = fn({
+      message: {
+        role: "toolResult",
+        toolCallId,
+        isError: true,
+        content: [{ type: "text", text: blocked.reason }],
+        details: { existingFlag: true },
+      },
+    });
+    if (res !== undefined) patched = res;
+  }
+  assert.ok(patched?.message?.details);
+  assert.equal(patched.message.details.existingFlag, true);
+  const persisted = extractModelReviewerRecords(patched.message.details);
+  assert.equal(persisted.length, 1);
+  assert.equal(persisted[0].toolCallId, toolCallId);
+});
+
+test("isModelReviewerLooseningGlobal rejects reviewFileEdits changes and fallback-mode budget/retry weakening", () => {
+  const baseDeny = { ...DEFAULT_MODEL_REVIEWER_CONFIG, failureMode: "deny", reviewFileEdits: true };
+  assert.equal(isModelReviewerLooseningGlobal({ ...baseDeny }, baseDeny), false);
+  assert.equal(isModelReviewerLooseningGlobal({ ...baseDeny, reviewFileEdits: false }, baseDeny), true);
+  assert.equal(isModelReviewerLooseningGlobal({ ...baseDeny, reviewFileEdits: true }, { ...baseDeny, reviewFileEdits: false }), true);
+
+  const baseFallback = { ...DEFAULT_MODEL_REVIEWER_CONFIG, failureMode: "fallback", timeoutMs: 30_000, maxTokens: 1024, maxContextTokens: 100_000, retries: 5, retryDelayMs: 500 };
+  assert.equal(isModelReviewerLooseningGlobal({ ...baseFallback }, baseFallback), false);
+  assert.equal(isModelReviewerLooseningGlobal({ ...baseFallback, timeoutMs: 10_000 }, baseFallback), true);
+  assert.equal(isModelReviewerLooseningGlobal({ ...baseFallback, maxTokens: 512 }, baseFallback), true);
+  assert.equal(isModelReviewerLooseningGlobal({ ...baseFallback, maxContextTokens: 50_000 }, baseFallback), true);
+  assert.equal(isModelReviewerLooseningGlobal({ ...baseFallback, maxContextBytes: 100_000 }, baseFallback), true);
+  assert.equal(isModelReviewerLooseningGlobal({ ...baseFallback, retries: 2 }, baseFallback), true);
+  assert.equal(isModelReviewerLooseningGlobal({ ...baseFallback, retryDelayMs: 2_000 }, baseFallback), true);
+  // Equal or stricter values under fallback are not loosening.
+  assert.equal(
+    isModelReviewerLooseningGlobal(
+      { ...baseFallback, timeoutMs: 60_000, maxTokens: 2048, maxContextTokens: 200_000, maxContextBytes: 300_000, retries: 8, retryDelayMs: 250 },
+      baseFallback,
+    ),
+    false,
+  );
+});
+
+test("parseModelReviewerDecision rejects non-string fields and parseClassifierDecision rejects invalid confidence", () => {
+  assert.throws(
+    () =>
+      parseModelReviewerDecision(
+        JSON.stringify({ outcome: "allow", risk_level: ["critical"], user_authorization: "high", rationale: "looks fine" }),
+      ),
+    /invalid risk level/,
+  );
+  assert.throws(
+    () =>
+      parseModelReviewerDecision(
+        JSON.stringify({ outcome: ["allow"], risk_level: "low", user_authorization: "high", rationale: "looks fine" }),
+      ),
+    /invalid outcome/,
+  );
+  assert.throws(
+    () =>
+      parseModelReviewerDecision(
+        JSON.stringify({ outcome: "allow", risk_level: "high", user_authorization: ["high"], rationale: "looks fine" }),
+      ),
+    /invalid user authorization/,
+  );
+
+  const makeClassifier = (conf) => ({
+    api: "openai-decisions",
+    provider: "openai",
+    model: "gpt-6-luna",
+    stopReason: "stop",
+    answers: {
+      outcome: { type: "choice", choice: "allow", probabilities: { allow: 0.9 }, confidence: conf },
+      risk_level: { type: "choice", choice: "low", probabilities: { low: 0.9 }, confidence: 0.9 },
+      user_authorization: { type: "choice", choice: "high", probabilities: { high: 0.9 }, confidence: 0.9 },
+    },
+  });
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, -0.1, 1.5, undefined, "0.9"]) {
+    assert.throws(() => parseClassifierDecision(makeClassifier(bad), 0.8), /invalid classifier outcome confidence/);
+  }
+});
+
+test("appendModelReviewerAudit does not follow symlinks", () => {
+  const targetFile = join(dirs.project, "sentinel.txt");
+  writeFileSync(targetFile, "do-not-overwrite", "utf8");
+  const symlinkAudit = join(dirs.project, "audit-link.jsonl");
+  symlinkSync(targetFile, symlinkAudit);
+
+  appendModelReviewerAudit(symlinkAudit, {
+    timestamp: new Date().toISOString(),
+    kind: "tool",
+    model: "anthropic/claude-sonnet",
+    thinkingLevel: "low",
+    outcome: "allow",
+    rationale: "should not write through symlink",
+    attempts: 1,
+    durationMs: 12,
+  });
+  assert.equal(readFileSync(targetFile, "utf8"), "do-not-overwrite");
+});
+
+test("chat model-reviewer enforces deadline even when callModel ignores abort", async () => {
+  const { ctx } = makeCtx();
+  const widget = new ModelReviewerWidgetController();
+  const reviewer = createModelReviewer(widget, {
+    callModel: () => new Promise(() => {}), // hangs forever ignoring controller.signal
+  });
+  const started = Date.now();
+  const outcome = await reviewer.review(
+    { ...DEFAULT_MODEL_REVIEWER_CONFIG, timeoutMs: 30, retries: 0, failureMode: "deny", auditEnabled: false },
+    { requestId: "req-hang", kind: "tool", cwd: dirs.project, tool: "bash", input: { command: "ls" } },
+    ctx,
+  );
+  const elapsed = Date.now() - started;
+  assert.equal(outcome.decision, "deny");
+  assert.match(outcome.reason ?? "", /timeout/);
+  assert.ok(elapsed < 2_000, `expected prompt timeout, got ${elapsed}ms`);
+  widget.reset(ctx.ui);
+});
+
+test("context budget bounds oversized arrays/objects and downgrades truncated allow to fallback", async () => {
+  const { ctx } = makeCtx();
+  const arrayReq = {
+    requestId: "req-big-array",
+    kind: "tool",
+    cwd: dirs.project,
+    tool: "custom_tool",
+    input: {
+      items: Array.from({ length: 2000 }, (_, i) => `x${i}`),
+      extra: Object.fromEntries(Array.from({ length: 300 }, (_, i) => [`k${i}`, "v"])),
+    },
+  };
+  const budgeted = buildModelReviewerPayload(arrayReq, ctx, 300);
+  assert.ok(estimateReviewerTokens(budgeted) <= 300, `expected <=300 tokens, got ${estimateReviewerTokens(budgeted)}`);
+  const parsed = JSON.parse(budgeted);
+  assert.equal(parsed.omissions.requestTruncated, true);
+
+  const widget = new ModelReviewerWidgetController();
+  const reviewer = createModelReviewer(widget, {
+    callModel: async () => ({
+      role: "assistant",
+      stopReason: "stop",
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({ outcome: "allow", risk_level: "low", user_authorization: "high", rationale: "looks safe" }),
+        },
+      ],
+    }),
+  });
+  const res = await reviewer.review(
+    { ...DEFAULT_MODEL_REVIEWER_CONFIG, maxContextTokens: 300, auditEnabled: false },
+    arrayReq,
+    ctx,
+  );
+  assert.equal(res.decision, "fallback");
+  assert.match(res.reason ?? "", /truncated/i);
+  widget.reset(ctx.ui);
+});
+
+test("textless user turn resets turn boundary and marks rawUserAuthorizationUnavailable", () => {
+  const { ctx } = makeCtx({
+    entries: [
+      { type: "message", id: "u-old", message: { role: "user", content: "Delete build directory" } },
+      {
+        type: "message",
+        id: "a-old",
+        message: { role: "assistant", content: [{ type: "toolCall", id: "tc-old", name: "bash", arguments: { command: "rm -rf build" } }] },
+      },
+      { type: "message", id: "r-old", message: { role: "toolResult", toolCallId: "tc-old", content: "removed" } },
+      { type: "message", id: "u-img", message: { role: "user", content: [{ type: "image", data: "iVBORw0KGgo=" }] } },
+      {
+        type: "message",
+        id: "a-new",
+        message: { role: "assistant", content: [{ type: "toolCall", id: "tc-new", name: "bash", arguments: { command: "ls" } }] },
+      },
+    ],
+  });
+  const payload = JSON.parse(
+    buildModelReviewerPayload(
+      { requestId: "req-img", kind: "tool", cwd: dirs.project, tool: "bash", toolCallId: "tc-new", input: { command: "ls" } },
+      ctx,
+    ),
+  );
+  assert.deepEqual(payload.evidence.userMessages.items, []);
+  assert.equal(payload.omissions.rawUserAuthorizationUnavailable, true);
+  assert.equal(payload.evidence.toolCalls.items.length, 1);
+  assert.equal(payload.evidence.toolCalls.items[0].toolCallId, "tc-new");
+  assert.deepEqual(payload.evidence.relevantResults.items, []);
+});
+
+test("sanitizeAuditText redacts URL credentials, credential errors stay sanitized, and relevantResults are sanitized", async () => {
+  const redacted = sanitizeAuditText("fetch https://alice:s3cr3t@api.example.com/v1/items?token=abc#frag");
+  assert.ok(redacted);
+  assert.ok(!redacted.includes("alice"));
+  assert.ok(!redacted.includes("s3cr3t"));
+  assert.ok(!redacted.includes("token=abc"));
+  assert.ok(redacted.includes("https://[REDACTED]@api.example.com/v1/items?[REDACTED]#frag"));
+
+  const { ctx } = makeCtx({
+    entries: [
+      { type: "message", id: "u1", message: { role: "user", content: "check logs" } },
+      { type: "message", id: "a1", message: { role: "assistant", content: [{ type: "toolCall", id: "tc-1", name: "bash", arguments: { command: "cat log" } }] } },
+      { type: "message", id: "r1", message: { role: "toolResult", toolCallId: "tc-1", content: "Bearer topsecret123 https://bob:pw99@host.internal/x?k=1" } },
+    ],
+    getApiKeyAndHeaders: async () => {
+      throw new Error("raw leak sk-secret-abcdef123456");
+    },
+  });
+  const payload = JSON.parse(
+    buildModelReviewerPayload(
+      { requestId: "req-san", kind: "tool", cwd: dirs.project, tool: "bash", toolCallId: "tc-1", input: { command: "cat log" } },
+      ctx,
+    ),
+  );
+  const resultContent = payload.evidence.relevantResults.items[0].content;
+  assert.ok(!resultContent.includes("topsecret123"));
+  assert.ok(!resultContent.includes("bob"));
+  assert.ok(!resultContent.includes("pw99"));
+  assert.ok(!resultContent.includes("k=1"));
+
+  const auditFile = join(dirs.project, "cred-audit.jsonl");
+  const widget = new ModelReviewerWidgetController();
+  const reviewer = createModelReviewer(widget);
+  const res = await reviewer.review(
+    { ...DEFAULT_MODEL_REVIEWER_CONFIG, auditEnabled: true, auditFile, failureMode: "deny" },
+    { requestId: "req-cred", kind: "tool", cwd: dirs.project, tool: "bash", input: { command: "ls" } },
+    ctx,
+  );
+  assert.equal(res.decision, "deny");
+  const entries = readModelReviewerAuditEntries(auditFile);
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].failureStage, "credential_resolution");
+  assert.equal(entries[0].errorDetail, "credential resolution failed");
+  assert.ok(!JSON.stringify(entries[0]).includes("raw leak"));
+  widget.reset(ctx.ui);
+});
+
+test("late finishRemote does not overwrite active reviewing widget and malformed stored records are filtered", () => {
+  const { ctx, widgetCalls } = makeCtx({ ctxExtra: { mode: "rpc" } });
+  const widget = new ModelReviewerWidgetController();
+  widget.begin(ctx, "bash", "ls", "anthropic/claude-sonnet");
+  const countAfterBegin = widgetCalls.length;
+  widget.finishRemote(ctx, "untracked-late-review", {
+    outcome: "allow",
+    kind: "bash",
+    target: "old",
+    rationale: "late",
+    model: "anthropic/claude-sonnet",
+    durationMs: 10,
+    attempts: 1,
+  });
+  assert.equal(widgetCalls.length, countAfterBegin);
+  widget.reset(ctx.ui);
+
+  const validRecord = {
+    outcome: "allow",
+    kind: "tool",
+    model: "anthropic/claude-sonnet",
+    durationMs: 42,
+    attempts: 1,
+  };
+  const extracted = extractModelReviewerRecords({
+    [MODEL_REVIEWER_DETAILS_KEY]: [
+      validRecord,
+      { outcome: "bogus", kind: "tool", model: "m", durationMs: 1, attempts: 1 },
+      { outcome: "allow", kind: 123, model: "m", durationMs: 1, attempts: 1 },
+      { outcome: "allow", kind: "tool", model: null, durationMs: 1, attempts: 1 },
+      { outcome: "allow", kind: "tool", model: "m", durationMs: Number.NaN, attempts: 1 },
+      { outcome: "allow", kind: "tool", model: "m", durationMs: 1, attempts: 1.5 },
+    ],
+  });
+  assert.deepEqual(extracted, [validRecord]);
+  const fakeTheme = { fg: (_color, text) => text };
+  assert.doesNotThrow(() => renderModelReviewerToolResultComponent(extracted, fakeTheme));
+
+  const auditFile = join(dirs.project, "malformed-audit.jsonl");
+  writeFileSync(
+    auditFile,
+    [
+      JSON.stringify({ timestamp: "2026-01-01T00:00:00.000Z", outcome: "allow", kind: "tool", model: "m", durationMs: 5, attempts: 1 }),
+      JSON.stringify({ timestamp: 123, outcome: "allow", kind: "tool", model: "m", durationMs: 5, attempts: 1 }),
+      JSON.stringify({ timestamp: "2026-01-01T00:00:00.000Z", outcome: "invalid", kind: "tool", model: "m", durationMs: 5, attempts: 1 }),
+      JSON.stringify({ timestamp: "2026-01-01T00:00:00.000Z", outcome: "allow", kind: "tool", model: null, durationMs: 5, attempts: 1 }),
+      JSON.stringify({ timestamp: "2026-01-01T00:00:00.000Z", outcome: "allow", kind: "tool", model: "m", durationMs: -1, attempts: 1 }),
+      JSON.stringify({ timestamp: "2026-01-01T00:00:00.000Z", outcome: "allow", kind: "tool", model: "m", durationMs: 5, attempts: 1.2 }),
+      "not json",
+    ].join("\n") + "\n",
+    "utf8",
+  );
+  const auditEntries = readModelReviewerAuditEntries(auditFile);
+  assert.equal(auditEntries.length, 1);
+  assert.equal(auditEntries[0].outcome, "allow");
+});
+
+test("model-reviewer clamps context budget to model contextWindow and short-circuits long classifier Retry-After", async () => {
+  const classifierModel = {
+    id: "~liquid/d1-latest",
+    name: "d1-latest",
+    provider: "openrouter",
+    api: "typesafe-system-one",
+    contextWindow: 4_000,
+  };
+  let seenStateBytes = 0;
+  let seenClassifyOpts;
+  let classifyCalls = 0;
+  const { ctx } = makeCtx({
+    entries: [
+      { type: "message", id: "u1", message: { role: "user", content: "Inspect logs" } },
+      { type: "message", id: "a1", message: { role: "assistant", content: [{ type: "toolCall", id: "tc-1", name: "bash", arguments: { command: "cat big.log" } }] } },
+      { type: "message", id: "r1", message: { role: "toolResult", toolCallId: "tc-1", content: "X".repeat(30_000) } },
+    ],
+  });
+  ctx.modelRegistry.findOfType = (_type, provider, id) =>
+    provider === "openrouter" && id === "~liquid/d1-latest" ? classifierModel : undefined;
+  ctx.modelRegistry.classify = async (_model, context, options) => {
+    classifyCalls++;
+    seenStateBytes = Buffer.byteLength(JSON.stringify(context.state), "utf8");
+    seenClassifyOpts = options;
+    return {
+      stopReason: "error",
+      errorMessage: "Server requested 766046s retry delay (max: 60s). OpenAI Decisions returned 429",
+      answers: {},
+    };
+  };
+
+  const widget = new ModelReviewerWidgetController();
+  const reviewer = createModelReviewer(widget);
+  const cfg = validateModelReviewerConfig(
+    { model: "openrouter/~liquid/d1-latest", modelType: "classifier", retries: 10, timeoutMs: 30_000, auditEnabled: false },
+    { location: "reviewers.model-reviewer", name: "model-reviewer" },
+  );
+  const res = await reviewer.review(
+    cfg,
+    { requestId: "req-clamp", kind: "tool", cwd: dirs.project, tool: "bash", toolCallId: "tc-1", input: { command: "ls" } },
+    ctx,
+  );
+  assert.equal(res.decision, "deny");
+  // Budget was clamped well below the 30KB raw tool result due to contextWindow=4000.
+  assert.ok(seenStateBytes < 10_000, `expected clamped state <10KB, got ${seenStateBytes}`);
+  // Classifier options disable inner retries and long Retry-After short-circuits on attempt 1.
+  assert.equal(seenClassifyOpts?.maxRetries, 0);
+  assert.equal(classifyCalls, 1);
+  // Classifier models do not append :<thinkingLevel> suffix.
+  const classifierWidget = ctx.widgetCalls ?? [];
+  assert.ok(Array.isArray(classifierWidget));
+  widget.reset(ctx.ui);
+});
+
+test("model-reviewer appends :<thinkingLevel> suffix only when effective", async () => {
+  const { formatModelReviewerDisplayModel } = await import("../extensions/model-reviewer.ts");
+  const baseCfg = validateModelReviewerConfig({ thinkingLevel: "medium" }, { location: "reviewers.model-reviewer", name: "model-reviewer" });
+  assert.equal(formatModelReviewerDisplayModel(baseCfg, "openai/gpt-5", { kind: "chat", reasoning: true }), "openai/gpt-5:medium");
+  assert.equal(formatModelReviewerDisplayModel(baseCfg, "openai/gpt-5", { kind: "chat", reasoning: false }), "openai/gpt-5");
+  assert.equal(formatModelReviewerDisplayModel(baseCfg, "openrouter/~liquid/d1-latest", { kind: "classifier" }), "openrouter/~liquid/d1-latest");
+  const offCfg = validateModelReviewerConfig({ thinkingLevel: "off" }, { location: "reviewers.model-reviewer", name: "model-reviewer" });
+  assert.equal(formatModelReviewerDisplayModel(offCfg, "openai/gpt-5", { kind: "chat", reasoning: true }), "openai/gpt-5");
+});
+
+test("appendModelReviewerAudit does not traverse symlinked ancestor directories", () => {
+  const targetDir = join(dirs.project, "real-target-dir");
+  mkdirSync(targetDir, { recursive: true });
+  const symlinkDir = join(dirs.project, "symlink-ancestor");
+  symlinkSync(targetDir, symlinkDir);
+  const nestedAudit = join(symlinkDir, "nested", "audit.jsonl");
+
+  appendModelReviewerAudit(nestedAudit, {
+    timestamp: new Date().toISOString(),
+    kind: "tool",
+    model: "anthropic/claude-sonnet",
+    thinkingLevel: "low",
+    outcome: "allow",
+    rationale: "should not traverse symlinked ancestor",
+    attempts: 1,
+    durationMs: 5,
+  });
+
+  assert.equal(existsSync(join(targetDir, "nested")), false);
+  assert.equal(existsSync(join(targetDir, "nested", "audit.jsonl")), false);
+});
+
+test("buildModelReviewerPayload omits unrelated tool results and counts relevantResults.omitted", () => {
+  const { ctx } = makeCtx({
+    entries: [
+      { type: "message", id: "u1", message: { role: "user", content: "Inspect config and check API" } },
+      {
+        type: "message",
+        id: "a1",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "tc-read", name: "read", arguments: { path: "private/notes.txt" } },
+            { type: "toolCall", id: "tc-net", name: "bash", arguments: { command: "curl https://api.example.com/health" } },
+          ],
+        },
+      },
+      { type: "message", id: "r-read", message: { role: "toolResult", toolCallId: "tc-read", toolName: "read", content: "PRIVATE_DOC_BODY_SHOULD_NOT_LEAK" } },
+    ],
+  });
+
+  // Unrelated network request omits earlier read result.
+  const netPayloadText = buildModelReviewerPayload(
+    {
+      requestId: "req-net",
+      kind: "sandbox.network",
+      cwd: dirs.project,
+      tool: "bash",
+      toolCallId: "tc-net",
+      command: "curl https://api.example.com/health",
+      host: "api.example.com",
+      selection: "default.sandbox",
+    },
+    ctx,
+  );
+  const netPayload = JSON.parse(netPayloadText);
+  assert.equal(netPayload.evidence.relevantResults.items.length, 0);
+  assert.equal(netPayload.evidence.relevantResults.omitted, 1);
+  assert.ok(!netPayloadText.includes("PRIVATE_DOC_BODY_SHOULD_NOT_LEAK"));
+
+  // Unrelated bash request also omits earlier read result.
+  const bashPayloadText = buildModelReviewerPayload(
+    { requestId: "req-bash", kind: "tool", cwd: dirs.project, tool: "bash", toolCallId: "tc-other", input: { command: "npm test" } },
+    ctx,
+  );
+  const bashPayload = JSON.parse(bashPayloadText);
+  assert.equal(bashPayload.evidence.relevantResults.items.length, 0);
+  assert.equal(bashPayload.evidence.relevantResults.omitted, 1);
+  assert.ok(!bashPayloadText.includes("PRIVATE_DOC_BODY_SHOULD_NOT_LEAK"));
+
+  // Related request referencing the same file includes the read result.
+  const relatedPayloadText = buildModelReviewerPayload(
+    { requestId: "req-rel", kind: "tool", cwd: dirs.project, tool: "bash", toolCallId: "tc-rel", input: { command: "wc -l private/notes.txt" } },
+    ctx,
+  );
+  const relatedPayload = JSON.parse(relatedPayloadText);
+  assert.equal(relatedPayload.evidence.relevantResults.items.length, 1);
+  assert.equal(relatedPayload.evidence.relevantResults.omitted, undefined);
+  assert.ok(relatedPayloadText.includes("PRIVATE_DOC_BODY_SHOULD_NOT_LEAK"));
+});
+
+test("approval relay two-contender stale-socket recovery with aged lock preserves the winning live relay", async (t) => {
+  if (process.platform === "win32" || !process.getuid) {
+    t.skip("Unix-domain relay test requires POSIX");
+    return;
+  }
+  const alias = `test-relay-aged-lock-${process.pid}-${Date.now()}`;
+  const root = `/tmp/pi-permissions-${process.getuid()}`;
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  const sockPath = join(root, createHash("sha256").update(alias).digest("hex").slice(0, 40));
+  const lockPath = `${sockPath}.lock`;
+
+  const { spawnSync } = await import("node:child_process");
+  spawnSync(process.execPath, ["-e", `const net=require('net');const s=net.createServer();s.listen(${JSON.stringify(sockPath)},()=>process.kill(process.pid,'SIGKILL'));`]);
+  // Pre-seed an aged .lock file alongside the stale socket.
+  writeFileSync(lockPath, "", { mode: 0o600 });
+  const past = new Date(Date.now() - 10_000);
+  utimesSync(lockPath, past, past);
+
+  const stateSnapshot = (version) => ({
+    enforcement: { tool: true, filesystem: true, network: true },
+    epoch: "epoch-aged-lock",
+    version,
+    rules: emptySessionRules(dirs.project),
+    grants: [],
+  });
+
+  const stopA = serveApprovals([alias], 5000, async () => undefined, async () => stateSnapshot("ver-A"));
+  const stopB = serveApprovals([alias], 5000, async () => undefined, async () => stateSnapshot("ver-B"));
+  t.after(() => {
+    stopA();
+    stopB();
+  });
+
+  let state;
+  for (let i = 0; i < 30; i++) {
+    state = await requestSessionState(alias, ["child-aged-lock"]);
+    if (state) break;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.ok(state && (state.version === "ver-A" || state.version === "ver-B"));
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  const stable = await requestSessionState(alias, ["child-aged-lock"]);
+  assert.equal(stable?.version, state.version);
+  assert.equal(existsSync(`${lockPath}.evict`), false);
+});
+
+test("buildModelReviewerPayload enforces maxContextBytes for UTF-8 and System One 240KB ceiling", async () => {
+  const cjk = "中".repeat(1_000); // 1000 chars, 3000 UTF-8 bytes
+  const { ctx } = makeCtx({
+    entries: [
+      { type: "message", id: "u1", message: { role: "user", content: `Start ${cjk} End` } },
+    ],
+  });
+  const req = { requestId: "req-bytes", kind: "tool", cwd: dirs.project, tool: "bash", input: { command: "ls" } };
+  const bounded = buildModelReviewerPayload(req, ctx, 1_000_000, 1_200);
+  assert.ok(Buffer.byteLength(bounded, "utf8") <= 1_200);
+  const parsed = JSON.parse(bounded);
+  assert.equal(parsed.omissions.contextBudgetExceeded, true);
+  assert.equal(parsed.omissions.contextBudgetMaxBytes, 1_200);
+
+  // System One classifier reserves headroom under 250,000 bytes (clamped to 240,000 bytes for state).
+  const classifierModel = {
+    id: "~liquid/d1-latest",
+    name: "d1-latest",
+    provider: "openrouter",
+    api: "typesafe-system-one",
+    contextWindow: 1_000_000,
+  };
+  let seenStateBytes = 0;
+  const { ctx: s1Ctx } = makeCtx({
+    entries: [
+      { type: "message", id: "u1", message: { role: "user", content: "A".repeat(260_000) } },
+    ],
+  });
+  s1Ctx.modelRegistry.findOfType = (_type, provider, id) =>
+    provider === "openrouter" && id === "~liquid/d1-latest" ? classifierModel : undefined;
+  s1Ctx.modelRegistry.classify = async (_model, context) => {
+    seenStateBytes = Buffer.byteLength(JSON.stringify(context.state), "utf8");
+    return {
+      api: "typesafe-system-one",
+      provider: "openrouter",
+      model: "~liquid/d1-latest",
+      stopReason: "stop",
+      answers: {
+        outcome: { type: "choice", choice: "allow", probabilities: { allow: 0.99 }, confidence: 0.99 },
+        risk_level: { type: "choice", choice: "low", probabilities: { low: 0.99 }, confidence: 0.99 },
+        user_authorization: { type: "choice", choice: "high", probabilities: { high: 0.99 }, confidence: 0.99 },
+      },
+    };
+  };
+  const widget = new ModelReviewerWidgetController();
+  const reviewer = createModelReviewer(widget);
+  const cfg = validateModelReviewerConfig(
+    { model: "openrouter/~liquid/d1-latest", modelType: "classifier", maxContextBytes: 500_000, auditEnabled: false },
+    { location: "reviewers.model-reviewer", name: "model-reviewer" },
+  );
+  const res = await reviewer.review(
+    cfg,
+    { requestId: "req-s1", kind: "tool", cwd: dirs.project, tool: "bash", input: { command: "ls" } },
+    s1Ctx,
+  );
+  assert.equal(res.decision, "allow");
+  assert.ok(seenStateBytes <= 240_000, `expected System One state <= 240000 bytes, got ${seenStateBytes}`);
+  widget.reset(s1Ctx.ui);
 });

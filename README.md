@@ -624,7 +624,8 @@ Reviewers are configured as a strict single linked list under top-level `"review
 | `thinkingLevel` | `"off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` | `"low"` | Thinking / reasoning level for chat models. |
 | `timeoutMs` | `number` | `300000` | Overall review deadline in milliseconds (default 5 minutes). |
 | `maxTokens` | `number` | `1024` | Max output tokens for chat models. |
-| `maxContextTokens` | `number` | `500000` | Token budget for reviewer evidence payload (deterministically prunes `relevantResults` → `toolCalls` → `userMessages` → oversized `request` strings and records `omissions`). |
+| `maxContextTokens` | `number` | `500000` | Token budget for reviewer evidence payload (automatically clamped to the resolved model's context window; deterministically prunes `relevantResults` → `toolCalls` → `userMessages` → oversized `request` fields and records `omissions`). |
+| `maxContextBytes` | `number` | `250000` | UTF-8 byte budget for reviewer evidence payload (clamped to `240000` for System One classifier models to leave headroom for classifier questions; pruned using the same deterministic stages as `maxContextTokens`). |
 | `retries` | `number` | `10` | Retry count for retryable transient / format errors within `timeoutMs`. |
 | `retryDelayMs` | `number` | `1000` | Base delay in milliseconds between retries. |
 | `failureMode` | `"deny" \| "fallback"` | `"deny"` | Outcome when the reviewer is unavailable or fails after retries. |
