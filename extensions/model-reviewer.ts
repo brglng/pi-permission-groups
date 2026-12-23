@@ -1567,11 +1567,11 @@ export class ModelReviewerWidgetController {
   private dismissTimer: ReturnType<typeof setTimeout> | undefined;
   private lastUi: ReviewContext["ui"] | undefined;
 
-  begin(ctx: ReviewContext, kind: string, target: string | undefined, modelLabel: string, showTarget = false): number {
+  begin(ctx: ReviewContext, kind: string, target: string | undefined, modelLabel: string): number {
     this.clearTimer();
     const gen = ++this.generation;
     this.lastUi = ctx.ui;
-    this.render(ctx, "reviewing", "reviewing", [kind, formatModelLabel(modelLabel)], showTarget ? target : undefined);
+    this.render(ctx, "reviewing", "reviewing", [kind, formatModelLabel(modelLabel)], target);
     return gen;
   }
 
@@ -1582,7 +1582,7 @@ export class ModelReviewerWidgetController {
       outcome: "allow" | "deny" | "fallback" | "error";
       kind: string;
       target?: string;
-      showTarget?: boolean;
+      rationale?: string;
       model: string;
       usage?: ModelReviewerUsage;
       durationMs: number;
@@ -1603,7 +1603,8 @@ export class ModelReviewerWidgetController {
         formatDuration(info.durationMs),
         info.attempts > 1 ? `${info.attempts} calls` : undefined,
       ],
-      info.showTarget ? info.target : undefined,
+      info.target,
+      info.rationale,
     );
 
     if (info.outcome === "allow") {
@@ -1643,13 +1644,19 @@ export class ModelReviewerWidgetController {
     statusLabel: string,
     suffixParts: readonly (string | undefined)[],
     targetLine?: string,
+    rationaleLine?: string,
   ): void {
     if (!ctx.hasUI || !ctx.ui || typeof ctx.ui.setWidget !== "function") return;
     const normalizedTarget = targetLine?.trim() ? targetLine.trim() : undefined;
+    const normalizedReason = rationaleLine?.trim() ? `Reason: ${compactText(rationaleLine, 400)}` : undefined;
     try {
       if (ctx.mode === "rpc") {
         const status = formatStatusLine(state, statusLabel, suffixParts);
-        const lines = normalizedTarget ? [normalizedTarget, status] : [status];
+        const lines = [
+          ...(normalizedTarget ? [normalizedTarget] : []),
+          ...(normalizedReason ? [normalizedReason] : []),
+          status,
+        ];
         ctx.ui.setWidget(MODEL_REVIEWER_WIDGET_KEY, lines, { placement: "aboveEditor" });
         return;
       }
@@ -1658,10 +1665,15 @@ export class ModelReviewerWidgetController {
         (_tui, theme) => ({
           render(width: number) {
             const safeWidth = Math.max(1, width);
-            const status = truncateToWidth(formatStatusLine(state, statusLabel, suffixParts, theme), safeWidth, "…");
-            if (!normalizedTarget) return [status];
-            const targetLines = new Text(theme.fg("dim", normalizedTarget), 0, 0).render(safeWidth);
-            return [...targetLines, status];
+            const out: string[] = [];
+            if (normalizedTarget) {
+              out.push(...new Text(theme.fg("dim", normalizedTarget), 0, 0).render(safeWidth));
+            }
+            if (normalizedReason) {
+              out.push(...new Text(theme.fg("dim", normalizedReason), 0, 0).render(safeWidth));
+            }
+            out.push(truncateToWidth(formatStatusLine(state, statusLabel, suffixParts, theme), safeWidth, "…"));
+            return out;
           },
           invalidate() {},
         }),
@@ -1719,10 +1731,9 @@ export function createModelReviewer(
         "toolCallId" in request && typeof request.toolCallId === "string" && request.toolCallId.length > 0
           ? request.toolCallId
           : undefined;
-      const showWidgetTarget = !toolCallId;
       const displayModel =
         config.model === "current" && ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : config.model;
-      const widgetGen = widget.begin(ctx, request.kind, target, displayModel, showWidgetTarget);
+      const widgetGen = widget.begin(ctx, request.kind, target, displayModel);
 
       const deadlineAt = started + config.timeoutMs;
       const controller = new AbortController();
@@ -1753,7 +1764,7 @@ export function createModelReviewer(
           outcome: outcomeKind,
           kind: request.kind,
           target,
-          showTarget: showWidgetTarget,
+          rationale,
           model: resolvedModelLabel,
           usage: Object.keys(totalUsage).length > 0 ? totalUsage : undefined,
           durationMs,
@@ -1922,7 +1933,7 @@ export function createModelReviewer(
               outcome: mappedOutcome,
               kind: request.kind,
               target,
-              showTarget: showWidgetTarget,
+              rationale: decision.rationale,
               model: resolvedModelLabel,
               usage: Object.keys(totalUsage).length > 0 ? totalUsage : undefined,
               durationMs,

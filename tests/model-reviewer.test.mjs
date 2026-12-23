@@ -304,21 +304,21 @@ test("model-reviewer omits rationale from widget, posts outcome/target/rationale
   assert.ok(observedRuntimes[0].sessionId.length <= 64);
   assert.equal(observedRuntimes[3].formatRetry, true);
 
-  // Tool-call widget renders a single dim line with colored status, WITHOUT target or rationale.
+  // Widget renders target, reason, and colored status in dim text above editor.
   const mockTheme = { fg: (color, text) => `<${color}>${text}</${color}>` };
   assert.ok(widgetCalls.length >= 2);
   assert.equal(typeof widgetCalls[0].lines, "function");
   assert.equal(typeof widgetCalls[1].lines, "function");
   const reviewingRendered = widgetCalls[0].lines(null, mockTheme).render(200);
   const finishedRendered = widgetCalls[1].lines(null, mockTheme).render(200);
-  assert.equal(reviewingRendered.length, 1);
-  assert.equal(finishedRendered.length, 1);
-  assert.ok(reviewingRendered[0].includes("<dim>Model-reviewer · </dim><accent>reviewing</accent>"));
-  assert.ok(!reviewingRendered[0].includes("curl https://example.com"));
-  assert.ok(finishedRendered[0].includes("<dim>Model-reviewer · </dim><success>allowed</success>"));
-  assert.ok(!finishedRendered[0].includes("curl https://example.com"));
-  assert.ok(finishedRendered[0].includes("4 calls"));
-  assert.ok(!finishedRendered[0].includes("Detailed rationale text"));
+  assert.equal(reviewingRendered.length, 2);
+  assert.ok(reviewingRendered[0].includes("curl https://example.com"));
+  assert.ok(reviewingRendered[1].includes("<dim>Model-reviewer · </dim><accent>reviewing</accent>"));
+  assert.equal(finishedRendered.length, 3);
+  assert.ok(finishedRendered[0].includes("curl https://example.com"));
+  assert.ok(finishedRendered[1].includes("Reason: Detailed rationale text"));
+  assert.ok(finishedRendered[2].includes("<dim>Model-reviewer · </dim><success>allowed</success>"));
+  assert.ok(finishedRendered[2].includes("4 calls"));
 
   // Recorded tool-call review renders as dim inline text attached to tool result.
   assert.equal(recordedResults.length, 1);
@@ -619,12 +619,11 @@ test("model-reviewer falls back on write/edit by default and reviews them when r
   assert.equal(recordedResults.length, 3);
 });
 
-test("model-reviewer widget hides target for tool calls, shows multi-line target above status for non-tool reviews, and never falls back to notify", () => {
+test("model-reviewer widget shows target, reason, and colored status above editor, and never falls back to notify", () => {
   const widget = new ModelReviewerWidgetController();
   const mockTheme = { fg: (color, text) => `<${color}>${text}</${color}>` };
   const { ctx, widgetCalls, notifyCalls } = makeCtx();
 
-  // Tool-call reviews: 1 line, colored outcome, NO target.
   const cases = [
     ["allow", "success", "allowed"],
     ["deny", "error", "denied"],
@@ -632,55 +631,49 @@ test("model-reviewer widget hides target for tool calls, shows multi-line target
     ["error", "error", "unavailable"],
   ];
   for (const [outcome, color, verb] of cases) {
-    const gen = widget.begin(ctx, "tool", "echo hi", "openai/gpt-5", false);
-    widget.finish(ctx, gen, { outcome, kind: "tool", target: "echo hi", showTarget: false, model: "openai/gpt-5", durationMs: 42, attempts: 1 });
+    const gen = widget.begin(ctx, "tool", "echo hi", "openai/gpt-5");
+    widget.finish(ctx, gen, {
+      outcome,
+      kind: "tool",
+      target: "echo hi",
+      rationale: `Reason for ${outcome}`,
+      model: "openai/gpt-5",
+      durationMs: 42,
+      attempts: 1,
+    });
     const latest = widgetCalls.at(-1);
     assert.deepEqual(latest.opts, { placement: "aboveEditor" });
     const rendered = latest.lines(null, mockTheme).render(200);
-    assert.equal(rendered.length, 1);
-    assert.ok(rendered[0].includes(`<dim>Model-reviewer · </dim><${color}>${verb}</${color}>`));
-    assert.ok(!rendered[0].includes("echo hi"));
+    assert.equal(rendered.length, 3);
+    assert.ok(rendered[0].includes("<dim>echo hi</dim>"));
+    assert.ok(rendered[1].includes(`<dim>Reason: Reason for ${outcome}</dim>`));
+    assert.ok(rendered[2].includes(`<dim>Model-reviewer · </dim><${color}>${verb}</${color}>`));
   }
-
-  // Non-tool-call reviews (e.g. userShell): target on line 1 (multi-line allowed), status line on line 2, aboveEditor.
-  const shellGen = widget.begin(ctx, "userShell", "!git status --short", "openai/gpt-5", true);
-  widget.finish(ctx, shellGen, {
-    outcome: "allow",
-    kind: "userShell",
-    target: "!git status --short",
-    showTarget: true,
-    model: "openai/gpt-5",
-    durationMs: 18,
-    attempts: 1,
-  });
-  const shellLatest = widgetCalls.at(-1);
-  assert.deepEqual(shellLatest.opts, { placement: "aboveEditor" });
-  const shellRendered = shellLatest.lines(null, mockTheme).render(200);
-  assert.equal(shellRendered.length, 2);
-  assert.ok(shellRendered[0].includes("<dim>!git status --short</dim>"));
-  assert.ok(shellRendered[1].includes("<dim>Model-reviewer · </dim><success>allowed</success>"));
-  assert.ok(shellRendered[1].includes("userShell"));
   widget.reset(ctx.ui);
 
-  // RPC mode emits 1 line for tool calls (without target) and 2 lines for non-tool reviews (target then status).
+  // RPC mode emits target, reason, and status lines.
   const rpc = makeCtx({ ctxExtra: { mode: "rpc" } });
-  const rpcToolGen = widget.begin(rpc.ctx, "tool", "git status", "openai/gpt-5", false);
-  widget.finish(rpc.ctx, rpcToolGen, { outcome: "deny", kind: "tool", target: "git status", showTarget: false, model: "openai/gpt-5", durationMs: 12, attempts: 1 });
+  const rpcGen = widget.begin(rpc.ctx, "userShell", "!rm -rf tmp", "openai/gpt-5");
+  widget.finish(rpc.ctx, rpcGen, {
+    outcome: "deny",
+    kind: "userShell",
+    target: "!rm -rf tmp",
+    rationale: "Destructive command",
+    model: "openai/gpt-5",
+    durationMs: 12,
+    attempts: 1,
+  });
   assert.equal(Array.isArray(rpc.widgetCalls.at(-1).lines), true);
-  assert.equal(rpc.widgetCalls.at(-1).lines.length, 1);
-  assert.ok(!rpc.widgetCalls.at(-1).lines[0].includes("git status"));
-
-  const rpcShellGen = widget.begin(rpc.ctx, "userShell", "!rm -rf tmp", "openai/gpt-5", true);
-  widget.finish(rpc.ctx, rpcShellGen, { outcome: "deny", kind: "userShell", target: "!rm -rf tmp", showTarget: true, model: "openai/gpt-5", durationMs: 12, attempts: 1 });
-  assert.equal(rpc.widgetCalls.at(-1).lines.length, 2);
+  assert.equal(rpc.widgetCalls.at(-1).lines.length, 3);
   assert.equal(rpc.widgetCalls.at(-1).lines[0], "!rm -rf tmp");
-  assert.match(rpc.widgetCalls.at(-1).lines[1], /Model-reviewer · denied · userShell/);
+  assert.equal(rpc.widgetCalls.at(-1).lines[1], "Reason: Destructive command");
+  assert.match(rpc.widgetCalls.at(-1).lines[2], /Model-reviewer · denied · userShell/);
   widget.reset(rpc.ctx.ui);
 
   // Never falls back to notify when setWidget is absent or throws.
   const noWidget = makeCtx();
   noWidget.ctx.ui.setWidget = () => { throw new Error("no widget"); };
-  widget.begin(noWidget.ctx, "tool", "ls", "openai/gpt-5", false);
+  widget.begin(noWidget.ctx, "tool", "ls", "openai/gpt-5");
   assert.equal(noWidget.notifyCalls.length, 0);
   assert.equal(notifyCalls.length, 0);
 });
