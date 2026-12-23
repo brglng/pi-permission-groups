@@ -10,7 +10,7 @@ import { Type, type TSchema } from "typebox";
 import { createBashToolDefinition, createPowerShellToolDefinition, SettingsManager, createEditToolDefinition, createWriteToolDefinition, createReadToolDefinition, createFindToolDefinition, createGrepToolDefinition, createLsToolDefinition, detectSupportedImageMimeTypeFromFile, formatReadLineRange, ToolExecutionComponent, type EditToolDetails, type ExtensionAPI, type ExtensionContext, type MessageUpdateEvent, type ToolCallEvent, type ToolCallEventResult, type ToolDefinition, type ToolInfo, type ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { applySessionRuleUpdate, emptySessionRules, isRecord, loadPolicy, pathSubject, PolicyConfigurationError, supportsPathRules, type Policy, type SandboxPolicy } from "./policy.ts";
 import { _registerEventPayload, _resetRegistryForReload, _setActiveRuntimeState, _setEnforcementRefresher, _setReviewRunner, getEnforcement, listReviewers, listSlashCommands, listTypes, registrationAPI, type PermissionDecisionEvent, type PermissionDecisionSource, type ReviewChainResult, type ReviewContext, type ReviewerDefinition, type ReviewOptions, type ReviewOutcome, type ReviewRequest, type SlashCommandDefinition } from "./api.ts";
-import { createModelReviewer, createModelReviewerSlashCommand, extractModelReviewerRecords, MODEL_REVIEWER_DETAILS_KEY, ModelReviewerWidgetController, renderModelReviewerToolResultComponent, resolveModelReviewerDisplayModel, type ModelReviewerConfig, type ModelReviewerResultRecord, type ModelReviewerWidgetEvent } from "./model-reviewer.ts";
+import { createModelReviewer, createModelReviewerSlashCommand, extractModelReviewerRecords, MODEL_REVIEWER_DETAILS_KEY, ModelReviewerWidgetController, notifyModelReviewerResult, renderModelReviewerToolResultComponent, resolveModelReviewerDisplayModel, type ModelReviewerConfig, type ModelReviewerResultRecord, type ModelReviewerWidgetEvent } from "./model-reviewer.ts";
 
 import { notifyModelReviewerWidget, requestCanonicalLease, requestScopedApproval, requestSessionState, serveApprovals, type ApprovalRequest, type CanonicalLeaseRequest, type FilesystemPromptCapabilities, type ScopedApprovalReply } from "./approval-relay.ts";
 import { domainHost, filesystemPattern, filesystemPaths, isWithin, nativeAbsolutePath, nativeFilesystemPaths, nativePathVariants } from "./sandbox-policy.ts";
@@ -2399,59 +2399,104 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     const seenShellRoutes = new Set<string>();
     let shellReviewNote: ReviewNote | undefined;
     let shellDecisionEmitted = false;
-    while (isReviewTarget(shellTarget, current)) {
-      const res = await runReviewerChain(current, shellTarget, {
-        requestId: shellRequestId, kind: "userShell", cwd: event.cwd, command: event.command,
-        matchedPolicy: { target: shellTarget },
-      }, makeReviewContext(ctx, event.cwd, shellSignal));
-      if (shellSignal.aborted) {
-        throw new Error("Permission state or working directory changed before operator shell review completed.");
-      }
-      const latest = await requireState(shellSignal);
-      if (latest.version !== state.version || policy !== current || !cwdUnchanged() || shellSignal.aborted) {
-        throw new Error("Permission state or working directory changed before operator shell review completed.");
-      }
-      if (res.decision === "allow") {
-        emitDecision({
-          requestId: shellRequestId, kind: "userShell", cwd: event.cwd, decision: "allow", source: "reviewer",
-          command: event.command, ...(res.reviewer ? { reviewer: res.reviewer } : {}), ...(res.reason ? { reason: res.reason } : {}),
-          matchedPolicy: { target: shellTarget },
-        });
-        shellDecisionEmitted = true;
-        shellTarget = "allow";
-        break;
-      }
-      if (res.decision === "deny") {
-        emitDecision({
-          requestId: shellRequestId, kind: "userShell", cwd: event.cwd, decision: "deny", source: "reviewer",
-          command: event.command, ...(res.reviewer ? { reviewer: res.reviewer } : {}), ...(res.reason ? { reason: res.reason } : {}),
-          matchedPolicy: { target: shellTarget },
-        });
-        throw new Error(res.reason ?? "Permission policy denied the operator shell.");
-      }
-      if (res.decision === "ask") {
-        if (res.reason) shellReviewNote = { reviewer: res.reviewer, reason: res.reason };
-        shellTarget = "ask";
-        break;
-      }
-      if (res.decision === "route" && !seenShellRoutes.has(res.target)) {
-        if (res.reason) shellReviewNote = { reviewer: res.reviewer, reason: res.reason };
-        seenShellRoutes.add(res.target);
-        if (res.targetType === "sandbox") {
-          shellTarget = res.target;
-          break;
-        }
-        if (res.targetType === "userShell") {
-          const next = current.evaluateTarget(res.target, {});
-          shellTarget = next?.target ?? "deny";
-          continue;
-        }
-      }
+    const shellError = (target: string): Error => {
       emitDecision({
         requestId: shellRequestId, kind: "userShell", cwd: event.cwd, decision: "deny", source: "error",
-        command: event.command, matchedPolicy: { target: shellTarget },
+        command: event.command, matchedPolicy: { target },
       });
-      throw new Error("Permission policy denied the operator shell.");
+      return new Error("Permission policy denied the operator shell.");
+    };
+    while (true) {
+      if (shellTarget === "allow" || shellTarget === "deny" || shellTarget === "ask" || shellTarget === "sandbox" || current.sandboxTargets().has(shellTarget)) {
+        break;
+      }
+      if (isReviewTarget(shellTarget, current)) {
+        const res = await runReviewerChain(current, shellTarget, {
+          requestId: shellRequestId, kind: "userShell", cwd: event.cwd, command: event.command,
+          matchedPolicy: { target: shellTarget },
+        }, makeReviewContext(ctx, event.cwd, shellSignal));
+        if (shellSignal.aborted) {
+          throw new Error("Permission state or working directory changed before operator shell review completed.");
+        }
+        const latest = await requireState(shellSignal);
+        if (latest.version !== state.version || policy !== current || !cwdUnchanged() || shellSignal.aborted) {
+          throw new Error("Permission state or working directory changed before operator shell review completed.");
+        }
+        if (res.decision === "allow") {
+          emitDecision({
+            requestId: shellRequestId, kind: "userShell", cwd: event.cwd, decision: "allow", source: "reviewer",
+            command: event.command, ...(res.reviewer ? { reviewer: res.reviewer } : {}), ...(res.reason ? { reason: res.reason } : {}),
+            matchedPolicy: { target: shellTarget },
+          });
+          shellDecisionEmitted = true;
+          shellTarget = "allow";
+          break;
+        }
+        if (res.decision === "deny") {
+          emitDecision({
+            requestId: shellRequestId, kind: "userShell", cwd: event.cwd, decision: "deny", source: "reviewer",
+            command: event.command, ...(res.reviewer ? { reviewer: res.reviewer } : {}), ...(res.reason ? { reason: res.reason } : {}),
+            matchedPolicy: { target: shellTarget },
+          });
+          throw new Error(res.reason ?? "Permission policy denied the operator shell.");
+        }
+        if (res.decision === "ask") {
+          if (res.reason) shellReviewNote = { reviewer: res.reviewer, reason: res.reason };
+          shellTarget = "ask";
+          break;
+        }
+        if (res.decision === "route" && !seenShellRoutes.has(res.target)) {
+          if (res.reason) shellReviewNote = { reviewer: res.reviewer, reason: res.reason };
+          if (res.targetType === "sandbox") {
+            seenShellRoutes.add(res.target);
+            shellTarget = res.target;
+            break;
+          }
+          if (res.targetType === "userShell") {
+            seenShellRoutes.add(res.target);
+            const next = current.evaluateTarget(res.target, {}, { referencingGroup: current.defaultGroup });
+            if (!next) throw shellError(res.target);
+            shellTarget = next.target;
+            continue;
+          }
+          if (res.targetType && res.targetType !== "tool" && res.targetType !== "reviewer") {
+            shellTarget = res.target;
+            continue;
+          }
+        }
+        throw shellError(shellTarget);
+      }
+      const targetType = current.targetType(shellTarget);
+      if (targetType === "userShell") {
+        if (seenShellRoutes.has(shellTarget)) throw shellError(shellTarget);
+        seenShellRoutes.add(shellTarget);
+        const next = current.evaluateTarget(shellTarget, {}, { referencingGroup: current.defaultGroup });
+        if (!next) throw shellError(shellTarget);
+        shellTarget = next.target;
+        continue;
+      }
+      if (targetType && targetType !== "tool" && targetType !== "sandbox" && targetType !== "reviewer") {
+        if (seenShellRoutes.has(shellTarget)) throw shellError(shellTarget);
+        seenShellRoutes.add(shellTarget);
+        let next;
+        try {
+          next = current.evaluateTarget(shellTarget, { command: event.command, cwd: event.cwd }, { referencingGroup: current.defaultGroup });
+        } catch {
+          throw shellError(shellTarget);
+        }
+        if (!next) throw shellError(shellTarget);
+        if (next.isTerminal) {
+          if (next.target === "allow" || next.target === "deny" || next.target === "ask" || next.target === "review") {
+            shellTarget = next.target;
+            continue;
+          }
+          throw shellError(shellTarget);
+        }
+        if (next.targetType === "tool") throw shellError(shellTarget);
+        shellTarget = next.target;
+        continue;
+      }
+      throw shellError(shellTarget);
     }
     if (shellTarget === "deny") {
       emitDecision({
@@ -3282,6 +3327,15 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
           modelReviewerWidget.beginRemote(reviewCtx, widgetEvent.reviewId, widgetEvent.kind, widgetEvent.target, widgetEvent.model);
         } else {
           modelReviewerWidget.finishRemote(reviewCtx, widgetEvent.reviewId, widgetEvent);
+          notifyModelReviewerResult(reviewCtx, {
+            outcome: widgetEvent.outcome,
+            kind: widgetEvent.kind,
+            target: widgetEvent.target,
+            rationale: widgetEvent.rationale,
+            model: widgetEvent.model,
+            durationMs: widgetEvent.durationMs,
+            attempts: widgetEvent.attempts,
+          });
         }
       });
     }
@@ -3453,7 +3507,7 @@ Registered parameter schema for ${alias}: ${schema}`;
     try {
       action = tool ? loaded!(toolName, stockInput, state.rules) : undefined;
       initialAction = action;
-      const isSandboxRoute = action !== undefined && loaded!.sandboxTargets().has(action);
+      const isSandboxRoute = action !== undefined && (action === "sandbox" || loaded!.sandboxTargets().has(action));
       if (action === "deny") {
         emitToolDecision("deny", "policy", { reason: `Permission policy denied ${toolName}.` });
         return rejected(`Permission policy denied ${toolName}.`);
@@ -3875,7 +3929,7 @@ Registered parameter schema for ${alias}: ${schema}`;
           }
         }
         if (reviewed.targetType === "tool") {
-          const next = loaded!.evaluateTarget(reviewed.target, { tool: toolName, input: stockInput }, { session: state.rules });
+          const next = loaded!.evaluateTarget(reviewed.target, { tool: toolName, input: stockInput }, { session: state.rules, referencingGroup: loaded!.defaultGroup });
           action = next?.target ?? "ask";
           if (action === "allow") {
             await guard?.check();
@@ -3888,17 +3942,18 @@ Registered parameter schema for ${alias}: ${schema}`;
             emitToolDecision("deny", "policy", { target: reviewed.target, reason: `Permission policy denied ${toolName}.` });
             return rejected(`Permission policy denied ${toolName}.`);
           }
-          if (loaded!.sandboxTargets().has(action)) {
+          if (action === "sandbox" || loaded!.sandboxTargets().has(action)) {
             if (tool && !supportsSandboxRoute()) return unavailableSandboxRoute(action);
             try {
-              const reauthorized = await authorizeFilesystemGuard?.(action);
+              const selectedTarget = loaded!.sandboxTargets().has(action) ? action : undefined;
+              const reauthorized = await authorizeFilesystemGuard?.(selectedTarget);
               if (reauthorized) {
                 emitToolDecision("deny", "policy", { reason: reauthorized.reason, target: action });
                 return reauthorized;
               }
               await guard?.check();
               await checkVersion();
-              const permitted = await permit(true, undefined, true, action);
+              const permitted = await permit(true, undefined, true, selectedTarget);
               if (permitted === undefined) emitToolDecision("allow", "policy", { target: action });
               return permitted;
             } catch (error) {

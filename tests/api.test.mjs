@@ -249,14 +249,14 @@ test("built-in policies reject routes to unsupported target types while custom t
   });
   assert.throws(() => loadPolicy(dirs.project, false), /sandbox cannot route to userShell/);
 
-  // Built-in userShell and tool cannot route to custom types
+  // Built-in userShell cannot route to tool (directly or indirectly via custom types), and tool cannot route to custom types
   config("global", {
     groups: {
       hopToTool: { bridge: { "": "default.tool" } },
       badShell: { userShell: "hopToTool.bridge" },
     },
   });
-  assert.throws(() => loadPolicy(dirs.project, false), /userShell cannot route to bridge/);
+  assert.throws(() => loadPolicy(dirs.project, false), /userShell cannot route to tool/);
 
   config("global", {
     groups: {
@@ -787,7 +787,7 @@ test("allowProjectPolicyLooseningGlobal does not let project allow beat a tied g
   }
 });
 
-test("omitted rules default to ask (and userShell to sandbox) without falling back to default.<type>", () => {
+test("omitted rules default to review (and userShell to sandbox) without falling back to default.<type>", () => {
   registerType(createPrefixType("custom"));
   config("global", {
     defaultGroup: "minimal",
@@ -799,16 +799,16 @@ test("omitted rules default to ask (and userShell to sandbox) without falling ba
   });
   const policy = loadPolicy(dirs.project, false);
   assert.equal(policy("read", { path: "a.txt" }), "allow");
-  // Unmatched tool defaults to ask (does NOT fall back to default.tool where bash -> default.sandbox).
-  assert.equal(policy("bash", { command: "echo hi" }), "ask");
-  assert.equal(policy.evaluate("tool", { tool: "bash", input: { command: "echo hi" } })?.target, "ask");
-  // Omitted sandbox defaults to ask across all resources (does NOT fall back to default.sandbox).
-  assert.equal(policy.defaultSandbox().domain("example.com"), "ask");
+  // Unmatched tool defaults to review (does NOT fall back to default.tool where bash -> sandbox).
+  assert.equal(policy("bash", { command: "echo hi" }), "review");
+  assert.equal(policy.evaluate("tool", { tool: "bash", input: { command: "echo hi" } })?.target, "review");
+  // Omitted sandbox defaults to review across all resources (does NOT fall back to default.sandbox).
+  assert.equal(policy.defaultSandbox().domain("example.com"), "review");
   assert.equal(selectionKey(policy.defaultSandbox().selection), true);
-  assert.equal(policy.evaluate("sandbox", { resource: "network", value: "example.com" })?.target, "ask");
-  assert.equal(policy.evaluate("sandbox", { resource: "filesystem", value: "a.txt" })?.target, "ask");
-  assert.equal(policy.evaluate("sandbox", { resource: "unixSockets", value: "/tmp/test.sock" })?.target, "ask");
-  assert.equal(policy.evaluate("sandbox", { resource: "unauthenticatedSocksProxy", value: "127.0.0.1:45678" })?.target, "ask");
+  assert.equal(policy.evaluate("sandbox", { resource: "network", value: "example.com" })?.target, "review");
+  assert.equal(policy.evaluate("sandbox", { resource: "filesystem", value: "a.txt" })?.target, "review");
+  assert.equal(policy.evaluate("sandbox", { resource: "unixSockets", value: "/tmp/test.sock" })?.target, "review");
+  assert.equal(policy.evaluate("sandbox", { resource: "unauthenticatedSocksProxy", value: "127.0.0.1:45678" })?.target, "review");
   // Omitted userShell defaults to "sandbox" (does NOT fall back to default.sandbox).
   assert.equal(policy.userShell(), "sandbox");
   assert.equal(policy.evaluate("userShell", {})?.target, "sandbox");
@@ -2321,4 +2321,754 @@ test("public review() without caller signal denies stale allow on session_shutdo
     reason: "Review cancelled due to permission state change.",
   });
   assert.equal(emittedDecisions.some((d) => d.decision === "allow"), false);
+});
+
+test("bare <type> routes back to referencing group while <group>.<type> routes to exact group", () => {
+  registerType({
+    name: "netGate",
+    validateRules(raw, ctx) {
+      const entries = Object.entries(raw);
+      return {
+        compiled: entries.map(([k, v]) => [k, ctx.resolveTarget(v)]),
+        references: entries.map(([, v]) => ctx.resolveTarget(v)).filter((t) => !ctx.isTerminalAction(t)),
+      };
+    },
+    evaluate(compiled, input) {
+      const value = typeof input === "object" && input !== null ? String(input.value ?? "") : String(input ?? "");
+      return compiled
+        .filter(([prefix]) => prefix === "" || value.startsWith(prefix))
+        .map(([prefix, target]) => ({ target, specificity: prefix === "" ? [2] : [1, -prefix.length] }));
+    },
+    isLooseningGlobal: () => false,
+  });
+  config("global", {
+    defaultGroup: "global",
+    groups: {
+      global: {
+        tool: {
+          read: "sandbox",
+          bash: "global.sandbox",
+          "**": "default.tool",
+        },
+        userShell: "sandbox",
+        netGate: { "a.": "allow", "": "deny" },
+        sandbox: {
+          network: { "gate.example": "netGate", "exact.example": "global.netGate", "": "default.sandbox" },
+          filesystem: { "/**": "allowRead", "": "default.sandbox" },
+        },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "proj",
+    groups: {
+      proj: {
+        tool: { "**": "global.tool" },
+        netGate: { "gate.": "allow", "": "deny" },
+        sandbox: {
+          network: { "": "global.sandbox" },
+          filesystem: { "./extra": "allow", "": "global.sandbox" },
+        },
+      },
+    },
+  });
+
+  const policy = loadPolicy(dirs.project, true);
+  // Bare "sandbox" in global.tool routes back to proj.sandbox.
+  assert.equal(policy("read", { path: "a.txt" }), "proj.sandbox");
+  // Bare "sandbox" in default.tool (reached via proj -> global.tool -> default.tool) routes back to proj.sandbox.
+  assert.equal(policy("grep", { pattern: "x" }), "proj.sandbox");
+  // Explicit "global.sandbox" in global.tool routes to exact global.sandbox.
+  assert.equal(policy("bash", { command: "echo hi" }), "global.sandbox");
+  // Bare "sandbox" in global.userShell (inherited via omitted proj.userShell) routes back to proj.sandbox.
+  assert.equal(policy.userShell(), "proj.sandbox");
+  // Bare custom type "netGate" in global.sandbox routes back to proj.netGate; explicit "global.netGate" stays in global.netGate.
+  assert.equal(policy.defaultSandbox().domain("gate.example"), "allow");
+  assert.equal(policy.defaultSandbox().domain("exact.example"), "deny");
+});
+
+test("omitted project <type> routes to global <type>, while declared project tool defaults undeclared tools to review", () => {
+  config("global", {
+    defaultGroup: "global",
+    groups: {
+      global: {
+        tool: {
+          read: "sandbox",
+          codemode: "allow",
+          "**": "default.tool",
+        },
+        userShell: "sandbox",
+        sandbox: {
+          filesystem: { "/**": "allowRead", "": "default.sandbox" },
+        },
+      },
+    },
+  });
+
+  // Project omits tool and userShell, defining only sandbox.
+  config("project", {
+    defaultGroup: "proj",
+    groups: {
+      proj: {
+        sandbox: {
+          filesystem: { "./custom": "allow", "": "global.sandbox" },
+        },
+      },
+    },
+  });
+  let policy = loadPolicy(dirs.project, true);
+  assert.equal(policy("read", { path: "a.txt" }), "proj.sandbox");
+  assert.equal(policy("write", { path: "a.txt" }), "review");
+  assert.equal(policy("codemode", {}), "allow");
+  assert.equal(policy("unknown_tool", {}), "review");
+  assert.equal(policy.userShell(), "proj.sandbox");
+
+  // Project declares tool without fallback: undeclared tools default to review (not global.tool, not ask).
+  config("project", {
+    defaultGroup: "projStrict",
+    groups: {
+      projStrict: {
+        tool: {
+          read: "sandbox",
+        },
+      },
+    },
+  });
+  policy = loadPolicy(dirs.project, true);
+  // projStrict omits sandbox -> bare "sandbox" routes to global.sandbox.
+  assert.equal(policy("read", { path: "a.txt" }), "global.sandbox");
+  assert.equal(policy("codemode", {}), "review");
+  assert.equal(policy("bash", { command: "echo hi" }), "review");
+  assert.equal(policy.evaluate("tool", { tool: "bash", input: {} })?.target, "review");
+});
+
+test("userShell defaults to referencing group's sandbox when omitted and supports review, reviewers, and routing", () => {
+  registerReviewer({
+    name: "shell-rev",
+    review: () => ({ decision: "allow" }),
+  });
+
+  // 1. Global group omitting userShell and sandbox defaults to bare "sandbox" (not default.sandbox).
+  config("global", {
+    defaultGroup: "bare",
+    groups: {
+      bare: { tool: { read: "allow" } },
+    },
+  });
+  let policy = loadPolicy(dirs.project, false);
+  assert.equal(policy.userShell(), "sandbox");
+  assert.equal(policy.evaluate("userShell", {})?.target, "sandbox");
+
+  // 2. Project omitting userShell while defining proj.sandbox resolves to proj.sandbox
+  //    (both when global omits userShell and when global sets userShell: "sandbox").
+  config("global", {
+    defaultGroup: "global",
+    groups: {
+      global: { sandbox: { network: "allow" } },
+    },
+  });
+  config("project", {
+    defaultGroup: "proj",
+    groups: {
+      proj: { sandbox: { network: "deny" } },
+    },
+  });
+  policy = loadPolicy(dirs.project, true);
+  assert.equal(policy.userShell(), "proj.sandbox");
+  assert.equal(policy.evaluate("userShell", {})?.target, "proj.sandbox");
+
+  config("global", {
+    defaultGroup: "global",
+    groups: {
+      global: { userShell: "sandbox", sandbox: { network: "allow" } },
+    },
+  });
+  policy = loadPolicy(dirs.project, true);
+  assert.equal(policy.userShell(), "proj.sandbox");
+
+  // 3. Explicit <group>.sandbox in referenced userShell routes to exact group, while bare "sandbox" routes back.
+  config("global", {
+    defaultGroup: "global",
+    groups: {
+      global: { userShell: "global.sandbox", sandbox: { network: "allow" } },
+    },
+  });
+  policy = loadPolicy(dirs.project, true);
+  assert.equal(policy.userShell(), "global.sandbox");
+
+  config("project", {
+    defaultGroup: "proj",
+    groups: {
+      proj: { userShell: "default.userShell", sandbox: { network: "deny" } },
+    },
+  });
+  policy = loadPolicy(dirs.project, true);
+  assert.equal(policy.userShell(), "proj.sandbox");
+
+  // 4. userShell supports "review", named reviewers, and delegation to review/reviewer targets.
+  config("global", {
+    defaultGroup: "global",
+    reviewers: { "shell-rev": { fallback: "ask" } },
+    groups: {
+      global: { userShell: "review", sandbox: { network: "allow" } },
+      namedRev: { userShell: "shell-rev" },
+    },
+  });
+  config("project", {
+    defaultGroup: "proj",
+    groups: {
+      proj: { sandbox: { network: "deny" } },
+    },
+  });
+  policy = loadPolicy(dirs.project, true);
+  assert.equal(policy.userShell(), "review");
+  assert.equal(policy.evaluate("userShell", {})?.target, "review");
+
+  config("project", {
+    defaultGroup: "proj",
+    groups: {
+      proj: { userShell: "namedRev.userShell", sandbox: { network: "deny" } },
+    },
+  });
+  policy = loadPolicy(dirs.project, true);
+  assert.equal(policy.userShell(), "shell-rev");
+  assert.equal(policy.evaluate("userShell", {})?.target, "shell-rev");
+  assert.equal(policy.evaluate("userShell", {})?.targetType, "reviewer");
+
+  // 5. userShell still rejects routing to bare "tool" or "<group>.tool".
+  config("global", {
+    defaultGroup: "badShell",
+    groups: { badShell: { userShell: "tool" } },
+  });
+  assert.throws(() => loadPolicy(dirs.project, false), /userShell cannot route to tool policy "tool"/);
+  config("global", {
+    defaultGroup: "badShell",
+    groups: { badShell: { userShell: "default.tool" } },
+  });
+  assert.throws(() => loadPolicy(dirs.project, false), /userShell cannot route to tool policy "default\.tool"/);
+});
+
+test("sandbox rejects routing to tool, userShell, <group>.tool, and <group>.userShell directly and indirectly", () => {
+  registerType({ ...createPrefixType("sbBridge"), isLooseningGlobal: () => false });
+
+  // Direct sandbox -> bare tool / userShell and explicit <group>.tool / <group>.userShell (both shorthand and resource map).
+  for (const [target, expected] of [
+    ["tool", /sandbox cannot route to tool policy "tool"/],
+    ["userShell", /sandbox cannot route to userShell policy "userShell"/],
+    ["default.tool", /sandbox cannot route to tool policy "default\.tool"/],
+    ["default.userShell", /sandbox cannot route to userShell policy "default\.userShell"/],
+  ]) {
+    config("global", { defaultGroup: "bad", groups: { bad: { sandbox: target } } });
+    assert.throws(() => loadPolicy(dirs.project, false), expected);
+    config("global", { defaultGroup: "bad", groups: { bad: { sandbox: { network: target } } } });
+    assert.throws(() => loadPolicy(dirs.project, false), expected);
+    config("global", { defaultGroup: "bad", groups: { bad: { sandbox: { filesystem: { "./**": target } } } } });
+    assert.throws(() => loadPolicy(dirs.project, false), expected);
+  }
+
+  // Indirect sandbox -> bare custom type (including project fallback to global custom type) -> tool / userShell / <group>.tool / <group>.userShell.
+  for (const [target, expected] of [
+    ["tool", /sandbox cannot route to tool policy "tool"/],
+    ["userShell", /sandbox cannot route to userShell policy "userShell"/],
+    ["default.tool", /sandbox cannot route to tool policy "default\.tool"/],
+    ["default.userShell", /sandbox cannot route to userShell policy "default\.userShell"/],
+  ]) {
+    config("global", {
+      defaultGroup: "g",
+      groups: { g: { sbBridge: { "": target }, sandbox: { network: "sbBridge" } } },
+    });
+    assert.throws(() => loadPolicy(dirs.project, false), expected);
+
+    config("global", {
+      defaultGroup: "g",
+      groups: { g: { sbBridge: { "": target } } },
+    });
+    config("project", {
+      defaultGroup: "p",
+      groups: { p: { sandbox: { network: "sbBridge" } } },
+    });
+    assert.throws(() => loadPolicy(dirs.project, true), expected);
+  }
+});
+
+test("sandboxTarget preserves project referencingGroup when handing off inherited global sandbox", () => {
+  registerType({
+    name: "netGate",
+    validateRules(raw) {
+      return { compiled: { target: raw.target }, references: [raw.target] };
+    },
+    evaluate(compiled) {
+      return [{ target: compiled.target, specificity: [0] }];
+    },
+    isLooseningGlobal(projectCompiled, globalCompiled) {
+      return projectCompiled.target === "allow" && globalCompiled?.target === "deny";
+    },
+  });
+  config("global", {
+    allowProjectPolicyLooseningGlobal: false,
+    defaultGroup: "g",
+    groups: {
+      g: {
+        netGate: { target: "allow" },
+        sandbox: { network: "netGate" },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        netGate: { target: "deny" },
+      },
+    },
+  });
+
+  const policy = loadPolicy(dirs.project, true);
+  assert.equal(policy.userShell(), "g.sandbox");
+  assert.equal(policy.defaultSandbox().domain("example.com"), "deny");
+  assert.equal(policy.sandboxTarget(policy.userShell()).domain("example.com"), "deny");
+});
+
+test("cycle validation detects cross-group bare-type cycles matching runtime routing", () => {
+  registerType({ ...createPrefixType("gate"), isLooseningGlobal: () => false });
+
+  // Global cross-group bare-type cycle: g.sandbox -> h.gate -> bare "sandbox" (resolves to g.sandbox).
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: { sandbox: { network: "h.gate" } },
+      h: { gate: { "": "sandbox" } },
+    },
+  });
+  assert.throws(() => loadPolicy(dirs.project, false), /cycle involving/);
+
+  // Project-inherited cycle: g.sandbox -> bare "gate" -> p.gate -> bare "sandbox" (resolves to g.sandbox).
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        gate: { "": "allow" },
+        sandbox: { network: "gate" },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        gate: { "": "sandbox" },
+      },
+    },
+  });
+  assert.throws(() => loadPolicy(dirs.project, true), /cycle involving/);
+});
+
+test("reviewer fallback to tool group returning bare sandbox uses defaultSandbox without throwing", async (t) => {
+  registerReviewer({
+    name: "fallback.rev",
+    isLooseningGlobal: () => false,
+    review: () => ({ decision: "fallback", reason: "defer to secondary tool group" }),
+  });
+  config("global", {
+    defaultGroup: "entry",
+    reviewers: {
+      "fallback.rev": { fallback: "secondary.tool" },
+    },
+    groups: {
+      entry: {
+        tool: { read: "review" },
+        sandbox: {
+          filesystem: {
+            "./secret.txt": "deny",
+            "./public.txt": "allow",
+          },
+        },
+      },
+      secondary: {
+        tool: { read: "sandbox" },
+      },
+    },
+  });
+  writeFileSync(join(dirs.project, "secret.txt"), "top secret");
+  writeFileSync(join(dirs.project, "public.txt"), "hello");
+
+  const hooks = new Map();
+  const registeredTools = new Map();
+  const pi = {
+    on(event, fn) {
+      const list = hooks.get(event) ?? [];
+      list.push(fn);
+      hooks.set(event, list);
+    },
+    registerCommand() {},
+    registerTool(def) { registeredTools.set(def.name, def); },
+    getAllTools: () => [...registeredTools.values()].map((toolDef) => ({ name: toolDef.name, parameters: toolDef.parameters, sourceInfo: { path: realpathSync("extensions/permission.ts") } })),
+    getActiveTools: () => [...registeredTools.keys()],
+    setActiveTools() {},
+    appendEntry() {},
+    events: { on() {}, emit() {} },
+  };
+  permission(pi);
+  const ctx = {
+    cwd: dirs.project,
+    mode: "tui",
+    hasUI: true,
+    ui: { notify() {}, select: async () => "Deny", custom: async () => "Deny" },
+    isProjectTrusted: () => false,
+  };
+  for (const fn of hooks.get("session_start") ?? []) fn({ reason: "startup" }, ctx);
+  t.after(() => {
+    for (const fn of hooks.get("session_shutdown") ?? []) fn({ reason: "exit" }, ctx);
+  });
+
+  const toolCall = async (toolName, input) => {
+    for (const fn of hooks.get("tool_call") ?? []) {
+      const res = await fn({ toolName, toolCallId: `id-${Math.random()}`, input }, ctx);
+      if (res !== undefined) return res;
+    }
+  };
+
+  const denied = await toolCall("sandbox_read", { path: "secret.txt" });
+  assert.equal(denied?.block, true);
+  assert.match(denied?.reason ?? "", /Sandbox policy denied read read access/);
+  assert.doesNotMatch(denied?.reason ?? "", /unknown sandbox group/);
+
+  const allowed = await toolCall("sandbox_read", { path: "public.txt" });
+  assert.equal(allowed, undefined);
+});
+
+test("reviewer fallback to tool group returning bare sandbox routes to defaultGroup sandbox over target group sandbox", async (t) => {
+  registerReviewer({
+    name: "fallback.rev",
+    isLooseningGlobal: () => false,
+    review: () => ({ decision: "fallback", reason: "defer to secondary tool group" }),
+  });
+  config("global", {
+    defaultGroup: "entry",
+    reviewers: {
+      "fallback.rev": { fallback: "secondary.tool" },
+    },
+    groups: {
+      entry: {
+        tool: { read: "review" },
+        sandbox: {
+          filesystem: {
+            "./secret.txt": "deny",
+            "./public.txt": "allow",
+          },
+        },
+      },
+      secondary: {
+        tool: { read: "sandbox" },
+        sandbox: {
+          filesystem: {
+            "./secret.txt": "allow",
+            "./public.txt": "deny",
+          },
+        },
+      },
+    },
+  });
+  writeFileSync(join(dirs.project, "secret.txt"), "top secret");
+  writeFileSync(join(dirs.project, "public.txt"), "hello");
+
+  const hooks = new Map();
+  const registeredTools = new Map();
+  const pi = {
+    on(event, fn) {
+      const list = hooks.get(event) ?? [];
+      list.push(fn);
+      hooks.set(event, list);
+    },
+    registerCommand() {},
+    registerTool(def) { registeredTools.set(def.name, def); },
+    getAllTools: () => [...registeredTools.values()].map((toolDef) => ({ name: toolDef.name, parameters: toolDef.parameters, sourceInfo: { path: realpathSync("extensions/permission.ts") } })),
+    getActiveTools: () => [...registeredTools.keys()],
+    setActiveTools() {},
+    appendEntry() {},
+    events: { on() {}, emit() {} },
+  };
+  permission(pi);
+  const ctx = {
+    cwd: dirs.project,
+    mode: "tui",
+    hasUI: true,
+    ui: { notify() {}, select: async () => "Deny", custom: async () => "Deny" },
+    isProjectTrusted: () => false,
+  };
+  for (const fn of hooks.get("session_start") ?? []) fn({ reason: "startup" }, ctx);
+  t.after(() => {
+    for (const fn of hooks.get("session_shutdown") ?? []) fn({ reason: "exit" }, ctx);
+  });
+
+  const toolCall = async (toolName, input) => {
+    for (const fn of hooks.get("tool_call") ?? []) {
+      const res = await fn({ toolName, toolCallId: `id-${Math.random()}`, input }, ctx);
+      if (res !== undefined) return res;
+    }
+  };
+
+  const denied = await toolCall("sandbox_read", { path: "secret.txt" });
+  assert.equal(denied?.block, true);
+  assert.match(denied?.reason ?? "", /Sandbox policy denied read read access/);
+
+  const allowed = await toolCall("sandbox_read", { path: "public.txt" });
+  assert.equal(allowed, undefined);
+});
+
+test("userShell can route to bare and explicit custom policy types while rejecting transitive tool routes", () => {
+  const makeCmdFilterType = (name) => ({
+    name,
+    isLooseningGlobal: () => false,
+    validateRules(rules, ctx) {
+      const entries = Object.entries(rules);
+      const refs = [];
+      for (const [, rawTarget] of entries) {
+        const dest = ctx.resolveTarget(rawTarget);
+        if (!ctx.isTerminalAction(dest)) refs.push(dest);
+      }
+      return { compiled: entries.map(([k, v]) => [k, ctx.resolveTarget(v)]), references: refs };
+    },
+    evaluate(compiled, input) {
+      const command = typeof input === "object" && input !== null ? String(input.command ?? "") : String(input ?? "");
+      return compiled
+        .filter(([prefix]) => prefix === "" || command.startsWith(prefix))
+        .map(([prefix, target]) => ({ target, specificity: prefix === "" ? [2] : [1, -prefix.length] }));
+    },
+  });
+  registerTypes([makeCmdFilterType("shellFilter"), makeCmdFilterType("shellHop")]);
+
+  // 1. Direct bare and explicit custom targets work, including project group omitting userShell or custom type.
+  config("global", {
+    defaultGroup: "base",
+    groups: {
+      shared: {
+        shellFilter: { "echo ": "allow", "": "sandbox" },
+      },
+      base: {
+        userShell: "shellFilter",
+        shellFilter: { "ls": "allow", "": "default.sandbox" },
+        sandbox: { network: "deny", filesystem: { "./**": "allow" } },
+      },
+      explicit: {
+        userShell: "shared.shellFilter",
+        sandbox: { network: "deny", filesystem: { "./**": "allow" } },
+      },
+    },
+  });
+  const globalPolicy = loadPolicy(dirs.project, false);
+  assert.equal(globalPolicy.userShell(), "base.shellFilter");
+  assert.equal(globalPolicy.evaluateTarget("explicit.userShell", {})?.target, "shared.shellFilter");
+
+  // Project group omitting custom type falls back to global default group's custom type.
+  config("project", {
+    defaultGroup: "proj",
+    groups: {
+      proj: {
+        userShell: "shellFilter",
+      },
+    },
+  });
+  const projFallbackCustom = loadPolicy(dirs.project, true);
+  assert.equal(projFallbackCustom.userShell(), "base.shellFilter");
+
+  // Project group omitting userShell inherits global userShell ("shellFilter") which resolves to proj.shellFilter.
+  config("project", {
+    defaultGroup: "proj2",
+    groups: {
+      proj2: {
+        shellFilter: { "pwd": "allow", "": "deny" },
+      },
+    },
+  });
+  const projFallbackShell = loadPolicy(dirs.project, true);
+  assert.equal(projFallbackShell.userShell(), "proj2.shellFilter");
+
+  // 2. Transitive rejection: userShell -> custom -> tool (explicit and bare).
+  config("project", { groups: {} });
+  config("global", {
+    groups: {
+      toTool: { shellFilter: { "": "default.tool" } },
+      viaHop: { shellHop: { "": "toTool.shellFilter" } },
+      badShellExplicit: { userShell: "viaHop.shellHop" },
+    },
+  });
+  assert.throws(() => loadPolicy(dirs.project, false), /userShell cannot route to tool/);
+
+  config("global", {
+    groups: {
+      badShellBareTool: {
+        shellFilter: { "": "tool" },
+        userShell: "shellFilter",
+      },
+    },
+  });
+  assert.throws(() => loadPolicy(dirs.project, false), /userShell cannot route to tool/);
+
+  // 3. Transitive rejection via project -> global fallback for bare custom type.
+  config("global", {
+    defaultGroup: "gBase",
+    groups: {
+      gBase: {
+        shellFilter: { "": "default.tool" },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "pBad",
+    groups: {
+      pBad: {
+        userShell: "shellFilter",
+      },
+    },
+  });
+  assert.throws(() => loadPolicy(dirs.project, true), /userShell cannot route to tool/);
+
+  // 4. Transitive rejection when project omits userShell (inheriting global userShell -> bare custom) and defines custom -> tool.
+  config("global", {
+    defaultGroup: "gShell",
+    groups: {
+      gShell: {
+        userShell: "shellFilter",
+        shellFilter: { "": "allow" },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "pBad2",
+    groups: {
+      pBad2: {
+        shellFilter: { "": "default.tool" },
+      },
+    },
+  });
+  assert.throws(() => loadPolicy(dirs.project, true), /userShell cannot route to tool/);
+});
+
+test("user_bash routes through custom policy type to allow, deny, review, sandbox, and fails closed on unmatched", async (t) => {
+  const seenInputs = [];
+  registerType({
+    name: "cmdGate",
+    validateRules(rules, ctx) {
+      const entries = Object.entries(rules);
+      const refs = [];
+      for (const [, rawTarget] of entries) {
+        const dest = ctx.resolveTarget(rawTarget);
+        if (!ctx.isTerminalAction(dest)) refs.push(dest);
+      }
+      return { compiled: entries.map(([k, v]) => [k, ctx.resolveTarget(v)]), references: refs };
+    },
+    evaluate(compiled, input) {
+      seenInputs.push(input);
+      const command = typeof input === "object" && input !== null ? String(input.command ?? "") : "";
+      return compiled
+        .filter(([prefix]) => command.startsWith(prefix))
+        .map(([prefix, target]) => ({ target, specificity: [1, -prefix.length] }));
+    },
+  });
+
+  const reviewerCalls = [];
+  registerReviewer({
+    name: "shell.rev",
+    isLooseningGlobal: () => false,
+    review(_cfg, request) {
+      reviewerCalls.push(request);
+      return { decision: "allow", reason: "approved by shell.rev" };
+    },
+  });
+
+  config("global", {
+    defaultGroup: "entry",
+    reviewers: {
+      "shell.rev": { fallback: "deny" },
+    },
+    groups: {
+      altSb: {
+        sandbox: { network: "deny", filesystem: { "./**": "allow" } },
+      },
+      entry: {
+        userShell: "cmdGate",
+        cmdGate: {
+          "allow-cmd": "allow",
+          "deny-cmd": "deny",
+          "review-cmd": "review",
+          "bare-sb-cmd": "sandbox",
+          "explicit-sb-cmd": "altSb.sandbox",
+        },
+        sandbox: { network: "deny", filesystem: { "./**": "allow" } },
+      },
+    },
+  });
+
+  const hooks = new Map();
+  const decisions = [];
+  const pi = {
+    on(event, fn) {
+      const list = hooks.get(event) ?? [];
+      list.push(fn);
+      hooks.set(event, list);
+    },
+    registerCommand() {},
+    registerTool() {},
+    getAllTools: () => [],
+    getActiveTools: () => [],
+    setActiveTools() {},
+    appendEntry() {},
+    events: {
+      on() {},
+      emit(channel, payload) {
+        if (channel === "pi-permission-groups:decision") decisions.push(payload);
+      },
+    },
+  };
+  permission(pi);
+  const ctx = {
+    cwd: dirs.project,
+    mode: "tui",
+    hasUI: true,
+    ui: { notify() {}, select: async () => "Deny", custom: async () => "Deny" },
+    isProjectTrusted: () => false,
+  };
+  for (const fn of hooks.get("session_start") ?? []) fn({ reason: "startup" }, ctx);
+  t.after(() => {
+    for (const fn of hooks.get("session_shutdown") ?? []) fn({ reason: "exit" }, ctx);
+  });
+
+  const userBashHook = (hooks.get("user_bash") ?? [])[0];
+
+  // 1. allow
+  const allowRes = await userBashHook({ command: "allow-cmd foo", cwd: dirs.project }, ctx);
+  assert.equal(allowRes, undefined);
+  assert.deepEqual(seenInputs.at(-1), { command: "allow-cmd foo", cwd: dirs.project });
+
+  // 2. deny
+  await assert.rejects(
+    userBashHook({ command: "deny-cmd foo", cwd: dirs.project }, ctx),
+    /Permission policy denied the operator shell/,
+  );
+
+  // 3. review -> invokes reviewer chain
+  reviewerCalls.length = 0;
+  const reviewRes = await userBashHook({ command: "review-cmd foo", cwd: dirs.project }, ctx);
+  assert.equal(reviewRes, undefined);
+  assert.equal(reviewerCalls.length, 1);
+  assert.equal(reviewerCalls[0].command, "review-cmd foo");
+
+  // 4. bare sandbox -> returns sandboxed operations without prompting
+  const bareSbRes = await userBashHook({ command: "bare-sb-cmd foo", cwd: dirs.project }, ctx);
+  assert.equal(typeof bareSbRes?.operations?.exec, "function");
+
+  // 5. explicit <group>.sandbox -> returns sandboxed operations without prompting
+  const explicitSbRes = await userBashHook({ command: "explicit-sb-cmd foo", cwd: dirs.project }, ctx);
+  assert.equal(typeof explicitSbRes?.operations?.exec, "function");
+
+  // 6. unmatched command (custom type returns undefined) -> fails closed and emits error deny
+  decisions.length = 0;
+  await assert.rejects(
+    userBashHook({ command: "unmatched-cmd", cwd: dirs.project }, ctx),
+    /Permission policy denied the operator shell/,
+  );
+  assert.equal(decisions.length, 1);
+  assert.equal(decisions[0].decision, "deny");
+  assert.equal(decisions[0].source, "error");
 });

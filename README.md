@@ -53,8 +53,8 @@ Both files are read on session start and `/reload`. Missing files are fine, but 
 **How rules are resolved:**
 
 1. **Session rules come first:** A matching session rule always overrides configured rules.
-2. **Entry group selection:** `defaultGroup` selects the active entry group: trusted project's `defaultGroup` overrides global's `defaultGroup`, which overrides `"default"`. Evaluating a policy type `<type>` starts at `"<defaultGroup>.<type>"` (for example `default.tool`, `default.userShell`, `default.sandbox`).
-3. **Specificity across reachable same-type branches:** Within a type, same-type `<group>.<type>` references are followed and all matching outcomes across reachable branches are compared by specificity. The most specific rule wins, even over a broader `deny`. A cross-type reference (such as a `tool` rule targeting a `<group>.sandbox` policy) is a terminal outcome for the originating type—the first reached cross-type target wins, while a more-specific same-type rule still outranks a less-specific cross-type route. If no rule matches (or the active `defaultGroup` omits that policy type), the result defaults to `ask`—except `userShell`, which defaults to `sandbox` (the active group's `sandbox` policy, or an empty sandbox defaulting to `ask`). Rules never implicitly fall back to `default.<type>` unless explicitly referenced.
+2. **Entry group selection:** `defaultGroup` selects the active entry group: trusted project's `defaultGroup` overrides global's `defaultGroup`, which overrides `"default"`. Evaluating a policy type `<type>` starts at `"<defaultGroup>.<type>"` (for example `default.tool`, `default.userShell`, `default.sandbox`). When a project-defined group omits `<type>`, it routes to the global `<type>` (preserving the project group as the referencing group).
+3. **Specificity across reachable same-type branches:** Within a type, same-type `<group>.<type>` references are followed and all matching outcomes across reachable branches are compared by specificity. The most specific rule wins, even over a broader `deny`. A cross-type reference (such as a `tool` rule targeting a `<group>.sandbox` policy) is a terminal outcome for the originating type—the first reached cross-type target wins, while a more-specific same-type rule still outranks a less-specific cross-type route. If no rule matches (or a non-project `defaultGroup` omits that policy type), undeclared `tool` and `sandbox` rules default to `review`—while `userShell` defaults to `sandbox` (the active group's `sandbox` policy, or an empty sandbox defaulting to `review`), and omitted custom types without `defaultTarget` default to `ask`. Global groups never implicitly fall back to `default.<type>` unless explicitly referenced.
 4. **Tie-breaking at equal specificity:**
    - **Action / route priority:** `deny` > `ask` > `review` > cross-type policy route (e.g. `"default.sandbox"`) > `allow` / `allowRead` (for `sandbox` `filesystem` reads, `allowRead` resolves to `allow`; for writes, it resolves to `deny`)
    - **Layer priority:** project > global > built-in / 3rd-party (measured by where the deciding rule is defined, not where its target is referenced)
@@ -91,11 +91,11 @@ Example configuration:
 Every entry under `groups` declares a named **group** mapping policy **types** directly to their type-specific schemas, plus an optional `allowedEnvironmentVariables` array:
 
 - **Built-in types:** `tool`, `userShell`, and `sandbox` (distinct across all groups).
-- **Policy targets (`<group>.<type>` and `<type>` shorthand):** Reference any policy as `"<group>.<type>"` (for example `"default.tool"`, `"default.userShell"`, `"default.sandbox"`). Writing a bare known type name `"<type>"` (such as `"sandbox"` inside `"workspace.tool"` or `"workspace.userShell"`) is shorthand for `"<group>.<type>"` within the same group. Neither group names nor type names may contain `.`.
+- **Policy targets (`<group>.<type>` and `<type>` shorthand):** Reference an exact policy as `"<group>.<type>"` (for example `"default.tool"`, `"default.userShell"`, `"default.sandbox"`). Writing a bare known type name `"<type>"` (such as `"sandbox"` inside `"global.tool"` or `"global.userShell"`) routes dynamically back to the referencing group's `"<type>"` (falling back to the global `"<type>"` if the referencing group is a project group that omits `"<type>"`). Neither group names nor type names may contain `.`.
 - **Separate namespaces:** Group names and type names occupy separate namespaces—a group may be named `"tool"` or `"sandbox"` without colliding with the type `"tool"` or `"sandbox"`.
 - **Default entry (`defaultGroup`):** Omitting `defaultGroup` leaves entry selection to the next layer. Omit `groups` if you only need to select an already-defined group.
 - **Cross-layer visibility & immutability:** Built-in types (`tool`, `userShell`, `sandbox`), the built-in `"default"` group, 3rd-party registered types and groups, and global groups are all **immutable**—attempting to redefine or add keys to any of them in a later registration or config layer is an error. Trusted project files can reference global, 3rd-party, and built-in `"<group>.<type>"` targets; global files cannot reference project groups.
-- **Route restrictions & validation:** Duplicate definitions, missing references, unknown types, and reference cycles are configuration errors. Built-in `sandbox` policies cannot route to `tool` or `userShell` (directly or indirectly), and may route to `sandbox` or custom API-registered types; `userShell` policies can only route to `userShell` or `sandbox`; `tool` policies can only route to `tool` or `sandbox` (with `sandbox` restricted to supported sandbox-capable tools). Custom API-registered types validate their own routes and may reference built-in or custom targets.
+- **Route restrictions & validation:** Duplicate definitions, missing references, unknown types, and reference cycles are configuration errors. Built-in `sandbox` policies cannot route to `tool` or `userShell` (directly or indirectly), and may route to `sandbox` or custom API-registered types; `userShell` policies cannot route to `tool` (directly or indirectly), and may route to `userShell`, `sandbox`, or custom API-registered types; `tool` policies can only route to `tool` or `sandbox` (with `sandbox` restricted to supported sandbox-capable tools). Custom API-registered types validate their own routes and may reference built-in or custom targets.
 
 ### Tool Rule Outcomes
 
@@ -219,7 +219,7 @@ For example, with this global config (assuming no project policy and no symlinks
 | `docs/generated/index.md` | `allow` | The terminal `docs/generated/**` rule is more specific than `docs/**`. |
 | `docs/index.md` | `ask` | `generated` has no match, and `docs/*.md` is more specific than `docs/**`. |
 | `docs/archive/index.md` | `deny` | Only `docs/**` matches. |
-| `notes.txt` | `ask` | No reachable terminal matches. The guarded tool checks filesystem policy before prompting. |
+| `notes.txt` | `review` | No reachable terminal matches. The guarded tool checks filesystem policy before reviewing/prompting. |
 
 ### Built-in Policy
 
@@ -229,12 +229,12 @@ The immutable [built-in configuration](extensions/default-config.json) defines `
 | --- | --- |
 | `read`, `grep`, `find`, `ls`, `ffgrep`, `fffind` | Routed to `default.sandbox` (skips tool approval; runs under `default.sandbox`). |
 | `codemode` | `allow`; the extension does not sandbox the call itself. |
-| `write`, `edit`, `fff-multi-grep`, and other original tools | `ask`. |
+| `write`, `edit`, `fff-multi-grep`, and other original tools | `review`. |
 
-`default.userShell` routes operator `!`/`!!` shells to `default.sandbox`. Sandbox aliases inherit the corresponding original tool's policy.
+`default.userShell` is `"sandbox"` (routing operator `!`/`!!` shells to `default.sandbox`, or back to the referencing group's `sandbox` when delegated). Sandbox aliases inherit the corresponding original tool's policy.
 
 - **Shipped filesystem baseline (`default.sandbox`):** Routing to `default.sandbox` skips tool approval, not applicable sandbox checks. When the sandbox applies, `default.sandbox`:
-  - Allows reads and writes within the project subtree and `/tmp` (`"./**": "allow"`, `"/tmp": "allow"`), and defaults to `ask` outside those paths (except for explicitly denied credential paths such as `./.env`, `./.netrc`, and `~/.ssh`), unless a user or project group opts into `"/**": "allowRead"` or approves a root read grant.
+  - Allows reads and writes within the project subtree and `/tmp` (`"./**": "allow"`, `"/tmp": "allow"`), and defaults to `review` outside those paths (except for explicitly denied credential paths such as `./.env`, `./.netrc`, and `~/.ssh`), unless a user or project group opts into `"/**": "allowRead"` or approves a root read grant.
   - Carves out only exact `allowRead` exceptions from the home SSH denial, including `authorized_keys`, `known_hosts`, and selected public keys. Each exception requires an existing regular file at the configured path, with no symlinks or hard links. Project `.ssh` stays denied unless it is the actual home `.ssh` directory.
 - **Credential denial limits:** This is not a recursive credential-name filter—nested credentials and differently named files (such as `./service/.env` or `./.env.staging`) need explicit rules. A broad custom grant does not replace a more specific shipped credential denial. An equally specific project rule can win only when `allowProjectPolicyLooseningGlobal` is enabled, and independent confinement checks still apply.
 
@@ -347,17 +347,19 @@ Session rules win over configured rules, **including protected global denies**, 
 
 ### Operator Shell (`!` and `!!`)
 
-Pi's operator shell is controlled by the `userShell` policy type (default entry `default.userShell`, which routes to `default.sandbox`). When omitted on a custom `defaultGroup`, it defaults to `sandbox` (that group's `sandbox` policy, or an empty sandbox defaulting to `ask`). It applies the active sandbox layers without requesting agent tool approval. `!!` still excludes output from agent context.
+Pi's operator shell is controlled by the `userShell` policy type (default entry `default.userShell`, which routes to `sandbox`). When omitted on a custom `defaultGroup`, it defaults to `sandbox` (that group's `sandbox` policy, or an empty sandbox defaulting to `review`—never implicitly `default.sandbox`). It applies the active sandbox layers without requesting agent tool approval. `!!` still excludes output from agent context.
 
 | `userShell` value | Effect |
 | --- | --- |
-| `<group>.sandbox` or `sandbox` | Wrap without prompting under that `sandbox` policy (default `sandbox`). |
+| `<group>.sandbox` or `sandbox` | Wrap without prompting under that `sandbox` policy (bare `sandbox` routes to the referencing group's `sandbox`; explicit `<group>.sandbox` routes to that exact group). |
+| `review` / `<reviewer>` | Invoke the configured [reviewer chain](#reviewers) (or a specific named reviewer), falling back as configured. |
 | `ask` | Prompt for single-command approval (`Allow` / `Deny`); on `Allow`, still run confined inside the sandbox. |
 | `deny` | Block. |
 | `allow` | Run outside the sandbox. |
 | `<group>.userShell` | Delegate to another visible `userShell` policy. |
+| `<group>.<customType>` or `<customType>` | Route to a custom API-registered policy type (bare `<customType>` routes to the referencing group's `<customType>`), passing `{ command, cwd }`. |
 
-- **Validation and precedence:** Configuring `userShell` as `allowRead` or routing it (directly or indirectly) to a `tool` policy is a configuration error. Session operator-shell toggles keep their priority.
+- **Validation and precedence:** Configuring `userShell` as `allowRead` or routing it (directly or indirectly) to `tool` or `<group>.tool` is a configuration error. Session operator-shell toggles keep their priority.
 - **Unavailable approval or confinement:** The command never falls back to unwrapped execution. Network access that requires a separate approval is denied unless an existing session host grant covers it—there is no second prompt.
 
 ### Sandbox Resource Rules
@@ -372,7 +374,7 @@ In a group's `sandbox` entry, the value can be either an object of per-resource 
 | `sandbox.<resource>: "<group>.sandbox"` | Delegates that resource to the named visible `sandbox` policy via `""` (for example, `"network": "default.sandbox"` or `"filesystem": "default.sandbox"`). |
 | `sandbox.<resource>: { ... }` | Pattern-to-target map accepting `allow`, `deny`, `ask`, another visible `sandbox` policy target (and `allowRead` on `filesystem`). |
 
-- **No implicit fallback for omitted resources:** Any omitted resource key (`network`, `filesystem`, `unixSockets`, `unauthenticatedSocksProxy`) does **not** fall back to `"default.sandbox"` or the active global group. Unmatched lookups default to `ask`, and Unix sockets or unauthenticated SOCKS are blocked unless explicitly allowed. Delegate explicitly using shorthand or `""` (for example, `"network": "default.sandbox"`, `"network": { "": "default.sandbox" }`, `"filesystem": { "": "default.sandbox", "/**": "allowRead" }`, or `"sandbox": "default.sandbox"`).
+- **No implicit fallback for omitted resources:** Any omitted resource key (`network`, `filesystem`, `unixSockets`, `unauthenticatedSocksProxy`) does **not** fall back to `"default.sandbox"` or the active global group. Unmatched lookups default to `review`, and Unix sockets or unauthenticated SOCKS are blocked unless explicitly allowed. Delegate explicitly using shorthand or `""` (for example, `"network": "default.sandbox"`, `"network": { "": "default.sandbox" }`, `"filesystem": { "": "default.sandbox", "/**": "allowRead" }`, or `"sandbox": "default.sandbox"`).
 - **Action semantics:** Inside `sandbox` policies, `allow` grants the matching resource check (for `filesystem`, both reads and writes), `ask` prompts, and `deny` blocks. `allowRead` is a reserved `filesystem`-only action that permits reads (`allow`) and denies writes (`deny`) without a grant prompt; using `allowRead` on `tool`, `userShell`, or non-`filesystem` sandbox resources is a configuration error.
 - **Selected sandbox policy:** When a `tool` rule routes directly to a `sandbox` policy, that sandbox policy is evaluated for the call; otherwise the active `defaultGroup`'s `sandbox` policy is used. Resource references act as gates; the deciding resource pattern determines specificity. Tool and sandbox approvals remain separate.
 
@@ -754,7 +756,7 @@ Third-party extensions can query the active policy and enforcement state via `@b
 - `getLiveEnforcement(signal?)` — async, fail-closed query that fetches live parent enforcement flags in child sessions (use this for authorization decisions).
 - `getEnforcement()` / `isTypeEnforced(typeName)` — synchronous snapshots of the last known enforcement flags (including custom types toggled via `/permission-groups <type> yolo|enforce`).
 
-- `policy.evaluate(typeName, input, options?)` — evaluates `"<defaultGroup>.<typeName>"` (or the type's registered `defaultTarget` for custom types) and returns `{ target, isTerminal, targetType?, specificity, policy?, metadata? }`. Unmatched or omitted rules default to `{ target: "ask", isTerminal: true, specificity: [] }` (or `{ target: "<defaultGroup>.sandbox" | "sandbox", isTerminal: false, targetType: "sandbox", specificity: [] }` for `userShell`). Pass `{ session }` in `options` to include session overrides for built-in types (`tool`, `sandbox`).
+- `policy.evaluate(typeName, input, options?)` — evaluates `"<defaultGroup>.<typeName>"` (or the global `<typeName>` when omitted on a project-defined group, or the type's registered `defaultTarget` for custom types) and returns `{ target, isTerminal, targetType?, specificity, policy?, metadata? }`. Unmatched `tool` and `sandbox` rules default to `{ target: "review", isTerminal: true, specificity: [] }`, omitted `userShell` defaults to `{ target: "<defaultGroup>.sandbox" | "sandbox", isTerminal: false, targetType: "sandbox", specificity: [] }`, and omitted custom types without `defaultTarget` default to `{ target: "ask", isTerminal: true, specificity: [] }`. Pass `{ session }` in `options` to include session overrides for built-in types (`tool`, `sandbox`).
 - `policy.evaluateTarget(target, input, options?)` — evaluates a specific `"<group>.<type>"` policy target directly.
 - For `sandbox` policies, pass `{ resource: "network" | "filesystem" | "unixSockets" | "unauthenticatedSocksProxy", value: string | string[], access?: "read" | "write", native?: boolean }` as `input`.
 - **Slash command support for extensions:**

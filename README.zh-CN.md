@@ -53,8 +53,8 @@
 **规则判定流程：**
 
 1. **会话规则优先：** 只要命中了临时会话规则，就一定覆盖配置文件中的规则。
-2. **入口组选择：** `defaultGroup` 指定当前生效的入口组：受信任项目中的 `defaultGroup` 覆盖全局配置中的 `defaultGroup`，全局配置再覆盖 `"default"`。评估任意策略类型 `<type>` 时从 `"<defaultGroup>.<type>"` 开始（例如 `default.tool`、`default.userShell`、`default.sandbox`）。
-3. **同类型可达分支按具体程度裁决：** 在同一策略类型内，会沿同类型 `<group>.<type>` 引用递归遍历，并将所有可达且命中的候选结果按具体程度统一比较，最具体的规则胜出（哪怕另一条更宽泛的规则是 `deny`）。跨类型引用（例如 `tool` 规则指向一个 `<group>.sandbox` 策略）对发起类型来说就是终结结果——最先到达的跨类型目标胜出，而更具体的同类型规则仍优先于较宽泛的跨类型路由。如果没有任何规则命中（或当前 `defaultGroup` 省略了该策略类型），则默认回退为 `ask`——唯独 `userShell` 默认回退为 `sandbox`（即当前组的 `sandbox` 策略，若未定义则为空沙箱且所有资源默认 `ask`）。除非显式引用，否则规则绝不会隐式回退到 `default.<type>`。
+2. **入口组选择：** `defaultGroup` 指定当前生效的入口组：受信任项目中的 `defaultGroup` 覆盖全局配置中的 `defaultGroup`，全局配置再覆盖 `"default"`。评估任意策略类型 `<type>` 时从 `"<defaultGroup>.<type>"` 开始（例如 `default.tool`、`default.userShell`、`default.sandbox`）。若项目定义的组省略了某个 `<type>`，则自动路由到全局的 `<type>`（并保留该项目组作为引用方组）。
+3. **同类型可达分支按具体程度裁决：** 在同一策略类型内，会沿同类型 `<group>.<type>` 引用递归遍历，并将所有可达且命中的候选结果按具体程度统一比较，最具体的规则胜出（哪怕另一条更宽泛的规则是 `deny`）。跨类型引用（例如 `tool` 规则指向一个 `<group>.sandbox` 策略）对发起类型来说就是终结结果——最先到达的跨类型目标胜出，而更具体的同类型规则仍优先于较宽泛的跨类型路由。如果没有任何规则命中（或非项目 `defaultGroup` 省略了该策略类型），未声明的 `tool` 与 `sandbox` 规则默认回退为 `review`；`userShell` 默认回退为 `sandbox`（即当前组的 `sandbox` 策略，若未定义则为空沙箱且未声明资源默认 `review`）；未配置 `defaultTarget` 的自定义类型省略时默认回退为 `ask`。全局组除非显式引用，否则绝不会隐式回退到 `default.<type>`。
 4. **具体程度相同时的决胜顺序：**
    - **动作 / 路由优先级：** `deny` > `ask` > `review` > 跨类型策略路由（如 `"default.sandbox"`）> `allow` / `allowRead`（在 `sandbox` 的 `filesystem` 中，`allowRead` 读取时解析为 `allow`、写入时解析为 `deny`）
    - **层级优先级：** 项目 > 全局 > 内置 / 第三方（按该条规则本身定义在哪个层级计算，而非它所属的目标在哪里被引用）
@@ -91,11 +91,11 @@
 `groups` 下的每个条目都声明一个具名**组（group）**，直接将各**策略类型（type）**映射到对应的类型 Schema，并可选地附带 `allowedEnvironmentVariables` 数组：
 
 - **内置策略类型：** `tool`、`userShell`、`sandbox`（策略类型名在所有组之间全局唯一）。
-- **策略目标（`<group>.<type>` 与 `<type>` 简写）：** 通过 `"<group>.<type>"` 引用任意策略（如 `"default.tool"`、`"default.userShell"`、`"default.sandbox"`）。当规则动作写成不含 `.` 的已知策略类型名 `"<type>"`（例如在 `"workspace.tool"` 或 `"workspace.userShell"` 中写 `"sandbox"`）时，自动解析为同一组下的 `"<group>.<type>"`。组名和策略类型名均不得包含 `.`。
+- **策略目标（`<group>.<type>` 与 `<type>` 简写）：** 通过 `"<group>.<type>"` 精确引用指定组的策略（如 `"default.tool"`、`"default.userShell"`、`"default.sandbox"`）。当规则动作写成不含 `.` 的已知策略类型名 `"<type>"`（例如在 `"global.tool"` 或 `"global.userShell"` 中写 `"sandbox"`）时，会动态路由回引用方组的 `"<type>"`（若引用方为项目组且省略了该 `"<type>"`，则继续回退到全局的 `"<type>"`）。组名和策略类型名均不得包含 `.`。
 - **独立命名空间：** 组名与策略类型名处于相互独立的命名空间中——你可以定义一个名为 `"tool"` 或 `"sandbox"` 的组，而不会与内置策略类型 `"tool"` 或 `"sandbox"` 冲突。
 - **默认入口（`defaultGroup`）：** 省略 `defaultGroup` 会把入口选择权交给下一层。如果只是想切换到已经定义好的组，可以省略 `groups`。
 - **跨层可见性与不可变性：** 内置策略类型（`tool`、`userShell`、`sandbox`）、内置 `"default"` 组、第三方注册的策略类型与组以及全局组均**不可变**——在后续注册或下层配置中尝试重定义或扩展已有组都会报错。受信任的项目配置可以引用全局、第三方和内置的 `"<group>.<type>"` 目标；全局配置不能引用项目组。
-- **路由限制与配置校验：** 重复定义、引用不存在的目标、未知策略类型或循环引用都会触发配置错误。内置 `sandbox` 策略不得路由到 `tool` 或 `userShell`（无论直接还是间接），但可路由到 `sandbox` 或自定义策略类型；`userShell` 策略只能路由到 `userShell` 或 `sandbox`；`tool` 策略只能路由到 `tool` 或 `sandbox`（且仅受支持的沙箱工具才能路由到 `sandbox`）。通过 API 注册的自定义类型由扩展自行校验路由约束，可引用内置或自定义目标。
+- **路由限制与配置校验：** 重复定义、引用不存在的目标、未知策略类型或循环引用都会触发配置错误。内置 `sandbox` 策略不得路由到 `tool` 或 `userShell`（无论直接还是间接），但可路由到 `sandbox` 或自定义策略类型；`userShell` 策略不得路由到 `tool`（无论直接还是间接），但可路由到 `userShell`、`sandbox` 或自定义策略类型；`tool` 策略只能路由到 `tool` 或 `sandbox`（且仅受支持的沙箱工具才能路由到 `sandbox`）。通过 API 注册的自定义类型由扩展自行校验路由约束，可引用内置或自定义目标。
 
 ### 工具规则结果
 
@@ -219,7 +219,7 @@
 | `docs/generated/index.md` | `allow` | 终结规则 `docs/generated/**` 比 `docs/**` 更具体。 |
 | `docs/index.md` | `ask` | `generated` 中没有匹配项，而 `docs/*.md` 比 `docs/**` 更具体。 |
 | `docs/archive/index.md` | `deny` | 只命中了 `docs/**`。 |
-| `notes.txt` | `ask` | 没有任何可达的终结规则命中。受保护工具在弹窗前还会先检查文件系统策略。 |
+| `notes.txt` | `review` | 没有任何可达的终结规则命中。受保护工具在审查/弹窗前还会先检查文件系统策略。 |
 
 ### 内置策略
 
@@ -229,12 +229,12 @@
 | --- | --- |
 | `read`、`grep`、`find`、`ls`、`ffgrep`、`fffind` | 路由至 `default.sandbox`（跳过工具审批，在 `default.sandbox` 约束下运行）。 |
 | `codemode` | `allow`；扩展本身不会对 `codemode` 调用加沙箱。 |
-| `write`、`edit`、`fff-multi-grep` 及其他原始工具 | `ask`。 |
+| `write`、`edit`、`fff-multi-grep` 及其他原始工具 | `review`。 |
 
-`default.userShell` 将手动执行的 `!` / `!!` 命令路由至 `default.sandbox`。沙箱别名继承对应原始工具的策略。
+`default.userShell` 为 `"sandbox"`（将手动执行的 `!` / `!!` 命令路由至 `default.sandbox`，或在被其他组委托时路由回引用方组的 `sandbox`）。沙箱别名继承对应原始工具的策略。
 
 - **内置文件系统基线（`default.sandbox`）：** 路由至 `default.sandbox` 只跳过工具审批，不跳过适用的沙箱检查。启用沙箱时，`default.sandbox` 的行为如下：
-  - 对项目子树和 `/tmp` 放行读写（`"./**": "allow"`、`"/tmp": "allow"`），其余路径默认 `ask`（明确拒绝的凭据路径如 `./.env`、`./.netrc`、`~/.ssh` 除外），除非用户或项目组显式配置了 `"/**": "allowRead"`，或手动批准了根目录读取授权。
+  - 对项目子树和 `/tmp` 放行读写（`"./**": "allow"`、`"/tmp": "allow"`），其余路径默认 `review`（明确拒绝的凭据路径如 `./.env`、`./.netrc`、`~/.ssh` 除外），除非用户或项目组显式配置了 `"/**": "allowRead"`，或手动批准了根目录读取授权。
   - 仅在主目录 `~/.ssh` 的拒绝规则中开出少数精确的 `allowRead` 例外，包括 `authorized_keys`、`known_hosts` 和指定公钥文件。每个例外都要求配置路径上存在真实普通文件，且不能是符号链接或硬链接。项目内的 `.ssh` 仍保持拒绝，除非它本身就是主目录的 `.ssh`。
 - **凭据拒绝的适用范围：** 内置规则不是递归按文件名过滤凭据——嵌套目录里的凭据或变体文件名（例如 `./service/.env`、`./.env.staging`）需要另行配置规则。宽泛的自定义放行规则不会覆盖更具体的内置凭据拒绝；只有开启 `allowProjectPolicyLooseningGlobal` 时，同等具体程度的项目规则才能胜出，且独立的沙箱校验依然生效。
 
@@ -347,17 +347,19 @@
 
 ### 用户 Shell（`!` 与 `!!`）
 
-Pi 中手动执行的 `!` / `!!` 命令由独立的 `userShell` 策略类型控制（默认入口为 `default.userShell`，指向 `default.sandbox`）。在自定义 `defaultGroup` 中省略时，默认回退为 `sandbox`（即当前组的 `sandbox` 策略，若未定义则为空沙箱且所有资源默认 `ask`）。它会应用当前启用的沙箱层，但不会触发 Agent 工具审批。`!!` 依然不会把输出送入 Agent 上下文。
+Pi 中手动执行的 `!` / `!!` 命令由独立的 `userShell` 策略类型控制（默认入口为 `default.userShell`，路由至 `sandbox`）。在自定义 `defaultGroup` 中省略时，默认回退为 `sandbox`（即当前组的 `sandbox` 策略，若未定义则为空沙箱且未声明资源默认 `review`——绝不隐式回退到 `default.sandbox`）。它会应用当前启用的沙箱层，但不会触发 Agent 工具审批。`!!` 依然不会把输出送入 Agent 上下文。
 
 | `userShell` 取值 | 效果 |
 | --- | --- |
-| `<group>.sandbox` 或 `sandbox` | 不弹窗，在指定的 `sandbox` 策略约束下运行（默认 `sandbox`）。 |
+| `<group>.sandbox` 或 `sandbox` | 不弹窗，在指定的 `sandbox` 策略约束下运行（裸 `sandbox` 路由回引用方组的 `sandbox`；显式 `<group>.sandbox` 路由到精确组）。 |
+| `review` / `<reviewer>` | 交由已配置的[审查器链](#审查器reviewers)（或指定审查器）审批，未决时按配置回退。 |
 | `ask` | 弹窗要求单次命令审批（`Allow` / `Deny`）；选择 `Allow` 后仍在沙箱约束下受限运行。 |
 | `deny` | 直接拦截。 |
 | `allow` | 在沙箱外运行。 |
 | `<group>.userShell` | 委托给另一个可见的 `userShell` 策略。 |
+| `<group>.<customType>` 或 `<customType>` | 路由到通过 API 注册的自定义策略类型（裸 `<customType>` 路由回引用方组的 `<customType>`），并传入 `{ command, cwd }`。 |
 
-- **校验与优先级：** 将 `userShell` 配置为 `allowRead` 或直接/间接路由到 `tool` 策略均属于配置错误。会话级的 `userShell` 开关保持最高优先权。
+- **校验与优先级：** 将 `userShell` 配置为 `allowRead` 或直接/间接路由到 `tool` / `<group>.tool` 策略均属于配置错误。会话级的 `userShell` 开关保持最高优先权。
 - **审批或沙箱不可用时：** 绝不会退回到无沙箱执行。需要额外审批的网络访问如果未被已有会话主机授权覆盖，会直接拒绝——不会弹第二次审批框。
 
 ### 沙箱资源规则
@@ -372,7 +374,7 @@ Pi 中手动执行的 `!` / `!!` 命令由独立的 `userShell` 策略类型控�
 | `sandbox.<resource>: "<group>.sandbox"` | 通过 `""` 将该项资源委托给指定可见的 `sandbox` 策略（例如 `"network": "default.sandbox"` 或 `"filesystem": "default.sandbox"`）。 |
 | `sandbox.<resource>: { ... }` | 模式到目标的映射，值可填 `allow`、`deny`、`ask`、其他可见 `sandbox` 策略目标（`filesystem` 还支持 `allowRead`）。 |
 
-- **省略资源不会隐式回退：** 任何省略的资源键（`network`、`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`）都**不会**自动回退到 `"default.sandbox"` 或当前全局组。未命中的查询默认回退到 `ask`，Unix 套接字和无认证 SOCKS 在未明确放行时一律拦截。如需复用，请用简写或 `""` 委托（例如 `"network": "default.sandbox"`、`"network": { "": "default.sandbox" }`、`"filesystem": { "": "default.sandbox", "/**": "allowRead" }` 或 `"sandbox": "default.sandbox"`）。
+- **省略资源不会隐式回退：** 任何省略的资源键（`network`、`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`）都**不会**自动回退到 `"default.sandbox"` 或当前全局组。未命中的查询默认回退到 `review`，Unix 套接字和无认证 SOCKS 在未明确放行时一律拦截。如需复用，请用简写或 `""` 委托（例如 `"network": "default.sandbox"`、`"network": { "": "default.sandbox" }`、`"filesystem": { "": "default.sandbox", "/**": "allowRead" }` 或 `"sandbox": "default.sandbox"`）。
 - **动作语义：** 在 `sandbox` 策略内，`allow` 授予对应的资源权限（在 `filesystem` 中同时允许读和写），`ask` 弹窗审批，`deny` 拦截。`allowRead` 是仅限 `filesystem` 的保留动作，读取时解析为 `allow`、写入时解析为 `deny` 且不弹窗；在 `tool`、`userShell` 或非 `filesystem` 沙箱资源中使用 `allowRead` 会在加载配置时报错。
 - **生效的沙箱策略：** 当 `tool` 规则直接路由到某个 `sandbox` 策略时，本次调用评估该沙箱策略；否则使用当前 `defaultGroup` 的 `sandbox` 策略。资源引用本身只起门控作用，具体程度由最终命中的资源模式决定。工具审批与沙箱审批始终相互独立。
 
@@ -754,7 +756,7 @@ registerReviewer({
 - `getLiveEnforcement(signal?)` — 异步、故障关闭（fail-closed）查询，在子会话中会向父会话拉取实时强制执行状态（用于实际权限裁决）。
 - `getEnforcement()` / `isTypeEnforced(typeName)` — 返回最近一次已知强制执行状态的同步快照（含通过 `/permission-groups <type> yolo|enforce` 切换的自定义策略类型）。
 
-- `policy.evaluate(typeName, input, options?)` — 评估 `"<defaultGroup>.<typeName>"`（或自定义类型注册的 `defaultTarget`），返回 `{ target, isTerminal, targetType?, specificity, policy?, metadata? }`。未命中或省略的规则默认返回 `{ target: "ask", isTerminal: true, specificity: [] }`（`userShell` 默认返回 `{ target: "<defaultGroup>.sandbox" | "sandbox", isTerminal: false, targetType: "sandbox", specificity: [] }`）。可在 `options` 中传入 `{ session }`，为内置策略类型（`tool`、`sandbox`）叠加会话覆盖规则。
+- `policy.evaluate(typeName, input, options?)` — 评估 `"<defaultGroup>.<typeName>"`（若项目定义的组省略了 `<typeName>` 则路由至全局 `<typeName>`，自定义类型则可回退到注册的 `defaultTarget`），返回 `{ target, isTerminal, targetType?, specificity, policy?, metadata? }`。未命中的 `tool` 与 `sandbox` 规则默认返回 `{ target: "review", isTerminal: true, specificity: [] }`，省略的 `userShell` 默认返回 `{ target: "<defaultGroup>.sandbox" | "sandbox", isTerminal: false, targetType: "sandbox", specificity: [] }`，未配置 `defaultTarget` 的自定义类型默认返回 `{ target: "ask", isTerminal: true, specificity: [] }`。可在 `options` 中传入 `{ session }`，为内置策略类型（`tool`、`sandbox`）叠加会话覆盖规则。
 - `policy.evaluateTarget(target, input, options?)` — 直接评估指定的 `"<group>.<type>"` 策略目标。
 - 评估 `sandbox` 策略时，`input` 格式为 `{ resource: "network" | "filesystem" | "unixSockets" | "unauthenticatedSocksProxy", value: string | string[], access?: "read" | "write", native?: boolean }`。
 - **斜杠命令对扩展的支持：**
