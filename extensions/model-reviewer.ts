@@ -2144,6 +2144,19 @@ export function formatModelReviewerNotification(record: ModelReviewerResultRecor
   return lines.join("\n");
 }
 
+export function notifyModelReviewerResult(
+  ctx: Pick<ReviewContext, "hasUI" | "ui" | "mode">,
+  record: ModelReviewerResultRecord,
+): void {
+  if (ctx.hasUI && ctx.ui && ctx.mode === "rpc" && Boolean(process.env.PI_NVIM_SCOPE_FILE)) {
+    try {
+      ctx.ui.notify(formatModelReviewerNotification(record), outcomeNotifyLevel(record.outcome));
+    } catch {
+      // Notification errors must never disrupt review decisions.
+    }
+  }
+}
+
 function formatStatusLine(
   state: ModelReviewerDisplayState,
   statusLabel: string,
@@ -2420,13 +2433,7 @@ export function createModelReviewer(
         // Review display must never disrupt review decisions.
       }
     }
-    if (ctx.hasUI && ctx.ui && ctx.mode === "rpc" && Boolean(process.env.PI_NVIM_SCOPE_FILE)) {
-      try {
-        ctx.ui.notify(formatModelReviewerNotification(record), outcomeNotifyLevel(record.outcome));
-      } catch {
-        // Notification errors must never disrupt review decisions.
-      }
-    }
+    notifyModelReviewerResult(ctx, record);
   };
 
   return {
