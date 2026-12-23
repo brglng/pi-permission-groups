@@ -356,6 +356,23 @@ export function validateModelReviewerConfig(
   });
 }
 
+export function isModelReviewerLooseningGlobal(
+  projectConfig: ModelReviewerConfig,
+  globalConfig: ModelReviewerConfig | undefined,
+): boolean {
+  if (!globalConfig) return true;
+  if (projectConfig.model !== globalConfig.model) return true;
+  if (projectConfig.modelType !== globalConfig.modelType) return true;
+  if (projectConfig.thinkingLevel !== globalConfig.thinkingLevel) return true;
+  if (projectConfig.failureMode === "fallback" && globalConfig.failureMode === "deny") return true;
+  if (projectConfig.reviewFileEdits && !globalConfig.reviewFileEdits) return true;
+  if ((projectConfig.minConfidence ?? 0) < (globalConfig.minConfidence ?? 0)) return true;
+  if (projectConfig.maxContextTokens < globalConfig.maxContextTokens) return true;
+  if (!projectConfig.auditEnabled && globalConfig.auditEnabled) return true;
+  if (projectConfig.auditFile !== globalConfig.auditFile) return true;
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 // Canonical JSON & strict decision parsing (from pi-auto-review)
 // ---------------------------------------------------------------------------
@@ -1110,7 +1127,7 @@ async function defaultClassifyModel(
   return registry.classify(model, context, { signal: controller.signal });
 }
 
-async function resolveApiKeyAndHeaders(ctx: ReviewContext, model: ModelReviewerMeta["model"]): Promise<ModelReviewerRuntime["auth"]> {
+async function resolveApiKeyAndHeaders(ctx: ReviewContext, model: ModelReviewerRuntime["model"]): Promise<ModelReviewerRuntime["auth"]> {
   const registry = ctx.modelRegistry;
   if (!registry) {
     throw new Error("model registry is unavailable for authentication");
@@ -1126,7 +1143,7 @@ function requestModelForAuth<T extends { baseUrl?: string }>(model: T, auth: Mod
   return auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model;
 }
 
-function buildReviewerSessionId(ctx: ReviewContext, config: ModelReviewerConfig, model: ModelReviewerMeta["model"], auth: ModelReviewerRuntime["auth"]): string {
+function buildReviewerSessionId(ctx: ReviewContext, config: ModelReviewerConfig, model: ModelReviewerRuntime["model"], auth: ModelReviewerRuntime["auth"]): string {
   const identity = JSON.stringify({
     sessionId: ctx.sessionId ?? ctx.sessionManager?.getSessionId?.() ?? "",
     modelRef: config.model,
@@ -1719,6 +1736,7 @@ export function createModelReviewer(
     name: "model-reviewer",
     lastAuditPath: () => lastConfiguredAuditPath ?? defaultModelReviewerAuditPath(),
     validateConfig: validateModelReviewerConfig,
+    isLooseningGlobal: isModelReviewerLooseningGlobal,
     async review(config, request, ctx): Promise<ReviewOutcome> {
       if (!config.reviewFileEdits && request.kind === "tool" && (request.tool === "write" || request.tool === "edit")) {
         return { decision: "fallback" };

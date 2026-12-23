@@ -15,7 +15,7 @@ import {
   type ReviewerDefinition,
   type Specificity,
 } from "./api.ts";
-import { validateModelReviewerConfig } from "./model-reviewer.ts";
+import { isModelReviewerLooseningGlobal, validateModelReviewerConfig, type ModelReviewerConfig } from "./model-reviewer.ts";
 import { pathGlobMatcher } from "./path-globs.ts";
 import {
   ancestorDistance,
@@ -611,6 +611,123 @@ function parseGroupBlock(
 
 const reservedReviewerNames = new Set(["allow", "deny", "ask", "review", "allowRead", "__proto__", "constructor", "prototype", "*", "**"]);
 
+function parseSingleReviewerEntry(
+  name: string,
+  rawEntry: unknown,
+  location: string,
+  registryReviewers: ReadonlyMap<string, ReviewerDefinition<any>>,
+  allowFallbackKey: boolean,
+): CompiledReviewer {
+  if (!name || name.trim() !== name) invalid(location, "reviewer name must not be empty or have leading or trailing whitespace");
+  if (name.startsWith("^") || name.startsWith("$")) {
+    invalid(location, `reviewer name ${JSON.stringify(name)} cannot start with "^" or "$"`);
+  }
+  if (reservedReviewerNames.has(name)) invalid(location, `reserved name ${JSON.stringify(name)} cannot be a reviewer`);
+  const isBuiltin = BUILTIN_REVIEWERS.has(name);
+  const def = registryReviewers.get(name);
+  if (!isBuiltin && !def) invalid(location, `unknown reviewer ${JSON.stringify(name)}`);
+  if (!isRecord(rawEntry)) invalid(location, "expected an object");
+  let fallback = "ask";
+  const rest: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(rawEntry)) {
+    if (key === "fallback") {
+      if (!allowFallbackKey) {
+        invalid(`${location}.fallback`, '"fallback" is not allowed on "^" or "$" reviewer entries; fallback is wired automatically');
+      }
+      if (val === undefined || val === null) {
+        fallback = "ask";
+      } else {
+        const dest = target(val, `${location}.fallback`);
+        if (isReadOnlyAction(dest)) invalid(`${location}.fallback`, `${dest} is only valid in sandbox filesystem rules`);
+        fallback = dest;
+      }
+    } else {
+      rest[key] = val;
+    }
+  }
+  let config: unknown = rest;
+  if (name === "model-reviewer") {
+    try {
+      config = validateModelReviewerConfig(rest, { location, name });
+    } catch (error) {
+      invalid(location, error instanceof Error ? error.message : String(error));
+    }
+  } else if (isBuiltin) {
+    const extra = Object.keys(rest);
+    if (extra.length > 0) invalid(location, `unknown key ${JSON.stringify(extra[0])}`);
+    config = {};
+  } else if (def?.validateConfig) {
+    config = def.validateConfig(rest, { location, name });
+  } else {
+    config = structuredClone(rest);
+  }
+  return { name, config, fallback };
+}
+
+function reviewerLooseningChecker(
+  name: string,
+  registryReviewers: ReadonlyMap<string, ReviewerDefinition<any>>,
+): ((projectConfig: unknown, globalConfig: unknown, ctx: { location: string; name: string }) => boolean) | undefined {
+  if (name === "model-reviewer") {
+    return (projectConfig, globalConfig) =>
+      isModelReviewerLooseningGlobal(
+        projectConfig as ModelReviewerConfig,
+        globalConfig as ModelReviewerConfig | undefined,
+      );
+  }
+  if (name === "pi2.nvim") {
+    return () => false;
+  }
+  return registryReviewers.get(name)?.isLooseningGlobal;
+}
+
+function assertProjectReviewerAllowed(
+  compiled: CompiledReviewer,
+  location: string,
+  inherited: ReadonlyMap<string, CompiledReviewer> | undefined,
+  registryReviewers: ReadonlyMap<string, ReviewerDefinition<any>>,
+  allowOverride: boolean,
+): void {
+  const checker = reviewerLooseningChecker(compiled.name, registryReviewers);
+  if (typeof checker !== "function") {
+    invalid(
+      location,
+      `reviewer ${JSON.stringify(compiled.name)} does not implement isLooseningGlobal; project config cannot configure or loosen it`,
+    );
+  }
+  let loosens: unknown;
+  try {
+    loosens = checker(compiled.config, inherited?.get(compiled.name)?.config, { location, name: compiled.name });
+  } catch (error) {
+    invalid(location, error instanceof Error ? error.message : String(error));
+  }
+  if (typeof loosens !== "boolean") {
+    invalid(location, `reviewer ${JSON.stringify(compiled.name)}.isLooseningGlobal must return a boolean`);
+  }
+  if (loosens && !allowOverride) {
+    invalid(
+      location,
+      `project config loosens global reviewer ${JSON.stringify(compiled.name)} unless allowProjectPolicyLooseningGlobal is true`,
+    );
+  }
+}
+
+function orderedReviewerChain(reviewers: ReadonlyMap<string, CompiledReviewer> | undefined): { chain: CompiledReviewer[]; tailFallback: string } {
+  if (!reviewers || reviewers.size === 0) return { chain: [], tailFallback: "ask" };
+  const chain: CompiledReviewer[] = [];
+  const seen = new Set<string>();
+  let cursor: string | undefined = reviewers.keys().next().value;
+  let tailFallback = "ask";
+  while (cursor !== undefined && reviewers.has(cursor) && !seen.has(cursor)) {
+    seen.add(cursor);
+    const node = reviewers.get(cursor)!;
+    chain.push({ ...node });
+    tailFallback = node.fallback;
+    cursor = reviewers.has(node.fallback) ? node.fallback : undefined;
+  }
+  return { chain, tailFallback };
+}
+
 function parseReviewers(
   value: unknown,
   registryReviewers: ReadonlyMap<string, ReviewerDefinition<any>>,
@@ -619,44 +736,11 @@ function parseReviewers(
   if (value === null) return compiled;
   for (const [name, rawEntry] of entries(value, "reviewers")) {
     const location = `reviewers.${name}`;
-    if (name.trim() !== name) invalid(location, "reviewer name must not have leading or trailing whitespace");
-    if (reservedReviewerNames.has(name)) invalid(location, `reserved name ${JSON.stringify(name)} cannot be a reviewer`);
-    const isBuiltin = BUILTIN_REVIEWERS.has(name);
-    const def = registryReviewers.get(name);
-    if (!isBuiltin && !def) invalid(location, `unknown reviewer ${JSON.stringify(name)}`);
-    if (!isRecord(rawEntry)) invalid(location, "expected an object");
-    let fallback = "ask";
-    const rest: Record<string, unknown> = {};
-    for (const [key, val] of Object.entries(rawEntry)) {
-      if (key === "fallback") {
-        if (val === undefined || val === null) {
-          fallback = "ask";
-        } else {
-          const dest = target(val, `${location}.fallback`);
-          if (isReadOnlyAction(dest)) invalid(`${location}.fallback`, `${dest} is only valid in sandbox filesystem rules`);
-          fallback = dest;
-        }
-      } else {
-        rest[key] = val;
-      }
+    if (name.startsWith("^") || name.startsWith("$")) {
+      invalid(location, '"^" and "$" reviewer syntax is only valid in project config');
     }
-    let config: unknown = rest;
-    if (name === "model-reviewer") {
-      try {
-        config = validateModelReviewerConfig(rest, { location, name });
-      } catch (error) {
-        invalid(location, error instanceof Error ? error.message : String(error));
-      }
-    } else if (isBuiltin) {
-      const extra = Object.keys(rest);
-      if (extra.length > 0) invalid(location, `unknown key ${JSON.stringify(extra[0])}`);
-      config = {};
-    } else if (def?.validateConfig) {
-      config = def.validateConfig(rest, { location, name });
-    } else {
-      config = structuredClone(rest);
-    }
-    compiled.set(name, { name, config, fallback });
+    const entry = parseSingleReviewerEntry(name, rawEntry, location, registryReviewers, true);
+    compiled.set(entry.name, entry);
   }
   return compiled;
 }
@@ -670,38 +754,103 @@ function parseProjectReviewerOverlay(
   if (value === null) return new Map<string, CompiledReviewer>();
   const rawEntries = entries(value, "reviewers");
   if (rawEntries.length === 0) return new Map<string, CompiledReviewer>();
-  const removals = rawEntries.filter(([, val]) => val === null);
-  const definitions = rawEntries.filter(([, val]) => val !== null);
-  if (!allowOverride && definitions.length > 0) {
-    const [first] = definitions[0];
+
+  const removals: [string, unknown][] = [];
+  const prepends: [string, unknown][] = [];
+  const appends: [string, unknown][] = [];
+  const replacements: [string, unknown][] = [];
+  for (const entry of rawEntries) {
+    const [key, val] = entry;
+    if (val === null) {
+      if (key.startsWith("^") || key.startsWith("$")) {
+        invalid(`reviewers.${key}`, 'cannot combine "^" or "$" prefix with null removal');
+      }
+      removals.push(entry);
+    } else if (key.startsWith("^")) {
+      prepends.push(entry);
+    } else if (key.startsWith("$")) {
+      appends.push(entry);
+    } else {
+      replacements.push(entry);
+    }
+  }
+
+  const hasLinkedListEdits = removals.length > 0 || prepends.length > 0 || appends.length > 0;
+  if (replacements.length > 0 && hasLinkedListEdits) {
+    invalid("reviewers", 'cannot mix full reviewer definitions with null removals or "^"/"$" insertions');
+  }
+
+  if ((prepends.length > 0 || appends.length > 0) && !allowOverride) {
+    const [first] = prepends[0] ?? appends[0];
     invalid(
       `reviewers.${first}`,
-      `project config cannot add or override reviewer ${JSON.stringify(first)} unless allowProjectPolicyLooseningGlobal is true`,
+      `project config cannot use "^" or "$" reviewer syntax (${JSON.stringify(first)}) unless allowProjectPolicyLooseningGlobal is true`,
     );
   }
-  if (removals.length > 0 && definitions.length > 0) {
-    invalid("reviewers", "cannot mix reviewer removals (null) with reviewer definitions");
-  }
-  if (removals.length > 0) {
-    const next = new Map<string, CompiledReviewer>();
-    for (const [k, v] of inherited ?? []) next.set(k, { ...v });
+
+  if (hasLinkedListEdits) {
+    const { chain, tailFallback } = orderedReviewerChain(inherited);
+    const working = [...chain];
     for (const [targetName] of removals) {
       const location = `reviewers.${targetName}`;
       if (!targetName || targetName.trim() !== targetName) {
         invalid(location, "reviewer name must not be empty or have leading or trailing whitespace");
       }
-      const removed = next.get(targetName);
-      if (!removed) continue;
-      next.delete(targetName);
-      for (const [k, v] of next) {
-        if (v.fallback === targetName) {
-          next.set(k, { ...v, fallback: removed.fallback });
-        }
+      const idx = working.findIndex((node) => node.name === targetName);
+      if (idx === -1) continue;
+      working.splice(idx, 1);
+    }
+
+    const existingNames = new Set(working.map((node) => node.name));
+    const compiledPrepends: CompiledReviewer[] = [];
+    for (const [rawKey, rawVal] of prepends) {
+      const name = rawKey.slice(1);
+      const location = `reviewers.${rawKey}`;
+      if (existingNames.has(name)) {
+        invalid(location, `duplicate reviewer ${JSON.stringify(name)} in reviewer chain`);
       }
+      const compiled = parseSingleReviewerEntry(name, rawVal, location, registryReviewers, false);
+      assertProjectReviewerAllowed(compiled, location, inherited, registryReviewers, allowOverride);
+      existingNames.add(name);
+      compiledPrepends.push(compiled);
+    }
+
+    const compiledAppends: CompiledReviewer[] = [];
+    for (const [rawKey, rawVal] of appends) {
+      const name = rawKey.slice(1);
+      const location = `reviewers.${rawKey}`;
+      if (existingNames.has(name)) {
+        invalid(location, `duplicate reviewer ${JSON.stringify(name)} in reviewer chain`);
+      }
+      const compiled = parseSingleReviewerEntry(name, rawVal, location, registryReviewers, false);
+      assertProjectReviewerAllowed(compiled, location, inherited, registryReviewers, allowOverride);
+      existingNames.add(name);
+      compiledAppends.push(compiled);
+    }
+
+    const combined = [...compiledPrepends, ...working, ...compiledAppends];
+    const next = new Map<string, CompiledReviewer>();
+    for (let i = 0; i < combined.length; i++) {
+      const node = combined[i]!;
+      const fallback = i + 1 < combined.length ? combined[i + 1]!.name : tailFallback;
+      next.set(node.name, { ...node, fallback });
     }
     return next;
   }
-  return parseReviewers(value, registryReviewers);
+
+  const parsed = parseReviewers(value, registryReviewers);
+  for (const [name, compiled] of parsed) {
+    const location = `reviewers.${name}`;
+    assertProjectReviewerAllowed(compiled, location, inherited, registryReviewers, allowOverride);
+    const inheritedNode = inherited?.get(name);
+    if (!allowOverride && inheritedNode && compiled.fallback !== inheritedNode.fallback && compiled.fallback !== "ask" && compiled.fallback !== "deny") {
+      invalid(
+        `${location}.fallback`,
+        `project config cannot redirect reviewer ${JSON.stringify(name)} fallback unless allowProjectPolicyLooseningGlobal is true`,
+      );
+    }
+  }
+  return parsed;
 }
 
 function groupReferences(group: Group, includeReview = false): string[] {
@@ -891,13 +1040,65 @@ function validateGroupsGraph(
   }
 }
 
+function assertProjectCustomTypesAllowed(
+  compiledGroups: ReadonlyMap<string, Group>,
+  inherited: { defaultGroup?: string; groups: ReadonlyMap<string, Group> } | undefined,
+  registryTypes: ReadonlyMap<string, PolicyTypeDefinition<any, any>>,
+  allowLoosening: boolean,
+): void {
+  for (const [targetId, entry] of compiledGroups) {
+    if (BUILTIN_POLICY_TYPES.has(entry.type)) continue;
+    const typeDef = registryTypes.get(entry.type);
+    if (!typeDef) continue;
+    const location = `groups.${targetId}`;
+    if (typeof typeDef.isLooseningGlobal !== "function") {
+      invalid(
+        location,
+        `policy type ${JSON.stringify(entry.type)} does not implement isLooseningGlobal; project config cannot configure or loosen it`,
+      );
+    }
+    let globalTarget: string | undefined;
+    let globalCompiled: unknown;
+    if (inherited) {
+      const preferredGlobalTarget = inherited.defaultGroup ? `${inherited.defaultGroup}.${entry.type}` : undefined;
+      if (preferredGlobalTarget && inherited.groups.get(preferredGlobalTarget)?.type === entry.type) {
+        globalTarget = preferredGlobalTarget;
+        globalCompiled = (inherited.groups.get(preferredGlobalTarget) as CustomGroup).compiled;
+      } else if (typeDef.defaultTarget && inherited.groups.get(typeDef.defaultTarget)?.type === entry.type) {
+        globalTarget = typeDef.defaultTarget;
+        globalCompiled = (inherited.groups.get(typeDef.defaultTarget) as CustomGroup).compiled;
+      }
+    }
+    let loosens: unknown;
+    try {
+      loosens = typeDef.isLooseningGlobal((entry as CustomGroup).compiled, globalCompiled, {
+        location,
+        type: entry.type,
+        projectTarget: targetId,
+        ...(globalTarget ? { globalTarget } : {}),
+      });
+    } catch (error) {
+      invalid(location, error instanceof Error ? error.message : String(error));
+    }
+    if (typeof loosens !== "boolean") {
+      invalid(location, `policy type ${JSON.stringify(entry.type)}.isLooseningGlobal must return a boolean`);
+    }
+    if (loosens && !allowLoosening) {
+      invalid(
+        location,
+        `project config loosens global policy for type ${JSON.stringify(entry.type)} unless allowProjectPolicyLooseningGlobal is true`,
+      );
+    }
+  }
+}
+
 function parseConfig(
   value: unknown,
   global: boolean,
-  inherited: { groupNames: ReadonlySet<string>; groups: ReadonlyMap<string, Group>; reviewers: ReadonlyMap<string, CompiledReviewer> } | undefined,
+  inherited: { defaultGroup?: string; groupNames: ReadonlySet<string>; groups: ReadonlyMap<string, Group>; reviewers: ReadonlyMap<string, CompiledReviewer> } | undefined,
   registryTypes: ReadonlyMap<string, PolicyTypeDefinition<any, any>>,
   registryReviewers: ReadonlyMap<string, ReviewerDefinition<any>>,
-  allowProjectReviewers = false,
+  allowProjectLoosening = false,
 ): Config {
   const shipped = value === defaultConfig;
   const keys = ["groups", "defaultGroup", "reviewers"];
@@ -917,6 +1118,9 @@ function parseConfig(
     const location = `groups.${groupName}`;
     if (groupNames.has(groupName)) invalid(location, `cannot redefine group ${JSON.stringify(groupName)}`);
     const compiled = parseGroupBlock(groupName, definition, location, shipped, registryTypes);
+    if (!global) {
+      assertProjectCustomTypesAllowed(compiled, inherited, registryTypes, allowProjectLoosening);
+    }
     groupNames.add(groupName);
     for (const [targetId, entry] of compiled) groups.set(targetId, entry);
   }
@@ -924,7 +1128,7 @@ function parseConfig(
   const reviewers = root.has("reviewers")
     ? (global
         ? parseReviewers(root.get("reviewers"), registryReviewers)
-        : parseProjectReviewerOverlay(root.get("reviewers"), inherited?.reviewers, registryReviewers, allowProjectReviewers))
+        : parseProjectReviewerOverlay(root.get("reviewers"), inherited?.reviewers, registryReviewers, allowProjectLoosening))
     : undefined;
   const effectiveReviewers = reviewers ?? inherited?.reviewers ?? new Map<string, CompiledReviewer>();
 
@@ -2252,12 +2456,22 @@ export function loadPolicy(cwd: string, trusted: boolean): Policy & { approvalTi
     }
   }
 
-  const baseInherited = { groupNames: baseGroupNames, groups: baseGroups, reviewers: builtinReviewers };
+  const baseInherited = {
+    defaultGroup: builtinConfig.defaultGroup,
+    groupNames: baseGroupNames,
+    groups: baseGroups,
+    reviewers: builtinReviewers,
+  };
   const global = readConfig(userConfigPath(), true, baseInherited, registryTypes, registryReviewers, true);
   const preferProject = global?.allowProjectPolicyLooseningGlobal ?? builtinConfig.allowProjectPolicyLooseningGlobal;
   const globalReviewers = global?.reviewers ?? builtinReviewers;
   const projectInherited = global
-    ? { groupNames: global.groupNames, groups: global.groups, reviewers: globalReviewers }
+    ? {
+        defaultGroup: global.defaultGroup ?? builtinConfig.defaultGroup,
+        groupNames: global.groupNames,
+        groups: global.groups,
+        reviewers: globalReviewers,
+      }
     : baseInherited;
   const project = trusted
     ? readConfig(join(cwd, ".pi", ...configPath), false, projectInherited, registryTypes, registryReviewers, preferProject)
