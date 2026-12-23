@@ -625,7 +625,7 @@ Pi 可能会在一批工具调用实际开始前就先把它们全部批准。
 | `timeoutMs` | `number` | `300000` | 单次审批总超时时间（毫秒，默认 5 分钟）。 |
 | `maxTokens` | `number` | `1024` | chat 模型的最大输出 token 数。 |
 | `maxContextTokens` | `number` | `500000` | 审查证据上下文的 token 上限（会自动按目标模型的上下文窗口钳制；超限时按 `relevantResults` → `toolCalls` → `userMessages` → 超大 `request` 字段的优先级确定性裁剪，并写入 `omissions`）。 |
-| `maxContextBytes` | `number` | `250000` | 审查证据上下文的 UTF-8 字节上限（对 System One 决策模型自动钳制至 `240000` 以为分类问题留出余量；超限时与 `maxContextTokens` 沿同一优先级确定性裁剪）。 |
+| `maxContextBytes` | `number` | `240000` | 审查证据上下文的 UTF-8 字节上限（超限时与 `maxContextTokens` 沿同一优先级确定性裁剪）。 |
 | `retries` | `number` | `10` | 在 `timeoutMs` 内对可重试瞬时错误 / 格式错误的重试次数。 |
 | `retryDelayMs` | `number` | `1000` | 重试基础间隔（毫秒）。 |
 | `failureMode` | `"deny" \| "fallback"` | `"deny"` | 模型不可用或重试耗尽时的处理方式。 |

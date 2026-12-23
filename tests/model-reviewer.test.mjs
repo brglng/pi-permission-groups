@@ -131,7 +131,7 @@ test("model-reviewer config defaults (timeoutMs=300000, retries=10) and validati
   assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.timeoutMs, 300_000);
   assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.maxTokens, 1_024);
   assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.maxContextTokens, 500_000);
-  assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.maxContextBytes, 250_000);
+  assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.maxContextBytes, 240_000);
   assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.retries, 10);
   assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.model, "current");
   assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.modelType, "auto");
@@ -360,12 +360,12 @@ test("model-reviewer omits rationale from widget, posts outcome/target/rationale
   const reviewingRendered = renderedCalls[0].lines(null, mockTheme).render(200);
   const finishedRendered = renderedCalls[1].lines(null, mockTheme).render(200);
   assert.equal(reviewingRendered.length, 2);
-  assert.equal(reviewingRendered[0], "");
-  assert.ok(reviewingRendered[1].includes("<dim>Model-reviewer · claude-sonnet:low · </dim><accent>reviewing</accent><dim> · tool.bash</dim><dim> · curl https://example.com"));
+  assert.ok(reviewingRendered[0].includes("<dim>Model-reviewer · claude-sonnet:low · </dim><accent>reviewing</accent><dim> · tool.bash</dim><dim> · curl https://example.com"));
+  assert.equal(reviewingRendered[1], "");
   assert.equal(finishedRendered.length, 2);
-  assert.ok(finishedRendered[0].includes("<dim>Detailed rationale text"));
-  assert.ok(finishedRendered[1].includes("<dim>Model-reviewer · claude-sonnet:low · </dim><success>allowed</success><dim> · tool.bash</dim><dim> · curl https://example.com"));
-  assert.ok(finishedRendered[1].includes("4 calls"));
+  assert.ok(finishedRendered[0].includes("<dim>Model-reviewer · claude-sonnet:low · </dim><success>allowed</success><dim> · tool.bash</dim><dim> · curl https://example.com"));
+  assert.ok(finishedRendered[0].includes("4 calls"));
+  assert.ok(finishedRendered[1].includes("<dim>Detailed rationale text"));
 
   // Recorded tool-call review renders as dim inline text attached to tool result.
   assert.equal(recordedResults.length, 1);
@@ -677,8 +677,8 @@ test("model-reviewer widget shows idle, target, reason, colored status, and resp
   assert.deepEqual(idleLatest.opts, { placement: "aboveEditor" });
   const idleRendered = idleLatest.lines(null, mockTheme).render(200);
   assert.equal(idleRendered.length, 2);
-  assert.equal(idleRendered[0], "");
-  assert.equal(idleRendered[1], "<dim>Model-reviewer · gpt-5 · </dim><dim>idle</dim>");
+  assert.equal(idleRendered[0], "<dim>Model-reviewer · gpt-5 · </dim><dim>idle</dim>");
+  assert.equal(idleRendered[1], "");
 
   const cases = [
     ["allow", "success", "allowed"],
@@ -701,8 +701,8 @@ test("model-reviewer widget shows idle, target, reason, colored status, and resp
     assert.deepEqual(latest.opts, { placement: "aboveEditor" });
     const rendered = latest.lines(null, mockTheme).render(200);
     assert.equal(rendered.length, 2);
-    assert.equal(rendered[0].trim(), `<dim>Reason for ${outcome}</dim>`);
-    assert.ok(rendered[1].includes(`<dim>Model-reviewer · gpt-5 · </dim><${color}>${verb}</${color}><dim> · tool</dim><dim> · echo hi</dim>`));
+    assert.ok(rendered[0].includes(`<dim>Model-reviewer · gpt-5 · </dim><${color}>${verb}</${color}><dim> · tool</dim><dim> · echo hi</dim>`));
+    assert.equal(rendered[1].trim(), `<dim>Reason for ${outcome}</dim>`);
   }
   widget.reset(ctx.ui);
 
@@ -720,13 +720,13 @@ test("model-reviewer widget shows idle, target, reason, colored status, and resp
   });
   assert.equal(Array.isArray(rpc.widgetCalls.at(-1).lines), true);
   assert.equal(rpc.widgetCalls.at(-1).lines.length, 2);
-  assert.equal(rpc.widgetCalls.at(-1).lines[0], "Destructive command");
-  assert.match(rpc.widgetCalls.at(-1).lines[1], /Model-reviewer · gpt-5 · denied · userShell · !rm -rf tmp/);
+  assert.match(rpc.widgetCalls.at(-1).lines[0], /Model-reviewer · gpt-5 · denied · userShell · !rm -rf tmp/);
+  assert.equal(rpc.widgetCalls.at(-1).lines[1], "Destructive command");
   widget.reset(rpc.ctx.ui);
 
   // Idle state in RPC mode.
   widget.idle(rpc.ctx, "openai/gpt-5");
-  assert.deepEqual(rpc.widgetCalls.at(-1).lines, ["", "Model-reviewer · gpt-5 · idle"]);
+  assert.deepEqual(rpc.widgetCalls.at(-1).lines, ["Model-reviewer · gpt-5 · idle", ""]);
   widget.reset(rpc.ctx.ui);
 
   // idleDelayMs=0 keeps finished result visible.
@@ -745,7 +745,7 @@ test("model-reviewer widget shows idle, target, reason, colored status, and resp
   });
   await new Promise((resolve) => setTimeout(resolve, 35));
   const keepLines = keepCtx.widgetCalls.at(-1).lines(null, mockTheme).render(200);
-  assert.ok(keepLines[1].includes("allowed"));
+  assert.ok(keepLines[0].includes("allowed"));
   widget.reset(keepCtx.ctx.ui);
 
   // autoHide=false with idleDelayMs>0 transitions to idle after delay.
@@ -764,8 +764,8 @@ test("model-reviewer widget shows idle, target, reason, colored status, and resp
   });
   await new Promise((resolve) => setTimeout(resolve, 60));
   const afterIdleLines = idleCtx.widgetCalls.at(-1).lines(null, mockTheme).render(200);
-  assert.equal(afterIdleLines[0], "");
-  assert.equal(afterIdleLines[1], "<dim>Model-reviewer · gpt-5 · </dim><dim>idle</dim>");
+  assert.equal(afterIdleLines[0], "<dim>Model-reviewer · gpt-5 · </dim><dim>idle</dim>");
+  assert.equal(afterIdleLines[1], "");
   widget.reset(idleCtx.ctx.ui);
 
   // autoHide=true with idleDelayMs>0 hides widget after delay.
@@ -1088,11 +1088,11 @@ test("model-reviewer widget truncates overflowing Target to one line and re-inse
   assert.deepEqual([...widgetOrder.keys()], ["other-ext", "model-reviewer"]);
   const renderedBegin = widgetCalls.at(-1).lines(null, mockTheme).render(50);
   assert.equal(renderedBegin.length, 2);
-  assert.equal(renderedBegin[0], "");
-  const plainBeginStatus = stripVTControlCharacters(renderedBegin[1]);
+  const plainBeginStatus = stripVTControlCharacters(renderedBegin[0]);
   assert.ok(plainBeginStatus.startsWith("Model-reviewer · gpt-5 · reviewing · tool · echo"));
   assert.ok(plainBeginStatus.length <= 50);
   assert.ok(plainBeginStatus.endsWith("…"));
+  assert.equal(renderedBegin[1], "");
 
   widgetOrder.set("another-ext", ["another"]);
   widget.finish(ctx, gen, {
@@ -1110,12 +1110,12 @@ test("model-reviewer widget truncates overflowing Target to one line and re-inse
   assert.deepEqual([...widgetOrder.keys()], ["other-ext", "another-ext", "model-reviewer"]);
   const renderedFinish = widgetCalls.at(-1).lines(null, mockTheme).render(80);
   assert.equal(renderedFinish.length, 2);
-  assert.equal(stripVTControlCharacters(renderedFinish[0]).trim(), "Safe command");
-  const plainFinishStatus = stripVTControlCharacters(renderedFinish[1]);
+  const plainFinishStatus = stripVTControlCharacters(renderedFinish[0]);
   assert.ok(plainFinishStatus.startsWith("Model-reviewer · gpt-5 · allowed · tool · echo"));
   assert.ok(plainFinishStatus.includes("…"));
   assert.ok(plainFinishStatus.endsWith("· 1.2k in · 45 out · 1.3s"));
   assert.ok(plainFinishStatus.length <= 80);
+  assert.equal(stripVTControlCharacters(renderedFinish[1]).trim(), "Safe command");
   widget.reset(ctx.ui);
 });
 
@@ -1210,14 +1210,14 @@ test("approval relay recovers stale Unix sockets and relays subagent model-revie
   // Wait for relayed finish widget event to arrive at parent.
   for (let i = 0; i < 20; i++) {
     const last = parentCtx.widgetCalls.at(-1);
-    if (Array.isArray(last?.lines) && last.lines.at(-1)?.includes("allowed")) break;
+    if (Array.isArray(last?.lines) && last.lines[0]?.includes("allowed")) break;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   const parentLines = parentCtx.widgetCalls.at(-1)?.lines;
   assert.equal(Array.isArray(parentLines), true);
   assert.equal(parentLines.length, 2);
-  assert.equal(parentLines[0], "Subagent read-only git inspection");
-  assert.match(parentLines[1], /Model-reviewer · claude-sonnet:low · allowed · subagent · tool\.bash · git status/);
+  assert.match(parentLines[0], /Model-reviewer · claude-sonnet:low · allowed · subagent · tool\.bash · git status/);
+  assert.equal(parentLines[1], "Subagent read-only git inspection");
   parentWidget.reset(parentCtx.ctx.ui);
 });
 
@@ -1813,7 +1813,7 @@ test("approval relay two-contender stale-socket recovery with aged lock preserve
   assert.equal(existsSync(`${lockPath}.evict`), false);
 });
 
-test("buildModelReviewerPayload enforces maxContextBytes for UTF-8 and System One 240KB ceiling", async () => {
+test("buildModelReviewerPayload enforces maxContextBytes for UTF-8 and default 240000 byte limit", async () => {
   const cjk = "中".repeat(1_000); // 1000 chars, 3000 UTF-8 bytes
   const { ctx } = makeCtx({
     entries: [
@@ -1827,48 +1827,12 @@ test("buildModelReviewerPayload enforces maxContextBytes for UTF-8 and System On
   assert.equal(parsed.omissions.contextBudgetExceeded, true);
   assert.equal(parsed.omissions.contextBudgetMaxBytes, 1_200);
 
-  // System One classifier reserves headroom under 250,000 bytes (clamped to 240,000 bytes for state).
-  const classifierModel = {
-    id: "~liquid/d1-latest",
-    name: "d1-latest",
-    provider: "openrouter",
-    api: "typesafe-system-one",
-    contextWindow: 1_000_000,
-  };
-  let seenStateBytes = 0;
-  const { ctx: s1Ctx } = makeCtx({
+  // Default maxContextBytes (240000) caps oversized payloads without model-specific special cases.
+  const { ctx: bigCtx } = makeCtx({
     entries: [
       { type: "message", id: "u1", message: { role: "user", content: "A".repeat(260_000) } },
     ],
   });
-  s1Ctx.modelRegistry.findOfType = (_type, provider, id) =>
-    provider === "openrouter" && id === "~liquid/d1-latest" ? classifierModel : undefined;
-  s1Ctx.modelRegistry.classify = async (_model, context) => {
-    seenStateBytes = Buffer.byteLength(JSON.stringify(context.state), "utf8");
-    return {
-      api: "typesafe-system-one",
-      provider: "openrouter",
-      model: "~liquid/d1-latest",
-      stopReason: "stop",
-      answers: {
-        outcome: { type: "choice", choice: "allow", probabilities: { allow: 0.99 }, confidence: 0.99 },
-        risk_level: { type: "choice", choice: "low", probabilities: { low: 0.99 }, confidence: 0.99 },
-        user_authorization: { type: "choice", choice: "high", probabilities: { high: 0.99 }, confidence: 0.99 },
-      },
-    };
-  };
-  const widget = new ModelReviewerWidgetController();
-  const reviewer = createModelReviewer(widget);
-  const cfg = validateModelReviewerConfig(
-    { model: "openrouter/~liquid/d1-latest", modelType: "classifier", maxContextBytes: 500_000, auditEnabled: false },
-    { location: "reviewers.model-reviewer", name: "model-reviewer" },
-  );
-  const res = await reviewer.review(
-    cfg,
-    { requestId: "req-s1", kind: "tool", cwd: dirs.project, tool: "bash", input: { command: "ls" } },
-    s1Ctx,
-  );
-  assert.equal(res.decision, "allow");
-  assert.ok(seenStateBytes <= 240_000, `expected System One state <= 240000 bytes, got ${seenStateBytes}`);
-  widget.reset(s1Ctx.ui);
+  const defaultBounded = buildModelReviewerPayload(req, bigCtx);
+  assert.ok(Buffer.byteLength(defaultBounded, "utf8") <= 240_000);
 });

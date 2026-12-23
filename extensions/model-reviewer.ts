@@ -45,7 +45,7 @@ export const DEFAULT_MODEL_REVIEWER_CONFIG: Readonly<ModelReviewerConfig> = Obje
   timeoutMs: 300_000,
   maxTokens: 1_024,
   maxContextTokens: 500_000,
-  maxContextBytes: 250_000,
+  maxContextBytes: 240_000,
   retries: 10,
   retryDelayMs: 1_000,
   failureMode: "deny",
@@ -1547,20 +1547,13 @@ function computeEffectiveContextBudget(
   meta: ModelReviewerMeta,
 ): { maxContextTokens: number; maxContextBytes: number } {
   let maxContextTokens = config.maxContextTokens;
-  let maxContextBytes = config.maxContextBytes;
+  const maxContextBytes = config.maxContextBytes;
   const rawWindow = (meta.model as { contextWindow?: unknown }).contextWindow;
   if (typeof rawWindow === "number" && Number.isFinite(rawWindow) && rawWindow > 0) {
     // Reserve headroom for system/question prompts, output tokens, and code/JSON tokenizer density.
     const reserved = meta.kind === "classifier" ? 2_000 : config.maxTokens + 1_500;
     const safeWindowBudget = Math.max(1_000, Math.floor(rawWindow * 0.72) - reserved);
     maxContextTokens = Math.min(maxContextTokens, safeWindowBudget);
-  }
-  if (meta.kind === "classifier") {
-    const api = (meta.model as { api?: unknown }).api;
-    if (api === "typesafe-system-one" || api === "cloudflare-workers-ai-system-one") {
-      // System One enforces a 250,000-byte text limit including classifier question prompts.
-      maxContextBytes = Math.min(maxContextBytes, 240_000);
-    }
   }
   return { maxContextTokens, maxContextBytes };
 }
@@ -2374,7 +2367,7 @@ export class ModelReviewerWidgetController {
     try {
       if (ctx.mode === "rpc") {
         const status = formatStatusLine(state, statusLabel, modelLabel, kind, target, rightParts);
-        ctx.ui.setWidget(MODEL_REVIEWER_WIDGET_KEY, [normalizedReason ?? "", status], { placement: "aboveEditor" });
+        ctx.ui.setWidget(MODEL_REVIEWER_WIDGET_KEY, [status, normalizedReason ?? ""], { placement: "aboveEditor" });
         return;
       }
       // Clear first so the updated widget is always re-inserted at the bottom
@@ -2385,10 +2378,14 @@ export class ModelReviewerWidgetController {
         (_tui, theme) => ({
           render(width: number) {
             const safeWidth = Math.max(1, width);
-            const out: string[] = normalizedReason
-              ? [...new Text(theme.fg("dim", normalizedReason), 0, 0).render(safeWidth)]
-              : [""];
-            out.push(formatStatusLine(state, statusLabel, modelLabel, kind, target, rightParts, safeWidth, theme));
+            const out: string[] = [
+              formatStatusLine(state, statusLabel, modelLabel, kind, target, rightParts, safeWidth, theme),
+            ];
+            if (normalizedReason) {
+              out.push(...new Text(theme.fg("dim", normalizedReason), 0, 0).render(safeWidth));
+            } else {
+              out.push("");
+            }
             return out;
           },
           invalidate() {},
