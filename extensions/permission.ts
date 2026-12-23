@@ -367,28 +367,61 @@ function cropPreviewLines(
   lines: readonly string[],
   maxLines: number,
   scrollOffset: number,
-  makeEllipsis: (hiddenCount: number) => string,
-): { lines: string[]; scrollOffset: number; maxScroll: number; cropped: boolean } {
+  makeTopEllipsis: (hiddenAbove: number) => string,
+  makeBottomEllipsis: (hiddenBelow: number, atTop: boolean) => string,
+): { lines: string[]; scrollOffset: number; maxScroll: number; pageSize: number; cropped: boolean } {
   if (!Number.isFinite(maxLines) || lines.length <= maxLines) {
-    return { lines: [...lines], scrollOffset: 0, maxScroll: 0, cropped: false };
+    return { lines: [...lines], scrollOffset: 0, maxScroll: 0, pageSize: lines.length, cropped: false };
   }
   if (maxLines <= 0) {
-    return { lines: [], scrollOffset: 0, maxScroll: 0, cropped: lines.length > 0 };
+    return { lines: [], scrollOffset: 0, maxScroll: 0, pageSize: 0, cropped: lines.length > 0 };
   }
-  const maxScroll = Math.max(0, lines.length - maxLines);
-  const offset = Math.max(0, Math.min(scrollOffset, maxScroll));
   if (maxLines === 1) {
-    return { lines: [makeEllipsis(lines.length)], scrollOffset: offset, maxScroll, cropped: true };
+    return { lines: [makeBottomEllipsis(lines.length, true)], scrollOffset: 0, maxScroll: 0, pageSize: 1, cropped: true };
+  }
+  const maxScroll = Math.max(0, lines.length - (maxLines - 1));
+  const offset = Math.max(0, Math.min(scrollOffset, maxScroll));
+  if (offset === 0) {
+    const visibleCount = maxLines - 1;
+    const hiddenBelow = lines.length - visibleCount;
+    return {
+      lines: [...lines.slice(0, visibleCount), makeBottomEllipsis(hiddenBelow, true)],
+      scrollOffset: 0,
+      maxScroll,
+      pageSize: visibleCount,
+      cropped: true,
+    };
   }
   if (offset >= maxScroll) {
-    return { lines: lines.slice(maxScroll, maxScroll + maxLines), scrollOffset: maxScroll, maxScroll, cropped: true };
+    const visibleCount = maxLines - 1;
+    return {
+      lines: [makeTopEllipsis(maxScroll), ...lines.slice(maxScroll, maxScroll + visibleCount)],
+      scrollOffset: maxScroll,
+      maxScroll,
+      pageSize: visibleCount,
+      cropped: true,
+    };
   }
-  const visibleCount = maxLines - 1;
-  const hidden = lines.length - (offset + visibleCount);
+  if (maxLines >= 3) {
+    const visibleCount = maxLines - 2;
+    const hiddenBelow = lines.length - (offset + visibleCount);
+    return {
+      lines: [
+        makeTopEllipsis(offset),
+        ...lines.slice(offset, offset + visibleCount),
+        makeBottomEllipsis(hiddenBelow, false),
+      ],
+      scrollOffset: offset,
+      maxScroll,
+      pageSize: visibleCount,
+      cropped: true,
+    };
+  }
   return {
-    lines: [...lines.slice(offset, offset + visibleCount), makeEllipsis(hidden)],
+    lines: [makeTopEllipsis(offset), lines[offset]!],
     scrollOffset: offset,
     maxScroll,
+    pageSize: 1,
     cropped: true,
   };
 }
@@ -413,6 +446,7 @@ function selectTuiPermission(ctx: ExtensionContext, event: PermissionCall, sessi
     let fileCollapsed = false;
     let scrollOffset = 0;
     let maxScroll = 0;
+    let lastPageSize = 0;
     let lastWidth = 0;
     let lastRawPreviewCount = 0;
     let lastPreviewCropped = false;
@@ -455,24 +489,39 @@ function selectTuiPermission(ctx: ExtensionContext, event: PermissionCall, sessi
       native = createFilePreview();
       return native.render(width);
     }
-    function ellipsisText(hidden: number, collapsed: boolean): string {
+    function aboveText(hidden: number): string {
+      const noun = hidden === 1 ? "line" : "lines";
+      return `... (${hidden} ${noun} above)`;
+    }
+    function ellipsisText(hidden: number, collapsed: boolean, maxWidth: number, showScrollHint: boolean): string {
       const noun = hidden === 1 ? "line" : "lines";
       if (collapsed) {
         return tui.mode === "fullscreen"
           ? `... (${hidden} more ${noun}, click to expand)`
           : `... (${hidden} more ${noun})`;
       }
-      return `... (${hidden} more ${noun})`;
+      const base = `... (${hidden} more ${noun})`;
+      if (showScrollHint) {
+        const withHint = `${base} · PgUp/PgDn`;
+        if (visibleWidth(withHint) + 1 <= maxWidth) return withHint;
+      }
+      return base;
     }
     function renderBody(width: number, maxPreviewLines: number): readonly string[] {
       if (native) {
         const raw = renderNativeRaw(width);
         lastRawPreviewCount = raw.length;
         const limit = fileCollapsed ? Math.min(maxPreviewLines, collapsedPreviewLines) : maxPreviewLines;
-        const cropped = cropPreviewLines(raw, limit, scrollOffset, (hidden) =>
-          truncateToWidth(theme.fg("muted", ` ${ellipsisText(hidden, fileCollapsed)}`), width, "..."));
+        const cropped = cropPreviewLines(
+          raw,
+          limit,
+          scrollOffset,
+          (hidden) => truncateToWidth(theme.fg("muted", ` ${aboveText(hidden)}`), width, "..."),
+          (hidden, atTop) => truncateToWidth(theme.fg("muted", ` ${ellipsisText(hidden, fileCollapsed, width, atTop)}`), width, "..."),
+        );
         scrollOffset = cropped.scrollOffset;
         maxScroll = cropped.maxScroll;
+        lastPageSize = cropped.pageSize;
         lastPreviewCropped = cropped.cropped;
         return cropped.lines;
       }
@@ -480,6 +529,7 @@ function selectTuiPermission(ctx: ExtensionContext, event: PermissionCall, sessi
         lastRawPreviewCount = 0;
         scrollOffset = 0;
         maxScroll = 0;
+        lastPageSize = 0;
         lastPreviewCropped = false;
         return [];
       }
@@ -487,6 +537,7 @@ function selectTuiPermission(ctx: ExtensionContext, event: PermissionCall, sessi
         lastRawPreviewCount = body.render(width >= 4 ? width - 2 : width).length;
         scrollOffset = 0;
         maxScroll = 0;
+        lastPageSize = 0;
         lastPreviewCropped = lastRawPreviewCount > 0;
         return [];
       }
@@ -496,19 +547,52 @@ function selectTuiPermission(ctx: ExtensionContext, event: PermissionCall, sessi
       lastRawPreviewCount = raw.length;
       const screenLimit = boxed ? maxPreviewLines - 2 : maxPreviewLines;
       const limit = bodyCollapsed ? Math.min(screenLimit, collapsedPreviewLines) : screenLimit;
-      const cropped = cropPreviewLines(raw, limit, scrollOffset, (hidden) => {
-        const styled = theme.fg("muted", ` ${ellipsisText(hidden, bodyCollapsed)}`);
-        return boxed ? padToWidth(styled, contentWidth) : truncateToWidth(styled, contentWidth, "...");
-      });
+      const cropped = cropPreviewLines(
+        raw,
+        limit,
+        scrollOffset,
+        (hidden) => {
+          const styled = theme.fg("muted", ` ${aboveText(hidden)}`);
+          return boxed ? padToWidth(styled, contentWidth) : truncateToWidth(styled, contentWidth, "...");
+        },
+        (hidden, atTop) => {
+          const styled = theme.fg("muted", ` ${ellipsisText(hidden, bodyCollapsed, contentWidth, atTop)}`);
+          return boxed ? padToWidth(styled, contentWidth) : truncateToWidth(styled, contentWidth, "...");
+        },
+      );
       scrollOffset = cropped.scrollOffset;
       maxScroll = cropped.maxScroll;
+      lastPageSize = cropped.pageSize;
       lastPreviewCropped = cropped.cropped;
       if (!boxed) return cropped.lines;
       const edge = (text: string) => theme.fg("muted", text);
       const rail = edge("│");
       const horizontal = "─".repeat(width - 2);
-      return [edge(`╭${horizontal}╮`), ...cropped.lines.map((line) => `${rail}${line}${rail}`),
-        edge(`╰${horizontal}╯`)];
+      return [
+        edge(`╭${horizontal}╮`),
+        ...cropped.lines.map((line) => `${rail}${padToWidth(line, contentWidth)}${rail}`),
+        edge(`╰${horizontal}╯`),
+      ];
+    }
+    function scrollTo(next: number): boolean {
+      if (maxScroll <= 0) return false;
+      const clamped = Math.max(0, Math.min(maxScroll, next));
+      if (clamped === scrollOffset) return false;
+      scrollOffset = clamped;
+      tui.requestRender();
+      return true;
+    }
+    function handleScrollKey(data: string): boolean {
+      if (maxScroll <= 0) return false;
+      if (matchesKey(data, "pageDown")) { scrollTo(scrollOffset + Math.max(1, lastPageSize - 1)); return true; }
+      if (matchesKey(data, "pageUp")) { scrollTo(scrollOffset - Math.max(1, lastPageSize - 1)); return true; }
+      if (matchesKey(data, "ctrl+d")) { scrollTo(scrollOffset + Math.max(1, Math.floor(lastPageSize / 2))); return true; }
+      if (matchesKey(data, "ctrl+u")) { scrollTo(scrollOffset - Math.max(1, Math.floor(lastPageSize / 2))); return true; }
+      if (matchesKey(data, "shift+down")) { scrollTo(scrollOffset + 1); return true; }
+      if (matchesKey(data, "shift+up")) { scrollTo(scrollOffset - 1); return true; }
+      if (matchesKey(data, "home")) { scrollTo(0); return true; }
+      if (matchesKey(data, "end")) { scrollTo(maxScroll); return true; }
+      return false;
     }
     function togglePreviewExpanded(): boolean {
       scrollOffset = 0;
@@ -562,19 +646,36 @@ function selectTuiPermission(ctx: ExtensionContext, event: PermissionCall, sessi
     return {
       render(width: number) {
         lastWidth = width;
-        const prompt = heading.render(width);
+        const rawPrompt = heading.render(width);
         const options = choices.render(width);
         const terminalRows = tui.terminal?.rows;
-        const reservedChrome = tui.mode === "fullscreen" ? 5 : 3;
-        const maxTotalLines = typeof terminalRows === "number" && Number.isFinite(terminalRows) && terminalRows > 0
+        const reservedChrome = tui.mode === "fullscreen" ? 7 : 5;
+        const hasFiniteRows = typeof terminalRows === "number" && Number.isFinite(terminalRows) && terminalRows > 0;
+        const maxTotalLines = hasFiniteRows
           ? Math.max(1, Math.floor(terminalRows) - reservedChrome)
           : Infinity;
+        const maxPromptLines = Number.isFinite(maxTotalLines)
+          ? Math.max(1, maxTotalLines - options.length)
+          : rawPrompt.length;
+        let prompt: readonly string[] = rawPrompt;
+        if (rawPrompt.length > maxPromptLines) {
+          const kept = rawPrompt.slice(0, maxPromptLines);
+          const lastIdx = kept.length - 1;
+          const lastLine = (kept[lastIdx] ?? "").replace(/\s+$/, "");
+          kept[lastIdx] = width <= 3
+            ? truncateToWidth("...", width, "")
+            : `${truncateToWidth(lastLine, Math.max(0, width - 3), "")}...`;
+          prompt = kept;
+        }
+        const maxBoundedPreviewLines = hasFiniteRows
+          ? Math.min(16, Math.max(6, Math.floor(terminalRows * 0.45)))
+          : 16;
         const fixedLines = isFileCall
           ? prompt.length + options.length + 2
           : prompt.length + options.length;
         const maxPreviewLines = Number.isFinite(maxTotalLines)
-          ? Math.max(0, maxTotalLines - fixedLines)
-          : Infinity;
+          ? Math.min(maxBoundedPreviewLines, Math.max(0, maxTotalLines - fixedLines))
+          : maxBoundedPreviewLines;
         const preview = renderBody(width, maxPreviewLines);
         if (preview.length === 0) {
           previewStartRow = 0;
@@ -603,13 +704,7 @@ function selectTuiPermission(ctx: ExtensionContext, event: PermissionCall, sessi
           return togglePreviewExpanded() ? { handled: true, render: true } : undefined;
         }
         if (event.type === "wheel" && maxScroll > 0) {
-          const nextOffset = Math.max(0, Math.min(maxScroll, scrollOffset + (event.wheelDelta ?? 0)));
-          if (nextOffset !== scrollOffset) {
-            scrollOffset = nextOffset;
-            tui.requestRender();
-            return { handled: true, render: true };
-          }
-          return { handled: true, render: false };
+          return { handled: true, render: scrollTo(scrollOffset + (event.wheelDelta ?? 0)) };
         }
         return undefined;
       },
@@ -627,6 +722,8 @@ function selectTuiPermission(ctx: ExtensionContext, event: PermissionCall, sessi
         } else if (kb.matches(data, "tui.select.down") || matchesKey(data, "j")) {
           selected = Math.min(promptChoices.length - 1, selected + 1);
           refresh();
+        } else if (handleScrollKey(data)) {
+          return;
         } else {
           const choice = promptChoices.find(({ key }) => matchesKey(data, key));
           if (choice && !isKeyRepeat(data)) finish(choice.label);
@@ -654,21 +751,24 @@ async function selectPermission(ctx: ExtensionContext, event: PermissionCall,
   const noteText = formatReviewNote(forwarded?.reviewNote);
   const optionsForUI = forwarded && { signal: forwarded.signal, timeout: forwarded.timeout };
   if (isPi2Rpc) {
+    const maxPi2DetailWidth = 400;
+    const maxPi2NoteWidth = 200;
     const options = promptChoices.filter(({ action }) => action.kind !== "denyWithReason")
       .map(({ label, description }) => ({ label, description }));
     const id = "permission";
-    const baseQuestion = `Allow \`${singleLine(toolName, " ")}\`? ${
-      (toolName === "bash" || toolName === "powershell") && typeof input.command === "string"
-        ? singleLine(input.command, " ")
-        : formatFields(input, (key) => key, true)
-    }`;
+    const rawDetail = (toolName === "bash" || toolName === "powershell") && typeof input.command === "string"
+      ? singleLine(input.command, " ")
+      : formatFields(input, (key) => key, true);
+    const detail = stripVTControlCharacters(truncateToWidth(rawDetail, maxPi2DetailWidth, "..."));
+    const baseQuestion = `Allow \`${singleLine(toolName, " ")}\`? ${detail}`;
+    const boundedNote = noteText ? stripVTControlCharacters(truncateToWidth(singleLine(noteText, " "), maxPi2NoteWidth, "...")) : undefined;
     const raw = await ctx.ui.select("__pi_ask__", [JSON.stringify({
       v: 1,
       questions: [{
         id,
         header: "Permission",
         // The float renders the question as one wrapped Neovim buffer line.
-        question: noteText ? `${baseQuestion} (${singleLine(noteText, " ")})` : baseQuestion,
+        question: boundedNote ? `${baseQuestion} (${boundedNote})` : baseQuestion,
         options,
       }],
     })], optionsForUI);

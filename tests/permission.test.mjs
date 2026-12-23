@@ -1191,6 +1191,32 @@ test("Pi2 shell approvals show only the command in the preview", { timeout: 2000
   }
 });
 
+test("Pi2 truncates long tool details in the ask float so it does not overflow", { timeout: 2000 }, async () => {
+  process.env[scopeKey] = "/mock/pi2-scope.json";
+  const { command, call, dialogs } = setup(reviewPolicy);
+  await command("sandbox filesystem yolo");
+
+  const longCommand = `echo ${"a".repeat(1200)}`;
+  const pendingBash = call("sandbox_bash", { command: longCommand });
+  await setImmediate();
+  assert.equal(dialogs[0].title, "__pi_ask__");
+  const bashQuestion = JSON.parse(dialogs[0].options[0]).questions[0].question;
+  assert.ok(visibleWidth(bashQuestion) <= 440, `expected bounded question width, got ${visibleWidth(bashQuestion)}`);
+  assert.match(bashQuestion, /^Allow `bash`\? echo a+\.\.\.$/);
+  dialogs[0].resolve(askAnswer(4));
+  assert.equal((await pendingBash).block, true);
+
+  const longParams = { payload: "b".repeat(1200), extra: "c".repeat(400) };
+  const pendingOther = call("other", longParams);
+  await setImmediate();
+  assert.equal(dialogs[1].title, "__pi_ask__");
+  const otherQuestion = JSON.parse(dialogs[1].options[0]).questions[0].question;
+  assert.ok(visibleWidth(otherQuestion) <= 440, `expected bounded question width, got ${visibleWidth(otherQuestion)}`);
+  assert.match(otherQuestion, /^Allow `other`\? \{payload: b+\.\.\.$/);
+  dialogs[1].resolve(askAnswer(3));
+  assert.equal((await pendingOther).block, true);
+});
+
 test("Pi2 uses the ask float for ordinary approvals and keeps file diff review", { timeout: 2000 }, async () => {
   process.env[scopeKey] = "/mock/pi2-scope.json";
   const { command, call, dialogs, sessionStart } = setup(reviewPolicy);
@@ -1608,34 +1634,94 @@ test("TUI renders Pi's write contents above approval even if the transcript is n
   assert.match(renderer.renderCall(input, theme, context).render(100).join("\n"), /first proposed line/);
 });
 
-test("TUI crops long bash commands and parameters to screen height and re-wraps on resize", { timeout: 2000 }, async () => {
-  const { call, dialogs } = setup(reviewPolicy, "tui");
+test("TUI crops long bash commands and parameters to screen height and re-wraps on resize", { timeout: 2000 }, async (t) => {
+  const { call, dialogs, nextDialog, startRelay } = setup(reviewPolicy, "tui");
   const longCommand = Array.from({ length: 40 }, (_, i) => `echo line-${String(i + 1).padStart(2, "0")} ${"x".repeat(30)}`).join("\n");
   const pendingBash = call("sandbox_bash", { command: longCommand });
   await setImmediate();
   const bashDialog = dialogs[0];
+
+  // Even when terminal.rows is undefined, the preview box height stays bounded (<= 16 lines) and scrollable.
+  const unboundedLines = bashDialog.renderLines(80);
+  const unboundedBoxLines = unboundedLines.filter((line) => /^[╭│╰]/.test(stripVTControlCharacters(line)));
+  assert.ok(unboundedBoxLines.length <= 16, `expected <= 16 preview lines when rows undefined, got ${unboundedBoxLines.length}`);
+  for (const line of unboundedBoxLines) assert.equal(visibleWidth(line), 80);
+  const unboundedText = stripVTControlCharacters(bashDialog.render(80));
+  assert.match(unboundedText, /echo line-01/);
+  assert.doesNotMatch(unboundedText, /echo line-40/);
+  assert.match(unboundedText, /\.\.\. \(\d+ more lines\) · PgUp\/PgDn/);
+
   bashDialog.tui.mode = "fullscreen";
   bashDialog.resize(80, 18);
 
   const initialLines = bashDialog.renderLines();
-  assert.ok(initialLines.length <= 13, `expected <= 13 lines, got ${initialLines.length}`);
+  assert.ok(initialLines.length <= 11, `expected <= 11 lines, got ${initialLines.length}`);
   for (const line of initialLines) assert.ok(visibleWidth(line) <= 80);
   const initialText = stripVTControlCharacters(bashDialog.render());
-  assert.match(initialText, /Allow `bash`\?\n╭─+╮[\s\S]*\.\.\. \(\d+ more lines\)[\s\S]*╰─+╯\n → \[a\] Allow[\s\S]*\[r\] Deny with Reason$/);
+  assert.match(initialText, /Allow `bash`\?\n╭─+╮[\s\S]*\.\.\. \(\d+ more lines\) · PgUp\/PgDn[\s\S]*╰─+╯\n → \[a\] Allow[\s\S]*\[r\] Deny with Reason$/);
 
   // Narrower and shorter terminal re-wraps and re-crops while keeping the full prompt visible.
   bashDialog.resize(36, 14);
   const narrowLines = bashDialog.renderLines();
-  assert.ok(narrowLines.length <= 9, `expected <= 9 lines, got ${narrowLines.length}`);
+  assert.ok(narrowLines.length <= 7, `expected <= 7 lines, got ${narrowLines.length}`);
   for (const line of narrowLines) assert.ok(visibleWidth(line) <= 36);
   const narrowText = stripVTControlCharacters(bashDialog.render());
   assert.match(narrowText, /Allow `bash`\?[\s\S]*\.\.\.[\s\S]*\[a\] Allow[\s\S]*\[r\] Deny with Reason$/);
 
-  // Taller terminal shows the full command without cropping.
+  // Taller terminal stays bounded to <= 16 preview lines and supports keyboard scrolling to line 40.
   bashDialog.resize(80, 60);
+  const tallLines = bashDialog.renderLines();
+  const tallBoxLines = tallLines.filter((line) => /^[╭│╰]/.test(stripVTControlCharacters(line)));
+  assert.ok(tallBoxLines.length <= 16, `expected <= 16 preview lines on tall terminal, got ${tallBoxLines.length}`);
+  for (const line of tallBoxLines) assert.equal(visibleWidth(line), 80);
   const tallText = stripVTControlCharacters(bashDialog.render());
-  assert.match(tallText, /echo line-40/);
-  assert.doesNotMatch(tallText, /\.\.\. \(\d+ more lines/);
+  assert.match(tallText, /echo line-01/);
+  assert.doesNotMatch(tallText, /echo line-40/);
+  assert.match(tallText, /\.\.\. \(27 more lines\) · PgUp\/PgDn/);
+
+  // PageDown scrolls down and shows both top and bottom scroll indicators.
+  bashDialog.key("\x1b[6~");
+  const afterPageDown = stripVTControlCharacters(bashDialog.render());
+  assert.match(afterPageDown, /\.\.\. \(12 lines above\)/);
+  assert.match(afterPageDown, /echo line-13/);
+  assert.match(afterPageDown, /\.\.\. \(16 more lines\)/);
+
+  // PageUp scrolls back toward top.
+  bashDialog.key("\x1b[5~");
+  const afterPageUp = stripVTControlCharacters(bashDialog.render());
+  assert.match(afterPageUp, /\.\.\. \(1 line above\)/);
+  assert.match(afterPageUp, /echo line-02/);
+  assert.match(afterPageUp, /\.\.\. \(27 more lines\)/);
+
+  // Ctrl+D and Ctrl+U scroll by half a page.
+  bashDialog.key("\x04");
+  const afterCtrlD = stripVTControlCharacters(bashDialog.render());
+  assert.match(afterCtrlD, /\.\.\. \(7 lines above\)/);
+  assert.match(afterCtrlD, /echo line-08/);
+  bashDialog.key("\x15");
+  const afterCtrlU = stripVTControlCharacters(bashDialog.render());
+  assert.match(afterCtrlU, /\.\.\. \(1 line above\)/);
+  assert.match(afterCtrlU, /echo line-02/);
+
+  // Shift+Down and Shift+Up scroll by one line.
+  bashDialog.key("\x1b[1;2B");
+  assert.match(stripVTControlCharacters(bashDialog.render()), /\.\.\. \(2 lines above\)/);
+  bashDialog.key("\x1b[1;2A");
+  assert.match(stripVTControlCharacters(bashDialog.render()), /\.\.\. \(1 line above\)/);
+
+  // End jumps to the bottom showing the very last line with only top indicator.
+  bashDialog.key("\x1b[F");
+  const atBottom = stripVTControlCharacters(bashDialog.render());
+  assert.match(atBottom, /\.\.\. \(27 lines above\)/);
+  assert.match(atBottom, /echo line-40/);
+  assert.doesNotMatch(atBottom, /more lines/);
+
+  // Home jumps back to the top.
+  bashDialog.key("\x1b[H");
+  const atTop = stripVTControlCharacters(bashDialog.render());
+  assert.match(atTop, /echo line-01/);
+  assert.match(atTop, /\.\.\. \(27 more lines\) · PgUp\/PgDn/);
+  assert.doesNotMatch(atTop, /lines above/);
 
   // Ultra-small terminal omits preview rather than pushing the permission prompt off screen.
   bashDialog.resize(80, 8);
@@ -1645,26 +1731,41 @@ test("TUI crops long bash commands and parameters to screen height and re-wraps 
   bashDialog.key("d");
   assert.equal((await pendingBash).block, true);
 
+  // Short 10-line command on a tall terminal is uncropped.
+  const shortCommand = Array.from({ length: 10 }, (_, i) => `echo short-${String(i + 1).padStart(2, "0")}`).join("\n");
+  const pendingShort = call("sandbox_bash", { command: shortCommand });
+  await setImmediate();
+  const shortDialog = dialogs[1];
+  shortDialog.tui.mode = "fullscreen";
+  shortDialog.resize(80, 60);
+  const shortText = stripVTControlCharacters(shortDialog.render());
+  assert.match(shortText, /echo short-01[\s\S]*echo short-10/);
+  assert.doesNotMatch(shortText, /more lines/);
+  shortDialog.key("d");
+  assert.equal((await pendingShort).block, true);
+
   // Ordinary tool with many parameters is cropped, scrollable by wheel, and collapsible by mouse click.
   const longParams = Object.fromEntries(Array.from({ length: 25 }, (_, i) => [`param_${i + 1}`, `value_${i + 1}`]));
   const pendingOther = call("other", longParams);
   await setImmediate();
-  const otherDialog = dialogs[1];
+  const otherDialog = dialogs[2];
   otherDialog.tui.mode = "fullscreen";
   otherDialog.resize(70, 22);
 
   const paramLines = otherDialog.renderLines();
-  assert.ok(paramLines.length <= 17, `expected <= 17 lines, got ${paramLines.length}`);
+  assert.ok(paramLines.length <= 15, `expected <= 15 lines, got ${paramLines.length}`);
   for (const line of paramLines) assert.ok(visibleWidth(line) <= 70);
   const paramText = stripVTControlCharacters(otherDialog.render());
   assert.match(paramText, /param_1:[\s\S]*\.\.\. \(\d+ more lines\)[\s\S]*\[a\] Allow[\s\S]*\[r\] Deny with Reason$/);
 
-  // Wheel down scrolls the cropped parameters box.
+  // Wheel down scrolls the cropped parameters box and shows both top and bottom indicators.
   const wheelRes = otherDialog.mouse({ type: "wheel", button: "none", x: 5, y: 3, screenX: 5, screenY: 3, width: 70, height: paramLines.length, shift: false, alt: false, ctrl: false, wheelDelta: 5 });
   assert.deepEqual(wheelRes, { handled: true, render: true });
   const scrolledText = stripVTControlCharacters(otherDialog.render());
   assert.doesNotMatch(scrolledText, /\bparam_1:/);
+  assert.match(scrolledText, /\.\.\. \(5 lines above\)/);
   assert.match(scrolledText, /\bparam_6:/);
+  assert.match(scrolledText, /\.\.\. \(\d+ more lines\)/);
 
   // Left-click inside the preview box collapses it to a compact preview.
   const clickCollapse = otherDialog.mouse({ type: "click", button: "left", x: 5, y: 3, screenX: 5, screenY: 3, width: 70, height: paramLines.length, shift: false, alt: false, ctrl: false, clickCount: 1 });
@@ -1684,6 +1785,31 @@ test("TUI crops long bash commands and parameters to screen height and re-wraps 
 
   otherDialog.key("d");
   assert.equal((await pendingOther).block, true);
+
+  // Very long heading (reviewNote) is clamped so total rendered lines never exceed maxTotalLines and options remain visible.
+  const alias = startRelay(t);
+  const { version } = await requestSessionState(alias, []);
+  const noteShown = nextDialog(t.signal);
+  const longNote = Array.from({ length: 20 }, (_, i) => `reason-segment-${i + 1} ${"detail ".repeat(8)}`).join(" ");
+  const pendingNote = requestApproval(alias, {
+    ...relayRequest,
+    input: { command: "echo hi" },
+    cwd: dirs.project,
+    scope: { kind: "tool" },
+    version,
+    reviewNote: { reviewer: "model", reason: longNote },
+  }, 0);
+  const noteDialog = await noteShown;
+  noteDialog.tui.mode = "fullscreen";
+  noteDialog.resize(60, 16); // maxTotalLines = 16 - 7 = 9
+  const noteLines = noteDialog.renderLines();
+  assert.ok(noteLines.length <= 9, `expected <= 9 lines, got ${noteLines.length}`);
+  for (const line of noteLines) assert.ok(visibleWidth(line) <= 60);
+  const noteText = stripVTControlCharacters(noteDialog.render());
+  assert.match(noteText, /^ Allow `bash`\?/);
+  assert.match(noteText, /\.\.\.\n → \[a\] Allow[\s\S]*\[r\] Deny with Reason$/);
+  noteDialog.key("d");
+  assert.equal(await pendingNote, undefined);
 });
 
 test("TUI crops long write and edit previews and supports mouse click collapse/expand and resize", { timeout: 2000 }, async () => {
@@ -1698,10 +1824,10 @@ test("TUI crops long write and edit previews and supports mouse click collapse/e
   await setImmediate();
   const writeDialog = dialogs[0];
   writeDialog.tui.mode = "fullscreen";
-  writeDialog.resize(80, 17);
+  writeDialog.resize(80, 20);
 
   const writeLines = writeDialog.renderLines();
-  assert.ok(writeLines.length <= 12, `expected <= 12 lines, got ${writeLines.length}`);
+  assert.ok(writeLines.length <= 13, `expected <= 13 lines, got ${writeLines.length}`);
   for (const line of writeLines) assert.ok(visibleWidth(line) <= 80);
   assert.match(stripVTControlCharacters(writeDialog.render()), /\.\.\. \(\d+ more lines\)[\s\S]*Allow `write`\?[\s\S]*\[a\] Allow[\s\S]*\[r\] Deny with Reason$/);
 
@@ -1710,7 +1836,7 @@ test("TUI crops long write and edit previews and supports mouse click collapse/e
   assert.deepEqual(clickWrite, { handled: true, render: true });
   assert.equal(getToolsExpanded(), !prevExpanded);
   // Still stays within terminal height when expanded.
-  assert.ok(writeDialog.renderLines().length <= 12);
+  assert.ok(writeDialog.renderLines().length <= 13);
   writeDialog.key("d");
   assert.equal((await pendingWrite).block, true);
 
@@ -1734,7 +1860,7 @@ test("TUI crops long write and edit previews and supports mouse click collapse/e
   editDialog.resize(80, 24);
 
   const editLines = editDialog.renderLines();
-  assert.ok(editLines.length <= 19, `expected <= 19 lines, got ${editLines.length}`);
+  assert.ok(editLines.length <= 17, `expected <= 17 lines, got ${editLines.length}`);
   assert.match(stripVTControlCharacters(editDialog.render()), /diff-line-1[\s\S]*\.\.\. \(\d+ more lines\)[\s\S]*Allow `edit`\?[\s\S]*\[r\] Deny with Reason$/);
 
   // Click collapses the edit preview even though the renderer output itself does not change on setExpanded.
@@ -1743,13 +1869,18 @@ test("TUI crops long write and edit previews and supports mouse click collapse/e
   assert.ok(collapsedEdit.length < editLines.length);
   assert.match(stripVTControlCharacters(editDialog.render()), /\.\.\. \(\d+ more lines, click to expand\)/);
 
-  // Click again expands back, and resizing taller reveals all 30 lines.
+  // Click again expands back, and resizing taller stays bounded to <= 16 preview lines and scrolls to line 30 via End.
   editDialog.mouse({ type: "click", button: "left", x: 2, y: 1, screenX: 2, screenY: 1, width: 80, height: collapsedEdit.length, shift: false, alt: false, ctrl: false, clickCount: 1 });
   assert.equal(editDialog.renderLines().length, editLines.length);
   editDialog.resize(80, 50);
-  const expandedEditText = stripVTControlCharacters(editDialog.render());
-  assert.match(expandedEditText, /diff-line-30/);
-  assert.doesNotMatch(expandedEditText, /\.\.\. \(\d+ more lines/);
+  const tallEditText = stripVTControlCharacters(editDialog.render());
+  assert.match(tallEditText, /diff-line-1/);
+  assert.doesNotMatch(tallEditText, /diff-line-30/);
+  assert.match(tallEditText, /\.\.\. \(\d+ more lines\)/);
+  editDialog.key("\x1b[F");
+  const bottomEditText = stripVTControlCharacters(editDialog.render());
+  assert.match(bottomEditText, /\.\.\. \(\d+ lines above\)/);
+  assert.match(bottomEditText, /diff-line-30/);
 
   editDialog.key("d");
   assert.equal((await pendingEdit).block, true);
