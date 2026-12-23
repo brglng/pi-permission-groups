@@ -2,6 +2,13 @@
 
 每一条记录都汇总了对应版本的需求与设计要点。新版本添加在最上方。
 
+## 0.24.0
+
+- 引入链表式审查器（Reviewer）架构（`review` 动作与顶层 `reviewers` 链），将自动/差异审查与显式 `ask` 分离：内置注册 `pi2.nvim` 审查器（默认 `review` → `pi2.nvim` → `ask`），中继协议显式区分 `pi2DiffReview` 阶段，并在 `@brglng/pi-permission-groups/api` 中扩展第三方审查器注册、子命令注册与 `pi-permission-groups:decision` 终结裁决事件广播。
+- 新增内置故障关闭（fail-closed）模型审查器 `model-reviewer`：同时支持对话模型与 Pi 决策（`classifier`）模型（`modelType`、`thinkingLevel`、`minConfidence`、默认 `reviewFileEdits: false`）；支持可配置 token 与 UTF-8 字节双重上下文预算（默认 `maxContextTokens: 500000` 并按模型 `contextWindow` 自动钳制，`maxContextBytes: 250000` 并为 System One 预留问题字节余量）；仅附带与请求相关且脱敏的工具结果；提供防符号链接与 FIFO 攻击的脱敏 `0o600` JSONL 审计日志及 `/permission-groups model-reviewer [audit]` 查看命令；支持通过 `pi.registerToolRenderer` 附着工具结果输出、`pi2.nvim` 普通通知，以及编辑器上方两行 Widget（可配置 `widgetHideDelayMs`、`idle` 状态、有效思考等级 `:<thinkingLevel>` 后缀与子代理状态中继）。
+- 为 `PolicyTypeDefinition` 与 `ReviewerDefinition` 新增 `isLooseningGlobal` 回调（未提供时默认故障关闭，覆盖项目叠加与 `defaultGroup` 切换），并新增受 `allowProjectPolicyLooseningGlobal: true` 门控的 `^<reviewer>` / `$<reviewer>` 链表首尾插拔语法。
+- 加固运行时鉴权与子代理中继：非 shell 工具命中 reviewer 路由的沙箱时按目标沙箱重新鉴权、异步 review（含公开 `review()`）完成后统一重校验取消/策略/会话版本/CWD、自定义类型沙箱委托保留具名 reviewer、以及在 `approval-relay.ts` 中实现带原子锁与 inode 校验的陈旧 Unix socket 自动恢复。
+
 ## 0.23.0
 
 - 在沙箱启用且第三方扩展覆盖了当前活跃的受限工具时，动态注入 `<pi-permission-groups>` 系统提示词段落，引导模型改用对应的 `sandbox_*` 别名并在文件系统约束启用时说明 `filesystemAccess` 用法；随会话中策略切换自动更新，且保留其他扩展对系统提示词的修改。

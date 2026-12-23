@@ -1,6 +1,6 @@
 {
   "name": "@brglng/pi-permission-groups",
-  "version": "0.23.0",
+  "version": "0.24.0",
   "description": "Fine-grained tool-call permission groups for Pi with fallback rules, OS-level sandboxing, proactive model retry, subagent approvals, and pi2.nvim diff review",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",
@@ -25,6 +25,7 @@
     "node": ">=22.19.0"
   },
   "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
     "@earendil-works/pi-coding-agent": "*",
     "@earendil-works/pi-tui": "*",
     "typebox": "*"

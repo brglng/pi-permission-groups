@@ -3,6 +3,13 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.24.0
+
+- Introduce a linked-list reviewer architecture (`review` action and top-level `reviewers` chain) separating automated/diff review from explicit `ask`, with `pi2.nvim` registered as a built-in reviewer (`review` → `pi2.nvim` → `ask` by default), explicit `pi2DiffReview` relay signaling, and third-party reviewer/slash-command registration plus `pi-permission-groups:decision` terminal event broadcasts (`@brglng/pi-permission-groups/api`).
+- Add the built-in fail-closed `model-reviewer` supporting both chat models and Pi decision (`classifier`) models (`modelType`, `thinkingLevel`, `minConfidence`, `reviewFileEdits: false` default), configurable token and UTF-8 byte context budgets (`maxContextTokens: 500000` clamped to `model.contextWindow`, `maxContextBytes: 250000` with System One headroom), relevant-only sanitized tool results, symlink/FIFO-safe redacted `0o600` JSONL audit logging with `/permission-groups model-reviewer [audit]`, TUI tool-result attachment via `pi.registerToolRenderer`, `pi2.nvim` notifications, and a 2-line above-editor widget (`widgetHideDelayMs`, `idle` state, `:<thinkingLevel>` suffix when effective, and subagent widget relay).
+- Add `isLooseningGlobal` hooks to `PolicyTypeDefinition` and `ReviewerDefinition` (fail-closed when omitted, enforced across project overlays and `defaultGroup` switches) and `^<reviewer>` / `$<reviewer>` linked-list prepend/append syntax gated by `allowProjectPolicyLooseningGlobal: true`.
+- Harden runtime authorization and subagent relays: re-authorize non-shell tools against reviewer-selected sandboxes, revalidate abort/policy/session-version/CWD after asynchronous reviews (including public `review()`), preserve named reviewers through custom-type sandbox delegation, and add serialized inode-verified stale Unix socket recovery in `approval-relay.ts`.
+
 ## 0.23.0
 
 - Inject a dynamic `<pi-permission-groups>` system prompt section whenever third-party extensions override active confined tools while sandbox enforcement is active, redirecting those tools to their `sandbox_*` aliases and documenting `filesystemAccess` when filesystem enforcement is on; updates automatically on mid-session policy toggles and preserves other extensions' system prompt modifications.
