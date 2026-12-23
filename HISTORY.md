@@ -3,6 +3,11 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.25.1
+
+- Lower the default `model-reviewer` `maxContextBytes` budget to `240000` and remove the System One model-specific byte-cap special case.
+- Place the `model-reviewer` above-editor widget status line on line 1 and the review reason on line 2, keeping line 2 as a blank line when no reason is present (including in `idle` state).
+
 ## 0.25.0
 
 - Improve `model-reviewer` above-editor widget truncation so right-side token usage, duration, and call count always remain visible on screen while truncating only the middle command/target content when space is tight.
