@@ -3,6 +3,11 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.25.0
+
+- Improve `model-reviewer` above-editor widget truncation so right-side token usage, duration, and call count always remain visible on screen while truncating only the middle command/target content when space is tight.
+- Add `widgetAutoHide` (boolean, default `false`) and rename `widgetHideDelayMs` to `widgetIdleDelayMs` (default `8000` ms): after `widgetIdleDelayMs` elapses following a completed review, the widget returns to `idle` (or hides when `widgetAutoHide` is `true`); `0` keeps the last completed review visible.
+
 ## 0.24.0
 
 - Introduce a linked-list reviewer architecture (`review` action and top-level `reviewers` chain) separating automated/diff review from explicit `ask`, with `pi2.nvim` registered as a built-in reviewer (`review` → `pi2.nvim` → `ask` by default), explicit `pi2DiffReview` relay signaling, and third-party reviewer/slash-command registration plus `pi-permission-groups:decision` terminal event broadcasts (`@brglng/pi-permission-groups/api`).

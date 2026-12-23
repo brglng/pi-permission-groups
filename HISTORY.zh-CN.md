@@ -2,6 +2,11 @@
 
 每一条记录都汇总了对应版本的需求与设计要点。新版本添加在最上方。
 
+## 0.25.0
+
+- 优化 `model-reviewer` 编辑器上方 Widget 的宽度截断逻辑：始终保留右侧的 token 统计、耗时与调用次数在屏幕范围内显示，空间不足时仅截断中间的命令/目标内容。
+- 新增 `widgetAutoHide`（布尔值，默认 `false`），并将 `widgetHideDelayMs` 更名为 `widgetIdleDelayMs`（默认 `8000` ms）：审批完成经过 `widgetIdleDelayMs` 后自动回到 `idle` 状态（`widgetAutoHide: true` 时改为自动隐藏）；设为 `0` 时保持显示上次审批结果。
+
 ## 0.24.0
 
 - 引入链表式审查器（Reviewer）架构（`review` 动作与顶层 `reviewers` 链），将自动/差异审查与显式 `ask` 分离：内置注册 `pi2.nvim` 审查器（默认 `review` → `pi2.nvim` → `ask`），中继协议显式区分 `pi2DiffReview` 阶段，并在 `@brglng/pi-permission-groups/api` 中扩展第三方审查器注册、子命令注册与 `pi-permission-groups:decision` 终结裁决事件广播。
