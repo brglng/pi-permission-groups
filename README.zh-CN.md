@@ -666,3 +666,7 @@ export default function myExtension(_pi: ExtensionAPI) {
 ## 版本历史与许可证
 
 发布要求与设计演变请参阅[版本历史](https://github.com/brglng/pi-permission-groups/blob/main/HISTORY.zh-CN.md)。本项目基于 [MITNC-1.0](LICENSE)（MIT + NO CLAUDE License）许可证发布。
+
+## 致谢
+
+- 感谢 [`@erichll/pi-auto-review`](https://github.com/erichll/pi-packages/tree/main/packages/pi-auto-review) 为内置 `model-reviewer` 提供的设计灵感（包括不可信证据构建、严格 JSON 裁决解析、脱敏审计日志以及审批状态展示）。
