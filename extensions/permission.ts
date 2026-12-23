@@ -10,7 +10,7 @@ import { Type, type TSchema } from "typebox";
 import { createBashToolDefinition, createPowerShellToolDefinition, SettingsManager, createEditToolDefinition, createWriteToolDefinition, createReadToolDefinition, createFindToolDefinition, createGrepToolDefinition, createLsToolDefinition, detectSupportedImageMimeTypeFromFile, formatReadLineRange, ToolExecutionComponent, type EditToolDetails, type ExtensionAPI, type ExtensionContext, type MessageUpdateEvent, type ToolCallEvent, type ToolCallEventResult, type ToolDefinition, type ToolInfo, type ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { applySessionRuleUpdate, emptySessionRules, isRecord, loadPolicy, pathSubject, PolicyConfigurationError, supportsPathRules, type Policy, type SandboxPolicy } from "./policy.ts";
 import { _registerEventPayload, _resetRegistryForReload, _setActiveRuntimeState, _setEnforcementRefresher, _setReviewRunner, getEnforcement, listReviewers, listSlashCommands, listTypes, registrationAPI, type PermissionDecisionEvent, type PermissionDecisionSource, type ReviewChainResult, type ReviewContext, type ReviewerDefinition, type ReviewOptions, type ReviewOutcome, type ReviewRequest, type SlashCommandDefinition } from "./api.ts";
-import { createModelReviewer, createModelReviewerSlashCommand, extractModelReviewerRecords, MODEL_REVIEWER_DETAILS_KEY, ModelReviewerWidgetController, renderModelReviewerToolResultComponent, type ModelReviewerResultRecord } from "./model-reviewer.ts";
+import { createModelReviewer, createModelReviewerSlashCommand, extractModelReviewerRecords, MODEL_REVIEWER_DETAILS_KEY, ModelReviewerWidgetController, renderModelReviewerToolResultComponent, type ModelReviewerConfig, type ModelReviewerResultRecord } from "./model-reviewer.ts";
 
 import { requestCanonicalLease, requestScopedApproval, requestSessionState, serveApprovals, type ApprovalRequest, type CanonicalLeaseRequest, type FilesystemPromptCapabilities, type ScopedApprovalReply } from "./approval-relay.ts";
 import { domainHost, filesystemPattern, filesystemPaths, isWithin, nativeAbsolutePath, nativeFilesystemPaths, nativePathVariants } from "./sandbox-policy.ts";
@@ -1683,6 +1683,17 @@ export default function permission(pi: ExtensionAPI) {
     return { outcome: "deny" };
   }
 
+  function syncModelReviewerWidget(ctx: ExtensionContext | undefined, activePolicy: Policy | undefined): void {
+    const compiled = activePolicy?.reviewers.get("model-reviewer")?.config as ModelReviewerConfig | undefined;
+    if (ctx?.hasUI && compiled && compiled.widgetHideDelayMs === 0) {
+      const displayModel =
+        compiled.model === "current" && ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : compiled.model;
+      modelReviewerWidget.idle(makeReviewContext(ctx, ctx.cwd), displayModel);
+    } else {
+      modelReviewerWidget.reset(ctx?.ui);
+    }
+  }
+
   function reloadPolicy(cwd: string, trusted: boolean, notify?: (msg: string) => void) {
     policy = undefined;
     policyError = undefined;
@@ -1734,6 +1745,7 @@ export default function permission(pi: ExtensionAPI) {
       approvalTimeoutMs = reloaded.approvalTimeoutMs;
       sessionState = { ...sessionState, version: randomUUID() };
       syncCanonicalVersion();
+      syncModelReviewerWidget(lastReviewContext, policy);
     }
   });
 
@@ -3100,6 +3112,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     const trusted = ctx.isProjectTrusted?.() === true;
     lastPolicyContext = { cwd: ctx.cwd, trusted };
     reloadPolicy(ctx.cwd, trusted, ctx.hasUI ? (msg) => ctx.ui.notify(msg, "error") : undefined);
+    syncModelReviewerWidget(ctx, policy);
     aliases = ctx.sessionManager ? [ctx.sessionManager.getSessionId(), ctx.sessionManager.getSessionFile()]
       .filter((id): id is string => Boolean(id)) : [];
     transitionClosed = false;

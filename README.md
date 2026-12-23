@@ -630,6 +630,7 @@ Reviewers are configured as a strict single linked list under top-level `"review
 | `failureMode` | `"deny" \| "fallback"` | `"deny"` | Outcome when the reviewer is unavailable or fails after retries. |
 | `reviewFileEdits` | `boolean` | `false` | Whether to send `write` and `edit` tool calls to the model. When `false`, immediately returns `fallback` (e.g. to `pi2.nvim` or `ask`). |
 | `minConfidence` | `number` (`0`–`1`) | unset | For decision (`classifier`) models, downgrades `allow` to `fallback` when `outcome` confidence is below this threshold. |
+| `widgetHideDelayMs` | `number` | `0` | Delay in milliseconds before hiding the above-editor widget after a review finishes. `0` (default) keeps the widget visible and displays `idle` when no review is active. |
 | `auditEnabled` | `boolean` | `true` | Write redacted JSONL audit entries (`0o600`). |
 | `auditFile` | `string` | `~/.pi/agent/extensions/pi-permission-groups/model-reviewer-audit.jsonl` | Custom audit log path. |
 

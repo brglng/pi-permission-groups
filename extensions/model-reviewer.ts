@@ -31,6 +31,7 @@ export type ModelReviewerConfig = {
   failureMode: "deny" | "fallback";
   reviewFileEdits: boolean;
   minConfidence?: number;
+  widgetHideDelayMs: number;
   auditEnabled: boolean;
   auditFile?: string;
 };
@@ -46,6 +47,7 @@ export const DEFAULT_MODEL_REVIEWER_CONFIG: Readonly<ModelReviewerConfig> = Obje
   retryDelayMs: 1_000,
   failureMode: "deny",
   reviewFileEdits: false,
+  widgetHideDelayMs: 0,
   auditEnabled: true,
 });
 
@@ -63,13 +65,13 @@ const VALID_CONFIG_KEYS = new Set([
   "failureMode",
   "reviewFileEdits",
   "minConfidence",
+  "widgetHideDelayMs",
   "auditEnabled",
   "auditFile",
 ]);
 
 export const MODEL_REVIEWER_WIDGET_KEY = "model-reviewer";
 export const MODEL_REVIEWER_DETAILS_KEY = "__modelReviewerReviews";
-export const MODEL_REVIEWER_SUCCESS_WIDGET_TTL_MS = 8_000;
 const MAX_ERROR_DETAIL_CHARS = 500;
 
 export const MODEL_REVIEWER_SYSTEM_PROMPT = `You are a fail-closed permission reviewer.
@@ -325,6 +327,13 @@ export function validateModelReviewerConfig(
     }
     minConfidence = raw.minConfidence;
   }
+  let widgetHideDelayMs = DEFAULT_MODEL_REVIEWER_CONFIG.widgetHideDelayMs;
+  if (raw.widgetHideDelayMs !== undefined) {
+    if (typeof raw.widgetHideDelayMs !== "number" || !Number.isInteger(raw.widgetHideDelayMs) || raw.widgetHideDelayMs < 0) {
+      throw new Error(`${ctx.location}.widgetHideDelayMs: expected a non-negative integer`);
+    }
+    widgetHideDelayMs = raw.widgetHideDelayMs;
+  }
   let auditEnabled = DEFAULT_MODEL_REVIEWER_CONFIG.auditEnabled;
   if (raw.auditEnabled !== undefined) {
     if (typeof raw.auditEnabled !== "boolean") {
@@ -351,6 +360,7 @@ export function validateModelReviewerConfig(
     failureMode,
     reviewFileEdits,
     ...(minConfidence !== undefined ? { minConfidence } : {}),
+    widgetHideDelayMs,
     auditEnabled,
     ...(auditFile ? { auditFile } : {}),
   });
@@ -1476,7 +1486,7 @@ function formatModelLabel(model: string): string {
   return compactText(bare, 42);
 }
 
-type ModelReviewerDisplayState = "reviewing" | "allow" | "deny" | "fallback" | "error";
+type ModelReviewerDisplayState = "idle" | "reviewing" | "allow" | "deny" | "fallback" | "error";
 
 function outcomeVerb(outcome: "allow" | "deny" | "fallback" | "error"): string {
   return outcome === "allow"
@@ -1499,6 +1509,8 @@ function outcomeThemeColor(state: ModelReviewerDisplayState): ThemeColor {
       return "warning";
     case "reviewing":
       return "accent";
+    case "idle":
+      return "dim";
   }
 }
 
@@ -1584,6 +1596,13 @@ export class ModelReviewerWidgetController {
   private dismissTimer: ReturnType<typeof setTimeout> | undefined;
   private lastUi: ReviewContext["ui"] | undefined;
 
+  idle(ctx: ReviewContext, modelLabel?: string): void {
+    this.generation++;
+    this.clearTimer();
+    this.lastUi = ctx.ui;
+    this.render(ctx, "idle", "idle", [modelLabel ? formatModelLabel(modelLabel) : undefined]);
+  }
+
   begin(ctx: ReviewContext, kind: string, target: string | undefined, modelLabel: string): number {
     this.clearTimer();
     const gen = ++this.generation;
@@ -1604,6 +1623,7 @@ export class ModelReviewerWidgetController {
       usage?: ModelReviewerUsage;
       durationMs: number;
       attempts: number;
+      hideDelayMs?: number;
     },
   ): void {
     if (gen !== this.generation) return;
@@ -1624,11 +1644,12 @@ export class ModelReviewerWidgetController {
       info.rationale,
     );
 
-    if (info.outcome === "allow") {
+    const hideDelayMs = info.hideDelayMs ?? 0;
+    if (hideDelayMs > 0) {
       this.dismissTimer = setTimeout(() => {
         if (gen !== this.generation) return;
         this.clearWidget(ctx.ui);
-      }, MODEL_REVIEWER_SUCCESS_WIDGET_TTL_MS);
+      }, hideDelayMs);
       this.dismissTimer.unref?.();
     }
   }
@@ -1788,6 +1809,7 @@ export function createModelReviewer(
           usage: Object.keys(totalUsage).length > 0 ? totalUsage : undefined,
           durationMs,
           attempts,
+          hideDelayMs: config.widgetHideDelayMs,
         });
         emitReviewResult(ctx, {
           ...(toolCallId ? { toolCallId } : {}),
@@ -1957,6 +1979,7 @@ export function createModelReviewer(
               usage: Object.keys(totalUsage).length > 0 ? totalUsage : undefined,
               durationMs,
               attempts,
+              hideDelayMs: config.widgetHideDelayMs,
             });
             emitReviewResult(ctx, {
               ...(toolCallId ? { toolCallId } : {}),
