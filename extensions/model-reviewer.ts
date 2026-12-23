@@ -1664,15 +1664,15 @@ export class ModelReviewerWidgetController {
     rationaleLine?: string,
   ): void {
     if (!ctx.hasUI || !ctx.ui || typeof ctx.ui.setWidget !== "function") return;
-    const normalizedTarget = targetLine?.trim() ? targetLine.trim() : undefined;
+    const normalizedTarget = targetLine?.trim() ? `Target: ${targetLine.trim()}` : undefined;
     const normalizedReason = rationaleLine?.trim() ? `Reason: ${compactText(rationaleLine, 400)}` : undefined;
     try {
       if (ctx.mode === "rpc") {
         const status = formatStatusLine(state, statusLabel, suffixParts);
         const lines = [
+          status,
           ...(normalizedTarget ? [normalizedTarget] : []),
           ...(normalizedReason ? [normalizedReason] : []),
-          status,
         ];
         ctx.ui.setWidget(MODEL_REVIEWER_WIDGET_KEY, lines, { placement: "aboveEditor" });
         return;
@@ -1682,14 +1682,15 @@ export class ModelReviewerWidgetController {
         (_tui, theme) => ({
           render(width: number) {
             const safeWidth = Math.max(1, width);
-            const out: string[] = [];
+            const out: string[] = [
+              truncateToWidth(formatStatusLine(state, statusLabel, suffixParts, theme), safeWidth, "…"),
+            ];
             if (normalizedTarget) {
               out.push(...new Text(theme.fg("dim", normalizedTarget), 0, 0).render(safeWidth));
             }
             if (normalizedReason) {
               out.push(...new Text(theme.fg("dim", normalizedReason), 0, 0).render(safeWidth));
             }
-            out.push(truncateToWidth(formatStatusLine(state, statusLabel, suffixParts, theme), safeWidth, "…"));
             return out;
           },
           invalidate() {},

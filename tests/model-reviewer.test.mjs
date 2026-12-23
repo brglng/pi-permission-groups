@@ -312,13 +312,13 @@ test("model-reviewer omits rationale from widget, posts outcome/target/rationale
   const reviewingRendered = widgetCalls[0].lines(null, mockTheme).render(200);
   const finishedRendered = widgetCalls[1].lines(null, mockTheme).render(200);
   assert.equal(reviewingRendered.length, 2);
-  assert.ok(reviewingRendered[0].includes("curl https://example.com"));
-  assert.ok(reviewingRendered[1].includes("<dim>Model-reviewer · </dim><accent>reviewing</accent>"));
+  assert.ok(reviewingRendered[0].includes("<dim>Model-reviewer · </dim><accent>reviewing</accent>"));
+  assert.ok(reviewingRendered[1].includes("Target: curl https://example.com"));
   assert.equal(finishedRendered.length, 3);
-  assert.ok(finishedRendered[0].includes("curl https://example.com"));
-  assert.ok(finishedRendered[1].includes("Reason: Detailed rationale text"));
-  assert.ok(finishedRendered[2].includes("<dim>Model-reviewer · </dim><success>allowed</success>"));
-  assert.ok(finishedRendered[2].includes("4 calls"));
+  assert.ok(finishedRendered[0].includes("<dim>Model-reviewer · </dim><success>allowed</success>"));
+  assert.ok(finishedRendered[0].includes("4 calls"));
+  assert.ok(finishedRendered[1].includes("Target: curl https://example.com"));
+  assert.ok(finishedRendered[2].includes("Reason: Detailed rationale text"));
 
   // Recorded tool-call review renders as dim inline text attached to tool result.
   assert.equal(recordedResults.length, 1);
@@ -645,13 +645,13 @@ test("model-reviewer widget shows target, reason, and colored status above edito
     assert.deepEqual(latest.opts, { placement: "aboveEditor" });
     const rendered = latest.lines(null, mockTheme).render(200);
     assert.equal(rendered.length, 3);
-    assert.ok(rendered[0].includes("<dim>echo hi</dim>"));
-    assert.ok(rendered[1].includes(`<dim>Reason: Reason for ${outcome}</dim>`));
-    assert.ok(rendered[2].includes(`<dim>Model-reviewer · </dim><${color}>${verb}</${color}>`));
+    assert.ok(rendered[0].includes(`<dim>Model-reviewer · </dim><${color}>${verb}</${color}>`));
+    assert.ok(rendered[1].includes("<dim>Target: echo hi</dim>"));
+    assert.ok(rendered[2].includes(`<dim>Reason: Reason for ${outcome}</dim>`));
   }
   widget.reset(ctx.ui);
 
-  // RPC mode emits target, reason, and status lines.
+  // RPC mode emits status, Target, and Reason lines.
   const rpc = makeCtx({ ctxExtra: { mode: "rpc" } });
   const rpcGen = widget.begin(rpc.ctx, "userShell", "!rm -rf tmp", "openai/gpt-5");
   widget.finish(rpc.ctx, rpcGen, {
@@ -665,9 +665,9 @@ test("model-reviewer widget shows target, reason, and colored status above edito
   });
   assert.equal(Array.isArray(rpc.widgetCalls.at(-1).lines), true);
   assert.equal(rpc.widgetCalls.at(-1).lines.length, 3);
-  assert.equal(rpc.widgetCalls.at(-1).lines[0], "!rm -rf tmp");
-  assert.equal(rpc.widgetCalls.at(-1).lines[1], "Reason: Destructive command");
-  assert.match(rpc.widgetCalls.at(-1).lines[2], /Model-reviewer · denied · userShell/);
+  assert.match(rpc.widgetCalls.at(-1).lines[0], /Model-reviewer · denied · userShell/);
+  assert.equal(rpc.widgetCalls.at(-1).lines[1], "Target: !rm -rf tmp");
+  assert.equal(rpc.widgetCalls.at(-1).lines[2], "Reason: Destructive command");
   widget.reset(rpc.ctx.ui);
 
   // Never falls back to notify when setWidget is absent or throws.
