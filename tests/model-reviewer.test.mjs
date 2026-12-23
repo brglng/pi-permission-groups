@@ -231,7 +231,7 @@ test("model-reviewer config defaults (timeoutMs=300000, retries=10) and validati
   );
   assert.throws(() => validateModelReviewerConfig({ failureMode: "ask" }, { location: "reviewers.model-reviewer", name: "model-reviewer" }), /"deny" or "fallback"/);
 
-  const configPath = join(dirs.agent, "extensions", "pi-permission-groups", "config.json");
+  const configPath = join(dirs.agent, "config", "permission-groups.json");
   mkdirSync(dirname(configPath), { recursive: true });
   writeFileSync(
     configPath,
@@ -1263,7 +1263,7 @@ test("approval relay two-contender stale-socket recovery preserves the winning l
 });
 
 test("blocked model-reviewer tool calls persist details in message_end for renderer", async (t) => {
-  const configPath = join(dirs.agent, "extensions", "pi-permission-groups", "config.json");
+  const configPath = join(dirs.agent, "config", "permission-groups.json");
   mkdirSync(dirname(configPath), { recursive: true });
   writeFileSync(configPath, JSON.stringify({
     defaultGroup: "entry",

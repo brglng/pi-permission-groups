@@ -29,7 +29,7 @@ function environment(t, key, value) {
   });
 }
 
-const configPath = (agent) => join(agent, 'extensions', 'pi-permission-groups', 'config.json');
+const configPath = (agent) => join(agent, 'config', 'permission-groups.json');
 const pi2Tool = (install) => ({ sourceInfo: { path: join(install, 'extensions', 'search-tools.ts'),
   source: 'cli', scope: 'temporary', origin: 'top-level' } });
 
@@ -122,23 +122,23 @@ test('trustedPi2Installation is rejected as an unknown key in both global and pr
     mkdirSync(dirname(file), { recursive: true });
     writeFileSync(file, JSON.stringify({ trustedPi2Installation: install }));
   };
-  writeCfg(join(cwd, '.pi', 'extensions', 'pi-permission-groups', 'config.json'));
+  writeCfg(join(cwd, '.pi', 'config', 'permission-groups.json'));
   assert.throws(() => loadPolicy(cwd, true), /unknown key "trustedPi2Installation"/);
-  writeCfg(join(agent, 'extensions', 'pi-permission-groups', 'config.json'));
+  writeCfg(join(agent, 'config', 'permission-groups.json'));
   assert.throws(() => loadPolicy(cwd, false), /unknown key "trustedPi2Installation"/);
 });
 
 test('compileCompanionFilesystem rechecks restrictive paths and rejects mutable aliases', { skip: process.platform !== 'darwin' }, (t) => {
   const { root, cwd } = fixture(t);
   const agent = join(root, 'agent');
-  const config = join(agent, 'extensions', 'pi-permission-groups');
+  const config = join(agent, 'config');
   mkdirSync(config, { recursive: true });
   const home = join(root, 'home');
   const azureTarget = join(root, 'azure-real');
   mkdirSync(home, { recursive: true });
   mkdirSync(azureTarget, { recursive: true });
   symlinkSync(azureTarget, join(home, '.azure'));
-  writeFileSync(join(config, 'config.json'), JSON.stringify({
+  writeFileSync(join(config, 'permission-groups.json'), JSON.stringify({
     defaultGroup: 'custom',
     groups: {
       custom: {
@@ -170,7 +170,7 @@ test('compileFffFilesystem replaces only an exact file ask without widening its 
   const { root, cwd } = fixture(t);
   const runtimePaths = [join(root, 'runtime-scratch')];
   const agent = join(root, 'agent');
-  const config = join(agent, 'extensions', 'pi-permission-groups');
+  const config = join(agent, 'config');
   const home = join(root, 'home');
   const ssh = join(home, '.ssh');
   const literal = join(ssh, 'known_hosts');
@@ -184,7 +184,7 @@ test('compileFffFilesystem replaces only an exact file ask without widening its 
   writeFileSync(join(cwd, '.env'), 'fixture');
   const readonly = join(cwd, 'read-only.txt');
   writeFileSync(readonly, 'fixture');
-  writeFileSync(join(config, 'config.json'), JSON.stringify({
+  writeFileSync(join(config, 'permission-groups.json'), JSON.stringify({
     defaultGroup: 'custom',
     groups: {
       custom: {
@@ -229,7 +229,7 @@ test('compileFffFilesystem requires literal ask provenance across config layers 
   const runtimePaths = [join(root, 'runtime-scratch')];
   const agent = join(root, 'agent');
   environment(t, 'PI_CODING_AGENT_DIR', agent);
-  const relativeConfig = join('extensions', 'pi-permission-groups', 'config.json');
+  const relativeConfig = join('config', 'permission-groups.json');
   const globalFile = join(agent, relativeConfig);
   const localFile = join(cwd, '.pi', relativeConfig);
   const candidate = join(cwd, 'notes.txt');
@@ -304,9 +304,9 @@ test('compileCompanionFilesystem rejects a deny glob instead of sending it as a 
   const { root, cwd } = fixture(t);
   const runtimePaths = [join(root, 'runtime-scratch')];
   const agent = join(root, 'agent');
-  const config = join(agent, 'extensions', 'pi-permission-groups');
+  const config = join(agent, 'config');
   mkdirSync(config, { recursive: true });
-  writeFileSync(join(config, 'config.json'), JSON.stringify({
+  writeFileSync(join(config, 'permission-groups.json'), JSON.stringify({
     defaultGroup: 'custom',
     groups: {
       custom: {

@@ -45,8 +45,8 @@ Policy files live in two places:
 
 | Layer | Path | Notes |
 | --- | --- | --- |
-| Global | `~/.pi/agent/extensions/pi-permission-groups/config.json` | Uses `--agent-dir` or `PI_CODING_AGENT_DIR` instead of `~/.pi/agent` when set. |
-| Project | `.pi/extensions/pi-permission-groups/config.json` | Relative to Pi's current working directory; loaded only when Pi trusts the project. |
+| Global | `~/.pi/agent/config/permission-groups.json` | Uses `--agent-dir` or `PI_CODING_AGENT_DIR` instead of `~/.pi/agent` when set. Legacy `~/.pi/agent/extensions/pi-permission-groups/config.json` is still supported as a fallback when this file does not exist. |
+| Project | `.pi/config/permission-groups.json` | Relative to Pi's current working directory; loaded only when Pi trusts the project. Legacy `.pi/extensions/pi-permission-groups/config.json` is still supported as a fallback when this file does not exist. |
 
 Both files are read on session start and `/reload`. Missing files are fine, but an invalid or unreadable policy blocks tool calls and reports the configuration error.
 
@@ -334,7 +334,7 @@ Session rules win over configured rules, **including protected global denies**, 
 
 ### Companion Search (Pi2 and FFF)
 
-- **Automatic discovery:** Companion search extensions are discovered lazily from the tool registry (`sourceInfo.path`) when `grep`, `find`, `fffind`, `ffgrep`, or `fff-multi-grep` is encountered. No `config.json` path setting is needed, and extensions loaded after `pi-permission-groups` or registering tools dynamically are discovered automatically.
+- **Automatic discovery:** Companion search extensions are discovered lazily from the tool registry (`sourceInfo.path`) when `grep`, `find`, `fffind`, `ffgrep`, or `fff-multi-grep` is encountered. No `permission-groups.json` path setting is needed, and extensions loaded after `pi-permission-groups` or registering tools dynamically are discovered automatically.
 - **Identity pinning:** For any discovered companion entry, `sourceInfo.path` must be an absolute path to a canonical regular file outside the current workspace. Its file identity (`realpath`, device, inode, size, and ctime) is pinned on first discovery. If the file is modified, replaced, symlinked, or falls inside the workspace, trust is rejected or revoked and the worker refuses to run it.
 - **Pi2 search (`sandbox_grep`, `sandbox_find`):** Reuses a foreign search tool's options and implementation (such as Pi2's `extensions/search-tools.ts`) inside the confined worker once verified. With filesystem confinement required, use these aliases for companion search—if a Pi2 search owner cannot be verified, the extension will not substitute stock search. With filesystem confinement off, canonical searches follow ordinary tool policy. Pi2 does not replace the built-in `ls` tool.
 - **FFF search (`sandbox_fffind`, `sandbox_ffgrep`, `sandbox_fff-multi-grep`):** Discovers and pins the entry from `sourceInfo.path` (validating `package.json` when loaded from `@ff-labs/pi-fff`, and falling back to Pi's global `@ff-labs/pi-fff` installation outside the workspace when `sourceInfo.path` is omitted), exposes the corresponding aliases for whichever FFF tools exist in the registry, and runs the pinned implementation inside the confined worker. Project-local installations and lookalike files inside the workspace are never loaded.
@@ -608,9 +608,9 @@ Reviewers are configured as a strict single linked list under top-level `"review
 - **Fallback targets:** `"fallback"` may name another configured reviewer, a terminal action (`"allow"`, `"deny"`, `"ask"`), or a `<group>.<type>` policy target (such as `"default.sandbox"`). Reviewers and `<group>.<type>` targets share one namespace and cannot conflict. When a reviewer returns `{ decision: "fallback", reason }`, the reason is shown in the subsequent `ask` prompt.
 - **One-time approval & fail-closed:** A reviewer can only approve once, deny (optionally with a reason), or fall back—never grant a session approval. Unhandled reviewer errors fail closed (`deny`).
 - **Project `reviewers` overlays:**
-  - Global `config.json` replaces the built-in `"reviewers"` map (`reviewers: null` or `{}` disables all reviewers).
-  - Trusted project `config.json` can always clear reviewers (`reviewers: null` or `{}`) or splice-remove inherited reviewers via `"<reviewer>": null`, even when `"allowProjectPolicyLooseningGlobal"` is `false`.
-  - Trusted project `config.json` can prepend (`"^<reviewer>"`) or append (`"$<reviewer>"`) reviewers onto the inherited linked list (auto-wiring `fallback`, optionally combined with `null` removals) **only** when `"allowProjectPolicyLooseningGlobal"` is `true`.
+- Global `permission-groups.json` replaces the built-in `"reviewers"` map (`reviewers: null` or `{}` disables all reviewers).
+- Trusted project `permission-groups.json` can always clear reviewers (`reviewers: null` or `{}`) or splice-remove inherited reviewers via `"<reviewer>": null`, even when `"allowProjectPolicyLooseningGlobal"` is `false`.
+- Trusted project `permission-groups.json` can prepend (`"^<reviewer>"`) or append (`"$<reviewer>"`) reviewers onto the inherited linked list (auto-wiring `fallback`, optionally combined with `null` removals) **only** when `"allowProjectPolicyLooseningGlobal"` is `true`.
   - Configuring or overriding any reviewer in project config requires that reviewer to implement `isLooseningGlobal`: reviewers without `isLooseningGlobal` cannot be configured in project config even when `"allowProjectPolicyLooseningGlobal"` is `true`; when implemented, non-loosening overrides are allowed under `false`, while loosening overrides require `true`.
 
 ### Built-in `model-reviewer`
@@ -660,7 +660,7 @@ For other `ask` calls, pi2.nvim opens its native `ask` float with the same choic
 
 ## Third-Party Extension API
 
-Third-party Pi extensions can register custom policy types and one immutable group per extension so users can configure them in global and project `config.json` files alongside built-in `tool`, `userShell`, and `sandbox` policies.
+Third-party Pi extensions can register custom policy types and one immutable group per extension so users can configure them in global and project `permission-groups.json` files alongside built-in `tool`, `userShell`, and `sandbox` policies.
 
 ### Registration via ESM
 

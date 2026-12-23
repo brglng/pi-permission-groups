@@ -80,7 +80,7 @@ afterEach(() => {
 
 function config(scope, value) {
   const root = scope === "global" ? dirs.agent : join(dirs.project, ".pi");
-  const path = join(root, "extensions", "pi-permission-groups", "config.json");
+  const path = join(root, "config", "permission-groups.json");
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, typeof value === "string" ? value : JSON.stringify(value));
 }

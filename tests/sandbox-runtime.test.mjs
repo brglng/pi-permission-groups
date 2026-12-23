@@ -59,9 +59,9 @@ function fixture(t, groups, delegateDefaults = true) {
         };
       }
     }
-    const config = join(process.env.PI_CODING_AGENT_DIR, "extensions", "pi-permission-groups");
+    const config = join(process.env.PI_CODING_AGENT_DIR, "config");
     mkdirSync(config, { recursive: true });
-    writeFileSync(join(config, "config.json"), JSON.stringify({ defaultGroup: "custom", groups: configGroups }));
+    writeFileSync(join(config, "permission-groups.json"), JSON.stringify({ defaultGroup: "custom", groups: configGroups }));
   }
   try {
     const policy = loadPolicy(cwd, false);
@@ -867,9 +867,9 @@ test("buildSandboxFilesystem compiles a scoped read approval for a shipped exact
   mkdirSync(ssh, { recursive: true });
   writeFileSync(key, "public fixture");
   const agent = join(root, "agent");
-  const config = join(agent, "extensions", "pi-permission-groups");
+  const config = join(agent, "config");
   mkdirSync(config, { recursive: true });
-  writeFileSync(join(config, "config.json"), JSON.stringify({ defaultGroup: "custom", groups: {
+  writeFileSync(join(config, "permission-groups.json"), JSON.stringify({ defaultGroup: "custom", groups: {
     custom: { sandbox: { filesystem: { "": "default.sandbox", "/**": "allowRead", "~/.ssh/known_hosts": "ask" } } },
   } }));
   const prior = process.env.HOME;

@@ -129,7 +129,8 @@ const searchTools = new Set(["grep", "find", "fffind", "ffgrep", "fff-multi-grep
 const commandTools = new Set(["bash", "powershell"]);
 const sandboxTools = new Set([...fileTools, ...searchTools, ...commandTools]);
 const environmentName = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const configPath = ["extensions", "pi-permission-groups", "config.json"];
+const configPath = ["config", "permission-groups.json"];
+const legacyConfigPath = ["extensions", "pi-permission-groups", "config.json"];
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -1894,6 +1895,21 @@ function readConfig(
   }
 }
 
+function readConfigCandidates(
+  paths: readonly string[],
+  global: boolean,
+  inherited: { groupNames: ReadonlySet<string>; groups: ReadonlyMap<string, Group>; reviewers: ReadonlyMap<string, CompiledReviewer> },
+  registryTypes: ReadonlyMap<string, PolicyTypeDefinition<any, any>>,
+  registryReviewers: ReadonlyMap<string, ReviewerDefinition<any>>,
+  allowProjectReviewers = false,
+): Config | undefined {
+  for (const path of paths) {
+    const config = readConfig(path, global, inherited, registryTypes, registryReviewers, allowProjectReviewers);
+    if (config !== undefined) return config;
+  }
+  return undefined;
+}
+
 function sandboxPolicy(
   cwd: string,
   groups: ReadonlyMap<string, Group>,
@@ -2513,12 +2529,21 @@ export type Policy = ((tool: string, input: Record<string, unknown>, session?: S
   evaluateTarget(target: string, input: unknown, options?: { session?: SessionRules }): EvaluationResult | undefined;
 };
 
-function userConfigPath(): string {
+function userAgentDir(): string {
   const envDir = process.env.PI_CODING_AGENT_DIR;
   let agentDir = envDir || join(homedir(), ".pi", "agent");
   if (envDir === "~") agentDir = homedir();
   else if (envDir?.startsWith("~/")) agentDir = join(homedir(), envDir.slice(2));
-  return join(agentDir, ...configPath);
+  return agentDir;
+}
+
+function userConfigPaths(): string[] {
+  const agentDir = userAgentDir();
+  return [join(agentDir, ...configPath), join(agentDir, ...legacyConfigPath)];
+}
+
+function projectConfigPaths(cwd: string): string[] {
+  return [join(cwd, ".pi", ...configPath), join(cwd, ".pi", ...legacyConfigPath)];
 }
 
 export function loadPolicy(cwd: string, trusted: boolean): Policy & { approvalTimeoutMs: number } {
@@ -2559,7 +2584,7 @@ export function loadPolicy(cwd: string, trusted: boolean): Policy & { approvalTi
     groups: baseGroups,
     reviewers: builtinReviewers,
   };
-  const global = readConfig(userConfigPath(), true, baseInherited, registryTypes, registryReviewers, true);
+  const global = readConfigCandidates(userConfigPaths(), true, baseInherited, registryTypes, registryReviewers, true);
   const preferProject = global?.allowProjectPolicyLooseningGlobal ?? builtinConfig.allowProjectPolicyLooseningGlobal;
   const globalReviewers = global?.reviewers ?? builtinReviewers;
   const projectInherited = global
@@ -2571,7 +2596,7 @@ export function loadPolicy(cwd: string, trusted: boolean): Policy & { approvalTi
       }
     : baseInherited;
   const project = trusted
-    ? readConfig(join(cwd, ".pi", ...configPath), false, projectInherited, registryTypes, registryReviewers, preferProject)
+    ? readConfigCandidates(projectConfigPaths(cwd), false, projectInherited, registryTypes, registryReviewers, preferProject)
     : undefined;
 
   const origins = new Map<Group, Origin>();

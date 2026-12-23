@@ -45,8 +45,8 @@
 
 | 层级 | 路径 | 说明 |
 | --- | --- | --- |
-| 全局 | `~/.pi/agent/extensions/pi-permission-groups/config.json` | 若设置了 `--agent-dir` 或 `PI_CODING_AGENT_DIR`，则以其代替 `~/.pi/agent`。 |
-| 项目 | `.pi/extensions/pi-permission-groups/config.json` | 相对于 Pi 当前工作目录；仅在 Pi 信任该项目时加载。 |
+| 全局 | `~/.pi/agent/config/permission-groups.json` | 若设置了 `--agent-dir` 或 `PI_CODING_AGENT_DIR`，则以其代替 `~/.pi/agent`。若该文件不存在，仍会兼容回退读取旧路径 `~/.pi/agent/extensions/pi-permission-groups/config.json`。 |
+| 项目 | `.pi/config/permission-groups.json` | 相对于 Pi 当前工作目录；仅在 Pi 信任该项目时加载。若该文件不存在，仍会兼容回退读取旧路径 `.pi/extensions/pi-permission-groups/config.json`。 |
 
 这两个文件会在会话启动和 `/reload` 时读取。文件不存在不会报错，但如果策略文件格式无效或无法读取，扩展会拦截工具调用并报告配置错误。
 
@@ -334,7 +334,7 @@
 
 ### 伴生搜索工具（Pi2 与 FFF）
 
-- **自动发现：** 当遇到 `grep`、`find`、`fffind`、`ffgrep` 或 `fff-multi-grep` 时，扩展会从工具注册表（`sourceInfo.path`）延迟发现伴生搜索扩展。无需在 `config.json` 中手动配置路径，即便扩展是在 `pi-permission-groups` 之后加载或动态注册工具，也能自动发现。
+- **自动发现：** 当遇到 `grep`、`find`、`fffind`、`ffgrep` 或 `fff-multi-grep` 时，扩展会从工具注册表（`sourceInfo.path`）延迟发现伴生搜索扩展。无需在 `permission-groups.json` 中手动配置路径，即便扩展是在 `pi-permission-groups` 之后加载或动态注册工具，也能自动发现。
 - **文件身份锁定：** 任何被发现的伴生入口，其 `sourceInfo.path` 都必须是位于当前工作区之外的绝对路径且指向规范的普通文件。首次发现时会锁定其文件身份（`realpath`、设备号、inode、大小和 ctime）；一旦文件被修改、替换、变成符号链接或落入工作区内，信任会被立即拒绝或撤销，Worker 也会拒绝运行它。
 - **Pi2 搜索（`sandbox_grep`、`sandbox_find`）：** 验证通过后，在受限 Worker 内复用外部搜索工具的选项与实现（例如 Pi2 的 `extensions/search-tools.ts`）。启用文件系统隔离时请通过这些别名调用伴生搜索——如果 Pi2 搜索归属方无法通过验证，扩展不会偷偷换成原生搜索。关闭文件系统隔离后，原名搜索回归普通工具策略。Pi2 不会替换内置的 `ls` 工具。
 - **FFF 搜索（`sandbox_fffind`、`sandbox_ffgrep`、`sandbox_fff-multi-grep`）：** 通过 `sourceInfo.path` 发现并锁定入口（从 `@ff-labs/pi-fff` 加载时会校验 `package.json`；若省略 `sourceInfo.path`，则回退到工作区外 Pi 全局安装的 `@ff-labs/pi-fff`），为注册表中存在的 FFF 工具暴露对应别名，并在受限 Worker 中运行锁定的实现。项目本地安装或工作区内的仿冒文件绝不会被加载。
@@ -608,9 +608,9 @@ Pi 可能会在一批工具调用实际开始前就先把它们全部批准。
 - **回退目标：** `"fallback"` 可指向另一个已配置的审查器、终结动作（`"allow"`、`"deny"`、`"ask"`）或 `<group>.<type>` 策略目标（如 `"default.sandbox"`）。审查器与 `<group>.<type>` 共享命名空间且不可冲突。当审查器返回 `{ decision: "fallback", reason }` 时，理由会显示在后续的 `ask` 弹窗中。
 - **单次授权与故障关闭：** 审查器只能单次放行、拒绝（可选附理由）或回退，绝不能授予会话级授权。未捕获的审查器异常一律故障关闭（`deny`）。
 - **项目级 `reviewers` 叠加规则：**
-  - 全局 `config.json` 会替换内置的 `"reviewers"`（设为 `null` 或 `{}` 可清空全部审查器）。
-  - 受信任的项目 `config.json` 始终可以通过 `reviewers: null` / `{}` 清空审查器，或通过 `"<reviewer>": null` 从继承链表中摘除指定节点（即使 `"allowProjectPolicyLooseningGlobal"` 为 `false`）。
-  - 受信任的项目 `config.json` 可使用 `"^<reviewer>"`（头插）和 `"$<reviewer>"`（尾追）向继承链表插入新审查器（自动重连 `fallback`，可与 `null` 删除混用），但该语法**仅在** `"allowProjectPolicyLooseningGlobal"` 为 `true` 时可用。
+- 全局 `permission-groups.json` 会替换内置的 `"reviewers"`（设为 `null` 或 `{}` 可清空全部审查器）。
+- 受信任的项目 `permission-groups.json` 始终可以通过 `reviewers: null` / `{}` 清空审查器，或通过 `"<reviewer>": null` 从继承链表中摘除指定节点（即使 `"allowProjectPolicyLooseningGlobal"` 为 `false`）。
+- 受信任的项目 `permission-groups.json` 可使用 `"^<reviewer>"`（头插）和 `"$<reviewer>"`（尾追）向继承链表插入新审查器（自动重连 `fallback`，可与 `null` 删除混用），但该语法**仅在** `"allowProjectPolicyLooseningGlobal"` 为 `true` 时可用。
   - 项目配置修改或新增任意审查器时，要求该审查器实现 `isLooseningGlobal`：未实现时即使 `"allowProjectPolicyLooseningGlobal"` 为 `true` 也一律拒绝；已实现时，未放松全局配置（返回 `false`）在 `false` 下亦放行，放松全局配置（返回 `true`）需 `"allowProjectPolicyLooseningGlobal": true`。
 
 ### 内置 `model-reviewer`
@@ -660,7 +660,7 @@ Pi 可能会在一批工具调用实际开始前就先把它们全部批准。
 
 ## 第三方扩展 API
 
-第三方 Pi 扩展可以注册自定义的策略类型（type），且每个扩展最多可注册一个不可变的组（group），使用户可以在全局和项目 `config.json` 中与内置的 `tool`、`userShell`、`sandbox` 策略统一配置。
+第三方 Pi 扩展可以注册自定义的策略类型（type），且每个扩展最多可注册一个不可变的组（group），使用户可以在全局和项目 `permission-groups.json` 中与内置的 `tool`、`userShell`、`sandbox` 策略统一配置���
 
 ### 通过 ESM 注册
 

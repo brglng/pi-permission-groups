@@ -95,11 +95,22 @@ beforeEach((t) => {
 
 function configPath(scope) {
   const root = scope === "global" ? dirs.agent : join(dirs.project, ".pi");
+  return join(root, "config", "permission-groups.json");
+}
+
+function legacyConfigPath(scope) {
+  const root = scope === "global" ? dirs.agent : join(dirs.project, ".pi");
   return join(root, "extensions", "pi-permission-groups", "config.json");
 }
 
 function config(scope, value) {
   const path = configPath(scope);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, typeof value === "string" ? value : JSON.stringify(value));
+}
+
+function legacyConfig(scope, value) {
+  const path = legacyConfigPath(scope);
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, typeof value === "string" ? value : JSON.stringify(value));
 }
@@ -2096,6 +2107,81 @@ test("invalid configuration fails closed", async () => {
   sessionStart();
   await command("sandbox filesystem yolo");
   assert.match((await call("read", { path: "ordinary.txt" }, {}, { hasUI: false })).reason, /Cannot route read to sandbox group/);
+});
+
+test("config path prioritizes config/permission-groups.json and falls back to legacy config.json", () => {
+  // Legacy global path works when primary global path is absent.
+  legacyConfig("global", {
+    defaultGroup: "legacyGlobal",
+    groups: { legacyGlobal: { tool: { read: "allow", write: "deny" } } },
+  });
+  let policy = loadPolicy(dirs.project, false);
+  assert.equal(policy.defaultGroup, "legacyGlobal");
+  assert.equal(policy("read", {}), "allow");
+  assert.equal(policy("write", {}), "deny");
+
+  // Primary global path takes precedence over legacy global path (not merged).
+  config("global", {
+    defaultGroup: "primaryGlobal",
+    groups: { primaryGlobal: { tool: { read: "deny" } } },
+  });
+  policy = loadPolicy(dirs.project, false);
+  assert.equal(policy.defaultGroup, "primaryGlobal");
+  assert.equal(policy("read", {}), "deny");
+  assert.equal(policy("write", {}), "ask");
+  assert.equal(policy.targetType("legacyGlobal.tool"), undefined);
+
+  // Primary global + legacy project works when trusted, ignored when untrusted.
+  legacyConfig("project", {
+    defaultGroup: "legacyProject",
+    groups: { legacyProject: { tool: { edit: "allow" } } },
+  });
+  policy = loadPolicy(dirs.project, false);
+  assert.equal(policy.defaultGroup, "primaryGlobal");
+  assert.equal(policy("edit", {}), "ask");
+  policy = loadPolicy(dirs.project, true);
+  assert.equal(policy.defaultGroup, "legacyProject");
+  assert.equal(policy("edit", {}), "allow");
+
+  // Primary project path takes precedence over legacy project path (not merged).
+  config("project", {
+    defaultGroup: "primaryProject",
+    groups: { primaryProject: { tool: { bash: "deny" } } },
+  });
+  policy = loadPolicy(dirs.project, true);
+  assert.equal(policy.defaultGroup, "primaryProject");
+  assert.equal(policy("bash", {}), "deny");
+  assert.equal(policy("edit", {}), "ask");
+  assert.equal(policy.targetType("legacyProject.tool"), undefined);
+
+  // Legacy global + primary project works independently.
+  rmSync(configPath("global"));
+  policy = loadPolicy(dirs.project, true);
+  assert.equal(policy.defaultGroup, "primaryProject");
+  assert.equal(policy.targetType("legacyGlobal.tool"), "tool");
+
+  // Fail-closed: invalid primary project config does not fall back to valid legacy project config.
+  config("project", "{");
+  assert.throws(
+    () => loadPolicy(dirs.project, true),
+    (error) => error instanceof Error && error.message.includes(configPath("project")),
+  );
+  rmSync(configPath("project"));
+
+  // Fail-closed: dangling symlink at primary global config does not fall back to valid legacy global config.
+  symlinkSync(join(dirs.agent, "missing.json"), configPath("global"));
+  assert.throws(
+    () => loadPolicy(dirs.project, false),
+    (error) => error instanceof Error && error.message.includes(configPath("global")),
+  );
+  rmSync(configPath("global"));
+
+  // Fail-closed: invalid JSON at primary global config does not fall back to valid legacy global config.
+  config("global", "{");
+  assert.throws(
+    () => loadPolicy(dirs.project, false),
+    (error) => error instanceof Error && error.message.includes(configPath("global")),
+  );
 });
 
 test("README links to the built-in configuration", () => {
