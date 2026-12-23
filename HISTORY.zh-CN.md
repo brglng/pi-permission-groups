@@ -2,6 +2,15 @@
 
 每一条记录都汇总了对应版本的需求与设计要点。新版本添加在最上方。
 
+## 0.26.0
+
+- 将默认配置文件路径迁移至 `config/permission-groups.json`（同时适用于 `<agent-dir>/config/permission-groups.json` 与 `.pi/config/permission-groups.json`），当新路径不存在时回退读取旧路径 `extensions/pi-permission-groups/config.json`。
+- 将裸 `<type>` 目标改为按引用组动态解析（`<group>.<type>` 仍精确指向指定组），并在项目配置省略 `<type>` 时从当前活跃全局组的 `<type>` 继承且保留项目组作为引用上下文。
+- 将未声明的 `tool` 与 `sandbox` 规则默认动作由 `ask` 改为 `review`（未认证 SOCKS 端点决策仍保持故障关闭默认 `deny`）。
+- 为 `userShell` 支持 `review`、具名审查器以及通过 API 注册的自定义策略类型（省略 `userShell` 时默认指向当前组的 `sandbox`），并拒绝直接或间接路由至 `tool` / `<group>.tool`；同时禁止 `sandbox` 直接或间接路由至 `tool`、`userShell`、`<group>.tool` 或 `<group>.userShell`。
+- 在 `pi2.nvim` RPC 模式下，为中继的子代理 `model-reviewer` 审查完成结果发送通知。
+- 为 TUI 权限提示框设置受限高度并支持键盘与鼠标滚动、上下滚动指示及标题行截断，防止超长工具信息溢出屏幕；同时在 `pi2.nvim` `__pi_ask__` 浮窗中截断超长工具详情与审查备注。
+
 ## 0.25.1
 
 - 将 `model-reviewer` 的 `maxContextBytes` 默认值调整为 `240000`，并移除针对 System One 模型的特殊字节上限处理。

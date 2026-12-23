@@ -3,6 +3,15 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.26.0
+
+- Move the default configuration path to `config/permission-groups.json` (both `<agent-dir>/config/permission-groups.json` and `.pi/config/permission-groups.json`), falling back to the legacy `extensions/pi-permission-groups/config.json` path when the new file does not exist.
+- Resolve bare `<type>` targets dynamically against the referencing group (keeping `<group>.<type>` bound to that exact group), and inherit omitted project `<type>` policies from the active global `<type>` while preserving the project group as the referencing context.
+- Default undeclared `tool` and `sandbox` rules to `review` instead of `ask` (while keeping unauthenticated SOCKS endpoint decisions fail-closed as `deny`).
+- Support `review`, named reviewers, and custom API-registered policy types in `userShell` (defaulting omitted `userShell` to the active group's `sandbox`) while rejecting direct and indirect routes to `tool` / `<group>.tool`, and reject direct and indirect `sandbox` routes to `tool`, `userShell`, `<group>.tool`, and `<group>.userShell`.
+- Emit `pi2.nvim` notifications for relayed subagent `model-reviewer` completions in RPC mode.
+- Bound the TUI permission prompt preview height with keyboard and mouse scrolling, scroll indicators, and heading clamping so long tool details do not overflow the terminal, and truncate long tool details and review notes in `pi2.nvim` `__pi_ask__` floating windows.
+
 ## 0.25.1
 
 - Lower the default `model-reviewer` `maxContextBytes` budget to `240000` and remove the System One model-specific byte-cap special case.
