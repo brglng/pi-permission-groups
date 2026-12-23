@@ -442,7 +442,7 @@ test("buildSandboxFilesystem protects present and absent credential paths inside
     const filesystem = buildSandboxFilesystem(rules, cwd, [], platform);
     assert.ok(filesystem.allowRead.includes(cwd));
     for (const path of filesystemPaths(cwd, "/tmp")) assert.ok(filesystem.allowRead.includes(path));
-    assert.deepEqual(filesystem.allowWrite, [cwd, ...filesystemPaths(cwd, "/tmp")]);
+    assert.deepEqual(filesystem.allowWrite, [...new Set([cwd, ...filesystemPaths(cwd, "/tmp"), "/private/tmp"])]);
     for (const paths of Object.values(filesystem)) assert.ok(!paths.includes("/"));
     for (const path of [".npm/_logs", ".claude/debug"]) {
       assert.ok(filesystem.denyWrite.includes(join(homedir(), path)));
@@ -1010,7 +1010,7 @@ test("buildSandboxNetwork detects pinned and local support for scoped SOCKS and 
 
 test("shipped optional socket configuration requires its declaring group's environment allowlist", (t) => {
   const { root } = fixture(t);
-  for (const file of ["api.ts", "policy.ts", "path-globs.ts", "sandbox-policy.ts"]) {
+  for (const file of ["api.ts", "model-reviewer.ts", "policy.ts", "path-globs.ts", "sandbox-policy.ts"]) {
     copyFileSync(new URL(`../extensions/${file}`, import.meta.url), join(root, file));
   }
   const shipped = JSON.parse(readFileSync(new URL("../extensions/default-config.json", import.meta.url), "utf8"));
