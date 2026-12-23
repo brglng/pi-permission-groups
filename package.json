@@ -36,6 +36,7 @@
   "files": [
     "README.zh-CN.md",
     "extensions/api.ts",
+    "extensions/model-reviewer.ts",
     "extensions/permission.ts",
     "extensions/approval-relay.ts",
     "extensions/session-state.ts",
