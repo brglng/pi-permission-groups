@@ -1027,10 +1027,12 @@ test("reviewers linked-list config schema, defaults, fallback validation, cycles
         if (typeof cfg.tag !== "string") throw new Error(`${ctx.location}.tag: expected string`);
         return { tag: cfg.tag };
       },
+      isLooseningGlobal: (projectCfg, globalCfg) => !globalCfg || projectCfg.tag !== globalCfg.tag,
       review: () => ({ decision: "fallback" }),
     },
     {
       name: "r2",
+      isLooseningGlobal: (projectCfg, globalCfg) => !globalCfg || Boolean(projectCfg.loose),
       review: () => ({ decision: "fallback" }),
     },
   ]);
@@ -1106,7 +1108,7 @@ test("reviewers linked-list config schema, defaults, fallback validation, cycles
   config("project", { reviewers: { r2: { fallback: "allow" } } });
   assert.throws(
     () => loadPolicy(dirs.project, true),
-    /project config cannot add or override reviewer "r2" unless allowProjectPolicyLooseningGlobal is true/,
+    /project config cannot redirect reviewer "r2" fallback unless allowProjectPolicyLooseningGlobal is true/,
   );
 
   // Remove middle node r2: r1 -> pi2.nvim -> deny.
@@ -1140,14 +1142,14 @@ test("reviewers linked-list config schema, defaults, fallback validation, cycles
   assert.equal(nulledProject.reviewers.size, 0);
   assert.equal(nulledProject.reviewerEntry, undefined);
 
-  // "-<name>" is no longer treated as a removal and is rejected when not loosening.
+  // "-<name>" is no longer treated as a removal and is rejected as an unknown reviewer.
   config("project", { reviewers: { "-r2": {} } });
-  assert.throws(() => loadPolicy(dirs.project, true), /project config cannot add or override reviewer "-r2"/);
+  assert.throws(() => loadPolicy(dirs.project, true), /unknown reviewer "-r2"/);
 
-  // Mixing null removals with reviewer definitions is rejected even when allowProjectPolicyLooseningGlobal is true.
+  // Mixing null removals with full reviewer definitions is rejected even when allowProjectPolicyLooseningGlobal is true.
   config("global", { allowProjectPolicyLooseningGlobal: true, reviewers: { r2: { fallback: "deny" } } });
   config("project", { reviewers: { r2: null, r1: { tag: "a", fallback: "ask" } } });
-  assert.throws(() => loadPolicy(dirs.project, true), /cannot mix reviewer removals/);
+  assert.throws(() => loadPolicy(dirs.project, true), /cannot mix full reviewer definitions with null removals/);
 
   // Global reviewers: null clears built-in reviewers too.
   config("global", { reviewers: null });
@@ -1160,6 +1162,228 @@ test("reviewers linked-list config schema, defaults, fallback validation, cycles
   config("project", { reviewers: { r2: { fallback: "allow" } } });
   const projectOverride = loadPolicy(dirs.project, true);
   assert.equal(projectOverride.reviewers.get("r2")?.fallback, "allow");
+});
+
+test("type and reviewer isLooseningGlobal APIs enforce strict fail-closed project overrides", () => {
+  const seenTypeChecks = [];
+  const seenReviewerChecks = [];
+
+  registerTypes([
+    {
+      name: "strictType",
+      terminalActions: ["allow", "deny", "ask"],
+      validateRules(rules) {
+        return { compiled: rules };
+      },
+      evaluate: () => [],
+      // Intentionally omits isLooseningGlobal.
+    },
+    {
+      name: "checkedType",
+      terminalActions: ["allow", "deny", "ask"],
+      validateRules(rules) {
+        return { compiled: rules };
+      },
+      evaluate: () => [],
+      isLooseningGlobal(projectCompiled, globalCompiled, ctx) {
+        seenTypeChecks.push({ projectCompiled, globalCompiled, ctx });
+        return projectCompiled?.level > (globalCompiled?.level ?? 0);
+      },
+    },
+  ]);
+
+  registerReviewers([
+    {
+      name: "revNoCheck",
+      review: () => ({ decision: "fallback" }),
+      // Intentionally omits isLooseningGlobal.
+    },
+    {
+      name: "revChecked",
+      validateConfig: (cfg) => ({ threshold: cfg.threshold ?? 0.5 }),
+      isLooseningGlobal(projectCfg, globalCfg, ctx) {
+        seenReviewerChecks.push({ projectCfg, globalCfg, ctx });
+        if (!globalCfg) return true;
+        return projectCfg.threshold < globalCfg.threshold;
+      },
+      review: () => ({ decision: "fallback" }),
+    },
+  ]);
+
+  // Reviewer names cannot start with ^ or $.
+  assert.throws(() => registerReviewer({ name: "^bad", review: () => ({ decision: "fallback" }) }), /cannot start with/);
+  assert.throws(() => registerReviewer({ name: "$bad", review: () => ({ decision: "fallback" }) }), /cannot start with/);
+
+  // Type without isLooseningGlobal is ALWAYS rejected in project config, even with allowProjectPolicyLooseningGlobal: true.
+  config("global", {
+    allowProjectPolicyLooseningGlobal: true,
+    defaultGroup: "g",
+    groups: { g: { strictType: { level: 1 } } },
+  });
+  config("project", {
+    defaultGroup: "p",
+    groups: { p: { strictType: { level: 0 } } },
+  });
+  assert.throws(() => loadPolicy(dirs.project, true), /does not implement isLooseningGlobal/);
+
+  // Reviewer without isLooseningGlobal is ALWAYS rejected in project config, even with allowProjectPolicyLooseningGlobal: true.
+  config("global", {
+    allowProjectPolicyLooseningGlobal: true,
+    reviewers: { revNoCheck: { fallback: "ask" } },
+  });
+  config("project", { reviewers: { revNoCheck: { fallback: "ask" } } });
+  assert.throws(() => loadPolicy(dirs.project, true), /does not implement isLooseningGlobal/);
+
+  // Type WITH isLooseningGlobal: tightening is allowed when allowProjectPolicyLooseningGlobal is false; loosening requires true.
+  config("global", {
+    allowProjectPolicyLooseningGlobal: false,
+    defaultGroup: "g",
+    groups: { g: { checkedType: { level: 2 } } },
+  });
+  config("project", {
+    defaultGroup: "p",
+    groups: { p: { checkedType: { level: 1 } } },
+  });
+  loadPolicy(dirs.project, true);
+  assert.equal(seenTypeChecks.length, 1);
+  assert.deepEqual(seenTypeChecks[0].globalCompiled, { level: 2 });
+  assert.deepEqual(seenTypeChecks[0].projectCompiled, { level: 1 });
+  assert.equal(seenTypeChecks[0].ctx.globalTarget, "g.checkedType");
+  assert.equal(seenTypeChecks[0].ctx.projectTarget, "p.checkedType");
+
+  config("project", {
+    defaultGroup: "p",
+    groups: { p: { checkedType: { level: 3 } } },
+  });
+  assert.throws(() => loadPolicy(dirs.project, true), /loosens global policy for type "checkedType"/);
+
+  config("global", {
+    allowProjectPolicyLooseningGlobal: true,
+    defaultGroup: "g",
+    groups: { g: { checkedType: { level: 2 } } },
+  });
+  loadPolicy(dirs.project, true);
+
+  // Reviewer WITH isLooseningGlobal: tightening allowed under false, loosening rejected under false and allowed under true.
+  config("global", {
+    allowProjectPolicyLooseningGlobal: false,
+    reviewers: { revChecked: { threshold: 0.7, fallback: "ask" } },
+  });
+  config("project", { reviewers: { revChecked: { threshold: 0.9, fallback: "ask" } } });
+  loadPolicy(dirs.project, true);
+  assert.equal(seenReviewerChecks.length, 1);
+
+  config("project", { reviewers: { revChecked: { threshold: 0.4, fallback: "ask" } } });
+  assert.throws(() => loadPolicy(dirs.project, true), /loosens global reviewer "revChecked"/);
+
+  config("global", {
+    allowProjectPolicyLooseningGlobal: true,
+    reviewers: { revChecked: { threshold: 0.7, fallback: "ask" } },
+  });
+  loadPolicy(dirs.project, true);
+
+  // Built-in model-reviewer implements isLooseningGlobal.
+  config("global", {
+    allowProjectPolicyLooseningGlobal: false,
+    reviewers: { "model-reviewer": { model: "openai/gpt-5", failureMode: "deny", minConfidence: 0.7, fallback: "ask" } },
+  });
+  config("project", {
+    reviewers: { "model-reviewer": { model: "openai/gpt-5", failureMode: "deny", minConfidence: 0.9, fallback: "ask" } },
+  });
+  loadPolicy(dirs.project, true);
+  config("project", {
+    reviewers: { "model-reviewer": { model: "openai/gpt-5", failureMode: "fallback", minConfidence: 0.7, fallback: "ask" } },
+  });
+  assert.throws(() => loadPolicy(dirs.project, true), /loosens global reviewer "model-reviewer"/);
+});
+
+test("project reviewers support ^<reviewer> prepend and $<reviewer> append linked-list syntax", () => {
+  registerReviewers([
+    { name: "p1", isLooseningGlobal: () => false, review: () => ({ decision: "fallback" }) },
+    { name: "p2", isLooseningGlobal: () => false, review: () => ({ decision: "fallback" }) },
+    { name: "mid1", isLooseningGlobal: () => false, review: () => ({ decision: "fallback" }) },
+    { name: "mid2", isLooseningGlobal: () => false, review: () => ({ decision: "fallback" }) },
+    { name: "a1", isLooseningGlobal: () => false, review: () => ({ decision: "fallback" }) },
+    { name: "a2", isLooseningGlobal: () => false, review: () => ({ decision: "fallback" }) },
+    { name: "noCheck", review: () => ({ decision: "fallback" }) },
+  ]);
+
+  // Rejected in global config.
+  config("global", { reviewers: { "^p1": {} } });
+  assert.throws(() => loadPolicy(dirs.project, false), /only valid in project config/);
+  config("global", { reviewers: { "$a1": {} } });
+  assert.throws(() => loadPolicy(dirs.project, false), /only valid in project config/);
+
+  // Rejected in project config when allowProjectPolicyLooseningGlobal is false.
+  config("global", {
+    allowProjectPolicyLooseningGlobal: false,
+    reviewers: { mid1: { fallback: "mid2" }, mid2: { fallback: "deny" } },
+  });
+  config("project", { reviewers: { "^p1": {} } });
+  assert.throws(() => loadPolicy(dirs.project, true), /unless allowProjectPolicyLooseningGlobal is true/);
+  config("project", { reviewers: { "$a1": {} } });
+  assert.throws(() => loadPolicy(dirs.project, true), /unless allowProjectPolicyLooseningGlobal is true/);
+
+  // With allowProjectPolicyLooseningGlobal: true, prepend and append wire the linked list cleanly.
+  config("global", {
+    allowProjectPolicyLooseningGlobal: true,
+    reviewers: { mid1: { fallback: "mid2" }, mid2: { fallback: "deny" } },
+  });
+  config("project", {
+    reviewers: {
+      "^p1": {},
+      "^p2": {},
+      "$a1": {},
+      "$a2": {},
+    },
+  });
+  const wired = loadPolicy(dirs.project, true);
+  assert.equal(wired.reviewerEntry, "p1");
+  assert.deepEqual([...wired.reviewers.keys()], ["p1", "p2", "mid1", "mid2", "a1", "a2"]);
+  assert.equal(wired.reviewers.get("p1")?.fallback, "p2");
+  assert.equal(wired.reviewers.get("p2")?.fallback, "mid1");
+  assert.equal(wired.reviewers.get("mid1")?.fallback, "mid2");
+  assert.equal(wired.reviewers.get("mid2")?.fallback, "a1");
+  assert.equal(wired.reviewers.get("a1")?.fallback, "a2");
+  assert.equal(wired.reviewers.get("a2")?.fallback, "deny");
+
+  // Can combine null removal with ^ and $ insertions.
+  config("project", {
+    reviewers: {
+      mid2: null,
+      "^p1": {},
+      "$a1": {},
+    },
+  });
+  const edited = loadPolicy(dirs.project, true);
+  assert.equal(edited.reviewerEntry, "p1");
+  assert.deepEqual([...edited.reviewers.keys()], ["p1", "mid1", "a1"]);
+  assert.equal(edited.reviewers.get("p1")?.fallback, "mid1");
+  assert.equal(edited.reviewers.get("mid1")?.fallback, "a1");
+  assert.equal(edited.reviewers.get("a1")?.fallback, "deny");
+
+  // Works on empty inherited chain.
+  config("global", { allowProjectPolicyLooseningGlobal: true, reviewers: {} });
+  config("project", { reviewers: { "^p1": {}, "$a1": {} } });
+  const fromEmpty = loadPolicy(dirs.project, true);
+  assert.equal(fromEmpty.reviewerEntry, "p1");
+  assert.deepEqual([...fromEmpty.reviewers.keys()], ["p1", "a1"]);
+  assert.equal(fromEmpty.reviewers.get("p1")?.fallback, "a1");
+  assert.equal(fromEmpty.reviewers.get("a1")?.fallback, "ask");
+
+  // Rejects explicit fallback on ^/$ entries, duplicates, mixing with full definitions, and reviewers without isLooseningGlobal.
+  config("global", {
+    allowProjectPolicyLooseningGlobal: true,
+    reviewers: { mid1: { fallback: "ask" } },
+  });
+  config("project", { reviewers: { "^p1": { fallback: "ask" } } });
+  assert.throws(() => loadPolicy(dirs.project, true), /"fallback" is not allowed on "\^" or "\$"/);
+  config("project", { reviewers: { "^mid1": {} } });
+  assert.throws(() => loadPolicy(dirs.project, true), /duplicate reviewer "mid1"/);
+  config("project", { reviewers: { "^p1": {}, a1: { fallback: "ask" } } });
+  assert.throws(() => loadPolicy(dirs.project, true), /cannot mix full reviewer definitions/);
+  config("project", { reviewers: { "^noCheck": {} } });
+  assert.throws(() => loadPolicy(dirs.project, true), /does not implement isLooseningGlobal/);
 });
 
 test("reviewer runtime separates review from ask, chains fallbacks, approves once only, fails closed, and supports 3rd-party review helper", async (t) => {
