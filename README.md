@@ -21,9 +21,11 @@ A [Pi](https://pi.dev) extension that gives you fine-grained control over which 
 - [Sandbox](#sandbox)
 - [Approval](#approval)
 - [Subagent Approval](#subagent-approval)
+- [Reviewers](#reviewers)
 - [pi2.nvim Integration](#pi2nvim-integration)
 - [Third-Party Extension API](#third-party-extension-api)
 - [Version History and License](#version-history-and-license)
+- [Credits](#credits)
 
 ## Install
 
@@ -54,7 +56,7 @@ Both files are read on session start and `/reload`. Missing files are fine, but 
 2. **Entry group selection:** `defaultGroup` selects the active entry group: trusted project's `defaultGroup` overrides global's `defaultGroup`, which overrides `"default"`. Evaluating a policy type `<type>` starts at `"<defaultGroup>.<type>"` (for example `default.tool`, `default.userShell`, `default.sandbox`).
 3. **Specificity across reachable same-type branches:** Within a type, same-type `<group>.<type>` references are followed and all matching outcomes across reachable branches are compared by specificity. The most specific rule wins, even over a broader `deny`. A cross-type reference (such as a `tool` rule targeting a `<group>.sandbox` policy) is a terminal outcome for the originating type—the first reached cross-type target wins, while a more-specific same-type rule still outranks a less-specific cross-type route. If no rule matches (or the active `defaultGroup` omits that policy type), the result defaults to `ask`—except `userShell`, which defaults to `sandbox` (the active group's `sandbox` policy, or an empty sandbox defaulting to `ask`). Rules never implicitly fall back to `default.<type>` unless explicitly referenced.
 4. **Tie-breaking at equal specificity:**
-   - **Action / route priority:** `deny` > `ask` > cross-type policy route (e.g. `"default.sandbox"`) > `allow` / `allowRead` (for `sandbox` `filesystem` reads, `allowRead` resolves to `allow`; for writes, it resolves to `deny`)
+   - **Action / route priority:** `deny` > `ask` > `review` > cross-type policy route (e.g. `"default.sandbox"`) > `allow` / `allowRead` (for `sandbox` `filesystem` reads, `allowRead` resolves to `allow`; for writes, it resolves to `deny`)
    - **Layer priority:** project > global > built-in / 3rd-party (measured by where the deciding rule is defined, not where its target is referenced)
    - **Traversal order:** Otherwise equal candidates (and tied cross-type routes) preserve stable traversal order.
 5. **Allowing project rules to loosen global ties:** Set `"allowProjectPolicyLooseningGlobal": true` (default `false`) in the **global** file to prefer a project terminal rule over a non-project terminal rule in a tie, even when the project rule is less strict (for example, a tied project `allow` can beat a global `ask` or `deny`). This does not change global vs. built-in ties, and it only affects rule ranking—not independent safety or confinement checks.
@@ -97,13 +99,14 @@ Every entry under `groups` declares a named **group** mapping policy **types** d
 
 ### Tool Rule Outcomes
 
-Tool rules resolve to either a terminal action (`allow`, `ask`, `deny`), a same-type `tool` group (delegation), or a cross-type `sandbox` group (confined execution). Terminal action names (`allow`, `deny`, `ask`, `allowRead`) cannot be used as group names under `groups`:
+Tool rules resolve to a terminal action (`allow`, `ask`, `review`, `deny`), a configured reviewer name (e.g. `"model-reviewer"`, `"pi2.nvim"`), a same-type `tool` group (delegation), or a cross-type `sandbox` group (confined execution). Reserved action names (`allow`, `deny`, `ask`, `review`, `allowRead`) cannot be used as group names under `groups`:
 
 | Outcome | Meaning |
 | --- | --- |
 | `allow` | Permit this call and **bypass the sandbox** for canonical tools. |
 | `<sandbox-group>` | Permit tool approval and **run confined** under that `sandbox` group (e.g. `"default.sandbox"`). |
-| `ask` | Require interactive approval, then continue with any applicable sandbox enforcement (using the active `defaultGroup`'s `sandbox` policy). |
+| `review` / `<reviewer>` | Run the configured [reviewer chain](#reviewers) (or a specific reviewer), falling back as configured. |
+| `ask` | Require interactive approval directly without invoking reviewers, then continue with any applicable sandbox enforcement (using the active `defaultGroup`'s `sandbox` policy). |
 | `deny` | Block immediately before execution. |
 
 - **Confined aliases (`sandbox_*`):** Calling a `sandbox_*` alias explicitly requests confined execution, so `allow` on the original tool skips the alias's tool prompt without bypassing its sandbox checks.
@@ -247,6 +250,7 @@ Use `/permission-groups` to temporarily turn enforcement off (`yolo`) or back on
 | `userShell yolo\|enforce` | Run operator `!`/`!!` outside the sandbox. |
 | `sandbox yolo\|enforce` | Turn off both sandbox resource layers together. |
 | `yolo\|enforce` | Turn off all three layers together. |
+| `model-reviewer [audit]` | Open the redacted `model-reviewer` audit log (scrollable TUI overlay, or opened in Neovim under `pi2.nvim`). |
 
 `enforce` resumes the selected layers while keeping their existing session rules and grants.
 
@@ -581,14 +585,18 @@ See [Parameter Matching](#parameter-matching) for what a session grant covers.
 Policy rules separate `"review"` from `"ask"`:
 
 - `"ask"` opens the interactive permission prompt directly without invoking any reviewer (and is the only path that can grant session approvals).
-- `"review"` invokes the configured reviewer chain starting at the first entry under top-level `"reviewers"`. When `"reviewers"` is empty (`{}`), `"review"` falls straight through to `"ask"`.
+- `"review"` invokes the configured reviewer chain starting at the first entry under top-level `"reviewers"`. When `"reviewers"` is empty (`{}` or `null`), `"review"` falls straight through to `"ask"`.
 - Policy rules can also target a configured reviewer name directly (for example `"edit": "pi2.nvim"`).
 
-Reviewers are configured as an ordered linked list under top-level `"reviewers"`:
+Reviewers are configured as a strict single linked list under top-level `"reviewers"`:
 
 ```json
 {
   "reviewers": {
+    "model-reviewer": {
+      "model": "openrouter/~typesafe/jev-latest",
+      "fallback": "pi2.nvim"
+    },
     "pi2.nvim": {
       "fallback": "ask"
     }
@@ -596,10 +604,37 @@ Reviewers are configured as an ordered linked list under top-level `"reviewers"`
 }
 ```
 
-- The first key in `"reviewers"` is the chain entry. Each reviewer entry holds its own schema plus an optional `"fallback"` target (`null` or omitted means `"ask"`).
-- `"fallback"` may name another configured reviewer, a terminal action (`"allow"`, `"deny"`, `"ask"`, `"review"`), or a `<group>.<type>` policy target (such as `"default.sandbox"`). Reviewers and `<group>.<type>` targets share one namespace and cannot conflict, and cycles are rejected.
-- A reviewer can only approve once, deny (optionally with a reason), or fall back—never grant a session approval. Unhandled reviewer errors fail closed (`deny`).
-- Global `config.json` replaces the built-in `"reviewers"` map. Trusted project `config.json` may define `"reviewers"` only when `"allowProjectPolicyLooseningGlobal"` is `true`.
+- **Single linked list:** The first key in `"reviewers"` is the chain entry. Every configured reviewer must be reachable from the entry in a single chain (disconnected nodes and cycles are rejected). Each entry holds its own schema plus an optional `"fallback"` target (`null` or omitted means `"ask"`).
+- **Fallback targets:** `"fallback"` may name another configured reviewer, a terminal action (`"allow"`, `"deny"`, `"ask"`), or a `<group>.<type>` policy target (such as `"default.sandbox"`). Reviewers and `<group>.<type>` targets share one namespace and cannot conflict. When a reviewer returns `{ decision: "fallback", reason }`, the reason is shown in the subsequent `ask` prompt.
+- **One-time approval & fail-closed:** A reviewer can only approve once, deny (optionally with a reason), or fall back—never grant a session approval. Unhandled reviewer errors fail closed (`deny`).
+- **Project `reviewers` overlays:**
+  - Global `config.json` replaces the built-in `"reviewers"` map (`reviewers: null` or `{}` disables all reviewers).
+  - Trusted project `config.json` can always clear reviewers (`reviewers: null` or `{}`) or splice-remove inherited reviewers via `"<reviewer>": null`, even when `"allowProjectPolicyLooseningGlobal"` is `false`.
+  - Trusted project `config.json` can prepend (`"^<reviewer>"`) or append (`"$<reviewer>"`) reviewers onto the inherited linked list (auto-wiring `fallback`, optionally combined with `null` removals) **only** when `"allowProjectPolicyLooseningGlobal"` is `true`.
+  - Configuring or overriding any reviewer in project config requires that reviewer to implement `isLooseningGlobal`: reviewers without `isLooseningGlobal` cannot be configured in project config even when `"allowProjectPolicyLooseningGlobal"` is `true`; when implemented, non-loosening overrides are allowed under `false`, while loosening overrides require `true`.
+
+### Built-in `model-reviewer`
+
+`model-reviewer` is a built-in fail-closed AI reviewer that calls a chat model or Pi decision model (`classifier`) directly without tools, using untrusted evidence extracted from the current session (latest raw user message, current-turn tool calls, and relevant tool results; agent summaries and assistant prose are excluded from authorization).
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `model` | `string` | `"current"` | `"current"` (active Pi session chat model) or explicit `"<provider>/<modelId>"` / `"<modelId>"`. |
+| `modelType` | `"auto" \| "chat" \| "classifier"` | `"auto"` | Model resolution mode. `"auto"` resolves registered chat models first, then Pi decision (`classifier`) models. `"classifier"` forces decision-model resolution (cannot be combined with `model: "current"`). |
+| `thinkingLevel` | `"off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` | `"low"` | Thinking / reasoning level for chat models. |
+| `timeoutMs` | `number` | `300000` | Overall review deadline in milliseconds (default 5 minutes). |
+| `maxTokens` | `number` | `1024` | Max output tokens for chat models. |
+| `maxContextTokens` | `number` | `500000` | Token budget for reviewer evidence payload (deterministically prunes `relevantResults` → `toolCalls` → `userMessages` → oversized `request` strings and records `omissions`). |
+| `retries` | `number` | `10` | Retry count for retryable transient / format errors within `timeoutMs`. |
+| `retryDelayMs` | `number` | `1000` | Base delay in milliseconds between retries. |
+| `failureMode` | `"deny" \| "fallback"` | `"deny"` | Outcome when the reviewer is unavailable or fails after retries. |
+| `reviewFileEdits` | `boolean` | `false` | Whether to send `write` and `edit` tool calls to the model. When `false`, immediately returns `fallback` (e.g. to `pi2.nvim` or `ask`). |
+| `minConfidence` | `number` (`0`–`1`) | unset | For decision (`classifier`) models, downgrades `allow` to `fallback` when `outcome` confidence is below this threshold. |
+| `auditEnabled` | `boolean` | `true` | Write redacted JSONL audit entries (`0o600`). |
+| `auditFile` | `string` | `~/.pi/agent/extensions/pi-permission-groups/model-reviewer-audit.jsonl` | Custom audit log path. |
+
+- **Presentation:** In Pi TUI, review status (with target, reason, and color-coded outcome) appears in an above-editor widget, and tool-call review results are attached directly below the tool output via `pi.registerToolRenderer` (so transcript folders such as `pi-tidy` fold them automatically without polluting LLM context). In `pi2.nvim`, completed reviews are shown via standard `ui.notify` notifications.
+- **Audit viewer:** Run `/permission-groups model-reviewer` or `/permission-groups model-reviewer audit` to inspect recent redacted audit entries.
 
 ## pi2.nvim Integration
 
@@ -629,7 +664,7 @@ Third-party Pi extensions can register custom policy types and one immutable gro
 Import from `@brglng/pi-permission-groups/api` and register inside your extension factory (or in a `"pi-permission-groups:ready"` listener)—not at module top-level—so Pi's session teardown/reload lifecycle cleanly re-registers fresh callbacks:
 
 ```ts
-import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   registerType,
   registerTypes,
@@ -656,6 +691,10 @@ export default function myExtension(_pi: ExtensionAPI) {
         .filter(([prefix]) => prefix === "" || String(input).startsWith(prefix))
         .map(([prefix, target]) => ({ target, specificity: prefix === "" ? [2] : [1, -prefix.length] }));
     },
+    isLooseningGlobal(projectCompiled, globalCompiled, _ctx) {
+      // Return true if project rules loosen global rules (required to allow project config for this type)
+      return globalCompiled === undefined || projectCompiled.length > globalCompiled.length;
+    },
   });
 
   // An extension may register only one group (enforced via owner / createRegistrar).
@@ -672,12 +711,13 @@ Use `registerTypes([...])` to register multiple policy types atomically. `regist
 
 If your extension does not import `@brglng/pi-permission-groups/api` directly, use Pi's event bus:
 
-- **Initial registration:** Listen for `"pi-permission-groups:ready"` (emitted once on the first `session_start` before policy loading), which passes `{ registerType, registerTypes, registerGroup, registerReviewer, registerReviewers, listReviewers, review, createRegistrar, getActivePolicy, getEnforcement, getLiveEnforcement, isTypeEnforced }`. Using `"pi-permission-groups:ready"` avoids extension load-order dependencies.
-- **Post-`ready` / late registration:** Emit `"pi-permission-groups:register"` after `"pi-permission-groups:ready"` has fired with `{ owner?: string | symbol, types?: PolicyTypeDefinition[], reviewers?: ReviewerDefinition[], group?: { name: string, definition: PolicyGroupInput } }` (`owner` is required whenever `group` is provided); the active policy is reloaded automatically (and rolled back if validation fails).
+- **Initial registration:** Listen for `"pi-permission-groups:ready"` (emitted once on the first `session_start` before policy loading), which passes `{ registerType, registerTypes, registerGroup, registerReviewer, registerReviewers, listReviewers, registerSlashCommand, registerSlashCommands, listSlashCommands, review, createRegistrar, getActivePolicy, getEnforcement, getLiveEnforcement, isTypeEnforced }`. Using `"pi-permission-groups:ready"` avoids extension load-order dependencies.
+- **Post-`ready` / late registration:** Emit `"pi-permission-groups:register"` after `"pi-permission-groups:ready"` has fired with `{ owner?: string | symbol, types?: PolicyTypeDefinition[], reviewers?: ReviewerDefinition[], slashCommands?: SlashCommandDefinition[], group?: { name: string, definition: PolicyGroupInput } }` (`owner` is required whenever `group` is provided); the active policy is reloaded automatically (and rolled back if validation fails).
+- **Terminal decision observation:** Listen for `"pi-permission-groups:decision"` on `pi.events` to receive frozen `PermissionDecisionEvent` payloads (`{ requestId, kind, cwd, decision: "allow" | "deny", source: "policy" | "session-grant" | "reviewer" | "ask" | "error", tool?, toolCallId?, path?, access?, host?, socketPath?, endpoint?, command?, selection?, reviewer?, reason?, matchedPolicy?, timestamp }`) for every terminal permission decision.
 
 ### Registering and Invoking Reviewers
 
-An extension can register one or more reviewers via `registerReviewer(definition)` / `registerReviewers(definitions)` (also on `createRegistrar(owner)` and `"pi-permission-groups:register"`):
+An extension can register one or more reviewers via `registerReviewer(definition)` / `registerReviewers(definitions)` (also on `createRegistrar(owner)` and `"pi-permission-groups:register"`; reviewer names cannot start with `^` or `$`):
 
 ```ts
 import { registerReviewer, review } from "@brglng/pi-permission-groups/api";
@@ -688,14 +728,20 @@ registerReviewer({
     // Validate reviewer-specific keys ("fallback" is handled by the core loader)
     return config;
   },
+  isLooseningGlobal(projectConfig, globalConfig, _ctx) {
+    // Required if trusted project config should be allowed to configure this reviewer
+    return globalConfig === undefined;
+  },
   async review(compiledConfig, request, ctx) {
-    // Return { decision: "allow", reason? }, { decision: "deny", reason? }, or { decision: "fallback" }
+    // Return { decision: "allow", reason? }, { decision: "deny", reason? }, or { decision: "fallback", reason? }
     return { decision: "fallback" };
   },
 });
 ```
 
-Third-party policy types can invoke the active reviewer chain via `await review(request, { entry?, signal? })`, which returns `{ decision: "allow" | "deny" | "ask" | "route", ... }`.
+- **`ReviewRequest` & `ReviewContext`:** Requests carry `requestId`, `cwd`, optional `matchedPolicy`, and kind-specific fields (`tool`, `sandbox.filesystem`, `sandbox.network`, `sandbox.unixSockets`, `sandbox.unauthenticatedSocksProxy`, `userShell`, `custom`), including `toolCallId`, `command`, and `toolInput` on sandbox requests when available. `ReviewContext` provides `cwd`, `signal`, `hasUI`, `mode`, `sessionId`, `sessionManager`, `model`, `modelRegistry`, and `ui` (`select`, `notify`, `setWidget`, `setStatus`).
+- **Project loosening checks (`isLooseningGlobal`):** Both `PolicyTypeDefinition` and `ReviewerDefinition` support an optional `isLooseningGlobal` callback checked during project policy loading. If omitted, project config **cannot** configure or loosen that type or reviewer—even when `"allowProjectPolicyLooseningGlobal"` is `true`.
+- **Invoking reviewers:** Third-party policy types can invoke the active reviewer chain via `await review(request, { entry?, signal? })`, which returns `{ decision: "allow" | "deny" | "ask" | "route", reviewer?, reason?, ... }`.
 
 ### Evaluating Policies and Querying Runtime State
 
@@ -708,7 +754,9 @@ Third-party extensions can query the active policy and enforcement state via `@b
 - `policy.evaluate(typeName, input, options?)` — evaluates `"<defaultGroup>.<typeName>"` (or the type's registered `defaultTarget` for custom types) and returns `{ target, isTerminal, targetType?, specificity, policy?, metadata? }`. Unmatched or omitted rules default to `{ target: "ask", isTerminal: true, specificity: [] }` (or `{ target: "<defaultGroup>.sandbox" | "sandbox", isTerminal: false, targetType: "sandbox", specificity: [] }` for `userShell`). Pass `{ session }` in `options` to include session overrides for built-in types (`tool`, `sandbox`).
 - `policy.evaluateTarget(target, input, options?)` — evaluates a specific `"<group>.<type>"` policy target directly.
 - For `sandbox` policies, pass `{ resource: "network" | "filesystem" | "unixSockets" | "unauthenticatedSocksProxy", value: string | string[], access?: "read" | "write", native?: boolean }` as `input`.
-- **Slash command support for extension types:** Any registered type `<type>` automatically appears in `/permission-groups` completions and supports `/permission-groups <type> yolo|enforce`. Optionally provide `slashCommand: { completions?(prefix), execute(words, ctx) }` on `PolicyTypeDefinition` to handle custom subcommands for your type.
+- **Slash command support for extensions:**
+  - Any registered policy type `<type>` automatically appears in `/permission-groups` completions and supports `/permission-groups <type> yolo|enforce`. Optionally provide `slashCommand: { completions?(prefix), execute(words, ctx) }` on `PolicyTypeDefinition` to handle custom subcommands for your type.
+  - Extensions can also register standalone `/permission-groups <name> ...` subcommands via `registerSlashCommand(definition)` / `registerSlashCommands(definitions)` (and inspect them via `listSlashCommands()`), providing `{ name, description?, completions?(prefix), execute(words, ctx) }`.
 
 ## Version History and License
 

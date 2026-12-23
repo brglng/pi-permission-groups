@@ -21,9 +21,11 @@
 - [沙箱](#沙箱)
 - [审批](#审批)
 - [子 Agent 审批](#子-agent-审批)
+- [审查器（Reviewers）](#审查器reviewers)
 - [pi2.nvim 集成](#pi2nvim-集成)
 - [第三方扩展 API](#第三方扩展-api)
 - [版本历史与许可证](#版本历史与许可证)
+- [致谢](#致谢)
 
 ## 安装
 
@@ -54,7 +56,7 @@
 2. **入口组选择：** `defaultGroup` 指定当前生效的入口组：受信任项目中的 `defaultGroup` 覆盖全局配置中的 `defaultGroup`，全局配置再覆盖 `"default"`。评估任意策略类型 `<type>` 时从 `"<defaultGroup>.<type>"` 开始（例如 `default.tool`、`default.userShell`、`default.sandbox`）。
 3. **同类型可达分支按具体程度裁决：** 在同一策略类型内，会沿同类型 `<group>.<type>` 引用递归遍历，并将所有可达且命中的候选结果按具体程度统一比较，最具体的规则胜出（哪怕另一条更宽泛的规则是 `deny`）。跨类型引用（例如 `tool` 规则指向一个 `<group>.sandbox` 策略）对发起类型来说就是终结结果——最先到达的跨类型目标胜出，而更具体的同类型规则仍优先于较宽泛的跨类型路由。如果没有任何规则命中（或当前 `defaultGroup` 省略了该策略类型），则默认回退为 `ask`——唯独 `userShell` 默认回退为 `sandbox`（即当前组的 `sandbox` 策略，若未定义则为空沙箱且所有资源默认 `ask`）。除非显式引用，否则规则绝不会隐式回退到 `default.<type>`。
 4. **具体程度相同时的决胜顺序：**
-   - **动作 / 路由优先级：** `deny` > `ask` > 跨类型策略路由（如 `"default.sandbox"`）> `allow` / `allowRead`（在 `sandbox` 的 `filesystem` 中，`allowRead` 读取时解析为 `allow`、写入时解析为 `deny`）
+   - **动作 / 路由优先级：** `deny` > `ask` > `review` > 跨类型策略路由（如 `"default.sandbox"`）> `allow` / `allowRead`（在 `sandbox` 的 `filesystem` 中，`allowRead` 读取时解析为 `allow`、写入时解析为 `deny`）
    - **层级优先级：** 项目 > 全局 > 内置 / 第三方（按该条规则本身定义在哪个层级计算，而非它所属的目标在哪里被引用）
    - **遍历顺序：** 若以上仍完全相同（以及同等具体程度的跨类型路由竞争），则按稳定的遍历顺序决定。
 5. **允许项目规则在平局时放宽全局限制：** 在**全局**配置中设置 `"allowProjectPolicyLooseningGlobal": true`（默认 `false`），即可在具体程度打平时让项目级的终结规则优先于非项目级规则，即使项目规则更宽松（例如同等具体程度下，项目的 `allow` 可以盖过全局的 `ask` 或 `deny`）。该选项不会改变全局与内置之间的平局规则，也只影响规则排序，不影响独立的安全校验和沙箱限制。
@@ -97,13 +99,14 @@
 
 ### 工具规则结果
 
-工具规则可以解析为终结动作（`allow`、`ask`、`deny`）、同类型 `tool` 组（委托），或跨类型 `sandbox` 组（沙箱执行）。终结动作名（`allow`、`deny`、`ask`、`allowRead`）不能用作 `groups` 下的组名：
+工具规则可以解析为终结动作（`allow`、`ask`、`review`、`deny`）、已配置的审查器名称（如 `"model-reviewer"`、`"pi2.nvim"`）、同类型 `tool` 组（委托），或跨类型 `sandbox` 组（沙箱执行）。保留动作名（`allow`、`deny`、`ask`、`review`、`allowRead`）不能用作 `groups` 下的组名：
 
 | 结果 | 含义 |
 | --- | --- |
 | `allow` | 允许此次调用，并对原名工具**绕过沙箱**。 |
 | `<sandbox-group>` | 跳过工具审批，并在该 `sandbox` 组的沙箱约束下**受限运行**（例如 `"default.sandbox"`）。 |
-| `ask` | 要求人工审批，通过后继续执行适用的沙箱限制（使用当前 `defaultGroup` 的 `sandbox` 策略）。 |
+| `review` / `<reviewer>` | 交由已配置的[审查器链](#审查器reviewers)（或指定审查器）审批，未决时按配置回退。 |
+| `ask` | 跳过审查器直接要求人工审批，通过后继续执行适用的沙箱限制（使用当前 `defaultGroup` 的 `sandbox` 策略）。 |
 | `deny` | 在执行前直接拦截。 |
 
 - **沙箱别名（`sandbox_*`）：** 调用 `sandbox_*` 别名本身即显式要求受限执行，因此原始工具上的 `allow` 只会跳过别名的工具审批提示，而不会绕过其沙箱检查。
@@ -247,6 +250,7 @@
 | `userShell yolo\|enforce` | 让手动执行的 `!` / `!!` 命令在沙箱外运行。 |
 | `sandbox yolo\|enforce` | 同时关闭文件系统和网络两层沙箱。 |
 | `yolo\|enforce` | 同时关闭全部三层。 |
+| `model-reviewer [audit]` | 打开脱敏后的 `model-reviewer` 审计日志（TUI 中为可滚动浮层，`pi2.nvim` 下在 Neovim 中打开）。 |
 
 切回 `enforce` 会恢复对应层的强制执行，并保留已有的会话规则和会话授权。
 
@@ -576,13 +580,69 @@ Pi 可能会在一批工具调用实际开始前就先把它们全部批准。
 - **超时与断连：** 在全局权限 JSON 中设置 `"approvalTimeoutMs"` 可以限制转发请求的最长等待时间（默认 `0`，不超时）。父会话断开或子会话取消都会使请求无法获得授权。转发机制不是沙箱，无法防备以同一操作系统用户身份运行的其他进程。
 - **无头运行：** 将受支持的工具路由到 `sandbox` 组（例如 `"default.sandbox"`）以跳过工具审批同时保留沙箱检查，使用受保护工具或其 `sandbox_*` 别名，并尽量把资源授权范围收窄。
 
+## 审查器（Reviewers）
+
+策略规则将 `"review"` 与 `"ask"` 明确区分：
+
+- `"ask"` 不经过任何审查器，直接弹出人工审批（也是唯一可以授予会话级授权的路径）。
+- `"review"` 从顶层 `"reviewers"` 的第一个条目开始依次调用审查器链。当 `"reviewers"` 为空（`{}` 或 `null`）时，`"review"` 直接回退到 `"ask"`。
+- 策略规则也可以直接指向某个已配置的审查器名称（例如 `"edit": "pi2.nvim"`）。
+
+审查器在顶层 `"reviewers"` 下以严格单链表形式配置：
+
+```json
+{
+  "reviewers": {
+    "model-reviewer": {
+      "model": "openrouter/~typesafe/jev-latest",
+      "fallback": "pi2.nvim"
+    },
+    "pi2.nvim": {
+      "fallback": "ask"
+    }
+  }
+}
+```
+
+- **严格单链表：** `"reviewers"` 的第一个键是链入口。所有配置的审查器必须从入口沿单一链表可达（孤立节点和环都会报错）。每个条目包含自身配置以及可选的 `"fallback"`（省略或 `null` 表示 `"ask"`）。
+- **回退目标：** `"fallback"` 可指向另一个已配置的审查器、终结动作（`"allow"`、`"deny"`、`"ask"`）或 `<group>.<type>` 策略目标（如 `"default.sandbox"`）。审查器与 `<group>.<type>` 共享命名空间且不可冲突。当审查器返回 `{ decision: "fallback", reason }` 时，理由会显示在后续的 `ask` 弹窗中。
+- **单次授权与故障关闭：** 审查器只能单次放行、拒绝（可选附理由）或回退，绝不能授予会话级授权。未捕获的审查器异常一律故障关闭（`deny`）。
+- **项目级 `reviewers` 叠加规则：**
+  - 全局 `config.json` 会替换内置的 `"reviewers"`（设为 `null` 或 `{}` 可清空全部审查器）。
+  - 受信任的项目 `config.json` 始终可以通过 `reviewers: null` / `{}` 清空审查器，或通过 `"<reviewer>": null` 从继承链表中摘除指定节点（即使 `"allowProjectPolicyLooseningGlobal"` 为 `false`）。
+  - 受信任的项目 `config.json` 可使用 `"^<reviewer>"`（头插）和 `"$<reviewer>"`（尾追）向继承链表插入新审查器（自动重连 `fallback`，可与 `null` 删除混用），但该语法**仅在** `"allowProjectPolicyLooseningGlobal"` 为 `true` 时可用。
+  - 项目配置修改或新增任意审查器时，要求该审查器实现 `isLooseningGlobal`：未实现时即使 `"allowProjectPolicyLooseningGlobal"` 为 `true` 也一律拒绝；已实现时，未放松全局配置（返回 `false`）在 `false` 下亦放行，放松全局配置（返回 `true`）需 `"allowProjectPolicyLooseningGlobal": true`。
+
+### 内置 `model-reviewer`
+
+`model-reviewer` 是内置的故障关闭（fail-closed）AI 审查器，支持直接调用普通对话模型（chat）或 Pi 决策模型（`classifier`），完全不暴露工具调用，并基于当前会话提取的不可信证据（最近一条原始用户消息、当前轮次工具调用与相关工具结果；不采信 Agent 压缩摘要和助手正文）做出裁决。
+
+| 配置项 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `model` | `string` | `"current"` | `"current"`（当前会话 chat 模型）或显式 `"<provider>/<modelId>"` / `"<modelId>"`。 |
+| `modelType` | `"auto" \| "chat" \| "classifier"` | `"auto"` | 模型解析模式。`"auto"` 优先查已注册 chat 模型，未命中再查 Pi 决策（`classifier`）模型；`"classifier"` 强制按决策模型解析（不可与 `model: "current"` 同时使用）。 |
+| `thinkingLevel` | `"off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` | `"low"` | chat 模型的思考 / 推理强度。 |
+| `timeoutMs` | `number` | `300000` | 单次审批总超时时间（毫秒，默认 5 分钟）。 |
+| `maxTokens` | `number` | `1024` | chat 模型的最大输出 token 数。 |
+| `maxContextTokens` | `number` | `500000` | 审查证据上下文的 token 上限（超限时按 `relevantResults` → `toolCalls` → `userMessages` → 超长 `request` 字符串的优先级确定性裁剪，并写入 `omissions`）。 |
+| `retries` | `number` | `10` | 在 `timeoutMs` 内对可重试瞬时错误 / 格式错误的重试次数。 |
+| `retryDelayMs` | `number` | `1000` | 重试基础间隔（毫秒）。 |
+| `failureMode` | `"deny" \| "fallback"` | `"deny"` | 模型不可用或重试耗尽时的处理方式。 |
+| `reviewFileEdits` | `boolean` | `false` | 是否将 `write` 和 `edit` 交由模型审批；默认 `false`，直接返回 `fallback`（例如交给 `pi2.nvim` 或 `ask`）。 |
+| `minConfidence` | `number`（`0`–`1`） | 未设置 | 对决策（`classifier`）模型生效：当 `allow` 裁决的 `outcome` 置信度低于该阈值时自动降级为 `fallback`。 |
+| `auditEnabled` | `boolean` | `true` | 是否写入脱敏 JSONL 审计日志（权限 `0o600`）。 |
+| `auditFile` | `string` | `~/.pi/agent/extensions/pi-permission-groups/model-reviewer-audit.jsonl` | 自定义审计日志路径。 |
+
+- **展示方式：** 在 Pi TUI 中，编辑器上方 Widget 会实时以淡字和分色状态显示目标、理由与状态，工具调用的审批结果通过 `pi.registerToolRenderer` 直接附着在工具输出下方（可随 `pi-tidy` 等折叠插件一并收起，且不污染发给主模型的上下文）。在 `pi2.nvim` 中通过普通 `ui.notify` 通知展示审批结果。
+- **审计查看：** 运行 `/permission-groups model-reviewer` 或 `/permission-groups model-reviewer audit` 查看最近的脱敏审计记录。
+
 ## pi2.nvim 集成
 
 此集成需要支持原生浮窗的 pi2.nvim 版本，但不要求其可由模型调用的 `ask` 工具。无需额外配置：`allow` 直接运行无需审查，`deny` 直接拦截。分离的子会话行为见[子 Agent 审批](#子-agent-审批)。
 
 ### 文件差异审查
 
-当 pi2.nvim 以交互式 RPC 模式启动 Pi 时，对符合条件的原生 `write` 或 `edit` 触发 `ask` 会直接打开 Neovim 差异审查，而非标准审批框。启用文件系统强制执行时，路径必须先通过文件系统策略检查才会进入审查。
+`pi2.nvim` 已注册为内置审查器（`"pi2.nvim"`），也是 `extensions/default-config.json` 中的默认入口（`"fallback": "ask"`）。当 pi2.nvim 以交互式 RPC 模式启动 Pi 时，对符合条件的原生 `write` 或 `edit` 触发 `"review"`（或 `"pi2.nvim"`）会打开 Neovim 差异审查；其他工具或非 pi2 会话会回退到配置的 `fallback`。启用文件系统强制执行时，路径必须先通过文件系统策略检查才会进入审查。
 
 - 你可以按原样接受、修改后接受，或直接拒绝；审查备注会回传给 Agent。
 - Neovim 审查的是临时副本。扩展在应用审批结果前会重新核对真实目标和基础内容，并在执行原生文件访问前再次检查策略。这些用户态检查不是原子操作，不能防备并发文件系统变更。
@@ -604,7 +664,7 @@ Pi 可能会在一批工具调用实际开始前就先把它们全部批准。
 从 `@brglng/pi-permission-groups/api` 导入，并在扩展工厂函数内（或 `"pi-permission-groups:ready"` 监听器内）注册——不要在模块顶层注册——以确保 Pi 会话重建或重载时能干净地重新注册最新回调：
 
 ```ts
-import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   registerType,
   registerTypes,
@@ -631,6 +691,10 @@ export default function myExtension(_pi: ExtensionAPI) {
         .filter(([prefix]) => prefix === "" || String(input).startsWith(prefix))
         .map(([prefix, target]) => ({ target, specificity: prefix === "" ? [2] : [1, -prefix.length] }));
     },
+    isLooseningGlobal(projectCompiled, globalCompiled, _ctx) {
+      // 判断项目配置是否放松了全局配置（允许项目配置该类型时必须实现）
+      return globalCompiled === undefined || projectCompiled.length > globalCompiled.length;
+    },
   });
 
   // 每个扩展仅允许注册一个组（通过 owner / createRegistrar 强制限制）。
@@ -647,8 +711,37 @@ export default function myExtension(_pi: ExtensionAPI) {
 
 如果不直接导入 `@brglng/pi-permission-groups/api`，也可以通过 Pi 的事件总线注册：
 
-- **初始注册：** 监听 `"pi-permission-groups:ready"`（会在首次 `session_start` 加载策略前触发一次），回调参数提供 `{ registerType, registerTypes, registerGroup, createRegistrar, getActivePolicy, getEnforcement, getLiveEnforcement, isTypeEnforced }`。使用 `"pi-permission-groups:ready"` 可避免扩展加载顺序依赖。
-- **就绪后 / 延迟注册：** 在 `"pi-permission-groups:ready"` 触发后发射 `"pi-permission-groups:register"`，传入 `{ owner?: string | symbol, types?: PolicyTypeDefinition[], group?: { name: string, definition: PolicyGroupInput } }`（注册 `group` 时必须提供 `owner`）；生效中的策略会自动重新加载（校验失败时自动回滚）。
+- **初始注册：** 监听 `"pi-permission-groups:ready"`（会在首次 `session_start` 加载策略前触发一次），回调参数提供 `{ registerType, registerTypes, registerGroup, registerReviewer, registerReviewers, listReviewers, registerSlashCommand, registerSlashCommands, listSlashCommands, review, createRegistrar, getActivePolicy, getEnforcement, getLiveEnforcement, isTypeEnforced }`。使用 `"pi-permission-groups:ready"` 可避免扩展加载顺序依赖。
+- **就绪后 / 延迟注册：** 在 `"pi-permission-groups:ready"` 触发后发射 `"pi-permission-groups:register"`，传入 `{ owner?: string | symbol, types?: PolicyTypeDefinition[], reviewers?: ReviewerDefinition[], slashCommands?: SlashCommandDefinition[], group?: { name: string, definition: PolicyGroupInput } }`（注册 `group` 时必须提供 `owner`）；生效中的策略会自动重新加载（校验失败时自动回滚）。
+- **终结裁决事件广播：** 监听 `pi.events` 上的 `"pi-permission-groups:decision"`，可接收每次终结权限裁决的只读 `PermissionDecisionEvent` 载荷（`{ requestId, kind, cwd, decision: "allow" | "deny", source: "policy" | "session-grant" | "reviewer" | "ask" | "error", tool?, toolCallId?, path?, access?, host?, socketPath?, endpoint?, command?, selection?, reviewer?, reason?, matchedPolicy?, timestamp }`）。
+
+### 注册与调用审查器
+
+扩展可通过 `registerReviewer(definition)` / `registerReviewers(definitions)` 注册一个或多个审查器（`createRegistrar(owner)` 与 `"pi-permission-groups:register"` 同样支持；审查器名称不能以 `^` 或 `$` 开头）：
+
+```ts
+import { registerReviewer, review } from "@brglng/pi-permission-groups/api";
+
+registerReviewer({
+  name: "my-ext.reviewer",
+  validateConfig(config, ctx) {
+    // 校验审查器专属配置项（"fallback" 由核心加载器统一处理）
+    return config;
+  },
+  isLooseningGlobal(projectConfig, globalConfig, _ctx) {
+    // 若允许项目配置修改该审查器，必须实现此方法
+    return globalConfig === undefined;
+  },
+  async review(compiledConfig, request, ctx) {
+    // 返回 { decision: "allow", reason? }、{ decision: "deny", reason? } 或 { decision: "fallback", reason? }
+    return { decision: "fallback" };
+  },
+});
+```
+
+- **`ReviewRequest` 与 `ReviewContext`：** 请求对象包含 `requestId`、`cwd`、可选 `matchedPolicy` 以及各类型字段（`tool`、`sandbox.filesystem`、`sandbox.network`、`sandbox.unixSockets`、`sandbox.unauthenticatedSocksProxy`、`userShell`、`custom`），其中沙箱请求在可用时附带 `toolCallId`、`command` 与 `toolInput`。`ReviewContext` 提供 `cwd`、`signal`、`hasUI`、`mode`、`sessionId`、`sessionManager`、`model`、`modelRegistry` 以及 `ui`（`select`、`notify`、`setWidget`、`setStatus`）。
+- **项目放松校验（`isLooseningGlobal`）：** `PolicyTypeDefinition` 与 `ReviewerDefinition` 均提供可选的 `isLooseningGlobal` 回调，在加载项目配置时调用。如果扩展未实现该方法，则项目配置**一律不能**配置或放松该类型 / 审查器——即使 `"allowProjectPolicyLooseningGlobal"` 为 `true`。
+- **主动调用审查器链：** 第三方策略类型可通过 `await review(request, { entry?, signal? })` 触发当前生效的审查器链，返回 `{ decision: "allow" | "deny" | "ask" | "route", reviewer?, reason?, ... }`。
 
 ### 评估策略与查询运行时状态
 
@@ -661,7 +754,9 @@ export default function myExtension(_pi: ExtensionAPI) {
 - `policy.evaluate(typeName, input, options?)` — 评估 `"<defaultGroup>.<typeName>"`（或自定义类型注册的 `defaultTarget`），返回 `{ target, isTerminal, targetType?, specificity, policy?, metadata? }`。未命中或省略的规则默认返回 `{ target: "ask", isTerminal: true, specificity: [] }`（`userShell` 默认返回 `{ target: "<defaultGroup>.sandbox" | "sandbox", isTerminal: false, targetType: "sandbox", specificity: [] }`）。可在 `options` 中传入 `{ session }`，为内置策略类型（`tool`、`sandbox`）叠加会话覆盖规则。
 - `policy.evaluateTarget(target, input, options?)` — 直接评估指定的 `"<group>.<type>"` 策略目标。
 - 评估 `sandbox` 策略时，`input` 格式为 `{ resource: "network" | "filesystem" | "unixSockets" | "unauthenticatedSocksProxy", value: string | string[], access?: "read" | "write", native?: boolean }`。
-- **斜杠命令对扩展类型的支持：** 任何已注册的策略类型 `<type>` 都会自动出现在 `/permission-groups` 补全中，并支持 `/permission-groups <type> yolo|enforce`。也可在 `PolicyTypeDefinition` 中可选提供 `slashCommand: { completions?(prefix), execute(words, ctx) }` 以支持自定义子命令。
+- **斜杠命令对扩展的支持：**
+  - 任何已注册的策略类型 `<type>` 都会自动出现在 `/permission-groups` 补全中，并支持 `/permission-groups <type> yolo|enforce`。也可在 `PolicyTypeDefinition` 中可选提供 `slashCommand: { completions?(prefix), execute(words, ctx) }` 以支持自定义子命令。
+  - 扩展也可通过 `registerSlashCommand(definition)` / `registerSlashCommands(definitions)` 注册独立的 `/permission-groups <name> ...` 子命令（可通过 `listSlashCommands()` 查询），传入 `{ name, description?, completions?(prefix), execute(words, ctx) }`。
 
 ## 版本历史与许可证
 
