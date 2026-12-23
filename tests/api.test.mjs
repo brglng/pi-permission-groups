@@ -1039,16 +1039,26 @@ test("reviewers linked-list config schema, defaults, fallback validation, cycles
   config("global", {
     reviewers: {
       r1: { tag: "first", fallback: "r2" },
-      r2: { fallback: null },
-      "pi2.nvim": {},
+      r2: { fallback: "pi2.nvim" },
+      "pi2.nvim": { fallback: null },
     },
   });
   const linked = loadPolicy(dirs.project, false);
   assert.equal(linked.reviewerEntry, "r1");
   assert.deepEqual([...linked.reviewers.keys()], ["r1", "r2", "pi2.nvim"]);
   assert.deepEqual(linked.reviewers.get("r1"), { name: "r1", config: { tag: "first" }, fallback: "r2" });
-  assert.equal(linked.reviewers.get("r2")?.fallback, "ask");
+  assert.equal(linked.reviewers.get("r2")?.fallback, "pi2.nvim");
   assert.equal(linked.reviewers.get("pi2.nvim")?.fallback, "ask");
+
+  // Missing fallback defaults to ask.
+  config("global", { reviewers: { "pi2.nvim": {} } });
+  assert.equal(loadPolicy(dirs.project, false).reviewers.get("pi2.nvim")?.fallback, "ask");
+
+  // Unreferenced / disconnected reviewers or non-head entry order are rejected.
+  config("global", { reviewers: { r1: { tag: "a", fallback: "ask" }, r2: { fallback: "ask" } } });
+  assert.throws(() => loadPolicy(dirs.project, false), /reviewers must form a single linked list/);
+  config("global", { reviewers: { r2: { fallback: "ask" }, r1: { tag: "a", fallback: "r2" } } });
+  assert.throws(() => loadPolicy(dirs.project, false), /reviewers must form a single linked list/);
 
   // Empty reviewers disables all reviewers.
   config("global", { reviewers: {} });
@@ -1083,12 +1093,71 @@ test("reviewers linked-list config schema, defaults, fallback validation, cycles
   config("global", '{"reviewers":{"r2":{},"r2":{}}}');
   assert.throws(() => loadPolicy(dirs.project, false), /duplicate key "r2"/);
 
-  // Project config cannot set reviewers unless allowProjectPolicyLooseningGlobal is true.
-  config("global", { allowProjectPolicyLooseningGlobal: false, reviewers: { r2: { fallback: "deny" } } });
+  // Project config cannot add/override reviewers unless allowProjectPolicyLooseningGlobal is true,
+  // but CAN remove inherited reviewers via "<name>": null (splicing the linked list) or clear with {} / null.
+  config("global", {
+    allowProjectPolicyLooseningGlobal: false,
+    reviewers: {
+      r1: { tag: "a", fallback: "r2" },
+      r2: { fallback: "pi2.nvim" },
+      "pi2.nvim": { fallback: "deny" },
+    },
+  });
   config("project", { reviewers: { r2: { fallback: "allow" } } });
-  assert.throws(() => loadPolicy(dirs.project, true), /project config cannot configure reviewers unless allowProjectPolicyLooseningGlobal is true/);
+  assert.throws(
+    () => loadPolicy(dirs.project, true),
+    /project config cannot add or override reviewer "r2" unless allowProjectPolicyLooseningGlobal is true/,
+  );
 
+  // Remove middle node r2: r1 -> pi2.nvim -> deny.
+  config("project", { reviewers: { r2: null } });
+  const splicedMiddle = loadPolicy(dirs.project, true);
+  assert.deepEqual([...splicedMiddle.reviewers.keys()], ["r1", "pi2.nvim"]);
+  assert.equal(splicedMiddle.reviewerEntry, "r1");
+  assert.equal(splicedMiddle.reviewers.get("r1")?.fallback, "pi2.nvim");
+  assert.equal(splicedMiddle.reviewers.get("pi2.nvim")?.fallback, "deny");
+
+  // Remove head node r1: entry becomes r2 -> pi2.nvim -> deny.
+  config("project", { reviewers: { r1: null } });
+  const splicedHead = loadPolicy(dirs.project, true);
+  assert.deepEqual([...splicedHead.reviewers.keys()], ["r2", "pi2.nvim"]);
+  assert.equal(splicedHead.reviewerEntry, "r2");
+
+  // Remove consecutive nodes in reverse order ("pi2.nvim": null, "r2": null): r1 -> deny.
+  config("project", { reviewers: { "pi2.nvim": null, r2: null } });
+  const splicedTwo = loadPolicy(dirs.project, true);
+  assert.deepEqual([...splicedTwo.reviewers.keys()], ["r1"]);
+  assert.equal(splicedTwo.reviewers.get("r1")?.fallback, "deny");
+
+  // Clearing reviewers to {} or null is allowed even when allowProjectPolicyLooseningGlobal is false.
+  config("project", { reviewers: {} });
+  const clearedProject = loadPolicy(dirs.project, true);
+  assert.equal(clearedProject.reviewers.size, 0);
+  assert.equal(clearedProject.reviewerEntry, undefined);
+
+  config("project", { reviewers: null });
+  const nulledProject = loadPolicy(dirs.project, true);
+  assert.equal(nulledProject.reviewers.size, 0);
+  assert.equal(nulledProject.reviewerEntry, undefined);
+
+  // "-<name>" is no longer treated as a removal and is rejected when not loosening.
+  config("project", { reviewers: { "-r2": {} } });
+  assert.throws(() => loadPolicy(dirs.project, true), /project config cannot add or override reviewer "-r2"/);
+
+  // Mixing null removals with reviewer definitions is rejected even when allowProjectPolicyLooseningGlobal is true.
   config("global", { allowProjectPolicyLooseningGlobal: true, reviewers: { r2: { fallback: "deny" } } });
+  config("project", { reviewers: { r2: null, r1: { tag: "a", fallback: "ask" } } });
+  assert.throws(() => loadPolicy(dirs.project, true), /cannot mix reviewer removals/);
+
+  // Global reviewers: null clears built-in reviewers too.
+  config("global", { reviewers: null });
+  const nulledGlobal = loadPolicy(dirs.project, false);
+  assert.equal(nulledGlobal.reviewers.size, 0);
+  assert.equal(nulledGlobal.reviewerEntry, undefined);
+
+  // With allowProjectPolicyLooseningGlobal: true, project can override reviewers completely.
+  config("global", { allowProjectPolicyLooseningGlobal: true, reviewers: { r2: { fallback: "deny" } } });
+  config("project", { reviewers: { r2: { fallback: "allow" } } });
   const projectOverride = loadPolicy(dirs.project, true);
   assert.equal(projectOverride.reviewers.get("r2")?.fallback, "allow");
 });
@@ -1161,7 +1230,6 @@ test("reviewer runtime separates review from ask, chains fallbacks, approves onc
     reviewers: {
       "audit.allowOnce": { tag: "v1", fallback: "audit.second" },
       "audit.second": { fallback: "ask" },
-      "audit.toSandbox": { fallback: "default.sandbox" },
     },
     groups: {
       entry: {
@@ -1173,7 +1241,6 @@ test("reviewer runtime separates review from ask, chains fallbacks, approves onc
           prompt_tool: "review",
           direct_ask: "ask",
           direct_second: "audit.second",
-          read: "audit.toSandbox",
         },
         userShell: "review",
         sandbox: "default.sandbox",
@@ -1241,10 +1308,51 @@ test("reviewer runtime separates review from ask, chains fallbacks, approves onc
   assert.deepEqual(calls.map((c) => c.reviewer), ["audit.second"]);
 
   // 7. Reviewer fallback to <group>.<type> (default.sandbox) routes cleanly.
+  config("global", {
+    defaultGroup: "entry",
+    reviewers: {
+      "audit.toSandbox": { fallback: "default.sandbox" },
+    },
+    groups: {
+      entry: {
+        tool: {
+          read: "audit.toSandbox",
+        },
+        userShell: "review",
+        sandbox: "default.sandbox",
+      },
+    },
+  });
+  for (const fn of hooks.get("session_start") ?? []) fn({ reason: "reload" }, ctx);
   calls.length = 0;
   writeFileSync(join(dirs.project, "ok.txt"), "hi");
   assert.equal(await toolCall("sandbox_read", { path: "ok.txt" }), undefined);
   assert.deepEqual(calls.map((c) => c.reviewer), ["audit.toSandbox"]);
+
+  // Restore original chain for remaining checks.
+  config("global", {
+    defaultGroup: "entry",
+    reviewers: {
+      "audit.allowOnce": { tag: "v1", fallback: "audit.second" },
+      "audit.second": { fallback: "ask" },
+    },
+    groups: {
+      entry: {
+        tool: {
+          once_tool: "review",
+          deny_tool: "review",
+          throw_tool: "review",
+          second_tool: "review",
+          prompt_tool: "review",
+          direct_ask: "ask",
+          direct_second: "audit.second",
+        },
+        userShell: "review",
+        sandbox: "default.sandbox",
+      },
+    },
+  });
+  for (const fn of hooks.get("session_start") ?? []) fn({ reason: "reload" }, ctx);
 
   // 8. userShell "review" invokes reviewer chain.
   calls.length = 0;
@@ -1259,4 +1367,219 @@ test("reviewer runtime separates review from ask, chains fallbacks, approves onc
   assert.deepEqual(customAllow, { decision: "allow", reviewer: "audit.allowOnce", reason: "custom ok" });
   const customAsk = await review({ kind: "custom", cwd: dirs.project, type: "mcp", input: "other" });
   assert.deepEqual(customAsk, { decision: "ask" });
+});
+
+test("reviewer context, request metadata, fallback reason propagation, and terminal decision broadcast", async (t) => {
+  const captured = [];
+  const widgetCalls = [];
+  const statusCalls = [];
+  const decisions = [];
+
+  const registrar = createRegistrar("ext-model-reviewer");
+  registrar.registerReviewers([
+    {
+      name: "model.first",
+      review(_cfg, req, ctx) {
+        captured.push({ reviewer: "model.first", req, ctx });
+        ctx.ui?.setWidget?.("model-review", ["reviewing"]);
+        ctx.ui?.setStatus?.("model-review", "running");
+        if (req.kind === "tool" && req.tool === "invalid_ask_tool") {
+          return { decision: "ask" };
+        }
+        if (req.kind === "tool" && req.tool === "allow_tool") {
+          return { decision: "allow", reason: "model approved" };
+        }
+        if (req.kind === "tool" && req.tool === "deny_tool") {
+          return { decision: "deny", reason: "model blocked" };
+        }
+        if (req.kind === "userShell") {
+          return { decision: "fallback", reason: "operator shell needs human confirmation" };
+        }
+        if (req.kind === "custom" && req.input === "allow") {
+          return { decision: "allow", reason: "custom approved" };
+        }
+        return { decision: "fallback", reason: "high risk: uncertain intent" };
+      },
+    },
+    {
+      name: "model.second",
+      review(_cfg, req, ctx) {
+        captured.push({ reviewer: "model.second", req, ctx });
+        return { decision: "fallback" };
+      },
+    },
+  ]);
+
+  config("global", {
+    defaultGroup: "work",
+    reviewers: {
+      "model.first": { fallback: "model.second" },
+      "model.second": { fallback: "ask" },
+    },
+    groups: {
+      work: {
+        tool: {
+          allow_policy_tool: "allow",
+          deny_policy_tool: "deny",
+          allow_tool: "review",
+          deny_tool: "review",
+          fallback_tool: "review",
+          invalid_ask_tool: "review",
+        },
+        userShell: "review",
+      },
+    },
+  });
+
+  const hooks = new Map();
+  const eventHandlers = new Map();
+  const pi = {
+    on(event, fn) {
+      const list = hooks.get(event) ?? [];
+      list.push(fn);
+      hooks.set(event, list);
+    },
+    registerCommand() {},
+    registerTool() {},
+    getAllTools: () => [],
+    getActiveTools: () => [],
+    setActiveTools() {},
+    appendEntry() {},
+    events: {
+      on(event, fn) {
+        const list = eventHandlers.get(event) ?? [];
+        list.push(fn);
+        eventHandlers.set(event, list);
+      },
+      emit(event, payload) {
+        for (const fn of eventHandlers.get(event) ?? []) fn(payload);
+      },
+    },
+  };
+  pi.events.on("pi-permission-groups:decision", (payload) => {
+    decisions.push(payload);
+  });
+  // A throwing listener must not disrupt permission enforcement.
+  pi.events.on("pi-permission-groups:decision", () => {
+    throw new Error("listener crash");
+  });
+
+  permission(pi);
+
+  const fakeModel = { provider: "anthropic", id: "claude-sonnet" };
+  const fakeModelRegistry = { getAvailable: () => [fakeModel] };
+  const fakeSessionManager = { getSessionId: () => "sess-123", getSessionFile: () => undefined, buildContextEntries: () => [] };
+  const selectCalls = [];
+  const ctx = {
+    cwd: dirs.project,
+    mode: "print",
+    hasUI: true,
+    model: fakeModel,
+    modelRegistry: fakeModelRegistry,
+    sessionManager: fakeSessionManager,
+    ui: {
+      notify() {},
+      select: async (title, options) => {
+        selectCalls.push({ title, options });
+        return "Allow";
+      },
+      setWidget: (key, content) => widgetCalls.push({ key, content }),
+      setStatus: (key, text) => statusCalls.push({ key, text }),
+    },
+    isProjectTrusted: () => false,
+  };
+  for (const fn of hooks.get("session_start") ?? []) fn({ reason: "startup" }, ctx);
+  t.after(() => {
+    for (const fn of hooks.get("session_shutdown") ?? []) fn({ reason: "exit" }, ctx);
+  });
+
+  const toolCall = async (toolName, input = {}, toolCallId = `tc-${toolName}`) => {
+    for (const fn of hooks.get("tool_call") ?? []) {
+      const res = await fn({ toolName, toolCallId, input }, ctx);
+      if (res !== undefined) return res;
+    }
+  };
+
+  // 1. Policy allow and policy deny emit terminal decisions.
+  decisions.length = 0;
+  assert.equal(await toolCall("allow_policy_tool"), undefined);
+  assert.equal((await toolCall("deny_policy_tool")).block, true);
+  assert.equal(decisions.length, 2);
+  assert.equal(decisions[0].decision, "allow");
+  assert.equal(decisions[0].source, "policy");
+  assert.equal(decisions[0].tool, "allow_policy_tool");
+  assert.equal(typeof decisions[0].requestId, "string");
+  assert.equal(typeof decisions[0].timestamp, "number");
+  assert.equal(decisions[1].decision, "deny");
+  assert.equal(decisions[1].source, "policy");
+
+  // 2. ReviewContext exposes session/model/modelRegistry/ui.setWidget/ui.setStatus, and ReviewRequest carries requestId + matchedPolicy.
+  captured.length = 0;
+  decisions.length = 0;
+  assert.equal(await toolCall("allow_tool", { command: "ls" }), undefined);
+  assert.equal(captured.length, 1);
+  const firstCall = captured[0];
+  assert.equal(firstCall.ctx.sessionId, "sess-123");
+  assert.equal(firstCall.ctx.sessionManager, fakeSessionManager);
+  assert.equal(firstCall.ctx.model, fakeModel);
+  assert.equal(firstCall.ctx.modelRegistry, fakeModelRegistry);
+  assert.equal(typeof firstCall.req.requestId, "string");
+  assert.deepEqual(firstCall.req.matchedPolicy, { target: "review" });
+  assert.deepEqual(widgetCalls.at(-1), { key: "model-review", content: ["reviewing"] });
+  assert.deepEqual(statusCalls.at(-1), { key: "model-review", text: "running" });
+  assert.equal(decisions.length, 1);
+  assert.equal(decisions[0].requestId, firstCall.req.requestId);
+  assert.equal(decisions[0].decision, "allow");
+  assert.equal(decisions[0].source, "reviewer");
+  assert.equal(decisions[0].reviewer, "model.first");
+  assert.equal(decisions[0].reason, "model approved");
+
+  // 3. Fallback reason propagates across reviewers with the same requestId and is shown in ask prompt.
+  captured.length = 0;
+  selectCalls.length = 0;
+  decisions.length = 0;
+  assert.equal(await toolCall("fallback_tool", { x: 1 }), undefined);
+  assert.equal(captured.length, 2);
+  assert.equal(captured[0].req.requestId, captured[1].req.requestId);
+  assert.equal(selectCalls.length, 1);
+  assert.match(selectCalls[0].title, /Review note \(model\.first\): high risk: uncertain intent/);
+  assert.equal(decisions.length, 1);
+  assert.equal(decisions[0].requestId, captured[0].req.requestId);
+  assert.equal(decisions[0].decision, "allow");
+  assert.equal(decisions[0].source, "ask");
+
+  // 4. Reviewer returning unsupported "ask" outcome still fails closed.
+  decisions.length = 0;
+  const invalidAsk = await toolCall("invalid_ask_tool");
+  assert.equal(invalidAsk.block, true);
+  assert.match(invalidAsk.reason, /returned an invalid decision/);
+  assert.equal(decisions.length, 1);
+  assert.equal(decisions[0].decision, "deny");
+  assert.equal(decisions[0].source, "reviewer");
+
+  // 5. userShell fallback reason is shown in ask prompt and emits terminal decision.
+  selectCalls.length = 0;
+  decisions.length = 0;
+  for (const fn of hooks.get("user_bash") ?? []) {
+    await fn({ command: "echo hi", cwd: dirs.project }, ctx);
+  }
+  assert.equal(selectCalls.length, 1);
+  assert.match(selectCalls[0].title, /Review note \(model\.first\): operator shell needs human confirmation/);
+  assert.equal(decisions.length, 1);
+  assert.equal(decisions[0].kind, "userShell");
+  assert.equal(decisions[0].decision, "allow");
+  assert.equal(decisions[0].source, "ask");
+
+  // 6. 3rd-party review() preserves fallback reason on ask result and emits decision only on terminal allow/deny.
+  decisions.length = 0;
+  const customAsk = await review({ kind: "custom", cwd: dirs.project, type: "mcp", input: "unsure" });
+  assert.deepEqual(customAsk, { decision: "ask", reviewer: "model.first", reason: "high risk: uncertain intent" });
+  assert.equal(decisions.length, 0);
+
+  const customAllow = await review({ kind: "custom", cwd: dirs.project, type: "mcp", input: "allow" });
+  assert.deepEqual(customAllow, { decision: "allow", reviewer: "model.first", reason: "custom approved" });
+  assert.equal(decisions.length, 1);
+  assert.equal(decisions[0].kind, "custom");
+  assert.equal(decisions[0].decision, "allow");
+  assert.equal(decisions[0].source, "reviewer");
 });
