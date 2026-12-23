@@ -15,6 +15,7 @@ import {
   type ReviewerDefinition,
   type Specificity,
 } from "./api.ts";
+import { validateModelReviewerConfig } from "./model-reviewer.ts";
 import { pathGlobMatcher } from "./path-globs.ts";
 import {
   ancestorDistance,
@@ -615,6 +616,7 @@ function parseReviewers(
   registryReviewers: ReadonlyMap<string, ReviewerDefinition<any>>,
 ): Map<string, CompiledReviewer> {
   const compiled = new Map<string, CompiledReviewer>();
+  if (value === null) return compiled;
   for (const [name, rawEntry] of entries(value, "reviewers")) {
     const location = `reviewers.${name}`;
     if (name.trim() !== name) invalid(location, "reviewer name must not have leading or trailing whitespace");
@@ -639,7 +641,13 @@ function parseReviewers(
       }
     }
     let config: unknown = rest;
-    if (isBuiltin) {
+    if (name === "model-reviewer") {
+      try {
+        config = validateModelReviewerConfig(rest, { location, name });
+      } catch (error) {
+        invalid(location, error instanceof Error ? error.message : String(error));
+      }
+    } else if (isBuiltin) {
       const extra = Object.keys(rest);
       if (extra.length > 0) invalid(location, `unknown key ${JSON.stringify(extra[0])}`);
       config = {};
@@ -651,6 +659,49 @@ function parseReviewers(
     compiled.set(name, { name, config, fallback });
   }
   return compiled;
+}
+
+function parseProjectReviewerOverlay(
+  value: unknown,
+  inherited: ReadonlyMap<string, CompiledReviewer> | undefined,
+  registryReviewers: ReadonlyMap<string, ReviewerDefinition<any>>,
+  allowOverride: boolean,
+): Map<string, CompiledReviewer> {
+  if (value === null) return new Map<string, CompiledReviewer>();
+  const rawEntries = entries(value, "reviewers");
+  if (rawEntries.length === 0) return new Map<string, CompiledReviewer>();
+  const removals = rawEntries.filter(([, val]) => val === null);
+  const definitions = rawEntries.filter(([, val]) => val !== null);
+  if (!allowOverride && definitions.length > 0) {
+    const [first] = definitions[0];
+    invalid(
+      `reviewers.${first}`,
+      `project config cannot add or override reviewer ${JSON.stringify(first)} unless allowProjectPolicyLooseningGlobal is true`,
+    );
+  }
+  if (removals.length > 0 && definitions.length > 0) {
+    invalid("reviewers", "cannot mix reviewer removals (null) with reviewer definitions");
+  }
+  if (removals.length > 0) {
+    const next = new Map<string, CompiledReviewer>();
+    for (const [k, v] of inherited ?? []) next.set(k, { ...v });
+    for (const [targetName] of removals) {
+      const location = `reviewers.${targetName}`;
+      if (!targetName || targetName.trim() !== targetName) {
+        invalid(location, "reviewer name must not be empty or have leading or trailing whitespace");
+      }
+      const removed = next.get(targetName);
+      if (!removed) continue;
+      next.delete(targetName);
+      for (const [k, v] of next) {
+        if (v.fallback === targetName) {
+          next.set(k, { ...v, fallback: removed.fallback });
+        }
+      }
+    }
+    return next;
+  }
+  return parseReviewers(value, registryReviewers);
 }
 
 function groupReferences(group: Group, includeReview = false): string[] {
@@ -800,6 +851,26 @@ function validateGroupsGraph(
   for (const name of groups.keys()) visit(name);
   for (const name of reviewers.keys()) visit(name);
 
+  // Enforce that configured reviewers form a single linked list starting at entryReviewer
+  // with no unreferenced or disconnected reviewers.
+  if (entryReviewer !== undefined) {
+    const reachable = new Set<string>();
+    let cursor: string | undefined = entryReviewer;
+    while (cursor !== undefined && reviewers.has(cursor) && !reachable.has(cursor)) {
+      reachable.add(cursor);
+      const next: string = reviewers.get(cursor)!.fallback;
+      cursor = reviewers.has(next) ? next : undefined;
+    }
+    for (const name of reviewers.keys()) {
+      if (!reachable.has(name)) {
+        invalid(
+          `reviewers.${name}`,
+          `reviewer ${JSON.stringify(name)} is not referenced by the reviewer chain starting at ${JSON.stringify(entryReviewer)}; reviewers must form a single linked list`,
+        );
+      }
+    }
+  }
+
   // Enforce transitive routing restrictions for built-in sandbox policies:
   // sandbox cannot route to tool or userShell (directly or indirectly via custom types).
   for (const [name, group] of groups) {
@@ -829,11 +900,7 @@ function parseConfig(
   allowProjectReviewers = false,
 ): Config {
   const shipped = value === defaultConfig;
-  if (!global && !allowProjectReviewers && isRecord(value) && Object.hasOwn(value, "reviewers")) {
-    invalid("config.reviewers", "project config cannot configure reviewers unless allowProjectPolicyLooseningGlobal is true");
-  }
-  const keys = ["groups", "defaultGroup"];
-  if (global || allowProjectReviewers) keys.push("reviewers");
+  const keys = ["groups", "defaultGroup", "reviewers"];
   if (global) keys.push("allowProjectPolicyLooseningGlobal", "approvalTimeoutMs");
   const root = new Map(entries(value, "config", keys));
   const timeout = root.has("approvalTimeoutMs") ? root.get("approvalTimeoutMs") : defaultConfig.approvalTimeoutMs;
@@ -855,7 +922,9 @@ function parseConfig(
   }
 
   const reviewers = root.has("reviewers")
-    ? parseReviewers(root.get("reviewers"), registryReviewers)
+    ? (global
+        ? parseReviewers(root.get("reviewers"), registryReviewers)
+        : parseProjectReviewerOverlay(root.get("reviewers"), inherited?.reviewers, registryReviewers, allowProjectReviewers))
     : undefined;
   const effectiveReviewers = reviewers ?? inherited?.reviewers ?? new Map<string, CompiledReviewer>();
 

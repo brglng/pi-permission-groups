@@ -1,3 +1,4 @@
+import type { ExtensionCommandContext, ExtensionContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import defaultConfig from "./default-config.json" with { type: "json" };
 
 export type Specificity = readonly number[];
@@ -42,6 +43,20 @@ export type PolicyTypeSlashCommand = {
   execute(words: readonly string[], ctx: PolicySlashCommandContext): string | void | Promise<string | void>;
 };
 
+export type SlashCommandContext = {
+  cwd: string;
+  enforcement: Readonly<Record<string, boolean | undefined>>;
+  commandContext: ExtensionCommandContext;
+  notify(message: string, level?: "info" | "warning" | "error"): void;
+};
+
+export type SlashCommandDefinition = {
+  name: string;
+  description?: string;
+  completions?(prefix: string): readonly (string | { value: string; label: string })[] | null;
+  execute(words: readonly string[], ctx: SlashCommandContext): string | void | Promise<string | void>;
+};
+
 export type PolicyTypeDefinition<TCompiled = unknown, TInput = unknown> = {
   name: string;
   defaultTarget?: string;
@@ -80,67 +95,91 @@ export type ValidateReviewerConfigContext = {
   name: string;
 };
 
+export type ReviewMatchedPolicy = {
+  target?: string;
+  rule?: string;
+  group?: string;
+  metadata?: Record<string, unknown>;
+};
+
+type ReviewRequestBase = {
+  requestId?: string;
+  cwd: string;
+  matchedPolicy?: ReviewMatchedPolicy;
+};
+
 export type ReviewRequest =
-  | {
+  | (ReviewRequestBase & {
       kind: "tool";
-      cwd: string;
       tool: string;
       toolCallId?: string;
       input: Record<string, unknown>;
       forwarded?: boolean;
       reviewTarget?: string;
-    }
-  | {
+    })
+  | (ReviewRequestBase & {
       kind: "sandbox.filesystem";
-      cwd: string;
       tool: string;
+      toolCallId?: string;
+      command?: string;
+      toolInput?: Record<string, unknown>;
       path: string;
       access: "read" | "write";
       selection: string;
-    }
-  | {
+    })
+  | (ReviewRequestBase & {
       kind: "sandbox.network";
-      cwd: string;
       tool: string;
+      toolCallId?: string;
+      command?: string;
+      toolInput?: Record<string, unknown>;
       host: string;
       selection: string;
-    }
-  | {
+    })
+  | (ReviewRequestBase & {
       kind: "sandbox.unixSockets";
-      cwd: string;
       tool: string;
+      toolCallId?: string;
+      command?: string;
+      toolInput?: Record<string, unknown>;
       socketPath: string;
       selection: string;
-    }
-  | {
+    })
+  | (ReviewRequestBase & {
       kind: "sandbox.unauthenticatedSocksProxy";
-      cwd: string;
       tool: string;
+      toolCallId?: string;
+      command?: string;
+      toolInput?: Record<string, unknown>;
       endpoint: string;
       selection: string;
-    }
-  | {
+    })
+  | (ReviewRequestBase & {
       kind: "userShell";
-      cwd: string;
       command: string;
-    }
-  | {
+    })
+  | (ReviewRequestBase & {
       kind: "custom";
-      cwd: string;
       type: string;
       input: unknown;
       policy?: string;
       metadata?: Record<string, unknown>;
-    };
+    });
 
 export type ReviewContext = {
   cwd: string;
   signal?: AbortSignal;
   hasUI: boolean;
   mode?: string;
+  sessionId?: string;
+  sessionManager?: ExtensionContext["sessionManager"];
+  model?: ExtensionContext["model"];
+  modelRegistry?: ExtensionContext["modelRegistry"];
   ui?: {
     select(title: string, options: string[], opts?: { signal?: AbortSignal; timeout?: number }): Promise<string | undefined>;
     notify(message: string, level?: "info" | "warning" | "error"): void;
+    setWidget?: ExtensionUIContext["setWidget"];
+    setStatus?: ExtensionUIContext["setStatus"];
   };
   internal?: Record<string, unknown>;
 };
@@ -148,13 +187,36 @@ export type ReviewContext = {
 export type ReviewOutcome =
   | { decision: "allow"; reason?: string; applied?: boolean; appliedResult?: { content: { type: "text"; text: string }[]; details?: unknown } }
   | { decision: "deny"; reason?: string }
-  | { decision: "fallback" };
+  | { decision: "fallback"; reason?: string };
 
 export type ReviewChainResult =
   | { decision: "allow"; reason?: string; reviewer?: string; applied?: boolean; appliedResult?: { content: { type: "text"; text: string }[]; details?: unknown } }
   | { decision: "deny"; reason?: string; reviewer?: string }
-  | { decision: "ask" }
-  | { decision: "route"; target: string; targetType?: string };
+  | { decision: "ask"; reason?: string; reviewer?: string }
+  | { decision: "route"; target: string; targetType?: string; reason?: string; reviewer?: string };
+
+export type PermissionDecisionSource = "policy" | "session-grant" | "reviewer" | "ask" | "error";
+
+export type PermissionDecisionEvent = {
+  requestId: string;
+  kind: ReviewRequest["kind"];
+  cwd: string;
+  decision: "allow" | "deny";
+  source: PermissionDecisionSource;
+  tool?: string;
+  toolCallId?: string;
+  path?: string;
+  access?: "read" | "write";
+  host?: string;
+  socketPath?: string;
+  endpoint?: string;
+  command?: string;
+  selection?: string;
+  reviewer?: string;
+  reason?: string;
+  matchedPolicy?: ReviewMatchedPolicy;
+  timestamp: number;
+};
 
 export type ReviewerDefinition<TConfig = unknown> = {
   name: string;
@@ -178,6 +240,9 @@ export type PolicyRegistrationAPI = {
   registerReviewer<TConfig = unknown>(definition: ReviewerDefinition<TConfig>): void;
   registerReviewers(definitions: readonly ReviewerDefinition<any>[]): void;
   listReviewers(): ReadonlyMap<string, ReviewerDefinition<any>>;
+  registerSlashCommand(definition: SlashCommandDefinition): void;
+  registerSlashCommands(definitions: readonly SlashCommandDefinition[]): void;
+  listSlashCommands(): ReadonlyMap<string, SlashCommandDefinition>;
   review(request: ReviewRequest, options?: ReviewOptions): Promise<ReviewChainResult>;
   createRegistrar(owner: string | symbol): ScopedPolicyRegistrationAPI;
   getActivePolicy(): ActivePolicyView | undefined;
@@ -192,14 +257,18 @@ export type ScopedPolicyRegistrationAPI = {
   registerGroup(name: string, definition: PolicyGroupInput): void;
   registerReviewer<TConfig = unknown>(definition: ReviewerDefinition<TConfig>): void;
   registerReviewers(definitions: readonly ReviewerDefinition<any>[]): void;
+  registerSlashCommand(definition: SlashCommandDefinition): void;
+  registerSlashCommands(definitions: readonly SlashCommandDefinition[]): void;
 };
 
 export const BUILTIN_POLICY_TYPES: ReadonlySet<string> = new Set(["tool", "userShell", "sandbox"]);
 export const BUILTIN_GROUPS: ReadonlySet<string> = new Set(Object.keys(defaultConfig.groups));
-export const BUILTIN_REVIEWERS: ReadonlySet<string> = new Set(["pi2.nvim"]);
+export const BUILTIN_REVIEWERS: ReadonlySet<string> = new Set(["pi2.nvim", "model-reviewer"]);
+export const BUILTIN_SLASH_COMMANDS: ReadonlySet<string> = new Set(["model-reviewer"]);
 const RESERVED_GROUP_NAMES = new Set(["allow", "deny", "ask", "review", "allowRead", "__proto__", "constructor", "prototype", "*", "**"]);
 const RESERVED_TYPE_KEYS = new Set(["allowedEnvironmentVariables", "allow", "deny", "ask", "review", "allowRead", "filesystem", "network", "__proto__", "constructor", "prototype", "*", "**"]);
 const RESERVED_REVIEWER_NAMES = new Set(["allow", "deny", "ask", "review", "allowRead", "__proto__", "constructor", "prototype", "*", "**"]);
+const RESERVED_SLASH_COMMAND_NAMES = new Set(["tool", "sandbox", "userShell", "yolo", "enforce", "model-reviewer", "__proto__", "constructor", "prototype"]);
 const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 const REGISTRY_SYMBOL = Symbol.for("@brglng/pi-permission-groups:registry");
@@ -209,6 +278,7 @@ type MutableRegistry = {
   groups: Map<string, PolicyGroupInput>;
   groupOwners: Map<string | symbol, string>;
   reviewers: Map<string, ReviewerDefinition<any>>;
+  slashCommands: Map<string, SlashCommandDefinition>;
   activePolicy?: ActivePolicyView;
   activeEnforcement?: Readonly<Record<string, boolean>>;
   refreshEnforcement?: (signal?: AbortSignal) => Promise<Readonly<Record<string, boolean>> | undefined>;
@@ -245,6 +315,7 @@ function getMutableRegistry(): MutableRegistry {
   const existing = globalStore[REGISTRY_SYMBOL];
   if (existing && existing.types instanceof Map && existing.groups instanceof Map && existing.groupOwners instanceof Map) {
     if (!(existing.reviewers instanceof Map)) existing.reviewers = new Map();
+    if (!(existing.slashCommands instanceof Map)) existing.slashCommands = new Map();
     return existing;
   }
   const created: MutableRegistry = {
@@ -252,6 +323,7 @@ function getMutableRegistry(): MutableRegistry {
     groups: new Map(),
     groupOwners: new Map(),
     reviewers: new Map(),
+    slashCommands: new Map(),
   };
   globalStore[REGISTRY_SYMBOL] = created;
   return created;
@@ -313,6 +385,85 @@ export function listReviewers(): ReadonlyMap<string, ReviewerDefinition<any>> {
     snapshot.set(name, cloneReviewerDefinition(def));
   }
   return snapshot;
+}
+
+function cloneSlashCommandDefinition(def: SlashCommandDefinition): SlashCommandDefinition {
+  return Object.freeze({
+    name: def.name,
+    ...(def.description !== undefined ? { description: def.description } : {}),
+    ...(def.completions !== undefined ? { completions: def.completions } : {}),
+    execute: def.execute,
+  });
+}
+
+export function listSlashCommands(): ReadonlyMap<string, SlashCommandDefinition> {
+  const registry = getMutableRegistry();
+  const snapshot = new Map<string, SlashCommandDefinition>();
+  for (const [name, def] of registry.slashCommands) {
+    snapshot.set(name, cloneSlashCommandDefinition(def));
+  }
+  return snapshot;
+}
+
+function validateSlashCommandDefinition(
+  definition: unknown,
+  pendingNames?: ReadonlySet<string>,
+  pendingTypes?: ReadonlySet<string>,
+): SlashCommandDefinition {
+  if (!isPlainObject(definition)) {
+    throw new Error("slash command definition: expected a plain object");
+  }
+  const { name, description, completions, execute } = definition;
+  if (typeof name !== "string" || !name.trim() || name.trim() !== name || /\s|\0/u.test(name)) {
+    throw new Error(`slash command ${JSON.stringify(name)}: expected a non-empty name without whitespace or NUL characters`);
+  }
+  if (RESERVED_SLASH_COMMAND_NAMES.has(name)) {
+    throw new Error(`slash command ${JSON.stringify(name)}: reserved name cannot be registered`);
+  }
+  const registry = getMutableRegistry();
+  if (registry.slashCommands.has(name) || pendingNames?.has(name)) {
+    throw new Error(`slash command ${JSON.stringify(name)}: cannot redefine slash command`);
+  }
+  if (registry.types.has(name) || pendingTypes?.has(name)) {
+    throw new Error(`slash command ${JSON.stringify(name)}: conflicts with policy type ${JSON.stringify(name)}`);
+  }
+  if (description !== undefined && typeof description !== "string") {
+    throw new Error(`slash command ${JSON.stringify(name)}.description: expected a string`);
+  }
+  if (completions !== undefined && typeof completions !== "function") {
+    throw new Error(`slash command ${JSON.stringify(name)}.completions: expected a function`);
+  }
+  if (typeof execute !== "function") {
+    throw new Error(`slash command ${JSON.stringify(name)}.execute: expected a function`);
+  }
+  return cloneSlashCommandDefinition({
+    name,
+    ...(description !== undefined ? { description } : {}),
+    ...(completions !== undefined ? { completions: completions as SlashCommandDefinition["completions"] } : {}),
+    execute: execute as SlashCommandDefinition["execute"],
+  });
+}
+
+export function registerSlashCommand(definition: SlashCommandDefinition): void {
+  const validated = validateSlashCommandDefinition(definition);
+  getMutableRegistry().slashCommands.set(validated.name, validated);
+}
+
+export function registerSlashCommands(definitions: readonly SlashCommandDefinition[]): void {
+  if (!Array.isArray(definitions)) {
+    throw new Error("registerSlashCommands: expected an array of slash command definitions");
+  }
+  const pending = new Set<string>();
+  const validated: SlashCommandDefinition[] = [];
+  for (const def of definitions) {
+    const item = validateSlashCommandDefinition(def, pending);
+    pending.add(item.name);
+    validated.push(item);
+  }
+  const registry = getMutableRegistry();
+  for (const item of validated) {
+    registry.slashCommands.set(item.name, item);
+  }
 }
 
 function builtinPolicyTargetNames(): Set<string> {
@@ -544,6 +695,8 @@ export function createRegistrar(owner: string | symbol): ScopedPolicyRegistratio
     },
     registerReviewer,
     registerReviewers,
+    registerSlashCommand,
+    registerSlashCommands,
   });
 }
 
@@ -617,6 +770,18 @@ export function _registerEventPayload(
       validatedReviewers.push(item);
     }
   }
+  const pendingSlashCommands = new Set<string>();
+  const validatedSlashCommands: SlashCommandDefinition[] = [];
+  if (payload.slashCommands !== undefined) {
+    if (!Array.isArray(payload.slashCommands)) {
+      throw new Error("pi-permission-groups:register: expected slashCommands to be an array");
+    }
+    for (const def of payload.slashCommands) {
+      const item = validateSlashCommandDefinition(def, pendingSlashCommands, pendingTypes);
+      pendingSlashCommands.add(item.name);
+      validatedSlashCommands.push(item);
+    }
+  }
   let validatedGroup: [string, PolicyGroupInput, string | symbol] | undefined;
   if (payload.group !== undefined) {
     if (!isPlainObject(payload.group) || typeof payload.group.name !== "string" || !isPlainObject(payload.group.definition)) {
@@ -641,6 +806,9 @@ export function _registerEventPayload(
   for (const item of validatedReviewers) {
     registry.reviewers.set(item.name, item);
   }
+  for (const item of validatedSlashCommands) {
+    registry.slashCommands.set(item.name, item);
+  }
   if (validatedGroup) {
     registry.groups.set(validatedGroup[0], validatedGroup[1]);
     registry.groupOwners.set(validatedGroup[2], validatedGroup[0]);
@@ -654,6 +822,9 @@ export function _registerEventPayload(
       }
       for (const item of validatedReviewers) {
         registry.reviewers.delete(item.name);
+      }
+      for (const item of validatedSlashCommands) {
+        registry.slashCommands.delete(item.name);
       }
       if (validatedGroup) {
         registry.groups.delete(validatedGroup[0]);
@@ -670,6 +841,7 @@ export function _resetRegistryForReload(): void {
   registry.groups.clear();
   registry.groupOwners.clear();
   registry.reviewers.clear();
+  registry.slashCommands.clear();
   registry.activePolicy = undefined;
   registry.activeEnforcement = undefined;
   registry.refreshEnforcement = undefined;
@@ -716,6 +888,9 @@ export const registrationAPI: PolicyRegistrationAPI = Object.freeze({
   registerReviewer,
   registerReviewers,
   listReviewers,
+  registerSlashCommand,
+  registerSlashCommands,
+  listSlashCommands,
   review,
   createRegistrar,
   getActivePolicy,

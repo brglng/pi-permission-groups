@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { isAbsolute } from "node:path";
-import type { PolicyTypeDefinition } from "./api.ts";
+import type { PolicyTypeDefinition, SlashCommandDefinition } from "./api.ts";
 import { isRecord, isSessionRules, isSocksListenerEndpoint, type SessionRules } from "./policy.ts";
 import { ancestorDistance, domainHost, filesystemPaths, isWithin, nativeFilesystemPaths } from "./sandbox-policy.ts";
 
@@ -40,6 +40,7 @@ export function permissionCommandCompletions(
   prefix: string,
   sandboxGroups?: Iterable<string>,
   customTypes?: ReadonlyMap<string, PolicyTypeDefinition<any, any>>,
+  subcommands?: ReadonlyMap<string, SlashCommandDefinition>,
 ): { value: string; label: string }[] | null {
   const parts = prefix.trimStart().split(/\s+/u);
   const partial = parts.pop()!;
@@ -62,7 +63,18 @@ export function permissionCommandCompletions(
     const filtered = normalized.filter((item) => item.label.startsWith(partial));
     return filtered.length ? filtered : null;
   }
-  const choices = scope === "" ? ["tool", "sandbox", "userShell", ...(customTypes ? [...customTypes.keys()] : []), "yolo", "enforce"]
+  if (parts.length >= 1 && subcommands?.has(parts[0])) {
+    const cmdName = parts[0];
+    const cmdDef = subcommands.get(cmdName)!;
+    const subPrefix = prefix.trimStart().slice(cmdName.length).trimStart();
+    const rawChoices = cmdDef.completions?.(subPrefix) ?? [];
+    const normalized = rawChoices.map((item) => typeof item === "string"
+      ? { value: scope ? `${scope} ${item}` : `${cmdName} ${item}`, label: item }
+      : { value: item.value.startsWith(`${cmdName} `) ? item.value : `${cmdName} ${item.value}`, label: item.label });
+    const filtered = normalized.filter((item) => item.label.startsWith(partial));
+    return filtered.length ? filtered : null;
+  }
+  const choices = scope === "" ? ["tool", "sandbox", "userShell", ...(customTypes ? [...customTypes.keys()] : []), ...(subcommands ? [...subcommands.keys()] : []), "yolo", "enforce"]
     : scope === "tool" ? ["allow", "deny", ...(sandboxGroups ? [...sandboxGroups] : []), "yolo", "enforce"]
     : scope === "userShell" ? ["yolo", "enforce"]
     : scope === "sandbox" ? ["filesystem", "network", "unixSockets", "unauthenticatedSocksProxy", "yolo", "enforce"]
