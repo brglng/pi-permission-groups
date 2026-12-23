@@ -929,7 +929,10 @@ function validateGroupsGraph(
     const location = `groups.${name}`;
     if (group.type === "tool") {
       const checkToolTarget = (pattern: string, dest: string, at: string) => {
-        if (isAction(dest) || reviewers.has(dest)) return;
+        if (isAction(dest)) return;
+        if (reviewers.has(dest) || allRegisteredReviewers.has(dest)) {
+          invalid(at, `tool rule cannot target reviewer ${JSON.stringify(dest)}; use "review" instead`);
+        }
         if (isReadOnlyAction(dest)) invalid(at, `${dest} is only valid in sandbox filesystem rules`);
         if (isPolicyType(dest, registryTypes)) {
           if (dest === "tool") invalid(at, `cycle involving ${JSON.stringify(dest)}`);
@@ -960,7 +963,10 @@ function validateGroupsGraph(
     } else if (group.type === "userShell") {
       const dest = (group as UserShellGroup).target;
       const at = location;
-      if (!isAction(dest) && !reviewers.has(dest)) {
+      if (!isAction(dest)) {
+        if (reviewers.has(dest) || allRegisteredReviewers.has(dest)) {
+          invalid(at, `userShell cannot target reviewer ${JSON.stringify(dest)}; use "review" instead`);
+        }
         if (isPolicyType(dest, registryTypes)) {
           if (dest === "userShell") invalid(at, `cycle involving ${JSON.stringify(dest)}`);
           if (dest === "tool") invalid(at, `userShell cannot route to ${dest} policy ${JSON.stringify(dest)}`);
@@ -982,7 +988,9 @@ function validateGroupsGraph(
             }
             continue;
           }
-          if (reviewers.has(dest)) continue;
+          if (reviewers.has(dest) || allRegisteredReviewers.has(dest)) {
+            invalid(`${location}.${kind}`, `sandbox cannot target reviewer ${JSON.stringify(dest)}; use "review" instead`);
+          }
           if (isPolicyType(dest, registryTypes)) {
             if (dest === "sandbox") invalid(`${location}.${kind}`, `cycle involving ${JSON.stringify(dest)}`);
             if (dest === "tool" || dest === "userShell") {
@@ -1006,7 +1014,10 @@ function validateGroupsGraph(
     } else {
       const terminals = typeTerminalActions(group.type, registryTypes);
       for (const ref of (group as CustomGroup).references) {
-        if (!terminals.has(ref) && !groups.has(ref) && !reviewers.has(ref) && !isPolicyType(ref, registryTypes)) {
+        if (reviewers.has(ref) || allRegisteredReviewers.has(ref)) {
+          invalid(location, `policy cannot target reviewer ${JSON.stringify(ref)}; use "review" instead`);
+        }
+        if (!terminals.has(ref) && !groups.has(ref) && !isPolicyType(ref, registryTypes)) {
           invalid(location, `unknown policy target ${JSON.stringify(ref)}`);
         }
         if (ref === group.type) invalid(location, `cycle involving ${JSON.stringify(ref)}`);
@@ -1322,6 +1333,11 @@ function parseConfig(
     if (!global && inherited) {
       assertProjectDefaultGroupCustomTypesAllowed(defaultGroup, groups, definedGroupNames, projectCompiledTargets, inherited, registryTypes, allowProjectLoosening);
     }
+  } else if (definedGroupNames.size > 0) {
+    defaultGroup = definedGroupNames.values().next().value;
+    if (!global && inherited && defaultGroup !== undefined) {
+      assertProjectDefaultGroupCustomTypesAllowed(defaultGroup, groups, definedGroupNames, projectCompiledTargets, inherited, registryTypes, allowProjectLoosening);
+    }
   }
 
   const allRegisteredReviewers = new Set<string>([...BUILTIN_REVIEWERS, ...registryReviewers.keys()]);
@@ -1488,7 +1504,7 @@ type GroupOrigins = ReadonlyMap<Group, Origin>;
 
 function resolveTools(
   groups: ReadonlyMap<string, Group>,
-  reviewers: ReadonlyMap<string, CompiledReviewer>,
+  _reviewers: ReadonlyMap<string, CompiledReviewer>,
   entry: string | ToolGroup | undefined,
   tool: string,
   input: Record<string, unknown>,
@@ -1562,7 +1578,6 @@ function resolveTools(
   const restrictions = new Map<string, boolean>();
   function potentialRestriction(name: string): boolean {
     if (isAction(name)) return name === "deny" || name === "ask" || name === "review";
-    if (reviewers.has(name)) return true;
     if (isPolicyType(name, registryTypes)) {
       const resolved = resolveBareType(name);
       return resolved !== undefined && potentialRestriction(resolved);
@@ -1633,14 +1648,14 @@ function resolveTools(
           const bucket = singleBucket(decision);
           return { decision: bucket, strictDecision: bucket };
         }
-        const isBareType = !isAction(dest) && !reviewers.has(dest) && isPolicyType(dest, registryTypes);
+        const isBareType = !isAction(dest) && isPolicyType(dest, registryTypes);
         const resolvedDest = isBareType ? (resolveBareType(dest) ?? dest) : dest;
         const targetGroup = !isAction(resolvedDest) ? groups.get(resolvedDest) : undefined;
         // Same-type (tool -> tool): follow reference and compare by specificity.
         if (targetGroup && targetGroup.type === "tool") return choose(resolvedDest, linked);
-        // Terminal action OR cross-type reference (tool -> sandbox / reviewer): terminal outcome for tool type.
+        // Terminal action OR cross-type reference (tool -> sandbox): terminal outcome for tool type.
         const isTerminal = isAction(resolvedDest);
-        const targetType = targetGroup ? targetGroup.type : isBareType ? dest : reviewers.has(resolvedDest) ? "reviewer" : undefined;
+        const targetType = targetGroup ? targetGroup.type : isBareType ? dest : undefined;
         const decision: RankedDecision = {
           target: resolvedDest,
           isTerminal,
@@ -1722,11 +1737,9 @@ function evaluateSandboxInput(cwd: string, sp: SandboxPolicy, input: unknown, po
     const decideSocks = sp.unauthenticatedSocksEndpointDecision(true, "review");
     targetAction = decideSocks ? decideSocks(input.value).action : "review";
   }
-  const isTerm = isAction(targetAction);
   return {
     target: targetAction,
-    isTerminal: isTerm,
-    ...(!isTerm ? { targetType: "reviewer" } : {}),
+    isTerminal: true,
     specificity: [],
     ...(policyName ? { policy: policyName } : {}),
   };
@@ -1801,9 +1814,6 @@ function evaluatePolicyTarget(
       const dest = (group as UserShellGroup).target;
       if (isAction(dest)) {
         return { target: dest, isTerminal: true, specificity: [], origin: origins.get(group)!, group: name };
-      }
-      if (reviewers.has(dest)) {
-        return { target: dest, isTerminal: false, targetType: "reviewer", specificity: [], origin: origins.get(group)!, group: name };
       }
       if (isPolicyType(dest, registryTypes)) {
         const resolved = resolveBareType(dest);
@@ -1898,18 +1908,6 @@ function evaluatePolicyTarget(
             throw new PolicyConfigurationError(
               `Policy ${JSON.stringify(name)} evaluator returned undeclared target ${JSON.stringify(dest)}.`,
             );
-          }
-          if (reviewers.has(dest)) {
-            addToBucket(selected, {
-              target: dest,
-              isTerminal: false,
-              targetType: "reviewer",
-              specificity: candidate.specificity,
-              origin,
-              group: name,
-              ...(candidate.metadata !== undefined ? { metadata: candidate.metadata } : {}),
-            }, preferProject);
-            continue;
           }
           const isBareType = isPolicyType(dest, registryTypes);
           const resolvedDest = isBareType ? (resolveBareType(dest) ?? dest) : dest;
@@ -2109,7 +2107,7 @@ function sandboxPolicy(
   type ResourceDecision = RankedDecision & { action: ResourceAction; exactLiteral?: boolean; selectors?: readonly RuleSelector[] };
   const groupNames = new Map([...groups].map(([name, group]) => [group, name]));
   const permits = (action: ResourceAction | undefined) => action === "allow";
-  const isPromptOrReview = (action: ResourceAction | undefined) => action === "ask" || action === "review" || (action !== undefined && reviewers.has(action));
+  const isPromptOrReview = (action: ResourceAction | undefined) => action === "ask" || action === "review";
 
   function bestResource(selected: ResourceDecision | undefined, decision: ResourceDecision): ResourceDecision {
     if (!selected) return decision;
@@ -2152,13 +2150,12 @@ function sandboxPolicy(
       const origin = group === sessionGroup ? sessionOrigin : origins.get(group)!;
       const toAction = (raw: string): ResourceAction | undefined => kind === "filesystem" && isReadOnlyAction(raw)
         ? (access === "read" ? "allow" : "deny")
-        : isTerminalAction(raw) || reviewers.has(raw) ? raw : undefined;
+        : isTerminalAction(raw) ? raw : undefined;
       const action = toAction(name);
       const selector: RuleSelector | undefined = pattern === undefined ? undefined : [groupNames.get(group) ?? null, pattern];
       if (action) return uncertain && permits(action) ? undefined : {
         target: action,
-        isTerminal: isTerminalAction(action),
-        ...(reviewers.has(action) ? { targetType: "reviewer" } : {}),
+        isTerminal: true,
         action,
         origin,
         specificity,
@@ -2190,21 +2187,6 @@ function sandboxPolicy(
               target: customAction,
               isTerminal: true,
               action: customAction,
-              origin: decidingOrigin,
-              specificity,
-              exactLiteral: !uncertain && exactLiteral,
-              selectors: selector && [selector],
-            };
-            break;
-          }
-          if (evaluated.targetType === "reviewer" && reviewers.has(evaluated.target)) {
-            const decidingGroup = (evaluated.policy ? groups.get(evaluated.policy) : undefined) ?? groups.get(currentTarget);
-            const decidingOrigin = (decidingGroup ? origins.get(decidingGroup) : undefined) ?? origin;
-            decision = {
-              target: evaluated.target,
-              isTerminal: false,
-              targetType: "reviewer",
-              action: evaluated.target,
               origin: decidingOrigin,
               specificity,
               exactLiteral: !uncertain && exactLiteral,
@@ -2449,8 +2431,8 @@ function sandboxPolicy(
     const decisions = subjects.map((path) => pathDecision(path, native, access, false, literalOnly));
     if (decisions.includes("deny")) return "deny";
     if (decisions.includes("ask")) return "ask";
-    const reviewTarget = decisions.find((d) => d === "review" || reviewers.has(d));
-    return reviewTarget ?? decisions[0] ?? "review";
+    if (decisions.includes("review")) return "review";
+    return decisions[0] ?? "review";
   };
   const shippedSocks = builtinSandboxEntry.sandbox.unauthenticatedSocksProxy;
 
@@ -2568,7 +2550,8 @@ function sandboxPolicy(
       });
       if (decisions.includes("deny")) return "deny";
       if (decisions.includes("ask")) return "ask";
-      return decisions.find((d) => d === "review" || reviewers.has(d)) ?? decisions[0] ?? defaultAction;
+      if (decisions.includes("review")) return "review";
+      return decisions[0] ?? defaultAction;
     },
     unauthenticatedSocksEndpointDecision(includeShipped = true, defaultAction: Action = "deny") {
       const socksKind = "unauthenticatedSocksProxy" as const;
@@ -2842,7 +2825,7 @@ export function loadPolicy(cwd: string, trusted: boolean): Policy & { approvalTi
       defaultGroup,
       reviewers,
       reviewerEntry,
-      targetType: (targetName: string): string | undefined => reviewers.has(targetName) ? "reviewer" : groups.get(targetName)?.type,
+      targetType: (targetName: string): string | undefined => groups.get(targetName)?.type,
       sandboxTargets: (): ReadonlySet<string> => sandboxTargetNames,
       userShell: evaluateUserShell,
       defaultSandbox: (session?: SessionRules) => sandboxPolicy(cwd, groups, origins, registryTypes, reviewers, defaultSandboxRoots, preferProject, session, resolveGroupType, defaultGroup),

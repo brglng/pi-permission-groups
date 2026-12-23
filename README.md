@@ -53,7 +53,7 @@ Both files are read on session start and `/reload`. Missing files are fine, but 
 **How rules are resolved:**
 
 1. **Session rules come first:** A matching session rule always overrides configured rules.
-2. **Entry group selection:** `defaultGroup` selects the active entry group: trusted project's `defaultGroup` overrides global's `defaultGroup`, which overrides `"default"`. Evaluating a policy type `<type>` starts at `"<defaultGroup>.<type>"` (for example `default.tool`, `default.userShell`, `default.sandbox`). When a project-defined group omits `<type>`, it routes to the global `<type>` (preserving the project group as the referencing group).
+2. **Entry group selection:** `defaultGroup` selects the active entry group (when omitted, the first group declared in `groups` is used): trusted project's entry group overrides global's, which overrides `"default"`. Evaluating a policy type `<type>` starts at `"<defaultGroup>.<type>"` (for example `default.tool`, `default.userShell`, `default.sandbox`). When a project-defined group omits `<type>`, it routes to the global `<type>` (preserving the project group as the referencing group).
 3. **Specificity across reachable same-type branches:** Within a type, same-type `<group>.<type>` references are followed and all matching outcomes across reachable branches are compared by specificity. The most specific rule wins, even over a broader `deny`. A cross-type reference (such as a `tool` rule targeting a `<group>.sandbox` policy) is a terminal outcome for the originating type—the first reached cross-type target wins, while a more-specific same-type rule still outranks a less-specific cross-type route. If no rule matches (or a non-project `defaultGroup` omits that policy type), undeclared `tool` and `sandbox` rules default to `review`—while `userShell` defaults to `sandbox` (the active group's `sandbox` policy, or an empty sandbox defaulting to `review`), and omitted custom types without `defaultTarget` default to `ask`. Global groups never implicitly fall back to `default.<type>` unless explicitly referenced.
 4. **Tie-breaking at equal specificity:**
    - **Action / route priority:** `deny` > `ask` > `review` > cross-type policy route (e.g. `"default.sandbox"`) > `allow` / `allowRead` (for `sandbox` `filesystem` reads, `allowRead` resolves to `allow`; for writes, it resolves to `deny`)
@@ -93,19 +93,19 @@ Every entry under `groups` declares a named **group** mapping policy **types** d
 - **Built-in types:** `tool`, `userShell`, and `sandbox` (distinct across all groups).
 - **Policy targets (`<group>.<type>` and `<type>` shorthand):** Reference an exact policy as `"<group>.<type>"` (for example `"default.tool"`, `"default.userShell"`, `"default.sandbox"`). Writing a bare known type name `"<type>"` (such as `"sandbox"` inside `"global.tool"` or `"global.userShell"`) routes dynamically back to the referencing group's `"<type>"` (falling back to the global `"<type>"` if the referencing group is a project group that omits `"<type>"`). Neither group names nor type names may contain `.`.
 - **Separate namespaces:** Group names and type names occupy separate namespaces—a group may be named `"tool"` or `"sandbox"` without colliding with the type `"tool"` or `"sandbox"`.
-- **Default entry (`defaultGroup`):** Omitting `defaultGroup` leaves entry selection to the next layer. Omit `groups` if you only need to select an already-defined group.
+- **Default entry (`defaultGroup`):** When `defaultGroup` is omitted, the first group declared in `groups` becomes that file's default group; if `groups` is omitted or empty, entry selection falls through to the next layer. Omit `groups` if you only need to select an already-defined group.
 - **Cross-layer visibility & immutability:** Built-in types (`tool`, `userShell`, `sandbox`), the built-in `"default"` group, 3rd-party registered types and groups, and global groups are all **immutable**—attempting to redefine or add keys to any of them in a later registration or config layer is an error. Trusted project files can reference global, 3rd-party, and built-in `"<group>.<type>"` targets; global files cannot reference project groups.
 - **Route restrictions & validation:** Duplicate definitions, missing references, unknown types, and reference cycles are configuration errors. Built-in `sandbox` policies cannot route to `tool` or `userShell` (directly or indirectly), and may route to `sandbox` or custom API-registered types; `userShell` policies cannot route to `tool` (directly or indirectly), and may route to `userShell`, `sandbox`, or custom API-registered types; `tool` policies can only route to `tool` or `sandbox` (with `sandbox` restricted to supported sandbox-capable tools). Custom API-registered types validate their own routes and may reference built-in or custom targets.
 
 ### Tool Rule Outcomes
 
-Tool rules resolve to a terminal action (`allow`, `ask`, `review`, `deny`), a configured reviewer name (e.g. `"model-reviewer"`, `"pi2.nvim"`), a same-type `tool` group (delegation), or a cross-type `sandbox` group (confined execution). Reserved action names (`allow`, `deny`, `ask`, `review`, `allowRead`) cannot be used as group names under `groups`:
+Tool rules resolve to a terminal action (`allow`, `ask`, `review`, `deny`), a same-type `tool` group (delegation), or a cross-type `sandbox` group (confined execution). Reserved action names (`allow`, `deny`, `ask`, `review`, `allowRead`) cannot be used as group names under `groups`:
 
 | Outcome | Meaning |
 | --- | --- |
 | `allow` | Permit this call and **bypass the sandbox** for canonical tools. |
 | `<sandbox-group>` | Permit tool approval and **run confined** under that `sandbox` group (e.g. `"default.sandbox"`). |
-| `review` / `<reviewer>` | Run the configured [reviewer chain](#reviewers) (or a specific reviewer), falling back as configured. |
+| `review` | Run the configured [reviewer chain](#reviewers), falling back as configured. |
 | `ask` | Require interactive approval directly without invoking reviewers, then continue with any applicable sandbox enforcement (using the active `defaultGroup`'s `sandbox` policy). |
 | `deny` | Block immediately before execution. |
 
@@ -223,7 +223,7 @@ For example, with this global config (assuming no project policy and no symlinks
 
 ### Built-in Policy
 
-The immutable [built-in configuration](extensions/default-config.json) defines `default.tool`, `default.userShell`, and `default.sandbox`, which are selected when neither config file overrides `defaultGroup`, or when reached via explicit delegation. Its optional verified Unix socket and managed SOCKS listener rules are not implicit grants for other sandbox groups.
+The immutable [built-in configuration](extensions/default-config.json) defines `default.tool`, `default.userShell`, and `default.sandbox`, which are selected when neither config file defines a group or overrides `defaultGroup`, or when reached via explicit delegation. Its optional verified Unix socket and managed SOCKS listener rules are not implicit grants for other sandbox groups.
 
 | Tools (`default.tool`) | Default decision |
 | --- | --- |
@@ -352,7 +352,7 @@ Pi's operator shell is controlled by the `userShell` policy type (default entry 
 | `userShell` value | Effect |
 | --- | --- |
 | `<group>.sandbox` or `sandbox` | Wrap without prompting under that `sandbox` policy (bare `sandbox` routes to the referencing group's `sandbox`; explicit `<group>.sandbox` routes to that exact group). |
-| `review` / `<reviewer>` | Invoke the configured [reviewer chain](#reviewers) (or a specific named reviewer), falling back as configured. |
+| `review` | Invoke the configured [reviewer chain](#reviewers), falling back as configured. |
 | `ask` | Prompt for single-command approval (`Allow` / `Deny`); on `Allow`, still run confined inside the sandbox. |
 | `deny` | Block. |
 | `allow` | Run outside the sandbox. |
@@ -588,7 +588,6 @@ Policy rules separate `"review"` from `"ask"`:
 
 - `"ask"` opens the interactive permission prompt directly without invoking any reviewer (and is the only path that can grant session approvals).
 - `"review"` invokes the configured reviewer chain starting at the first entry under top-level `"reviewers"`. When `"reviewers"` is empty (`{}` or `null`), `"review"` falls straight through to `"ask"`.
-- Policy rules can also target a configured reviewer name directly (for example `"edit": "pi2.nvim"`).
 
 Reviewers are configured as a strict single linked list under top-level `"reviewers"`:
 
@@ -647,7 +646,7 @@ This integration requires a pi2.nvim version with the native float, but not its 
 
 ### File Diff Review
 
-`pi2.nvim` is registered as a built-in reviewer (`"pi2.nvim"`) and is the default entry in `extensions/default-config.json` (with `"fallback": "ask"`). When pi2.nvim launches Pi in interactive RPC mode, `"review"` (or `"pi2.nvim"`) for an eligible stock `write` or `edit` opens a Neovim diff review; all other tools or non-pi2 sessions fall back to the configured `fallback`. With filesystem enforcement active, filesystem policy must permit the path before review.
+`pi2.nvim` is registered as a built-in reviewer (`"pi2.nvim"`) and is the default entry in `extensions/default-config.json` (with `"fallback": "ask"`). When pi2.nvim launches Pi in interactive RPC mode, `"review"` for an eligible stock `write` or `edit` opens a Neovim diff review; all other tools or non-pi2 sessions fall back to the configured `fallback`. With filesystem enforcement active, filesystem policy must permit the path before review.
 
 - Accept the proposal as is, accept it with modifications, or reject it; review notes go back to the agent.
 - Neovim reviews a disposable copy. The extension revalidates the actual target and base contents before applying approval, and checks policy again immediately before native file access. These user-space checks are not atomic protection against concurrent filesystem changes.

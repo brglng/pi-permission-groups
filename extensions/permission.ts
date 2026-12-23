@@ -1333,8 +1333,8 @@ async function disposablePreview(guard: NativeGuard) {
   }
 }
 
-function isReviewTarget(action: string | undefined, current: Policy | undefined): action is string {
-  return action === "review" || Boolean(action && current?.reviewers.has(action));
+function isReviewTarget(action: string | undefined, _current?: Policy): action is "review" {
+  return action === "review";
 }
 
 function needsApprovalOrReview(action: string | undefined, current: Policy | undefined): boolean {
@@ -2559,7 +2559,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
             shellTarget = next.target;
             continue;
           }
-          if (res.targetType && res.targetType !== "tool" && res.targetType !== "reviewer") {
+          if (res.targetType && res.targetType !== "tool") {
             shellTarget = res.target;
             continue;
           }
@@ -2575,7 +2575,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
         shellTarget = next.target;
         continue;
       }
-      if (targetType && targetType !== "tool" && targetType !== "sandbox" && targetType !== "reviewer") {
+      if (targetType && targetType !== "tool" && targetType !== "sandbox") {
         if (seenShellRoutes.has(shellTarget)) throw shellError(shellTarget);
         seenShellRoutes.add(shellTarget);
         let next;

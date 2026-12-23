@@ -2446,12 +2446,19 @@ test("specific configured tool arguments coexist with shipped tool rules", () =>
 test("defaultGroup selects one entry group without implicit global or built-in fallback", () => {
   const global = { defaultGroup: "organization", groups: { organization: { tool: { read: "deny", edit: "organization.sandbox" }, sandbox: { network: { "org.example": "deny", "fallback.example": "allow" } } }, contributor: { tool: { read: "allow", write: { "notes.txt": "allow" } }, sandbox: { network: { "org.example": "allow", "shared.example": "allow" } } } } };
   config("global", global);
-  config("project", { groups: { unused: { tool: { read: "allow" } } } });
+  config("project", { groups: {} });
   let policy = loadPolicy(dirs.project, true);
+  assert.equal(policy.defaultGroup, "organization");
   assert.equal(policy("read", {}), "deny");
   assert.equal(policy("edit", {}), "organization.sandbox");
   assert.equal(policy("write", {}), "review");
   assert.equal(policy.defaultSandbox().domain("fallback.example"), "allow");
+
+  config("project", { groups: { firstProject: { tool: { read: "allow" } }, secondProject: { tool: { read: "deny" } } } });
+  policy = loadPolicy(dirs.project, true);
+  assert.equal(policy.defaultGroup, "firstProject");
+  assert.equal(policy("read", {}), "allow");
+  assert.equal(policy("write", {}), "review");
 
   config("project", { defaultGroup: "contributor" });
   policy = loadPolicy(dirs.project, true);
@@ -3910,7 +3917,7 @@ test("userShell resolves defaultGroup per layer and supports ask", () => {
 });
 
 test("userShell resolves same-type and sandbox group references and validates targets", () => {
-  config("global", { groups: { setting: { userShell: "deny" }, chained: { userShell: "setting.userShell" }, customSb: { sandbox: { network: { "fixture.example": "deny" } } }, confinedShell: { userShell: "customSb.sandbox" } } });
+  config("global", { defaultGroup: "default", groups: { setting: { userShell: "deny" }, chained: { userShell: "setting.userShell" }, customSb: { sandbox: { network: { "fixture.example": "deny" } } }, confinedShell: { userShell: "customSb.sandbox" } } });
   config("project", { defaultGroup: "chained" });
   assert.equal(loadPolicy(dirs.project, true).userShell(), "deny");
   assert.equal(loadPolicy(dirs.project, false).userShell(), "default.sandbox");

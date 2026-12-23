@@ -1091,7 +1091,7 @@ test("reviewers linked-list config schema, defaults, fallback validation, cycles
   assert.throws(() => loadPolicy(dirs.project, false), /cycle/);
   config("global", {
     reviewers: { r2: { fallback: "g.tool" } },
-    groups: { g: { tool: { bash: "r2" } } },
+    groups: { g: { tool: { bash: "review" } } },
   });
   assert.throws(() => loadPolicy(dirs.project, false), /cycle/);
 
@@ -1468,7 +1468,6 @@ test("reviewer runtime separates review from ask, chains fallbacks, approves onc
           second_tool: "review",
           prompt_tool: "review",
           direct_ask: "ask",
-          direct_second: "audit.second",
         },
         userShell: "review",
         sandbox: "default.sandbox",
@@ -1530,12 +1529,28 @@ test("reviewer runtime separates review from ask, chains fallbacks, approves onc
   assert.equal(await toolCall("second_tool", {}), undefined);
   assert.deepEqual(calls.map((c) => c.reviewer), ["audit.allowOnce", "audit.second"]);
 
-  // 6. Direct policy target starts at audit.second without calling audit.allowOnce.
-  calls.length = 0;
-  assert.equal(await toolCall("direct_second", {}), undefined);
-  assert.deepEqual(calls.map((c) => c.reviewer), ["audit.second"]);
+  // 6. Policy rules cannot target a named reviewer directly; only "review" is allowed.
+  for (const [label, groupDef] of [
+    ["tool", { tool: { direct_second: "audit.second" } }],
+    ["userShell", { userShell: "audit.second" }],
+    ["sandbox", { sandbox: { network: { "example.com": "audit.second" } } }],
+  ]) {
+    config("global", {
+      defaultGroup: "bad",
+      reviewers: {
+        "audit.allowOnce": { tag: "v1", fallback: "audit.second" },
+        "audit.second": { fallback: "ask" },
+      },
+      groups: { bad: groupDef },
+    });
+    assert.throws(
+      () => loadPolicy(dirs.project, false),
+      /cannot target reviewer "audit\.second"; use "review" instead/,
+      `${label} should reject named reviewer target`,
+    );
+  }
 
-  // 7. Reviewer fallback to <group>.<type> (default.sandbox) routes cleanly.
+  // 7. Reviewer fallback to <group>.<type> (default.sandbox) routes cleanly via "review".
   config("global", {
     defaultGroup: "entry",
     reviewers: {
@@ -1544,7 +1559,7 @@ test("reviewer runtime separates review from ask, chains fallbacks, approves onc
     groups: {
       entry: {
         tool: {
-          read: "audit.toSandbox",
+          read: "review",
         },
         userShell: "review",
         sandbox: "default.sandbox",
@@ -1573,7 +1588,6 @@ test("reviewer runtime separates review from ask, chains fallbacks, approves onc
           second_tool: "review",
           prompt_tool: "review",
           direct_ask: "ask",
-          direct_second: "audit.second",
         },
         userShell: "review",
         sandbox: "default.sandbox",
@@ -1825,7 +1839,7 @@ test("reviewer-selected sandbox is enforced for non-shell tools", async (t) => {
     },
     groups: {
       entry: {
-        tool: { read: "route.strict" },
+        tool: { read: "review" },
         sandbox: {
           filesystem: { ".": "allow", "**": "allow" },
         },
@@ -1999,7 +2013,7 @@ test("changing project defaultGroup cannot bypass custom-type loosening checks",
   );
 });
 
-test("sandbox delegation through a custom type preserves named reviewers", () => {
+test("sandbox delegation through a custom type rejects named reviewers and preserves review", () => {
   registerReviewer({
     name: "net.rev",
     isLooseningGlobal: () => false,
@@ -2028,8 +2042,24 @@ test("sandbox delegation through a custom type preserves named reviewers", () =>
       },
     },
   });
+  assert.throws(() => loadPolicy(dirs.project, false), /policy cannot target reviewer "net\.rev"; use "review" instead/);
+
+  config("global", {
+    defaultGroup: "entry",
+    reviewers: {
+      "net.rev": { fallback: "ask" },
+    },
+    groups: {
+      entry: {
+        netGate: { target: "review" },
+        sandbox: {
+          network: { "example.com": "entry.netGate" },
+        },
+      },
+    },
+  });
   const policy = loadPolicy(dirs.project, false);
-  assert.equal(policy.defaultSandbox().domain("example.com"), "net.rev");
+  assert.equal(policy.defaultSandbox().domain("example.com"), "review");
 });
 
 test("late reviewer registration restores both policy enforcement and review() runner", async (t) => {
@@ -2505,13 +2535,13 @@ test("userShell defaults to referencing group's sandbox when omitted and support
   policy = loadPolicy(dirs.project, true);
   assert.equal(policy.userShell(), "proj.sandbox");
 
-  // 4. userShell supports "review", named reviewers, and delegation to review/reviewer targets.
+  // 4. userShell supports "review" and delegation to "review", and rejects named reviewers.
   config("global", {
     defaultGroup: "global",
     reviewers: { "shell-rev": { fallback: "ask" } },
     groups: {
       global: { userShell: "review", sandbox: { network: "allow" } },
-      namedRev: { userShell: "shell-rev" },
+      reviewDeleg: { userShell: "global.userShell" },
     },
   });
   config("project", {
@@ -2527,13 +2557,21 @@ test("userShell defaults to referencing group's sandbox when omitted and support
   config("project", {
     defaultGroup: "proj",
     groups: {
-      proj: { userShell: "namedRev.userShell", sandbox: { network: "deny" } },
+      proj: { userShell: "reviewDeleg.userShell", sandbox: { network: "deny" } },
     },
   });
   policy = loadPolicy(dirs.project, true);
-  assert.equal(policy.userShell(), "shell-rev");
-  assert.equal(policy.evaluate("userShell", {})?.target, "shell-rev");
-  assert.equal(policy.evaluate("userShell", {})?.targetType, "reviewer");
+  assert.equal(policy.userShell(), "review");
+  assert.equal(policy.evaluate("userShell", {})?.target, "review");
+
+  config("global", {
+    defaultGroup: "badRevShell",
+    reviewers: { "shell-rev": { fallback: "ask" } },
+    groups: {
+      badRevShell: { userShell: "shell-rev" },
+    },
+  });
+  assert.throws(() => loadPolicy(dirs.project, false), /userShell cannot target reviewer "shell-rev"; use "review" instead/);
 
   // 5. userShell still rejects routing to bare "tool" or "<group>.tool".
   config("global", {
@@ -3071,4 +3109,68 @@ test("user_bash routes through custom policy type to allow, deny, review, sandbo
   assert.equal(decisions.length, 1);
   assert.equal(decisions[0].decision, "deny");
   assert.equal(decisions[0].source, "error");
+});
+
+test("omitted defaultGroup selects the first declared group and still enforces project loosening checks", () => {
+  registerType({
+    ...createPrefixType("guarded"),
+    isLooseningGlobal: (projectCompiled, globalCompiled) => {
+      if (!globalCompiled) return false;
+      return !projectCompiled.some(([k, v]) => k === "secret" && v === "deny");
+    },
+  });
+
+  // 1. Global with omitted defaultGroup and empty groups falls through to built-in "default".
+  config("global", { groups: {} });
+  assert.equal(loadPolicy(dirs.project, false).defaultGroup, "default");
+
+  // 2. Global with omitted defaultGroup selects the first declared group.
+  config("global", {
+    groups: {
+      firstGlobal: { tool: { read: "allow" }, guarded: { secret: "deny" } },
+      secondGlobal: { tool: { read: "deny" } },
+    },
+  });
+  let policy = loadPolicy(dirs.project, false);
+  assert.equal(policy.defaultGroup, "firstGlobal");
+  assert.equal(policy("read", {}), "allow");
+
+  // 3. Project with omitted defaultGroup and empty/omitted groups inherits global's defaultGroup.
+  config("project", { groups: {} });
+  policy = loadPolicy(dirs.project, true);
+  assert.equal(policy.defaultGroup, "firstGlobal");
+
+  // 4. Project with omitted defaultGroup selects its first declared group.
+  config("project", {
+    groups: {
+      firstProject: { tool: { write: "allow" } },
+      secondProject: { tool: { write: "deny" } },
+    },
+  });
+  policy = loadPolicy(dirs.project, true);
+  assert.equal(policy.defaultGroup, "firstProject");
+  assert.equal(policy("write", {}), "allow");
+
+  // 5. Explicit defaultGroup still takes precedence over first declared group.
+  config("project", {
+    defaultGroup: "secondProject",
+    groups: {
+      firstProject: { tool: { write: "allow" } },
+      secondProject: { tool: { write: "deny" } },
+    },
+  });
+  policy = loadPolicy(dirs.project, true);
+  assert.equal(policy.defaultGroup, "secondProject");
+  assert.equal(policy("write", {}), "deny");
+
+  // 6. Implicit project defaultGroup cannot bypass custom-type loosening checks.
+  config("project", {
+    groups: {
+      looseProject: { guarded: { secret: "allow" } },
+    },
+  });
+  assert.throws(
+    () => loadPolicy(dirs.project, true),
+    /project config loosens global policy for type "guarded"/,
+  );
 });

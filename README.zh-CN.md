@@ -53,7 +53,7 @@
 **规则判定流程：**
 
 1. **会话规则优先：** 只要命中了临时会话规则，就一定覆盖配置文件中的规则。
-2. **入口组选择：** `defaultGroup` 指定当前生效的入口组：受信任项目中的 `defaultGroup` 覆盖全局配置中的 `defaultGroup`，全局配置再覆盖 `"default"`。评估任意策略类型 `<type>` 时从 `"<defaultGroup>.<type>"` 开始（例如 `default.tool`、`default.userShell`、`default.sandbox`）。若项目定义的组省略了某个 `<type>`，则自动路由到全局的 `<type>`（并保留该项目组作为引用方组）。
+2. **入口组选择：** `defaultGroup` 指定当前生效的入口组（省略时默认使用 `groups` 中声明的第一个组）：受信任项目的入口组覆盖全局配置的入口组，全局配置再覆盖 `"default"`。评估任意策略类型 `<type>` 时从 `"<defaultGroup>.<type>"` 开始（例如 `default.tool`、`default.userShell`、`default.sandbox`）。若项目定义的组省略了某个 `<type>`，则自动路由到全局的 `<type>`（并保留该项目组作为引用方组）。
 3. **同类型可达分支按具体程度裁决：** 在同一策略类型内，会沿同类型 `<group>.<type>` 引用递归遍历，并将所有可达且命中的候选结果按具体程度统一比较，最具体的规则胜出（哪怕另一条更宽泛的规则是 `deny`）。跨类型引用（例如 `tool` 规则指向一个 `<group>.sandbox` 策略）对发起类型来说就是终结结果——最先到达的跨类型目标胜出，而更具体的同类型规则仍优先于较宽泛的跨类型路由。如果没有任何规则命中（或非项目 `defaultGroup` 省略了该策略类型），未声明的 `tool` 与 `sandbox` 规则默认回退为 `review`；`userShell` 默认回退为 `sandbox`（即当前组的 `sandbox` 策略，若未定义则为空沙箱且未声明资源默认 `review`）；未配置 `defaultTarget` 的自定义类型省略时默认回退为 `ask`。全局组除非显式引用，否则绝不会隐式回退到 `default.<type>`。
 4. **具体程度相同时的决胜顺序：**
    - **动作 / 路由优先级：** `deny` > `ask` > `review` > 跨类型策略路由（如 `"default.sandbox"`）> `allow` / `allowRead`（在 `sandbox` 的 `filesystem` 中，`allowRead` 读取时解析为 `allow`、写入时解析为 `deny`）
@@ -93,19 +93,19 @@
 - **内置策略类型：** `tool`、`userShell`、`sandbox`（策略类型名在所有组之间全局唯一）。
 - **策略目标（`<group>.<type>` 与 `<type>` 简写）：** 通过 `"<group>.<type>"` 精确引用指定组的策略（如 `"default.tool"`、`"default.userShell"`、`"default.sandbox"`）。当规则动作写成不含 `.` 的已知策略类型名 `"<type>"`（例如在 `"global.tool"` 或 `"global.userShell"` 中写 `"sandbox"`）时，会动态路由回引用方组的 `"<type>"`（若引用方为项目组且省略了该 `"<type>"`，则继续回退到全局的 `"<type>"`）。组名和策略类型名均不得包含 `.`。
 - **独立命名空间：** 组名与策略类型名处于相互独立的命名空间中——你可以定义一个名为 `"tool"` 或 `"sandbox"` 的组，而不会与内置策略类型 `"tool"` 或 `"sandbox"` 冲突。
-- **默认入口（`defaultGroup`）：** 省略 `defaultGroup` 会把入口选择权交给下一层。如果只是想切换到已经定义好的组，可以省略 `groups`。
+- **默认入口（`defaultGroup`）：** 省略 `defaultGroup` 时，默认使用 `groups` 中声明的第一个组；若未声明 `groups` 或为空，则把入口选择权交给下一层。如果只是想切换到已经定义好的组，可以省略 `groups`。
 - **跨层可见性与不可变性：** 内置策略类型（`tool`、`userShell`、`sandbox`）、内置 `"default"` 组、第三方注册的策略类型与组以及全局组均**不可变**——在后续注册或下层配置中尝试重定义或扩展已有组都会报错。受信任的项目配置可以引用全局、第三方和内置的 `"<group>.<type>"` 目标；全局配置不能引用项目组。
 - **路由限制与配置校验：** 重复定义、引用不存在的目标、未知策略类型或循环引用都会触发配置错误。内置 `sandbox` 策略不得路由到 `tool` 或 `userShell`（无论直接还是间接），但可路由到 `sandbox` 或自定义策略类型；`userShell` 策略不得路由到 `tool`（无论直接还是间接），但可路由到 `userShell`、`sandbox` 或自定义策略类型；`tool` 策略只能路由到 `tool` 或 `sandbox`（且仅受支持的沙箱工具才能路由到 `sandbox`）。通过 API 注册的自定义类型由扩展自行校验路由约束，可引用内置或自定义目标。
 
 ### 工具规则结果
 
-工具规则可以解析为终结动作（`allow`、`ask`、`review`、`deny`）、已配置的审查器名称（如 `"model-reviewer"`、`"pi2.nvim"`）、同类型 `tool` 组（委托），或跨类型 `sandbox` 组（沙箱执行）。保留动作名（`allow`、`deny`、`ask`、`review`、`allowRead`）不能用作 `groups` 下的组名：
+工具规则可以解析为终结动作（`allow`、`ask`、`review`、`deny`）、同类型 `tool` 组（委托），或跨类型 `sandbox` 组（沙箱执行）。保留动作名（`allow`、`deny`、`ask`、`review`、`allowRead`）不能用作 `groups` 下的组名：
 
 | 结果 | 含义 |
 | --- | --- |
 | `allow` | 允许此次调用，并对原名工具**绕过沙箱**。 |
 | `<sandbox-group>` | 跳过工具审批，并在该 `sandbox` 组的沙箱约束下**受限运行**（例如 `"default.sandbox"`）。 |
-| `review` / `<reviewer>` | 交由已配置的[审查器链](#审查器reviewers)（或指定审查器）审批，未决时按配置回退。 |
+| `review` | 交由已配置的[审查器链](#审查器reviewers)审批，未决时按配置回退。 |
 | `ask` | 跳过审查器直接要求人工审批，通过后继续执行适用的沙箱限制（使用当前 `defaultGroup` 的 `sandbox` 策略）。 |
 | `deny` | 在执行前直接拦截。 |
 
@@ -223,7 +223,7 @@
 
 ### 内置策略
 
-不可修改的[内置配置](extensions/default-config.json)定义了 `default.tool`、`default.userShell` 和 `default.sandbox`，会在两个配置文件都未覆盖 `defaultGroup` 时启用，也可以通过显式委托进入。其中可选的已验证 Unix 套接字规则和托管 SOCKS 监听规则，不会隐式授予其他沙箱组。
+不可修改的[内置配置](extensions/default-config.json)定义了 `default.tool`、`default.userShell` 和 `default.sandbox`，会在两个配置文件都未定义组且未覆盖 `defaultGroup` 时启用，也可以通过显式委托进入。其中可选的已验证 Unix 套接字规则和托管 SOCKS 监听规则，不会隐式授予其他沙箱组。
 
 | 工具（`default.tool`） | 默认判定 |
 | --- | --- |
@@ -352,7 +352,7 @@ Pi 中手动执行的 `!` / `!!` 命令由独立的 `userShell` 策略类型控�
 | `userShell` 取值 | 效果 |
 | --- | --- |
 | `<group>.sandbox` 或 `sandbox` | 不弹窗，在指定的 `sandbox` 策略约束下运行（裸 `sandbox` 路由回引用方组的 `sandbox`；显式 `<group>.sandbox` 路由到精确组）。 |
-| `review` / `<reviewer>` | 交由已配置的[审查器链](#审查器reviewers)（或指定审查器）审批，未决时按配置回退。 |
+| `review` | 交由已配置的[审查器链](#审查器reviewers)审批，未决时按配置回退。 |
 | `ask` | 弹窗要求单次命令审批（`Allow` / `Deny`）；选择 `Allow` 后仍在沙箱约束下受限运行。 |
 | `deny` | 直接拦截。 |
 | `allow` | 在沙箱外运行。 |
@@ -588,7 +588,6 @@ Pi 可能会在一批工具调用实际开始前就先把它们全部批准。
 
 - `"ask"` 不经过任何审查器，直接弹出人工审批（也是唯一可以授予会话级授权的路径）。
 - `"review"` 从顶层 `"reviewers"` 的第一个条目开始依次调用审查器链。当 `"reviewers"` 为空（`{}` 或 `null`）时，`"review"` 直接回退到 `"ask"`。
-- 策略规则也可以直接指向某个已配置的审查器名称（例如 `"edit": "pi2.nvim"`）。
 
 审查器在顶层 `"reviewers"` 下以严格单链表形式配置：
 
@@ -647,7 +646,7 @@ Pi 可能会在一批工具调用实际开始前就先把它们全部批准。
 
 ### 文件差异审查
 
-`pi2.nvim` 已注册为内置审查器（`"pi2.nvim"`），也是 `extensions/default-config.json` 中的默认入口（`"fallback": "ask"`）。当 pi2.nvim 以交互式 RPC 模式启动 Pi 时，对符合条件的原生 `write` 或 `edit` 触发 `"review"`（或 `"pi2.nvim"`）会打开 Neovim 差异审查；其他工具或非 pi2 会话会回退到配置的 `fallback`。启用文件系统强制执行时，路径必须先通过文件系统策略检查才会进入审查。
+`pi2.nvim` 已注册为内置审查器（`"pi2.nvim"`），也是 `extensions/default-config.json` 中的默认入口（`"fallback": "ask"`）。当 pi2.nvim 以交互式 RPC 模式启动 Pi 时，对符合条件的原生 `write` 或 `edit` 触发 `"review"` 会打开 Neovim 差异审查；其他工具或非 pi2 会话会回退到配置的 `fallback`。启用文件系统强制执行时，路径必须先通过文件系统策略检查才会进入审查。
 
 - 你可以按原样接受、修改后接受，或直接拒绝；审查备注会回传给 Agent。
 - Neovim 审查的是临时副本。扩展在应用审批结果前会重新核对真实目标和基础内容，并在执行原生文件访问前再次检查策略。这些用户态检查不是原子操作，不能防备并发文件系统变更。
