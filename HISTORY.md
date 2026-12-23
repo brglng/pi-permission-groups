@@ -3,6 +3,11 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.27.0
+
+- Disallow targeting named `<reviewer>` entries directly from policy rules (`tool`, `userShell`, `sandbox`, and custom policy types); only `"review"` is allowed to invoke the configured reviewer chain.
+- Default an omitted `defaultGroup` to the first group declared in `groups` (falling through to the next layer only when `groups` is omitted or empty), while continuing to enforce project custom-type loosening checks on the selected entry group.
+
 ## 0.26.0
 
 - Move the default configuration path to `config/permission-groups.json` (both `<agent-dir>/config/permission-groups.json` and `.pi/config/permission-groups.json`), falling back to the legacy `extensions/pi-permission-groups/config.json` path when the new file does not exist.

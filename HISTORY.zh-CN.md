@@ -2,6 +2,11 @@
 
 每一条记录都汇总了对应版本的需求与设计要点。新版本添加在最上方。
 
+## 0.27.0
+
+- 禁止在策略规则（`tool`、`userShell`、`sandbox` 及自定义策略类型）中直接指向具名 `<reviewer>`；仅允许使用 `"review"` 调用已配置的审查器链。
+- 当省略 `defaultGroup` 时，默认以 `groups` 中声明的第一个组作为该层的默认入口组（仅在未声明 `groups` 或为空时交由下一层决定），并对隐式选中的项目入口组继续执行自定义策略类型放松校验。
+
 ## 0.26.0
 
 - 将默认配置文件路径迁移至 `config/permission-groups.json`（同时适用于 `<agent-dir>/config/permission-groups.json` 与 `.pi/config/permission-groups.json`），当新路径不存在时回退读取旧路径 `extensions/pi-permission-groups/config.json`。
