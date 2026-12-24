@@ -10,9 +10,9 @@ import { Type, type TSchema } from "typebox";
 import { createBashToolDefinition, createPowerShellToolDefinition, SettingsManager, createEditToolDefinition, createWriteToolDefinition, createReadToolDefinition, createFindToolDefinition, createGrepToolDefinition, createLsToolDefinition, detectSupportedImageMimeTypeFromFile, formatReadLineRange, ToolExecutionComponent, type EditToolDetails, type ExtensionAPI, type ExtensionContext, type MessageUpdateEvent, type ToolCallEvent, type ToolCallEventResult, type ToolDefinition, type ToolInfo, type ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { applySessionRuleUpdate, emptySessionRules, isRecord, loadPolicy, pathSubject, PolicyConfigurationError, supportsPathRules, type Policy, type SandboxPolicy } from "./policy.ts";
 import { _registerEventPayload, _resetRegistryForReload, _setActiveRuntimeState, _setEnforcementRefresher, _setReviewRunner, getEnforcement, listReviewers, listSlashCommands, listTypes, registrationAPI, type PermissionDecisionEvent, type PermissionDecisionSource, type ReviewChainResult, type ReviewContext, type ReviewerDefinition, type ReviewOptions, type ReviewOutcome, type ReviewRequest, type SlashCommandDefinition } from "./api.ts";
-import { createModelReviewer, createModelReviewerSlashCommand, extractModelReviewerRecords, MODEL_REVIEWER_DETAILS_KEY, ModelReviewerWidgetController, notifyModelReviewerResult, renderModelReviewerToolResultComponent, resolveModelReviewerDisplayModel, type ModelReviewerConfig, type ModelReviewerResultRecord, type ModelReviewerWidgetEvent } from "./model-reviewer.ts";
+import { createAiReviewer, createAiReviewerSlashCommand, extractAiReviewerRecords, AI_REVIEWER_DETAILS_KEY, AiReviewerWidgetController, notifyAiReviewerResult, renderAiReviewerToolResultComponent, resolveAiReviewerDisplayModel, type AiReviewerConfig, type AiReviewerResultRecord, type AiReviewerWidgetEvent } from "./ai-reviewer.ts";
 
-import { notifyModelReviewerWidget, requestCanonicalLease, requestScopedApproval, requestSessionState, serveApprovals, type ApprovalRequest, type CanonicalLeaseRequest, type FilesystemPromptCapabilities, type ScopedApprovalReply } from "./approval-relay.ts";
+import { notifyAiReviewerWidget, requestCanonicalLease, requestScopedApproval, requestSessionState, serveApprovals, type ApprovalRequest, type CanonicalLeaseRequest, type FilesystemPromptCapabilities, type ScopedApprovalReply } from "./approval-relay.ts";
 import { domainHost, filesystemPattern, filesystemPaths, isWithin, nativeAbsolutePath, nativeFilesystemPaths, nativePathVariants } from "./sandbox-policy.ts";
 import { filesystemGrantKey, matchesFilesystemGrant, matchesToolGrant, socksListenerGrantKey, permissionCommandCompletions, sessionCommandWords, updateEnforcement, type ApprovalScope, type FilesystemApprovalScope, type SessionGrant, type SessionState, type SocksListenerApprovalScope, type ToolGrant } from "./session-state.ts";
 import { buildSandboxFilesystem, findSandboxPowerShell, requireExactMacOSFilesystem, sandboxedBash, sandboxPowerShellCommand, sandboxFailureDiagnostic, SandboxBackendError, SandboxExecutorError, SandboxFilesystemGrantError, SandboxFilesystemPolicyError, shellGrantTarget, type ExactMacOSFilesystem, type FilesystemGrant, type SandboxFilesystemDiagnostic, type SandboxProcessStatus } from "./sandbox-runtime.ts";
@@ -1341,12 +1341,12 @@ function needsApprovalOrReview(action: string | undefined, current: Policy | und
   return action === "ask" || isReviewTarget(action, current);
 }
 
-const modelReviewerWidget = new ModelReviewerWidgetController();
-let activeModelReviewerResultRecorder: ((record: ModelReviewerResultRecord) => void) | undefined;
-let activeModelReviewerWidgetRelay: ((event: ModelReviewerWidgetEvent) => void) | undefined;
-const modelReviewer = createModelReviewer(modelReviewerWidget, {
-  recordReviewResult: (record) => activeModelReviewerResultRecorder?.(record),
-  onWidgetEvent: (event) => activeModelReviewerWidgetRelay?.(event),
+const aiReviewerWidget = new AiReviewerWidgetController();
+let activeAiReviewerResultRecorder: ((record: AiReviewerResultRecord) => void) | undefined;
+let activeAiReviewerWidgetRelay: ((event: AiReviewerWidgetEvent) => void) | undefined;
+const aiReviewer = createAiReviewer(aiReviewerWidget, {
+  recordReviewResult: (record) => activeAiReviewerResultRecorder?.(record),
+  onWidgetEvent: (event) => activeAiReviewerWidgetRelay?.(event),
 });
 
 const pi2NvimReviewer: ReviewerDefinition<Record<string, unknown>> = {
@@ -1394,8 +1394,8 @@ async function runReviewerChain(
     const current = step.name;
     const definition = current === "pi2.nvim"
       ? pi2NvimReviewer
-      : current === "model-reviewer"
-        ? modelReviewer
+      : current === "ai-reviewer"
+        ? aiReviewer
         : registered.get(current);
     if (!definition) {
       return { decision: "deny", reviewer: current, reason: `Reviewer ${JSON.stringify(current)} is not registered.` };
@@ -1547,34 +1547,34 @@ export async function authorizeSocksListener(endpoint: string, tool: string, cwd
 export default function permission(pi: ExtensionAPI) {
   let readyEmitted = false;
   let lastPolicyContext: { cwd: string; trusted: boolean } | undefined;
-  const modelReviewerResults = new Map<string, ModelReviewerResultRecord[]>();
-  activeModelReviewerResultRecorder = (record) => {
+  const aiReviewerResults = new Map<string, AiReviewerResultRecord[]>();
+  activeAiReviewerResultRecorder = (record) => {
     if (!record.toolCallId) return;
-    const list = modelReviewerResults.get(record.toolCallId) ?? [];
+    const list = aiReviewerResults.get(record.toolCallId) ?? [];
     list.push(record);
-    modelReviewerResults.set(record.toolCallId, list);
+    aiReviewerResults.set(record.toolCallId, list);
   };
   pi.on("tool_result", (event) => {
-    const records = modelReviewerResults.get(event.toolCallId);
+    const records = aiReviewerResults.get(event.toolCallId);
     if (!records || records.length === 0) return;
     if (event.details === undefined) {
-      return { details: { [MODEL_REVIEWER_DETAILS_KEY]: records } };
+      return { details: { [AI_REVIEWER_DETAILS_KEY]: records } };
     }
     if (isRecord(event.details)) {
-      return { details: { ...event.details, [MODEL_REVIEWER_DETAILS_KEY]: records } };
+      return { details: { ...event.details, [AI_REVIEWER_DETAILS_KEY]: records } };
     }
   });
   pi.registerToolRenderer?.((_toolName, next) => {
     const renderer = next();
     const downstream = renderer?.renderResult;
     const renderResult: NonNullable<ToolRenderers["renderResult"]> = (result, options, theme, context) => {
-      const persisted = extractModelReviewerRecords(result.details);
-      const records = persisted.length > 0 ? persisted : (modelReviewerResults.get(context.toolCallId) ?? []);
-      const state = (context.state ?? {}) as { __modelReviewerBase?: Component };
+      const persisted = extractAiReviewerRecords(result.details);
+      const records = persisted.length > 0 ? persisted : (aiReviewerResults.get(context.toolCallId) ?? []);
+      const state = (context.state ?? {}) as { __aiReviewerBase?: Component };
       const base = downstream
-        ? downstream(result, options, theme, { ...context, lastComponent: state.__modelReviewerBase })
+        ? downstream(result, options, theme, { ...context, lastComponent: state.__aiReviewerBase })
         : undefined;
-      if (base) state.__modelReviewerBase = base;
+      if (base) state.__aiReviewerBase = base;
       if (records.length === 0) {
         if (base) return base;
         const output = (result.content ?? [])
@@ -1610,14 +1610,14 @@ export default function permission(pi: ExtensionAPI) {
           container.addChild(new Text(text, 0, 0));
         }
       }
-      container.addChild(renderModelReviewerToolResultComponent(records, theme));
+      container.addChild(renderAiReviewerToolResultComponent(records, theme));
       return container;
     };
     return renderer ? { ...renderer, renderResult } : { renderResult };
   });
-  const modelReviewerSubcommand = createModelReviewerSlashCommand(() => modelReviewer.lastAuditPath());
+  const aiReviewerSubcommand = createAiReviewerSlashCommand(() => aiReviewer.lastAuditPath());
   const activeSlashCommands = (): ReadonlyMap<string, SlashCommandDefinition> => {
-    const map = new Map<string, SlashCommandDefinition>([["model-reviewer", modelReviewerSubcommand]]);
+    const map = new Map<string, SlashCommandDefinition>([["ai-reviewer", aiReviewerSubcommand]]);
     for (const [name, def] of listSlashCommands()) map.set(name, def);
     return map;
   };
@@ -1742,13 +1742,13 @@ export default function permission(pi: ExtensionAPI) {
     return { outcome: "deny" };
   }
 
-  function syncModelReviewerWidget(ctx: ExtensionContext | undefined, activePolicy: Policy | undefined): void {
-    let compiled: ModelReviewerConfig | undefined;
+  function syncAiReviewerWidget(ctx: ExtensionContext | undefined, activePolicy: Policy | undefined): void {
+    let compiled: AiReviewerConfig | undefined;
     if (activePolicy) {
       for (const chain of activePolicy.reviewerChains.values()) {
         for (const step of chain.steps) {
-          if (step.name === "model-reviewer") {
-            const cfg = step.config as ModelReviewerConfig;
+          if (step.name === "ai-reviewer") {
+            const cfg = step.config as AiReviewerConfig;
             if (!cfg.widgetAutoHide) {
               compiled = cfg;
               break;
@@ -1760,9 +1760,9 @@ export default function permission(pi: ExtensionAPI) {
     }
     if (ctx?.hasUI && compiled && !compiled.widgetAutoHide) {
       const reviewCtx = makeReviewContext(ctx, ctx.cwd);
-      modelReviewerWidget.idle(reviewCtx, resolveModelReviewerDisplayModel(reviewCtx, compiled));
+      aiReviewerWidget.idle(reviewCtx, resolveAiReviewerDisplayModel(reviewCtx, compiled));
     } else {
-      modelReviewerWidget.reset(ctx?.ui);
+      aiReviewerWidget.reset(ctx?.ui);
     }
   }
 
@@ -1804,7 +1804,7 @@ export default function permission(pi: ExtensionAPI) {
       }
       return res;
     } : undefined);
-    syncModelReviewerWidget(lastReviewContext, policy);
+    syncAiReviewerWidget(lastReviewContext, policy);
   }
 
   function reloadPolicy(cwd: string, trusted: boolean, notify?: (msg: string) => void) {
@@ -3202,8 +3202,8 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
   pi.on("session_start", (event, ctx) => {
     lastReviewContext = ctx;
     pi2RpcSession = ctx.mode === "rpc" && Boolean(process.env.PI_NVIM_SCOPE_FILE);
-    activeModelReviewerWidgetRelay = isChild && parent
-      ? (widgetEvent) => { void notifyModelReviewerWidget(parent, route(), widgetEvent); }
+    activeAiReviewerWidgetRelay = isChild && parent
+      ? (widgetEvent) => { void notifyAiReviewerWidget(parent, route(), widgetEvent); }
       : undefined;
     installCanonicalWrappersOnNextRun = true;
     const manager = ctx.sessionManager;
@@ -3243,7 +3243,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     const trusted = ctx.isProjectTrusted?.() === true;
     lastPolicyContext = { cwd: ctx.cwd, trusted };
     reloadPolicy(ctx.cwd, trusted, ctx.hasUI ? (msg) => ctx.ui.notify(msg, "error") : undefined);
-    syncModelReviewerWidget(ctx, policy);
+    syncAiReviewerWidget(ctx, policy);
     aliases = ctx.sessionManager ? [ctx.sessionManager.getSessionId(), ctx.sessionManager.getSessionFile()]
       .filter((id): id is string => Boolean(id)) : [];
     transitionClosed = false;
@@ -3365,16 +3365,16 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
           ...(!ctx.hasUI && { approvalUnavailable: true as const }) };
       }, undefined, (widgetEvent, previousRoute) => {
         if (isChild) {
-          if (parent) void notifyModelReviewerWidget(parent, route(previousRoute), widgetEvent);
+          if (parent) void notifyAiReviewerWidget(parent, route(previousRoute), widgetEvent);
           return;
         }
         if (!ctx.hasUI) return;
         const reviewCtx = makeReviewContext(ctx, ctx.cwd);
         if (widgetEvent.phase === "begin") {
-          modelReviewerWidget.beginRemote(reviewCtx, widgetEvent.reviewId, widgetEvent.kind, widgetEvent.target, widgetEvent.model);
+          aiReviewerWidget.beginRemote(reviewCtx, widgetEvent.reviewId, widgetEvent.kind, widgetEvent.target, widgetEvent.model);
         } else {
-          modelReviewerWidget.finishRemote(reviewCtx, widgetEvent.reviewId, widgetEvent);
-          notifyModelReviewerResult(reviewCtx, {
+          aiReviewerWidget.finishRemote(reviewCtx, widgetEvent.reviewId, widgetEvent);
+          notifyAiReviewerResult(reviewCtx, {
             outcome: widgetEvent.outcome,
             kind: widgetEvent.kind,
             target: widgetEvent.target,
@@ -3397,10 +3397,10 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
       if (aliases.length) automaticAliasesOnReload.set(ctx.sessionManager, { sessionId: ctx.sessionManager.getSessionId(), aliases });
     }
     _resetRegistryForReload();
-    modelReviewerWidget.reset(ctx?.ui);
-    activeModelReviewerResultRecorder = undefined;
-    activeModelReviewerWidgetRelay = undefined;
-    modelReviewerResults.clear();
+    aiReviewerWidget.reset(ctx?.ui);
+    activeAiReviewerResultRecorder = undefined;
+    activeAiReviewerWidgetRelay = undefined;
+    aiReviewerResults.clear();
     transitionClosed = true;
     if (!isChild) canonicalVersion(canonicalAuthority);
     sandboxSession.abort();
@@ -4056,9 +4056,9 @@ Registered parameter schema for ${alias}: ${schema}`;
     const { message } = event;
     if (message.role !== "toolResult") return;
     const isApprovedDiff = approvedDiffs.delete(message.toolCallId);
-    const records = modelReviewerResults.get(message.toolCallId);
+    const records = aiReviewerResults.get(message.toolCallId);
     const existingDetails = (message as { details?: unknown }).details;
-    const hasPersisted = extractModelReviewerRecords(existingDetails).length > 0;
+    const hasPersisted = extractAiReviewerRecords(existingDetails).length > 0;
     const attachDetails = Boolean(
       records && records.length > 0 && !hasPersisted &&
       (existingDetails === undefined || isRecord(existingDetails)),
@@ -4072,7 +4072,7 @@ Registered parameter schema for ${alias}: ${schema}`;
           ? {
               details: {
                 ...(isRecord(existingDetails) ? existingDetails : {}),
-                [MODEL_REVIEWER_DETAILS_KEY]: records,
+                [AI_REVIEWER_DETAILS_KEY]: records,
               },
             }
           : {}),

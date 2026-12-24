@@ -1010,7 +1010,7 @@ test("buildSandboxNetwork detects pinned and local support for scoped SOCKS and 
 
 test("shipped optional socket configuration requires its declaring group's environment allowlist", (t) => {
   const { root } = fixture(t);
-  for (const file of ["api.ts", "model-reviewer.ts", "policy.ts", "path-globs.ts", "sandbox-policy.ts"]) {
+  for (const file of ["api.ts", "ai-reviewer.ts", "policy.ts", "path-globs.ts", "sandbox-policy.ts"]) {
     copyFileSync(new URL(`../extensions/${file}`, import.meta.url), join(root, file));
   }
   symlinkSync(new URL("../node_modules", import.meta.url), join(root, "node_modules"));

@@ -89,10 +89,6 @@ export type PolicyGroupInput = {
   [policyType: string]: unknown;
 };
 
-export type RegisterGroupOptions = {
-  owner: string | symbol;
-};
-
 export type EvaluationResult = {
   target: string;
   isTerminal: boolean;
@@ -258,7 +254,8 @@ export type ReviewOptions = {
 export type PolicyRegistrationAPI = {
   registerType<TCompiled = unknown, TInput = unknown>(definition: PolicyTypeDefinition<TCompiled, TInput>): void;
   registerTypes(definitions: readonly PolicyTypeDefinition<any, any>[]): void;
-  registerGroup(name: string, definition: PolicyGroupInput, options: RegisterGroupOptions): void;
+  registerGroup(name: string, definition: PolicyGroupInput): void;
+  registerGroups(groups: Readonly<Record<string, PolicyGroupInput>>): void;
   registerReviewer<TConfig = unknown>(definition: ReviewerDefinition<TConfig>): void;
   registerReviewers(definitions: readonly ReviewerDefinition<any>[]): void;
   listReviewers(): ReadonlyMap<string, ReviewerDefinition<any>>;
@@ -266,32 +263,21 @@ export type PolicyRegistrationAPI = {
   registerSlashCommands(definitions: readonly SlashCommandDefinition[]): void;
   listSlashCommands(): ReadonlyMap<string, SlashCommandDefinition>;
   review(request: ReviewRequest, options?: ReviewOptions): Promise<ReviewChainResult>;
-  createRegistrar(owner: string | symbol): ScopedPolicyRegistrationAPI;
   getActivePolicy(): ActivePolicyView | undefined;
   getEnforcement(): Readonly<Record<string, boolean>>;
   getLiveEnforcement(signal?: AbortSignal): Promise<Readonly<Record<string, boolean>>>;
   isTypeEnforced(typeName: string): boolean;
 };
 
-export type ScopedPolicyRegistrationAPI = {
-  registerType<TCompiled = unknown, TInput = unknown>(definition: PolicyTypeDefinition<TCompiled, TInput>): void;
-  registerTypes(definitions: readonly PolicyTypeDefinition<any, any>[]): void;
-  registerGroup(name: string, definition: PolicyGroupInput): void;
-  registerReviewer<TConfig = unknown>(definition: ReviewerDefinition<TConfig>): void;
-  registerReviewers(definitions: readonly ReviewerDefinition<any>[]): void;
-  registerSlashCommand(definition: SlashCommandDefinition): void;
-  registerSlashCommands(definitions: readonly SlashCommandDefinition[]): void;
-};
-
 export const BUILTIN_POLICY_TYPES: ReadonlySet<string> = new Set(["tool", "userShell", "sandbox"]);
 export const BUILTIN_GROUPS: ReadonlySet<string> = new Set(Object.keys(defaultConfig.groups));
-export const BUILTIN_REVIEWERS: ReadonlySet<string> = new Set(["pi2.nvim", "model-reviewer"]);
+export const BUILTIN_REVIEWERS: ReadonlySet<string> = new Set(["pi2.nvim", "ai-reviewer"]);
 export const BUILTIN_REVIEWER_CHAINS: ReadonlySet<string> = new Set(Object.keys(defaultConfig.groups.default.reviewerChains));
-export const BUILTIN_SLASH_COMMANDS: ReadonlySet<string> = new Set(["model-reviewer"]);
+export const BUILTIN_SLASH_COMMANDS: ReadonlySet<string> = new Set(["ai-reviewer"]);
 const RESERVED_GROUP_NAMES = new Set(["allow", "deny", "ask", "allowRead", "__proto__", "constructor", "prototype", "*", "**"]);
 const RESERVED_TYPE_KEYS = new Set(["allowedEnvironmentVariables", "reviewerChains", "allow", "deny", "ask", "allowRead", "filesystem", "network", "__proto__", "constructor", "prototype", "*", "**", "^", "$"]);
 const RESERVED_REVIEWER_NAMES = new Set(["^", "$", "__proto__", "constructor", "prototype"]);
-const RESERVED_SLASH_COMMAND_NAMES = new Set(["tool", "sandbox", "userShell", "yolo", "enforce", "model-reviewer", "__proto__", "constructor", "prototype"]);
+const RESERVED_SLASH_COMMAND_NAMES = new Set(["tool", "sandbox", "userShell", "yolo", "enforce", "ai-reviewer", "__proto__", "constructor", "prototype"]);
 const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 const REGISTRY_SYMBOL = Symbol.for("@brglng/pi-permission-groups:registry");
@@ -299,7 +285,6 @@ const REGISTRY_SYMBOL = Symbol.for("@brglng/pi-permission-groups:registry");
 type MutableRegistry = {
   types: Map<string, PolicyTypeDefinition<any, any>>;
   groups: Map<string, PolicyGroupInput>;
-  groupOwners: Map<string | symbol, string>;
   reviewers: Map<string, ReviewerDefinition<any>>;
   slashCommands: Map<string, SlashCommandDefinition>;
   activePolicy?: ActivePolicyView;
@@ -336,7 +321,7 @@ function assertValidTarget(name: unknown, kind: string): asserts name is string 
 function getMutableRegistry(): MutableRegistry {
   const globalStore = globalThis as typeof globalThis & { [REGISTRY_SYMBOL]?: MutableRegistry };
   const existing = globalStore[REGISTRY_SYMBOL];
-  if (existing && existing.types instanceof Map && existing.groups instanceof Map && existing.groupOwners instanceof Map) {
+  if (existing && existing.types instanceof Map && existing.groups instanceof Map) {
     if (!(existing.reviewers instanceof Map)) existing.reviewers = new Map();
     if (!(existing.slashCommands instanceof Map)) existing.slashCommands = new Map();
     return existing;
@@ -344,7 +329,6 @@ function getMutableRegistry(): MutableRegistry {
   const created: MutableRegistry = {
     types: new Map(),
     groups: new Map(),
-    groupOwners: new Map(),
     reviewers: new Map(),
     slashCommands: new Map(),
   };
@@ -578,13 +562,17 @@ function validateTypeDefinition(definition: unknown, pendingNames?: ReadonlySet<
   });
 }
 
-function validateGroupDefinition(name: unknown, definition: unknown): [string, PolicyGroupInput] {
+function validateGroupDefinition(
+  name: unknown,
+  definition: unknown,
+  pending?: ReadonlySet<string>,
+): [string, PolicyGroupInput] {
   assertValidSegment(name, "group name");
   if (RESERVED_GROUP_NAMES.has(name)) {
     throw new Error(`groups.${name}: ${JSON.stringify(name)} is reserved and cannot be declared as a group`);
   }
   const registry = getMutableRegistry();
-  if (BUILTIN_GROUPS.has(name) || registry.groups.has(name)) {
+  if (BUILTIN_GROUPS.has(name) || registry.groups.has(name) || pending?.has(name)) {
     throw new Error(`groups.${name}: cannot redefine group ${JSON.stringify(name)}`);
   }
   if (!isPlainObject(definition)) {
@@ -654,27 +642,29 @@ export function registerTypes(definitions: readonly PolicyTypeDefinition<any, an
   }
 }
 
-function assertValidOwner(owner: unknown): asserts owner is string | symbol {
-  if (typeof owner === "symbol") return;
-  if (typeof owner === "string" && owner.trim() && !owner.includes("\0")) return;
-  throw new Error("registerGroup: expected a non-empty string or symbol owner");
-}
-
 export function registerGroup(
   name: string,
   definition: PolicyGroupInput,
-  options: RegisterGroupOptions,
 ): void {
-  const owner = isPlainObject(options) ? options.owner : undefined;
-  assertValidOwner(owner);
-  const registry = getMutableRegistry();
-  if (registry.groupOwners.has(owner)) {
-    const existing = registry.groupOwners.get(owner)!;
-    throw new Error(`extension has already registered group ${JSON.stringify(existing)}; an extension may register only one group`);
-  }
   const [validName, validated] = validateGroupDefinition(name, definition);
-  registry.groups.set(validName, validated);
-  registry.groupOwners.set(owner, validName);
+  getMutableRegistry().groups.set(validName, validated);
+}
+
+export function registerGroups(groups: Readonly<Record<string, PolicyGroupInput>>): void {
+  if (!isPlainObject(groups)) {
+    throw new Error("registerGroups: expected an object mapping group names to definitions");
+  }
+  const pending = new Set<string>();
+  const validated: [string, PolicyGroupInput][] = [];
+  for (const [name, definition] of Object.entries(groups)) {
+    const [validName, item] = validateGroupDefinition(name, definition, pending);
+    pending.add(validName);
+    validated.push([validName, item]);
+  }
+  const registry = getMutableRegistry();
+  for (const [validName, item] of validated) {
+    registry.groups.set(validName, item);
+  }
 }
 
 export function registerReviewer<TConfig = unknown>(
@@ -710,21 +700,6 @@ export async function review(request: ReviewRequest, options?: ReviewOptions): P
     return { decision: "ask" };
   }
   return runner(request, options);
-}
-
-export function createRegistrar(owner: string | symbol): ScopedPolicyRegistrationAPI {
-  assertValidOwner(owner);
-  return Object.freeze({
-    registerType,
-    registerTypes,
-    registerGroup(name: string, definition: PolicyGroupInput) {
-      registerGroup(name, definition, { owner });
-    },
-    registerReviewer,
-    registerReviewers,
-    registerSlashCommand,
-    registerSlashCommands,
-  });
 }
 
 export function getActivePolicy(): ActivePolicyView | undefined {
@@ -769,9 +744,6 @@ export function _registerEventPayload(
   if (!isPlainObject(payload)) {
     throw new Error("pi-permission-groups:register: expected a plain object payload");
   }
-  if (payload.owner !== undefined) {
-    assertValidOwner(payload.owner);
-  }
   const registry = getMutableRegistry();
   const pendingTypes = new Set<string>();
   const validatedTypes: PolicyTypeDefinition<any, any>[] = [];
@@ -809,23 +781,22 @@ export function _registerEventPayload(
       validatedSlashCommands.push(item);
     }
   }
-  let validatedGroup: [string, PolicyGroupInput, string | symbol] | undefined;
-  if (payload.group !== undefined) {
-    if (!isPlainObject(payload.group) || typeof payload.group.name !== "string" || !isPlainObject(payload.group.definition)) {
-      throw new Error("pi-permission-groups:register: expected group to be { name: string, definition: object }");
+  const pendingGroups = new Set<string>();
+  const validatedGroups: [string, PolicyGroupInput][] = [];
+  if (payload.groups !== undefined) {
+    if (!isPlainObject(payload.groups)) {
+      throw new Error("pi-permission-groups:register: expected groups to be an object mapping group names to definitions");
     }
-    assertValidOwner(payload.owner);
-    if (registry.groupOwners.has(payload.owner)) {
-      const existing = registry.groupOwners.get(payload.owner)!;
-      throw new Error(`extension has already registered group ${JSON.stringify(existing)}; an extension may register only one group`);
-    }
-    const [validName, validated] = validateGroupDefinition(payload.group.name, payload.group.definition);
-    for (const key of Object.keys(validated)) {
-      if (key !== "allowedEnvironmentVariables" && pendingReviewers.has(`${validName}.${key}`)) {
-        throw new Error(`groups.${validName}.${key}: conflicts with reviewer ${JSON.stringify(`${validName}.${key}`)}`);
+    for (const [name, definition] of Object.entries(payload.groups)) {
+      const [validName, validated] = validateGroupDefinition(name, definition, pendingGroups);
+      for (const key of Object.keys(validated)) {
+        if (key !== "allowedEnvironmentVariables" && key !== "reviewerChains" && pendingReviewers.has(`${validName}.${key}`)) {
+          throw new Error(`groups.${validName}.${key}: conflicts with reviewer ${JSON.stringify(`${validName}.${key}`)}`);
+        }
       }
+      pendingGroups.add(validName);
+      validatedGroups.push([validName, validated]);
     }
-    validatedGroup = [validName, validated, payload.owner];
   }
   for (const item of validatedTypes) {
     registry.types.set(item.name, item);
@@ -836,9 +807,8 @@ export function _registerEventPayload(
   for (const item of validatedSlashCommands) {
     registry.slashCommands.set(item.name, item);
   }
-  if (validatedGroup) {
-    registry.groups.set(validatedGroup[0], validatedGroup[1]);
-    registry.groupOwners.set(validatedGroup[2], validatedGroup[0]);
+  for (const [validName, validated] of validatedGroups) {
+    registry.groups.set(validName, validated);
   }
   if (validateAfterCommit) {
     try {
@@ -853,9 +823,8 @@ export function _registerEventPayload(
       for (const item of validatedSlashCommands) {
         registry.slashCommands.delete(item.name);
       }
-      if (validatedGroup) {
-        registry.groups.delete(validatedGroup[0]);
-        registry.groupOwners.delete(validatedGroup[2]);
+      for (const [validName] of validatedGroups) {
+        registry.groups.delete(validName);
       }
       throw error;
     }
@@ -866,7 +835,6 @@ export function _resetRegistryForReload(): void {
   const registry = getMutableRegistry();
   registry.types.clear();
   registry.groups.clear();
-  registry.groupOwners.clear();
   registry.reviewers.clear();
   registry.slashCommands.clear();
   registry.activePolicy = undefined;
@@ -912,6 +880,7 @@ export const registrationAPI: PolicyRegistrationAPI = Object.freeze({
   registerType,
   registerTypes,
   registerGroup,
+  registerGroups,
   registerReviewer,
   registerReviewers,
   listReviewers,
@@ -919,7 +888,6 @@ export const registrationAPI: PolicyRegistrationAPI = Object.freeze({
   registerSlashCommands,
   listSlashCommands,
   review,
-  createRegistrar,
   getActivePolicy,
   getEnforcement,
   getLiveEnforcement,

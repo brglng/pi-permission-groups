@@ -7,14 +7,14 @@ import { isApprovalScope, isSessionState, type ApprovalScope, type SessionState 
 
 export type FilesystemPromptCapabilities = { writeTarget: boolean; dirRead: boolean; dirWrite: boolean };
 export type RelayReviewNote = { reviewer?: string; reason?: string };
-export type ModelReviewerWidgetRelayUsage = {
+export type AiReviewerWidgetRelayUsage = {
   input?: number;
   output?: number;
   cacheRead?: number;
   cacheWrite?: number;
   totalTokens?: number;
 };
-export type ModelReviewerWidgetRelayEvent =
+export type AiReviewerWidgetRelayEvent =
   | {
       phase: "begin";
       reviewId: string;
@@ -30,7 +30,7 @@ export type ModelReviewerWidgetRelayEvent =
       target?: string;
       rationale?: string;
       model: string;
-      usage?: ModelReviewerWidgetRelayUsage;
+      usage?: AiReviewerWidgetRelayUsage;
       durationMs: number;
       attempts: number;
       autoHide?: boolean;
@@ -103,7 +103,7 @@ function validReviewNote(value: unknown): value is RelayReviewNote {
     (value.reviewer === undefined || typeof value.reviewer === "string");
 }
 
-function validWidgetUsage(value: unknown): value is ModelReviewerWidgetRelayUsage {
+function validWidgetUsage(value: unknown): value is AiReviewerWidgetRelayUsage {
   if (!isRecord(value)) return false;
   for (const key of ["input", "output", "cacheRead", "cacheWrite", "totalTokens"] as const) {
     const field = value[key];
@@ -112,7 +112,7 @@ function validWidgetUsage(value: unknown): value is ModelReviewerWidgetRelayUsag
   return true;
 }
 
-function validWidgetEvent(value: unknown): value is ModelReviewerWidgetRelayEvent {
+function validWidgetEvent(value: unknown): value is AiReviewerWidgetRelayEvent {
   if (!isRecord(value)) return false;
   if (typeof value.reviewId !== "string" || !value.reviewId) return false;
   if (typeof value.kind !== "string" || !value.kind) return false;
@@ -279,7 +279,7 @@ export function serveApprovals(aliases: string[], timeoutMs: number,
   approve: (request: ApprovalRequest, signal: AbortSignal) => Promise<ScopedApprovalReply>,
   state?: (route: string[], signal: AbortSignal) => Promise<SessionState | undefined>,
   canonicalLease?: (request: CanonicalLeaseRequest) => boolean,
-  onWidgetEvent?: (event: ModelReviewerWidgetRelayEvent, route: string[]) => void) {
+  onWidgetEvent?: (event: AiReviewerWidgetRelayEvent, route: string[]) => void) {
   const listeners = [...new Set(aliases)].flatMap((alias) => {
     const path = address(alias);
     if (!path) return [];
@@ -320,7 +320,7 @@ export function serveApprovals(aliases: string[], timeoutMs: number,
           finish(canonicalLease({ type: value.type, token: value.token, version: value.version }));
           return;
         }
-        if (value.type === "model-reviewer-widget") {
+        if (value.type === "ai-reviewer-widget") {
           if (!onWidgetEvent || !routeValid(value.route, aliases) || !validWidgetEvent(value.event)) {
             socket.destroy(); return;
           }
@@ -526,8 +526,8 @@ export function requestScopedApproval(parent: string, request: ApprovalRequest, 
   });
 }
 
-export function notifyModelReviewerWidget(parent: string, route: string[], event: ModelReviewerWidgetRelayEvent): Promise<boolean> {
-  const connection = connect(parent, { type: "model-reviewer-widget", route, event }, stateTimeoutMs);
+export function notifyAiReviewerWidget(parent: string, route: string[], event: AiReviewerWidgetRelayEvent): Promise<boolean> {
+  const connection = connect(parent, { type: "ai-reviewer-widget", route, event }, stateTimeoutMs);
   if (!connection) return Promise.resolve(false);
   const { socket } = connection;
   return new Promise((resolve) => {

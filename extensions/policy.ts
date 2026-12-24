@@ -15,7 +15,7 @@ import {
   type ReviewerDefinition,
   type Specificity,
 } from "./api.ts";
-import { isModelReviewerLooseningGlobal, validateModelReviewerConfig, type ModelReviewerConfig } from "./model-reviewer.ts";
+import { isAiReviewerLooseningGlobal, validateAiReviewerConfig, type AiReviewerConfig } from "./ai-reviewer.ts";
 import { pathGlobMatcher } from "./path-globs.ts";
 import {
   ancestorDistance,
@@ -667,9 +667,9 @@ function parseSingleReviewerStep(
   if (!isBuiltin && !def) invalid(location, `unknown reviewer ${JSON.stringify(name)}`);
   if (!isRecord(rawEntry)) invalid(location, "expected an object");
   let config: unknown = rawEntry;
-  if (name === "model-reviewer") {
+  if (name === "ai-reviewer") {
     try {
-      config = validateModelReviewerConfig(rawEntry, { location, name });
+      config = validateAiReviewerConfig(rawEntry, { location, name });
     } catch (error) {
       invalid(location, error instanceof Error ? error.message : String(error));
     }
@@ -689,11 +689,11 @@ function reviewerLooseningChecker(
   name: string,
   registryReviewers: ReadonlyMap<string, ReviewerDefinition<any>>,
 ): ((projectConfig: unknown, globalConfig: unknown, ctx: { location: string; name: string }) => boolean) | undefined {
-  if (name === "model-reviewer") {
+  if (name === "ai-reviewer") {
     return (projectConfig, globalConfig) =>
-      isModelReviewerLooseningGlobal(
-        projectConfig as ModelReviewerConfig,
-        globalConfig as ModelReviewerConfig | undefined,
+      isAiReviewerLooseningGlobal(
+        projectConfig as AiReviewerConfig,
+        globalConfig as AiReviewerConfig | undefined,
       );
   }
   if (name === "pi2.nvim") {
@@ -714,42 +714,26 @@ function isReviewerChainLoosening(
   if (!projectChain || !globalChain) return true;
   const pSteps = projectChain.steps;
   const gSteps = globalChain.steps;
-  if (pSteps.length > gSteps.length) return true;
+  if (pSteps.length !== gSteps.length) return true;
 
-  const stepNotLoosening = (pStep: CompiledReviewerStep, gStep: CompiledReviewerStep): boolean => {
-    if (pStep.name !== gStep.name) return false;
+  for (let i = 0; i < pSteps.length; i++) {
+    const pStep = pSteps[i]!;
+    const gStep = gSteps[i]!;
+    if (pStep.name !== gStep.name) return true;
     const checker = reviewerLooseningChecker(pStep.name, registryReviewers ?? emptyRegistryReviewers);
-    if (typeof checker !== "function") return false;
+    if (typeof checker !== "function") return true;
     try {
       const loosens = checker(pStep.config, gStep.config, {
         location: `reviewerChains.${projectChainName}.${pStep.name}`,
         name: pStep.name,
       });
-      return typeof loosens === "boolean" && !loosens;
+      if (typeof loosens !== "boolean" || loosens) return true;
     } catch {
-      return false;
+      return true;
     }
-  };
+  }
 
-  const memo = new Map<number, boolean>();
-  const canMatch = (pi: number, gi: number): boolean => {
-    if (pi === pSteps.length) return true;
-    if (pSteps.length - pi > gSteps.length - gi) return false;
-    const key = pi * (gSteps.length + 1) + gi;
-    const cached = memo.get(key);
-    if (cached !== undefined) return cached;
-    let matched = false;
-    for (let j = gi; j <= gSteps.length - (pSteps.length - pi); j++) {
-      if (stepNotLoosening(pSteps[pi]!, gSteps[j]!) && canMatch(pi + 1, j + 1)) {
-        matched = true;
-        break;
-      }
-    }
-    memo.set(key, matched);
-    return matched;
-  };
-
-  return !canMatch(0, 0);
+  return false;
 }
 
 type RawReviewerChain = {

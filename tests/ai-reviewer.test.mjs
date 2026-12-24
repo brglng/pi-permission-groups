@@ -9,30 +9,29 @@ import { stripVTControlCharacters } from "node:util";
 import {
   BUILTIN_REVIEWERS,
   BUILTIN_SLASH_COMMANDS,
-  createRegistrar,
   listSlashCommands,
   registerSlashCommand,
 } from "../extensions/api.ts";
 import {
-  appendModelReviewerAudit,
-  buildModelReviewerClassifierContext,
-  buildModelReviewerPayload,
-  createModelReviewer,
-  createModelReviewerSlashCommand,
-  DEFAULT_MODEL_REVIEWER_CONFIG,
+  appendAiReviewerAudit,
+  buildAiReviewerClassifierContext,
+  buildAiReviewerPayload,
+  createAiReviewer,
+  createAiReviewerSlashCommand,
+  DEFAULT_AI_REVIEWER_CONFIG,
   estimateReviewerTokens,
-  extractModelReviewerRecords,
-  isModelReviewerLooseningGlobal,
-  MODEL_REVIEWER_DETAILS_KEY,
-  ModelReviewerWidgetController,
+  extractAiReviewerRecords,
+  isAiReviewerLooseningGlobal,
+  AI_REVIEWER_DETAILS_KEY,
+  AiReviewerWidgetController,
   parseClassifierDecision,
-  parseModelReviewerDecision,
-  readModelReviewerAuditEntries,
-  renderModelReviewerToolResultComponent,
+  parseAiReviewerDecision,
+  readAiReviewerAuditEntries,
+  renderAiReviewerToolResultComponent,
   sanitizeAuditText,
-  validateModelReviewerConfig,
-} from "../extensions/model-reviewer.ts";
-import { notifyModelReviewerWidget, requestSessionState, serveApprovals } from "../extensions/approval-relay.ts";
+  validateAiReviewerConfig,
+} from "../extensions/ai-reviewer.ts";
+import { notifyAiReviewerWidget, requestSessionState, serveApprovals } from "../extensions/approval-relay.ts";
 import permission from "../extensions/permission.ts";
 import { emptySessionRules, loadPolicy } from "../extensions/policy.ts";
 
@@ -50,7 +49,6 @@ function clearRegistry() {
   if (registry) {
     registry.types.clear();
     registry.groups.clear();
-    registry.groupOwners.clear();
     registry.reviewers?.clear();
     registry.slashCommands?.clear();
     registry.activePolicy = undefined;
@@ -72,7 +70,7 @@ beforeEach((t) => {
   const resolvedTmp = realpathSync(tmpdir());
   const tempBase = resolvedTmp === "/tmp" || resolvedTmp.startsWith("/tmp/") || resolvedTmp === "/private/tmp" || resolvedTmp.startsWith("/private/tmp/")
     ? homedir() : tmpdir();
-  const root = realpathSync(mkdtempSync(join(tempBase, ".pi-model-reviewer-test-")));
+  const root = realpathSync(mkdtempSync(join(tempBase, ".pi-ai-reviewer-test-")));
   dirs = { agent: join(root, "agent"), project: join(root, "project") };
   mkdirSync(dirs.project, { recursive: true });
   process.env[agentDirKey] = dirs.agent;
@@ -125,26 +123,26 @@ function makeCtx(overrides = {}) {
   };
 }
 
-test("model-reviewer config defaults (timeoutMs=300000, retries=10) and validation inside loadPolicy", () => {
-  assert.equal(BUILTIN_REVIEWERS.has("model-reviewer"), true);
-  assert.equal(BUILTIN_SLASH_COMMANDS.has("model-reviewer"), true);
-  assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.timeoutMs, 300_000);
-  assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.maxTokens, 1_024);
-  assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.maxContextTokens, 500_000);
-  assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.maxContextBytes, 240_000);
-  assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.retries, 10);
-  assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.model, "current");
-  assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.modelType, "auto");
-  assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.retryDelayMs, 1000);
-  assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.widgetAutoHide, false);
-  assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.widgetIdleDelayMs, 8_000);
+test("ai-reviewer config defaults (timeoutMs=300000, retries=10) and validation inside loadPolicy", () => {
+  assert.equal(BUILTIN_REVIEWERS.has("ai-reviewer"), true);
+  assert.equal(BUILTIN_SLASH_COMMANDS.has("ai-reviewer"), true);
+  assert.equal(DEFAULT_AI_REVIEWER_CONFIG.timeoutMs, 300_000);
+  assert.equal(DEFAULT_AI_REVIEWER_CONFIG.maxTokens, 1_024);
+  assert.equal(DEFAULT_AI_REVIEWER_CONFIG.maxContextTokens, 500_000);
+  assert.equal(DEFAULT_AI_REVIEWER_CONFIG.maxContextBytes, 240_000);
+  assert.equal(DEFAULT_AI_REVIEWER_CONFIG.retries, 10);
+  assert.equal(DEFAULT_AI_REVIEWER_CONFIG.model, "current");
+  assert.equal(DEFAULT_AI_REVIEWER_CONFIG.modelType, "auto");
+  assert.equal(DEFAULT_AI_REVIEWER_CONFIG.retryDelayMs, 1000);
+  assert.equal(DEFAULT_AI_REVIEWER_CONFIG.widgetAutoHide, false);
+  assert.equal(DEFAULT_AI_REVIEWER_CONFIG.widgetIdleDelayMs, 8_000);
 
-  const cfg = validateModelReviewerConfig({}, { location: "reviewers.model-reviewer", name: "model-reviewer" });
-  assert.deepEqual(cfg, DEFAULT_MODEL_REVIEWER_CONFIG);
+  const cfg = validateAiReviewerConfig({}, { location: "reviewers.ai-reviewer", name: "ai-reviewer" });
+  assert.deepEqual(cfg, DEFAULT_AI_REVIEWER_CONFIG);
 
-  const custom = validateModelReviewerConfig(
+  const custom = validateAiReviewerConfig(
     { model: "openai/gpt-5", thinkingLevel: "high", retries: 15, retryDelayMs: 250, timeoutMs: 30000, failureMode: "fallback", auditFile: "/tmp/a.jsonl" },
-    { location: "reviewers.model-reviewer", name: "model-reviewer" },
+    { location: "reviewers.ai-reviewer", name: "ai-reviewer" },
   );
   assert.equal(custom.model, "openai/gpt-5");
   assert.equal(custom.thinkingLevel, "high");
@@ -154,80 +152,80 @@ test("model-reviewer config defaults (timeoutMs=300000, retries=10) and validati
   assert.equal(custom.failureMode, "fallback");
 
   assert.throws(
-    () => validateModelReviewerConfig({ reviewFileEdits: true }, { location: "reviewers.model-reviewer", name: "model-reviewer" }),
-    /unknown model-reviewer configuration key/,
+    () => validateAiReviewerConfig({ reviewFileEdits: true }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }),
+    /unknown ai-reviewer configuration key/,
   );
-  const classifierCfg = validateModelReviewerConfig(
+  const classifierCfg = validateAiReviewerConfig(
     { model: "openai/gpt-6-luna", modelType: "classifier", minConfidence: 0.85 },
-    { location: "reviewers.model-reviewer", name: "model-reviewer" },
+    { location: "reviewers.ai-reviewer", name: "ai-reviewer" },
   );
   assert.equal(classifierCfg.modelType, "classifier");
   assert.equal(classifierCfg.minConfidence, 0.85);
   assert.throws(
-    () => validateModelReviewerConfig({ modelType: "classifier" }, { location: "reviewers.model-reviewer", name: "model-reviewer" }),
+    () => validateAiReviewerConfig({ modelType: "classifier" }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }),
     /cannot be used with model "current"/,
   );
   assert.throws(
-    () => validateModelReviewerConfig({ modelType: "image" }, { location: "reviewers.model-reviewer", name: "model-reviewer" }),
+    () => validateAiReviewerConfig({ modelType: "image" }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }),
     /modelType: expected one of/,
   );
   assert.throws(
-    () => validateModelReviewerConfig({ minConfidence: 1.5 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }),
+    () => validateAiReviewerConfig({ minConfidence: 1.5 }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }),
     /minConfidence: expected a finite number between 0 and 1/,
   );
-  const customBudget = validateModelReviewerConfig(
+  const customBudget = validateAiReviewerConfig(
     { maxContextTokens: 120_000, maxContextBytes: 180_000 },
-    { location: "reviewers.model-reviewer", name: "model-reviewer" },
+    { location: "reviewers.ai-reviewer", name: "ai-reviewer" },
   );
   assert.equal(customBudget.maxContextTokens, 120_000);
   assert.equal(customBudget.maxContextBytes, 180_000);
   assert.throws(
-    () => validateModelReviewerConfig({ maxContextTokens: 0 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }),
+    () => validateAiReviewerConfig({ maxContextTokens: 0 }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }),
     /maxContextTokens: expected a positive integer/,
   );
   assert.throws(
-    () => validateModelReviewerConfig({ maxContextBytes: 0 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }),
+    () => validateAiReviewerConfig({ maxContextBytes: 0 }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }),
     /maxContextBytes: expected a positive integer/,
   );
   assert.throws(
-    () => validateModelReviewerConfig({ maxContextBytes: -10 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }),
+    () => validateAiReviewerConfig({ maxContextBytes: -10 }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }),
     /maxContextBytes: expected a positive integer/,
   );
   assert.throws(
-    () => validateModelReviewerConfig({ maxContextBytes: 1.5 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }),
+    () => validateAiReviewerConfig({ maxContextBytes: 1.5 }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }),
     /maxContextBytes: expected a positive integer/,
   );
   assert.equal(custom.auditFile, "/tmp/a.jsonl");
 
-  assert.throws(() => validateModelReviewerConfig({ unknownKey: 1 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }), /unknown model-reviewer configuration key/);
-  assert.throws(() => validateModelReviewerConfig({ reasoning: "low" }, { location: "reviewers.model-reviewer", name: "model-reviewer" }), /unknown model-reviewer configuration key/);
-  assert.throws(() => validateModelReviewerConfig({ thinkingLevel: "invalid" }, { location: "reviewers.model-reviewer", name: "model-reviewer" }), /thinkingLevel: expected one of/);
+  assert.throws(() => validateAiReviewerConfig({ unknownKey: 1 }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }), /unknown ai-reviewer configuration key/);
+  assert.throws(() => validateAiReviewerConfig({ reasoning: "low" }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }), /unknown ai-reviewer configuration key/);
+  assert.throws(() => validateAiReviewerConfig({ thinkingLevel: "invalid" }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }), /thinkingLevel: expected one of/);
   assert.equal(
-    validateModelReviewerConfig({ widgetAutoHide: true, widgetIdleDelayMs: 5000 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }).widgetIdleDelayMs,
+    validateAiReviewerConfig({ widgetAutoHide: true, widgetIdleDelayMs: 5000 }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }).widgetIdleDelayMs,
     5000,
   );
-  assert.throws(() => validateModelReviewerConfig({ widgetAutoHide: "yes" }, { location: "reviewers.model-reviewer", name: "model-reviewer" }), /widgetAutoHide: expected a boolean/);
-  assert.throws(() => validateModelReviewerConfig({ widgetIdleDelayMs: -1 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }), /widgetIdleDelayMs: expected a non-negative integer/);
-  assert.throws(() => validateModelReviewerConfig({ widgetIdleDelayMs: 1.5 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }), /widgetIdleDelayMs: expected a non-negative integer/);
-  assert.throws(() => validateModelReviewerConfig({ retries: -1 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }), /non-negative integer/);
-  assert.throws(() => validateModelReviewerConfig({ retryDelayMs: -5 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }), /non-negative integer/);
+  assert.throws(() => validateAiReviewerConfig({ widgetAutoHide: "yes" }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }), /widgetAutoHide: expected a boolean/);
+  assert.throws(() => validateAiReviewerConfig({ widgetIdleDelayMs: -1 }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }), /widgetIdleDelayMs: expected a non-negative integer/);
+  assert.throws(() => validateAiReviewerConfig({ widgetIdleDelayMs: 1.5 }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }), /widgetIdleDelayMs: expected a non-negative integer/);
+  assert.throws(() => validateAiReviewerConfig({ retries: -1 }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }), /non-negative integer/);
+  assert.throws(() => validateAiReviewerConfig({ retryDelayMs: -5 }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }), /non-negative integer/);
   assert.equal(
-    validateModelReviewerConfig({ timeoutMs: 2_147_483_647, retryDelayMs: 2_147_483_647, widgetIdleDelayMs: 2_147_483_647 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }).timeoutMs,
+    validateAiReviewerConfig({ timeoutMs: 2_147_483_647, retryDelayMs: 2_147_483_647, widgetIdleDelayMs: 2_147_483_647 }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }).timeoutMs,
     2_147_483_647,
   );
   assert.throws(
-    () => validateModelReviewerConfig({ timeoutMs: 2_147_483_648 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }),
+    () => validateAiReviewerConfig({ timeoutMs: 2_147_483_648 }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }),
     /timeoutMs: expected a positive integer <= 2147483647/,
   );
   assert.throws(
-    () => validateModelReviewerConfig({ retryDelayMs: 2_147_483_648 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }),
+    () => validateAiReviewerConfig({ retryDelayMs: 2_147_483_648 }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }),
     /retryDelayMs: expected a non-negative integer <= 2147483647/,
   );
   assert.throws(
-    () => validateModelReviewerConfig({ widgetIdleDelayMs: 2_147_483_648 }, { location: "reviewers.model-reviewer", name: "model-reviewer" }),
+    () => validateAiReviewerConfig({ widgetIdleDelayMs: 2_147_483_648 }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }),
     /widgetIdleDelayMs: expected a non-negative integer <= 2147483647/,
   );
-  assert.throws(() => validateModelReviewerConfig({ failureMode: "ask" }, { location: "reviewers.model-reviewer", name: "model-reviewer" }), /"deny" or "fallback"/);
+  assert.throws(() => validateAiReviewerConfig({ failureMode: "ask" }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }), /"deny" or "fallback"/);
 
   const configPath = join(dirs.agent, "config", "permission-groups.json");
   mkdirSync(dirname(configPath), { recursive: true });
@@ -239,7 +237,7 @@ test("model-reviewer config defaults (timeoutMs=300000, retries=10) and validati
         entry: {
           reviewerChains: {
             ai: {
-              "model-reviewer": { model: "current", retries: 4, retryDelayMs: 50 },
+              "ai-reviewer": { model: "current", retries: 4, retryDelayMs: 50 },
             },
           },
         },
@@ -249,31 +247,31 @@ test("model-reviewer config defaults (timeoutMs=300000, retries=10) and validati
   const policy = loadPolicy(dirs.project, false);
   const aiChain = policy.reviewerChains.get("entry.ai");
   assert.equal(aiChain?.steps.length, 1);
-  assert.equal(aiChain?.steps[0]?.name, "model-reviewer");
+  assert.equal(aiChain?.steps[0]?.name, "ai-reviewer");
   assert.equal(aiChain?.steps[0]?.config.retries, 4);
   assert.equal(aiChain?.steps[0]?.config.retryDelayMs, 50);
   assert.equal(aiChain?.steps[0]?.config.timeoutMs, 300_000);
 
   writeFileSync(
     configPath,
-    JSON.stringify({ groups: { entry: { reviewerChains: { ai: { "model-reviewer": { retries: -2 } } } } } }),
+    JSON.stringify({ groups: { entry: { reviewerChains: { ai: { "ai-reviewer": { retries: -2 } } } } } }),
   );
   assert.throws(() => loadPolicy(dirs.project, false), /expected a non-negative integer/);
 });
 
-test("parseModelReviewerDecision enforces strict schema and safety invariants", () => {
-  const valid = parseModelReviewerDecision('```json\n{"outcome":"allow","risk_level":"low","user_authorization":"high","rationale":"Safe read"}\n```');
+test("parseAiReviewerDecision enforces strict schema and safety invariants", () => {
+  const valid = parseAiReviewerDecision('```json\n{"outcome":"allow","risk_level":"low","user_authorization":"high","rationale":"Safe read"}\n```');
   assert.equal(valid.outcome, "allow");
   assert.equal(valid.rationale, "Safe read");
 
-  assert.throws(() => parseModelReviewerDecision(""), /empty output/);
-  assert.throws(() => parseModelReviewerDecision("not json"), /non-JSON/);
-  assert.throws(() => parseModelReviewerDecision('{"outcome":"allow","risk_level":"critical","user_authorization":"high","rationale":"bad"}'), /critical-risk allow/);
-  assert.throws(() => parseModelReviewerDecision('{"outcome":"allow","risk_level":"high","user_authorization":"low","rationale":"bad"}'), /unauthorized high-risk allow/);
-  assert.throws(() => parseModelReviewerDecision('{"outcome":"defer","risk_level":"critical","user_authorization":"low","rationale":"bad"}'), /inconsistent defer/);
+  assert.throws(() => parseAiReviewerDecision(""), /empty output/);
+  assert.throws(() => parseAiReviewerDecision("not json"), /non-JSON/);
+  assert.throws(() => parseAiReviewerDecision('{"outcome":"allow","risk_level":"critical","user_authorization":"high","rationale":"bad"}'), /critical-risk allow/);
+  assert.throws(() => parseAiReviewerDecision('{"outcome":"allow","risk_level":"high","user_authorization":"low","rationale":"bad"}'), /unauthorized high-risk allow/);
+  assert.throws(() => parseAiReviewerDecision('{"outcome":"defer","risk_level":"critical","user_authorization":"low","rationale":"bad"}'), /inconsistent defer/);
 });
 
-test("buildModelReviewerPayload constructs deterministic untrusted evidence without budget pruning", () => {
+test("buildAiReviewerPayload constructs deterministic untrusted evidence without budget pruning", () => {
   const longContent = "x".repeat(40_000);
   const { ctx } = makeCtx({
     entries: [
@@ -295,7 +293,7 @@ test("buildModelReviewerPayload constructs deterministic untrusted evidence with
       { type: "message", id: "r2", message: { role: "toolResult", toolCallId: "tc-2", toolName: "read", content: "{}" } },
     ],
   });
-  const payloadText = buildModelReviewerPayload(
+  const payloadText = buildAiReviewerPayload(
     { requestId: "req-1", kind: "tool", cwd: dirs.project, tool: "bash", toolCallId: "tc-1", input: { command: "cat package.json" } },
     ctx,
   );
@@ -312,13 +310,13 @@ test("buildModelReviewerPayload constructs deterministic untrusted evidence with
   assert.equal(parsed.evidence.relevantResults.items[0].toolCallId, "tc-2");
 });
 
-test("model-reviewer omits rationale from widget, posts outcome/target/rationale to conversation history, retries >2 times, and redacts audit", async () => {
+test("ai-reviewer omits rationale from widget, posts outcome/target/rationale to conversation history, retries >2 times, and redacts audit", async () => {
   const auditFile = join(dirs.agent, "custom-audit.jsonl");
   const observedRuntimes = [];
   const recordedResults = [];
   let callCount = 0;
-  const widget = new ModelReviewerWidgetController();
-  const reviewer = createModelReviewer(widget, {
+  const widget = new AiReviewerWidgetController();
+  const reviewer = createAiReviewer(widget, {
     recordReviewResult: (rec) => recordedResults.push(rec),
     callModel: async (runtime, _cfg, _controller, _payload, _timeout, formatRetry, metadata) => {
       callCount++;
@@ -345,7 +343,7 @@ test("model-reviewer omits rationale from widget, posts outcome/target/rationale
       baseUrl: "https://proxy.copilot.example",
     }),
   });
-  const cfg = validateModelReviewerConfig({ model: "current", retries: 5, retryDelayMs: 1, auditFile }, { location: "reviewers.model-reviewer", name: "model-reviewer" });
+  const cfg = validateAiReviewerConfig({ model: "current", retries: 5, retryDelayMs: 1, auditFile }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" });
   const outcome = await reviewer.review(
     cfg,
     { requestId: "req-retry", kind: "tool", toolCallId: "tc-retry", cwd: dirs.project, tool: "bash", input: { command: "curl https://example.com?token=mysecret" } },
@@ -356,7 +354,7 @@ test("model-reviewer omits rationale from widget, posts outcome/target/rationale
   assert.equal(outcome.decision, "allow");
   assert.equal(callCount, 4);
   assert.equal(observedRuntimes[0].baseUrl, "https://proxy.copilot.example");
-  assert.ok(observedRuntimes[0].sessionId.startsWith("model-reviewer-"));
+  assert.ok(observedRuntimes[0].sessionId.startsWith("ai-reviewer-"));
   assert.ok(observedRuntimes[0].sessionId.length <= 64);
   assert.equal(observedRuntimes[3].formatRetry, true);
 
@@ -368,9 +366,9 @@ test("model-reviewer omits rationale from widget, posts outcome/target/rationale
   const finishedRendered = renderedCalls[1].lines(null, mockTheme).render(200);
   assert.equal(reviewingRendered.length, 2);
   assert.equal(reviewingRendered[0], "");
-  assert.ok(reviewingRendered[1].includes("<dim>model-reviewer · anthropic/claude-sonnet:low · </dim><accent>reviewing</accent><dim> · tool.bash</dim><dim> · curl https://example.com"));
+  assert.ok(reviewingRendered[1].includes("<dim>ai-reviewer · anthropic/claude-sonnet:low · </dim><accent>reviewing</accent><dim> · tool.bash</dim><dim> · curl https://example.com"));
   assert.equal(finishedRendered.length, 2);
-  assert.ok(finishedRendered[0].includes("<dim>model-reviewer · anthropic/claude-sonnet:low · </dim><success>allowed</success><dim> · tool.bash</dim><dim> · curl https://example.com"));
+  assert.ok(finishedRendered[0].includes("<dim>ai-reviewer · anthropic/claude-sonnet:low · </dim><success>allowed</success><dim> · tool.bash</dim><dim> · curl https://example.com"));
   assert.ok(finishedRendered[0].includes("4 calls"));
   assert.ok(finishedRendered[1].includes("<dim>Reason: Detailed rationale text"));
 
@@ -381,20 +379,20 @@ test("model-reviewer omits rationale from widget, posts outcome/target/rationale
   assert.equal(recordedResults[0].riskLevel, "low");
   assert.match(recordedResults[0].target, /curl https:\/\/example\.com/);
   assert.match(recordedResults[0].rationale, /Detailed rationale text/);
-  const renderedComp = renderModelReviewerToolResultComponent(recordedResults, mockTheme);
+  const renderedComp = renderAiReviewerToolResultComponent(recordedResults, mockTheme);
   const compLines = renderedComp.render(200);
   assert.equal(compLines[0].trim(), "");
-  assert.ok(compLines[1].includes("<dim>model-reviewer · anthropic/claude-sonnet:low · </dim><success>allowed</success><dim> · tool.bash "));
+  assert.ok(compLines[1].includes("<dim>ai-reviewer · anthropic/claude-sonnet:low · </dim><success>allowed</success><dim> · tool.bash "));
   assert.ok(!compLines[1].split("<success>allowed</success>")[1].includes("claude-sonnet:low"));
   assert.ok(compLines.some((line) => line.includes("<dim>  Target: curl https://example.com")));
   assert.ok(compLines.some((line) => line.includes("<dim>  Reason: Detailed rationale text")));
-  assert.deepEqual(extractModelReviewerRecords({ [MODEL_REVIEWER_DETAILS_KEY]: recordedResults }), recordedResults);
+  assert.deepEqual(extractAiReviewerRecords({ [AI_REVIEWER_DETAILS_KEY]: recordedResults }), recordedResults);
 
   // Audit file is redacted.
   const rawAudit = readFileSync(auditFile, "utf8");
   assert.ok(!rawAudit.includes("mysecret"));
   assert.ok(!rawAudit.includes("sk-1234567890abcdef"));
-  const entries = readModelReviewerAuditEntries(auditFile);
+  const entries = readAiReviewerAuditEntries(auditFile);
   assert.equal(entries.length, 1);
   assert.equal(entries[0].requestId, "req-retry");
   assert.equal(entries[0].outcome, "allow");
@@ -402,11 +400,11 @@ test("model-reviewer omits rationale from widget, posts outcome/target/rationale
   assert.equal(entries[0].endpointSource, "credential");
 });
 
-test("model-reviewer maps defer to fallback, records failure history, and respects failureMode", async () => {
+test("ai-reviewer maps defer to fallback, records failure history, and respects failureMode", async () => {
   const auditFile = join(dirs.agent, "defer-audit.jsonl");
   const recordedResults = [];
-  const widget = new ModelReviewerWidgetController();
-  const deferReviewer = createModelReviewer(widget, {
+  const widget = new AiReviewerWidgetController();
+  const deferReviewer = createAiReviewer(widget, {
     recordReviewResult: (rec) => recordedResults.push(rec),
     callModel: async () => ({
       stopReason: "stop",
@@ -414,7 +412,7 @@ test("model-reviewer maps defer to fallback, records failure history, and respec
     }),
   });
   const { ctx } = makeCtx();
-  const cfg = validateModelReviewerConfig({ model: "current", auditFile }, { location: "reviewers.model-reviewer", name: "model-reviewer" });
+  const cfg = validateAiReviewerConfig({ model: "current", auditFile }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" });
   const deferRes = await deferReviewer.review(cfg, { requestId: "req-defer", kind: "tool", toolCallId: "tc-defer", cwd: dirs.project, tool: "bash", input: { command: "rm -rf build" } }, ctx);
   assert.deepEqual(deferRes, { decision: "fallback", reason: "[high risk] Needs human review" });
   assert.equal(recordedResults.length, 1);
@@ -423,7 +421,7 @@ test("model-reviewer maps defer to fallback, records failure history, and respec
   assert.equal(recordedResults[0].rationale, "Needs human review");
 
   let authAttempts = 0;
-  const failReviewer = createModelReviewer(widget, {
+  const failReviewer = createAiReviewer(widget, {
     recordReviewResult: (rec) => recordedResults.push(rec),
     callModel: async () => {
       authAttempts++;
@@ -431,7 +429,7 @@ test("model-reviewer maps defer to fallback, records failure history, and respec
     },
   });
   const denyRes = await failReviewer.review(
-    validateModelReviewerConfig({ retries: 5, retryDelayMs: 1, failureMode: "deny", auditFile }, { location: "reviewers.model-reviewer", name: "model-reviewer" }),
+    validateAiReviewerConfig({ retries: 5, retryDelayMs: 1, failureMode: "deny", auditFile }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }),
     { requestId: "req-fail-deny", kind: "tool", toolCallId: "tc-fail-deny", cwd: dirs.project, tool: "bash", input: { command: "ls" } },
     ctx,
   );
@@ -439,7 +437,7 @@ test("model-reviewer maps defer to fallback, records failure history, and respec
   assert.equal(authAttempts, 1);
 
   const fallbackRes = await failReviewer.review(
-    validateModelReviewerConfig({ retries: 5, retryDelayMs: 1, failureMode: "fallback", auditFile }, { location: "reviewers.model-reviewer", name: "model-reviewer" }),
+    validateAiReviewerConfig({ retries: 5, retryDelayMs: 1, failureMode: "fallback", auditFile }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }),
     { requestId: "req-fail-fb", kind: "tool", toolCallId: "tc-fail-fb", cwd: dirs.project, tool: "bash", input: { command: "ls" } },
     ctx,
   );
@@ -457,7 +455,7 @@ test("sanitizeAuditText redacts credentials, JWTs, and URL query strings", () =>
   assert.ok(!text.includes("SflKxwRJ"));
 });
 
-test("/permission-groups model-reviewer opens TUI overlay in TUI mode and opens file in Neovim under pi2.nvim", async () => {
+test("/permission-groups ai-reviewer opens TUI overlay in TUI mode and opens file in Neovim under pi2.nvim", async () => {
   const auditFile = join(dirs.agent, "cmd-audit.jsonl");
   mkdirSync(dirname(auditFile), { recursive: true });
   writeFileSync(
@@ -466,12 +464,12 @@ test("/permission-groups model-reviewer opens TUI overlay in TUI mode and opens 
   );
 
   const openedInNvim = [];
-  const subcmd = createModelReviewerSlashCommand(() => auditFile, {
+  const subcmd = createAiReviewerSlashCommand(() => auditFile, {
     openInNeovim: async (filePath, server) => {
       openedInNvim.push({ filePath, server });
     },
   });
-  assert.equal(subcmd.name, "model-reviewer");
+  assert.equal(subcmd.name, "ai-reviewer");
   assert.deepEqual(subcmd.completions?.("au"), ["audit"]);
 
   // 1. TUI mode opens overlay.
@@ -503,7 +501,7 @@ test("/permission-groups model-reviewer opens TUI overlay in TUI mode and opens 
     },
   });
   assert.equal(overlayUsed, true);
-  assert.ok(renderedLines.some((line) => line.includes("Model-reviewer audit log")));
+  assert.ok(renderedLines.some((line) => line.includes("AI-reviewer audit log")));
   assert.ok(renderedLines.some((line) => line.includes("ALLOW")));
 
   // 2. pi2.nvim RPC mode opens file in Neovim.
@@ -521,16 +519,15 @@ test("/permission-groups model-reviewer opens TUI overlay in TUI mode and opens 
     },
   });
   assert.deepEqual(openedInNvim, [{ filePath: auditFile, server: "/tmp/nvim.sock" }]);
-  assert.match(notices[0].msg, /Opened model-reviewer audit log in Neovim/);
+  assert.match(notices[0].msg, /Opened ai-reviewer audit log in Neovim/);
 });
 
 test("registerSlashCommand API integrates with /permission-groups completions and dispatch", async (t) => {
-  assert.throws(() => registerSlashCommand({ name: "model-reviewer", execute: () => {} }), /reserved name/);
+  assert.throws(() => registerSlashCommand({ name: "ai-reviewer", execute: () => {} }), /reserved name/);
   assert.throws(() => registerSlashCommand({ name: "tool", execute: () => {} }), /reserved name/);
 
   const executed = [];
-  const registrar = createRegistrar("ext-subcmd");
-  registrar.registerSlashCommand({
+  registerSlashCommand({
     name: "my-audit",
     description: "Custom audit subcommand",
     completions: (prefix) => ["status", "reset"].filter((w) => w.startsWith(prefix)),
@@ -578,14 +575,14 @@ test("registerSlashCommand API integrates with /permission-groups completions an
   const cmd = commands.get("permission-groups");
   assert.ok(cmd);
 
-  // Top-level completions include both built-in model-reviewer and registered my-audit.
+  // Top-level completions include both built-in ai-reviewer and registered my-audit.
   const topCompletions = cmd.getArgumentCompletions("") ?? [];
-  assert.ok(topCompletions.some((c) => c.label === "model-reviewer"));
+  assert.ok(topCompletions.some((c) => c.label === "ai-reviewer"));
   assert.ok(topCompletions.some((c) => c.label === "my-audit"));
 
   // Subcommand completions work for both.
-  const mrCompletions = cmd.getArgumentCompletions("model-reviewer ") ?? [];
-  assert.deepEqual(mrCompletions, [{ value: "model-reviewer audit", label: "audit" }]);
+  const mrCompletions = cmd.getArgumentCompletions("ai-reviewer ") ?? [];
+  assert.deepEqual(mrCompletions, [{ value: "ai-reviewer audit", label: "audit" }]);
   const customCompletions = cmd.getArgumentCompletions("my-audit st") ?? [];
   assert.deepEqual(customCompletions, [{ value: "my-audit status", label: "status" }]);
 
@@ -595,12 +592,12 @@ test("registerSlashCommand API integrates with /permission-groups completions an
   assert.ok(notices.some((n) => n.msg === "ran my-audit status"));
 });
 
-test("model-reviewer reviews write, edit, and bash directly", async () => {
+test("ai-reviewer reviews write, edit, and bash directly", async () => {
   const auditFile = join(dirs.agent, "file-edits-audit.jsonl");
   const recordedResults = [];
   let modelCalls = 0;
-  const widget = new ModelReviewerWidgetController();
-  const reviewer = createModelReviewer(widget, {
+  const widget = new AiReviewerWidgetController();
+  const reviewer = createAiReviewer(widget, {
     recordReviewResult: (rec) => recordedResults.push(rec),
     callModel: async () => {
       modelCalls++;
@@ -620,9 +617,9 @@ test("model-reviewer reviews write, edit, and bash directly", async () => {
   });
 
   const { ctx } = makeCtx();
-  const defaultCfg = validateModelReviewerConfig(
+  const defaultCfg = validateAiReviewerConfig(
     { auditFile },
-    { location: "reviewers.model-reviewer", name: "model-reviewer" },
+    { location: "reviewers.ai-reviewer", name: "ai-reviewer" },
   );
 
   const writeReviewed = await reviewer.review(
@@ -647,8 +644,8 @@ test("model-reviewer reviews write, edit, and bash directly", async () => {
   assert.equal(recordedResults.length, 3);
 });
 
-test("model-reviewer widget shows idle, target, reason, colored status, and respects widgetAutoHide / widgetIdleDelayMs", async () => {
-  const widget = new ModelReviewerWidgetController();
+test("ai-reviewer widget shows idle, target, reason, colored status, and respects widgetAutoHide / widgetIdleDelayMs", async () => {
+  const widget = new AiReviewerWidgetController();
   const mockTheme = { fg: (color, text) => `<${color}>${text}</${color}>` };
   const { ctx, widgetCalls, notifyCalls } = makeCtx();
 
@@ -659,7 +656,7 @@ test("model-reviewer widget shows idle, target, reason, colored status, and resp
   const idleRendered = idleLatest.lines(null, mockTheme).render(200);
   assert.equal(idleRendered.length, 2);
   assert.equal(idleRendered[0], "");
-  assert.equal(idleRendered[1], "<dim>model-reviewer · openai/gpt-5 · </dim><dim>idle</dim>");
+  assert.equal(idleRendered[1], "<dim>ai-reviewer · openai/gpt-5 · </dim><dim>idle</dim>");
 
   const cases = [
     ["allow", "success", "allowed"],
@@ -682,7 +679,7 @@ test("model-reviewer widget shows idle, target, reason, colored status, and resp
     assert.deepEqual(latest.opts, { placement: "aboveEditor" });
     const rendered = latest.lines(null, mockTheme).render(200);
     assert.equal(rendered.length, 2);
-    assert.ok(rendered[0].includes(`<dim>model-reviewer · openai/gpt-5 · </dim><${color}>${verb}</${color}><dim> · tool</dim><dim> · echo hi</dim>`));
+    assert.ok(rendered[0].includes(`<dim>ai-reviewer · openai/gpt-5 · </dim><${color}>${verb}</${color}><dim> · tool</dim><dim> · echo hi</dim>`));
     assert.equal(rendered[1].trim(), `<dim>Reason: Reason for ${outcome}</dim>`);
   }
   widget.reset(ctx.ui);
@@ -701,13 +698,13 @@ test("model-reviewer widget shows idle, target, reason, colored status, and resp
   });
   assert.equal(Array.isArray(rpc.widgetCalls.at(-1).lines), true);
   assert.equal(rpc.widgetCalls.at(-1).lines.length, 2);
-  assert.match(rpc.widgetCalls.at(-1).lines[0], /model-reviewer · openai\/gpt-5 · denied · userShell · !rm -rf tmp/);
+  assert.match(rpc.widgetCalls.at(-1).lines[0], /ai-reviewer · openai\/gpt-5 · denied · userShell · !rm -rf tmp/);
   assert.equal(rpc.widgetCalls.at(-1).lines[1], "Reason: Destructive command");
   widget.reset(rpc.ctx.ui);
 
   // Idle state in RPC mode keeps 1st line blank and places idle status on 2nd line.
   widget.idle(rpc.ctx, "openai/gpt-5");
-  assert.deepEqual(rpc.widgetCalls.at(-1).lines, ["", "model-reviewer · openai/gpt-5 · idle"]);
+  assert.deepEqual(rpc.widgetCalls.at(-1).lines, ["", "ai-reviewer · openai/gpt-5 · idle"]);
   widget.reset(rpc.ctx.ui);
 
   // idleDelayMs=0 keeps finished result visible.
@@ -746,7 +743,7 @@ test("model-reviewer widget shows idle, target, reason, colored status, and resp
   await new Promise((resolve) => setTimeout(resolve, 60));
   const afterIdleLines = idleCtx.widgetCalls.at(-1).lines(null, mockTheme).render(200);
   assert.equal(afterIdleLines[0], "");
-  assert.equal(afterIdleLines[1], "<dim>model-reviewer · openai/gpt-5 · </dim><dim>idle</dim>");
+  assert.equal(afterIdleLines[1], "<dim>ai-reviewer · openai/gpt-5 · </dim><dim>idle</dim>");
   widget.reset(idleCtx.ctx.ui);
 
   // autoHide=true with idleDelayMs>0 hides widget after delay.
@@ -774,10 +771,10 @@ test("model-reviewer widget shows idle, target, reason, colored status, and resp
   assert.equal(notifyCalls.length, 0);
 });
 
-test("model-reviewer sends normal ui.notify in pi2.nvim RPC mode and not in TUI mode", async () => {
+test("ai-reviewer sends normal ui.notify in pi2.nvim RPC mode and not in TUI mode", async () => {
   const auditFile = join(dirs.agent, "pi2-notify-audit.jsonl");
-  const widget = new ModelReviewerWidgetController();
-  const reviewer = createModelReviewer(widget, {
+  const widget = new AiReviewerWidgetController();
+  const reviewer = createAiReviewer(widget, {
     callModel: async () => ({
       stopReason: "stop",
       content: [{
@@ -791,7 +788,7 @@ test("model-reviewer sends normal ui.notify in pi2.nvim RPC mode and not in TUI 
       }],
     }),
   });
-  const cfg = validateModelReviewerConfig({ auditFile }, { location: "reviewers.model-reviewer", name: "model-reviewer" });
+  const cfg = validateAiReviewerConfig({ auditFile }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" });
 
   // TUI mode does NOT send ui.notify.
   const tui = makeCtx();
@@ -805,7 +802,7 @@ test("model-reviewer sends normal ui.notify in pi2.nvim RPC mode and not in TUI 
   await reviewer.review(cfg, { requestId: "req-pi2", kind: "tool", toolCallId: "tc-pi2", cwd: dirs.project, tool: "bash", input: { command: "date" } }, pi2.ctx);
   assert.equal(pi2.notifyCalls.length, 1);
   assert.equal(pi2.notifyCalls[0].level, "info");
-  assert.match(pi2.notifyCalls[0].message, /model-reviewer · anthropic\/claude-sonnet:low · allowed · tool\.bash \(low risk\)/);
+  assert.match(pi2.notifyCalls[0].message, /ai-reviewer · anthropic\/claude-sonnet:low · allowed · tool\.bash \(low risk\)/);
   assert.ok(!pi2.notifyCalls[0].message.split("\n").slice(1).some((line) => line.includes("claude-sonnet:low")));
   assert.match(pi2.notifyCalls[0].message, /Target: date/);
   assert.match(pi2.notifyCalls[0].message, /Reason: Safe command in pi2/);
@@ -847,7 +844,7 @@ test("parseClassifierDecision enforces fail-closed safety invariants and minConf
   assert.match(lowConf.rationale, /65% < 80%/);
 });
 
-test("model-reviewer supports decision models (classifier) in auto and explicit modes with retry and usage tracking", async () => {
+test("ai-reviewer supports decision models (classifier) in auto and explicit modes with retry and usage tracking", async () => {
   const auditFile = join(dirs.agent, "classifier-audit.jsonl");
   const classifierModel = {
     type: "classifier",
@@ -873,8 +870,8 @@ test("model-reviewer supports decision models (classifier) in auto and explicit 
   const classifyCalls = [];
   let chatCalls = 0;
   const recordedResults = [];
-  const widget = new ModelReviewerWidgetController();
-  const reviewer = createModelReviewer(widget, {
+  const widget = new AiReviewerWidgetController();
+  const reviewer = createAiReviewer(widget, {
     recordReviewResult: (rec) => recordedResults.push(rec),
     callModel: async () => {
       chatCalls++;
@@ -929,9 +926,9 @@ test("model-reviewer supports decision models (classifier) in auto and explicit 
   });
 
   // Auto mode resolves classifier-only model even when provider has other chat models.
-  const autoCfg = validateModelReviewerConfig(
+  const autoCfg = validateAiReviewerConfig(
     { model: "github-copilot/gpt-6-luna-decisions", retries: 3, retryDelayMs: 1, minConfidence: 0.8, auditFile },
-    { location: "reviewers.model-reviewer", name: "model-reviewer" },
+    { location: "reviewers.ai-reviewer", name: "ai-reviewer" },
   );
   const autoOutcome = await reviewer.review(
     autoCfg,
@@ -946,9 +943,9 @@ test("model-reviewer supports decision models (classifier) in auto and explicit 
   assert.ok(classifyCalls[0].context.state.request);
 
   // Explicit modelType: "classifier" selects classifier over same-id chat model.
-  const explicitCfg = validateModelReviewerConfig(
+  const explicitCfg = validateAiReviewerConfig(
     { model: "openai/gpt-6-luna", modelType: "classifier", auditFile },
-    { location: "reviewers.model-reviewer", name: "model-reviewer" },
+    { location: "reviewers.ai-reviewer", name: "ai-reviewer" },
   );
   const explicitOutcome = await reviewer.review(
     explicitCfg,
@@ -961,8 +958,8 @@ test("model-reviewer supports decision models (classifier) in auto and explicit 
   assert.equal(classifyCalls[2].model.id, "gpt-6-luna");
   assert.equal(classifyCalls[2].model.type, "classifier");
 
-  // Verify buildModelReviewerClassifierContext produces valid JSON state.
-  const builtCtx = buildModelReviewerClassifierContext(
+  // Verify buildAiReviewerClassifierContext produces valid JSON state.
+  const builtCtx = buildAiReviewerClassifierContext(
     { requestId: "req-ctx", kind: "tool", cwd: dirs.project, tool: "bash", input: { command: "pwd" } },
     ctx,
   );
@@ -973,13 +970,13 @@ test("model-reviewer supports decision models (classifier) in auto and explicit 
   assert.equal(recordedResults[0].attempts, 2);
   assert.match(recordedResults[0].rationale, /^allow \(96%\)/);
   assert.ok(!recordedResults[0].rationale.includes("Decision model:"));
-  const entries = readModelReviewerAuditEntries(auditFile);
+  const entries = readAiReviewerAuditEntries(auditFile);
   assert.equal(entries.length, 2);
   assert.equal(entries[0].usage.totalTokens, 212);
   widget.reset(ctx.ui);
 });
 
-test("buildModelReviewerPayload enforces configurable maxContextTokens with priority pruning and omission tracking", () => {
+test("buildAiReviewerPayload enforces configurable maxContextTokens with priority pruning and omission tracking", () => {
   const hugeResult = "R".repeat(8_000);
   const hugeUser = "U".repeat(8_000);
   const { ctx } = makeCtx({
@@ -1002,14 +999,14 @@ test("buildModelReviewerPayload enforces configurable maxContextTokens with prio
   const req = { requestId: "req-budget", kind: "tool", cwd: dirs.project, tool: "bash", toolCallId: "tc-cur", input: { command: "grep ERROR big.log" } };
 
   // Default 500k budget keeps everything untouched without budgetRemovals.
-  const full = buildModelReviewerPayload(req, ctx);
+  const full = buildAiReviewerPayload(req, ctx);
   const fullParsed = JSON.parse(full);
   assert.equal(fullParsed.evidence.relevantResults.items.length, 1);
   assert.equal(fullParsed.omissions.contextBudgetExceeded, undefined);
 
   // Tight budget drops relevantResults first while preserving user message and request.
   const mediumBudget = 2_400;
-  const pruned = buildModelReviewerPayload(req, ctx, mediumBudget);
+  const pruned = buildAiReviewerPayload(req, ctx, mediumBudget);
   assert.ok(estimateReviewerTokens(pruned) <= mediumBudget);
   const prunedParsed = JSON.parse(pruned);
   assert.equal(prunedParsed.evidence.relevantResults.items.length, 0);
@@ -1020,7 +1017,7 @@ test("buildModelReviewerPayload enforces configurable maxContextTokens with prio
 
   // Very tight budget also truncates oversized userMessages with head+tail preservation.
   const tinyBudget = 600;
-  const tight = buildModelReviewerPayload(req, ctx, tinyBudget);
+  const tight = buildAiReviewerPayload(req, ctx, tinyBudget);
   assert.ok(estimateReviewerTokens(tight) <= tinyBudget);
   const tightParsed = JSON.parse(tight);
   assert.equal(tightParsed.omissions.contextBudgetExceeded, true);
@@ -1038,7 +1035,7 @@ test("buildModelReviewerPayload enforces configurable maxContextTokens with prio
     toolCallId: "tc-huge",
     input: { path: "out.txt", content: `HEAD_${"A".repeat(10_000)}_TAIL` },
   };
-  const reqPruned = buildModelReviewerPayload(hugeReq, ctx, 500);
+  const reqPruned = buildAiReviewerPayload(hugeReq, ctx, 500);
   assert.ok(estimateReviewerTokens(reqPruned) <= 500);
   const reqParsed = JSON.parse(reqPruned);
   assert.equal(reqParsed.omissions.requestTruncated, true);
@@ -1048,8 +1045,8 @@ test("buildModelReviewerPayload enforces configurable maxContextTokens with prio
   assert.ok(reqParsed.request.input.content.includes("_TAIL"));
 });
 
-test("model-reviewer widget truncates overflowing Target to one line and re-inserts at bottom on update", () => {
-  const widget = new ModelReviewerWidgetController();
+test("ai-reviewer widget truncates overflowing Target to one line and re-inserts at bottom on update", () => {
+  const widget = new AiReviewerWidgetController();
   const mockTheme = { fg: (_color, text) => text };
   const widgetOrder = new Map();
   const { ctx, widgetCalls } = makeCtx();
@@ -1065,16 +1062,16 @@ test("model-reviewer widget truncates overflowing Target to one line and re-inse
 
   widget.idle(ctx, "openai/gpt-5");
   widgetOrder.set("other-ext", ["other"]);
-  assert.deepEqual([...widgetOrder.keys()], ["model-reviewer", "other-ext"]);
+  assert.deepEqual([...widgetOrder.keys()], ["ai-reviewer", "other-ext"]);
 
-  // Updating the widget must move model-reviewer to the bottom (directly above editor).
+  // Updating the widget must move ai-reviewer to the bottom (directly above editor).
   const gen = widget.begin(ctx, "tool", "echo line1\nline2_" + "x".repeat(120), "openai/gpt-5");
-  assert.deepEqual([...widgetOrder.keys()], ["other-ext", "model-reviewer"]);
+  assert.deepEqual([...widgetOrder.keys()], ["other-ext", "ai-reviewer"]);
   const renderedBegin = widgetCalls.at(-1).lines(null, mockTheme).render(60);
   assert.equal(renderedBegin.length, 2);
   assert.equal(renderedBegin[0], "");
   const plainBeginStatus = stripVTControlCharacters(renderedBegin[1]);
-  assert.ok(plainBeginStatus.startsWith("model-reviewer · openai/gpt-5 · reviewing · tool · echo"));
+  assert.ok(plainBeginStatus.startsWith("ai-reviewer · openai/gpt-5 · reviewing · tool · echo"));
   assert.ok(plainBeginStatus.length <= 60);
   assert.ok(plainBeginStatus.endsWith("…"));
 
@@ -1091,11 +1088,11 @@ test("model-reviewer widget truncates overflowing Target to one line and re-inse
     autoHide: false,
     idleDelayMs: 0,
   });
-  assert.deepEqual([...widgetOrder.keys()], ["other-ext", "another-ext", "model-reviewer"]);
+  assert.deepEqual([...widgetOrder.keys()], ["other-ext", "another-ext", "ai-reviewer"]);
   const renderedFinish = widgetCalls.at(-1).lines(null, mockTheme).render(85);
   assert.equal(renderedFinish.length, 2);
   const plainFinishStatus = stripVTControlCharacters(renderedFinish[0]);
-  assert.ok(plainFinishStatus.startsWith("model-reviewer · openai/gpt-5 · allowed · tool · echo"));
+  assert.ok(plainFinishStatus.startsWith("ai-reviewer · openai/gpt-5 · allowed · tool · echo"));
   assert.ok(plainFinishStatus.includes("…"));
   assert.ok(plainFinishStatus.endsWith("· 1.2k in · 45 out · 1.3s"));
   assert.ok(plainFinishStatus.length <= 85);
@@ -1124,7 +1121,7 @@ test("model-reviewer widget truncates overflowing Target to one line and re-inse
   widget.reset(ctx.ui);
 });
 
-test("approval relay recovers stale Unix sockets and relays subagent model-reviewer widget updates to parent", async (t) => {
+test("approval relay recovers stale Unix sockets and relays subagent ai-reviewer widget updates to parent", async (t) => {
   if (process.platform === "win32" || !process.getuid) {
     t.skip("Unix-domain relay test requires POSIX");
     return;
@@ -1146,7 +1143,7 @@ test("approval relay recovers stale Unix sockets and relays subagent model-revie
   const { spawnSync } = await import("node:child_process");
   spawnSync(process.execPath, ["-e", `const net=require('net');const s=net.createServer();s.listen(${JSON.stringify(sockPath)},()=>process.kill(process.pid,'SIGKILL'));`]);
 
-  const parentWidget = new ModelReviewerWidgetController();
+  const parentWidget = new AiReviewerWidgetController();
   const parentCtx = makeCtx({ ctxExtra: { mode: "rpc" } });
   const stateSnapshot = {
     enforcement: { tool: true, filesystem: true, network: true },
@@ -1181,11 +1178,11 @@ test("approval relay recovers stale Unix sockets and relays subagent model-revie
   }
   assert.equal(state?.version, "ver-1");
 
-  // Headless subagent runs model-reviewer and relays widget events to parent.
-  const childWidget = new ModelReviewerWidgetController();
-  const childReviewer = createModelReviewer(childWidget, {
+  // Headless subagent runs ai-reviewer and relays widget events to parent.
+  const childWidget = new AiReviewerWidgetController();
+  const childReviewer = createAiReviewer(childWidget, {
     onWidgetEvent: (event) => {
-      void notifyModelReviewerWidget(alias, ["child-session-1"], event);
+      void notifyAiReviewerWidget(alias, ["child-session-1"], event);
     },
     callModel: async () => ({
       stopReason: "stop",
@@ -1201,9 +1198,9 @@ test("approval relay recovers stale Unix sockets and relays subagent model-revie
     }),
   });
   const childCtx = makeCtx({ ctxExtra: { hasUI: false, ui: undefined } });
-  const cfg = validateModelReviewerConfig(
+  const cfg = validateAiReviewerConfig(
     { auditEnabled: false },
-    { location: "reviewers.model-reviewer", name: "model-reviewer" },
+    { location: "reviewers.ai-reviewer", name: "ai-reviewer" },
   );
   const outcome = await childReviewer.review(
     cfg,
@@ -1221,7 +1218,7 @@ test("approval relay recovers stale Unix sockets and relays subagent model-revie
   const parentLines = parentCtx.widgetCalls.at(-1)?.lines;
   assert.equal(Array.isArray(parentLines), true);
   assert.equal(parentLines.length, 2);
-  assert.match(parentLines[0], /model-reviewer · anthropic\/claude-sonnet:low · allowed · subagent · tool\.bash · git status/);
+  assert.match(parentLines[0], /ai-reviewer · anthropic\/claude-sonnet:low · allowed · subagent · tool\.bash · git status/);
   assert.equal(parentLines[1], "Reason: Subagent read-only git inspection");
   parentWidget.reset(parentCtx.ctx.ui);
 });
@@ -1267,7 +1264,7 @@ test("approval relay two-contender stale-socket recovery preserves the winning l
   assert.equal(stable?.version, state.version);
 });
 
-test("blocked model-reviewer tool calls persist details in message_end for renderer", async (t) => {
+test("blocked ai-reviewer tool calls persist details in message_end for renderer", async (t) => {
   const configPath = join(dirs.agent, "config", "permission-groups.json");
   mkdirSync(dirname(configPath), { recursive: true });
   writeFileSync(configPath, JSON.stringify({
@@ -1276,7 +1273,7 @@ test("blocked model-reviewer tool calls persist details in message_end for rende
       entry: {
         reviewerChains: {
           ai: {
-            "model-reviewer": {
+            "ai-reviewer": {
               model: "openai/gpt-5",
               auditEnabled: false,
               failureMode: "deny",
@@ -1347,26 +1344,26 @@ test("blocked model-reviewer tool calls persist details in message_end for rende
   }
   assert.ok(patched?.message?.details);
   assert.equal(patched.message.details.existingFlag, true);
-  const persisted = extractModelReviewerRecords(patched.message.details);
+  const persisted = extractAiReviewerRecords(patched.message.details);
   assert.equal(persisted.length, 1);
   assert.equal(persisted[0].toolCallId, toolCallId);
 });
 
-test("isModelReviewerLooseningGlobal rejects fallback-mode budget/retry weakening", () => {
-  const baseDeny = { ...DEFAULT_MODEL_REVIEWER_CONFIG, failureMode: "deny" };
-  assert.equal(isModelReviewerLooseningGlobal({ ...baseDeny }, baseDeny), false);
+test("isAiReviewerLooseningGlobal rejects fallback-mode budget/retry weakening", () => {
+  const baseDeny = { ...DEFAULT_AI_REVIEWER_CONFIG, failureMode: "deny" };
+  assert.equal(isAiReviewerLooseningGlobal({ ...baseDeny }, baseDeny), false);
 
-  const baseFallback = { ...DEFAULT_MODEL_REVIEWER_CONFIG, failureMode: "fallback", timeoutMs: 30_000, maxTokens: 1024, maxContextTokens: 100_000, retries: 5, retryDelayMs: 500 };
-  assert.equal(isModelReviewerLooseningGlobal({ ...baseFallback }, baseFallback), false);
-  assert.equal(isModelReviewerLooseningGlobal({ ...baseFallback, timeoutMs: 10_000 }, baseFallback), true);
-  assert.equal(isModelReviewerLooseningGlobal({ ...baseFallback, maxTokens: 512 }, baseFallback), true);
-  assert.equal(isModelReviewerLooseningGlobal({ ...baseFallback, maxContextTokens: 50_000 }, baseFallback), true);
-  assert.equal(isModelReviewerLooseningGlobal({ ...baseFallback, maxContextBytes: 100_000 }, baseFallback), true);
-  assert.equal(isModelReviewerLooseningGlobal({ ...baseFallback, retries: 2 }, baseFallback), true);
-  assert.equal(isModelReviewerLooseningGlobal({ ...baseFallback, retryDelayMs: 2_000 }, baseFallback), true);
+  const baseFallback = { ...DEFAULT_AI_REVIEWER_CONFIG, failureMode: "fallback", timeoutMs: 30_000, maxTokens: 1024, maxContextTokens: 100_000, retries: 5, retryDelayMs: 500 };
+  assert.equal(isAiReviewerLooseningGlobal({ ...baseFallback }, baseFallback), false);
+  assert.equal(isAiReviewerLooseningGlobal({ ...baseFallback, timeoutMs: 10_000 }, baseFallback), true);
+  assert.equal(isAiReviewerLooseningGlobal({ ...baseFallback, maxTokens: 512 }, baseFallback), true);
+  assert.equal(isAiReviewerLooseningGlobal({ ...baseFallback, maxContextTokens: 50_000 }, baseFallback), true);
+  assert.equal(isAiReviewerLooseningGlobal({ ...baseFallback, maxContextBytes: 100_000 }, baseFallback), true);
+  assert.equal(isAiReviewerLooseningGlobal({ ...baseFallback, retries: 2 }, baseFallback), true);
+  assert.equal(isAiReviewerLooseningGlobal({ ...baseFallback, retryDelayMs: 2_000 }, baseFallback), true);
   // Equal or stricter values under fallback are not loosening.
   assert.equal(
-    isModelReviewerLooseningGlobal(
+    isAiReviewerLooseningGlobal(
       { ...baseFallback, timeoutMs: 60_000, maxTokens: 2048, maxContextTokens: 200_000, maxContextBytes: 300_000, retries: 8, retryDelayMs: 250 },
       baseFallback,
     ),
@@ -1374,24 +1371,24 @@ test("isModelReviewerLooseningGlobal rejects fallback-mode budget/retry weakenin
   );
 });
 
-test("parseModelReviewerDecision rejects non-string fields and parseClassifierDecision rejects invalid confidence", () => {
+test("parseAiReviewerDecision rejects non-string fields and parseClassifierDecision rejects invalid confidence", () => {
   assert.throws(
     () =>
-      parseModelReviewerDecision(
+      parseAiReviewerDecision(
         JSON.stringify({ outcome: "allow", risk_level: ["critical"], user_authorization: "high", rationale: "looks fine" }),
       ),
     /invalid risk level/,
   );
   assert.throws(
     () =>
-      parseModelReviewerDecision(
+      parseAiReviewerDecision(
         JSON.stringify({ outcome: ["allow"], risk_level: "low", user_authorization: "high", rationale: "looks fine" }),
       ),
     /invalid outcome/,
   );
   assert.throws(
     () =>
-      parseModelReviewerDecision(
+      parseAiReviewerDecision(
         JSON.stringify({ outcome: "allow", risk_level: "high", user_authorization: ["high"], rationale: "looks fine" }),
       ),
     /invalid user authorization/,
@@ -1413,13 +1410,13 @@ test("parseModelReviewerDecision rejects non-string fields and parseClassifierDe
   }
 });
 
-test("appendModelReviewerAudit does not follow symlinks", () => {
+test("appendAiReviewerAudit does not follow symlinks", () => {
   const targetFile = join(dirs.project, "sentinel.txt");
   writeFileSync(targetFile, "do-not-overwrite", "utf8");
   const symlinkAudit = join(dirs.project, "audit-link.jsonl");
   symlinkSync(targetFile, symlinkAudit);
 
-  appendModelReviewerAudit(symlinkAudit, {
+  appendAiReviewerAudit(symlinkAudit, {
     timestamp: new Date().toISOString(),
     kind: "tool",
     model: "anthropic/claude-sonnet",
@@ -1432,15 +1429,15 @@ test("appendModelReviewerAudit does not follow symlinks", () => {
   assert.equal(readFileSync(targetFile, "utf8"), "do-not-overwrite");
 });
 
-test("chat model-reviewer enforces deadline even when callModel ignores abort", async () => {
+test("chat ai-reviewer enforces deadline even when callModel ignores abort", async () => {
   const { ctx } = makeCtx();
-  const widget = new ModelReviewerWidgetController();
-  const reviewer = createModelReviewer(widget, {
+  const widget = new AiReviewerWidgetController();
+  const reviewer = createAiReviewer(widget, {
     callModel: () => new Promise(() => {}), // hangs forever ignoring controller.signal
   });
   const started = Date.now();
   const outcome = await reviewer.review(
-    { ...DEFAULT_MODEL_REVIEWER_CONFIG, timeoutMs: 30, retries: 0, failureMode: "deny", auditEnabled: false },
+    { ...DEFAULT_AI_REVIEWER_CONFIG, timeoutMs: 30, retries: 0, failureMode: "deny", auditEnabled: false },
     { requestId: "req-hang", kind: "tool", cwd: dirs.project, tool: "bash", input: { command: "ls" } },
     ctx,
   );
@@ -1463,13 +1460,13 @@ test("context budget bounds oversized arrays/objects and downgrades truncated al
       extra: Object.fromEntries(Array.from({ length: 300 }, (_, i) => [`k${i}`, "v"])),
     },
   };
-  const budgeted = buildModelReviewerPayload(arrayReq, ctx, 300);
+  const budgeted = buildAiReviewerPayload(arrayReq, ctx, 300);
   assert.ok(estimateReviewerTokens(budgeted) <= 300, `expected <=300 tokens, got ${estimateReviewerTokens(budgeted)}`);
   const parsed = JSON.parse(budgeted);
   assert.equal(parsed.omissions.requestTruncated, true);
 
-  const widget = new ModelReviewerWidgetController();
-  const reviewer = createModelReviewer(widget, {
+  const widget = new AiReviewerWidgetController();
+  const reviewer = createAiReviewer(widget, {
     callModel: async () => ({
       role: "assistant",
       stopReason: "stop",
@@ -1482,7 +1479,7 @@ test("context budget bounds oversized arrays/objects and downgrades truncated al
     }),
   });
   const res = await reviewer.review(
-    { ...DEFAULT_MODEL_REVIEWER_CONFIG, maxContextTokens: 300, auditEnabled: false },
+    { ...DEFAULT_AI_REVIEWER_CONFIG, maxContextTokens: 300, auditEnabled: false },
     arrayReq,
     ctx,
   );
@@ -1510,7 +1507,7 @@ test("textless user turn resets turn boundary and marks rawUserAuthorizationUnav
     ],
   });
   const payload = JSON.parse(
-    buildModelReviewerPayload(
+    buildAiReviewerPayload(
       { requestId: "req-img", kind: "tool", cwd: dirs.project, tool: "bash", toolCallId: "tc-new", input: { command: "ls" } },
       ctx,
     ),
@@ -1541,7 +1538,7 @@ test("sanitizeAuditText redacts URL credentials, credential errors stay sanitize
     },
   });
   const payload = JSON.parse(
-    buildModelReviewerPayload(
+    buildAiReviewerPayload(
       { requestId: "req-san", kind: "tool", cwd: dirs.project, tool: "bash", toolCallId: "tc-1", input: { command: "cat log" } },
       ctx,
     ),
@@ -1553,15 +1550,15 @@ test("sanitizeAuditText redacts URL credentials, credential errors stay sanitize
   assert.ok(!resultContent.includes("k=1"));
 
   const auditFile = join(dirs.project, "cred-audit.jsonl");
-  const widget = new ModelReviewerWidgetController();
-  const reviewer = createModelReviewer(widget);
+  const widget = new AiReviewerWidgetController();
+  const reviewer = createAiReviewer(widget);
   const res = await reviewer.review(
-    { ...DEFAULT_MODEL_REVIEWER_CONFIG, auditEnabled: true, auditFile, failureMode: "deny" },
+    { ...DEFAULT_AI_REVIEWER_CONFIG, auditEnabled: true, auditFile, failureMode: "deny" },
     { requestId: "req-cred", kind: "tool", cwd: dirs.project, tool: "bash", input: { command: "ls" } },
     ctx,
   );
   assert.equal(res.decision, "deny");
-  const entries = readModelReviewerAuditEntries(auditFile);
+  const entries = readAiReviewerAuditEntries(auditFile);
   assert.equal(entries.length, 1);
   assert.equal(entries[0].failureStage, "credential_resolution");
   assert.equal(entries[0].errorDetail, "credential resolution failed");
@@ -1571,7 +1568,7 @@ test("sanitizeAuditText redacts URL credentials, credential errors stay sanitize
 
 test("late finishRemote does not overwrite active reviewing widget and malformed stored records are filtered", () => {
   const { ctx, widgetCalls } = makeCtx({ ctxExtra: { mode: "rpc" } });
-  const widget = new ModelReviewerWidgetController();
+  const widget = new AiReviewerWidgetController();
   widget.begin(ctx, "bash", "ls", "anthropic/claude-sonnet");
   const countAfterBegin = widgetCalls.length;
   widget.finishRemote(ctx, "untracked-late-review", {
@@ -1593,8 +1590,8 @@ test("late finishRemote does not overwrite active reviewing widget and malformed
     durationMs: 42,
     attempts: 1,
   };
-  const extracted = extractModelReviewerRecords({
-    [MODEL_REVIEWER_DETAILS_KEY]: [
+  const extracted = extractAiReviewerRecords({
+    [AI_REVIEWER_DETAILS_KEY]: [
       validRecord,
       { outcome: "bogus", kind: "tool", model: "m", durationMs: 1, attempts: 1 },
       { outcome: "allow", kind: 123, model: "m", durationMs: 1, attempts: 1 },
@@ -1605,7 +1602,7 @@ test("late finishRemote does not overwrite active reviewing widget and malformed
   });
   assert.deepEqual(extracted, [validRecord]);
   const fakeTheme = { fg: (_color, text) => text };
-  assert.doesNotThrow(() => renderModelReviewerToolResultComponent(extracted, fakeTheme));
+  assert.doesNotThrow(() => renderAiReviewerToolResultComponent(extracted, fakeTheme));
 
   const auditFile = join(dirs.project, "malformed-audit.jsonl");
   writeFileSync(
@@ -1621,12 +1618,12 @@ test("late finishRemote does not overwrite active reviewing widget and malformed
     ].join("\n") + "\n",
     "utf8",
   );
-  const auditEntries = readModelReviewerAuditEntries(auditFile);
+  const auditEntries = readAiReviewerAuditEntries(auditFile);
   assert.equal(auditEntries.length, 1);
   assert.equal(auditEntries[0].outcome, "allow");
 });
 
-test("model-reviewer clamps context budget to model contextWindow and short-circuits long classifier Retry-After", async () => {
+test("ai-reviewer clamps context budget to model contextWindow and short-circuits long classifier Retry-After", async () => {
   const classifierModel = {
     id: "~liquid/d1-latest",
     name: "d1-latest",
@@ -1657,11 +1654,11 @@ test("model-reviewer clamps context budget to model contextWindow and short-circ
     };
   };
 
-  const widget = new ModelReviewerWidgetController();
-  const reviewer = createModelReviewer(widget);
-  const cfg = validateModelReviewerConfig(
+  const widget = new AiReviewerWidgetController();
+  const reviewer = createAiReviewer(widget);
+  const cfg = validateAiReviewerConfig(
     { model: "openrouter/~liquid/d1-latest", modelType: "classifier", retries: 10, timeoutMs: 30_000, auditEnabled: false },
-    { location: "reviewers.model-reviewer", name: "model-reviewer" },
+    { location: "reviewers.ai-reviewer", name: "ai-reviewer" },
   );
   const res = await reviewer.review(
     cfg,
@@ -1680,24 +1677,24 @@ test("model-reviewer clamps context budget to model contextWindow and short-circ
   widget.reset(ctx.ui);
 });
 
-test("model-reviewer appends :<thinkingLevel> suffix only when effective", async () => {
-  const { formatModelReviewerDisplayModel } = await import("../extensions/model-reviewer.ts");
-  const baseCfg = validateModelReviewerConfig({ thinkingLevel: "medium" }, { location: "reviewers.model-reviewer", name: "model-reviewer" });
-  assert.equal(formatModelReviewerDisplayModel(baseCfg, "openai/gpt-5", { kind: "chat", reasoning: true }), "openai/gpt-5:medium");
-  assert.equal(formatModelReviewerDisplayModel(baseCfg, "openai/gpt-5", { kind: "chat", reasoning: false }), "openai/gpt-5");
-  assert.equal(formatModelReviewerDisplayModel(baseCfg, "openrouter/~liquid/d1-latest", { kind: "classifier" }), "openrouter/~liquid/d1-latest");
-  const offCfg = validateModelReviewerConfig({ thinkingLevel: "off" }, { location: "reviewers.model-reviewer", name: "model-reviewer" });
-  assert.equal(formatModelReviewerDisplayModel(offCfg, "openai/gpt-5", { kind: "chat", reasoning: true }), "openai/gpt-5");
+test("ai-reviewer appends :<thinkingLevel> suffix only when effective", async () => {
+  const { formatAiReviewerDisplayModel } = await import("../extensions/ai-reviewer.ts");
+  const baseCfg = validateAiReviewerConfig({ thinkingLevel: "medium" }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" });
+  assert.equal(formatAiReviewerDisplayModel(baseCfg, "openai/gpt-5", { kind: "chat", reasoning: true }), "openai/gpt-5:medium");
+  assert.equal(formatAiReviewerDisplayModel(baseCfg, "openai/gpt-5", { kind: "chat", reasoning: false }), "openai/gpt-5");
+  assert.equal(formatAiReviewerDisplayModel(baseCfg, "openrouter/~liquid/d1-latest", { kind: "classifier" }), "openrouter/~liquid/d1-latest");
+  const offCfg = validateAiReviewerConfig({ thinkingLevel: "off" }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" });
+  assert.equal(formatAiReviewerDisplayModel(offCfg, "openai/gpt-5", { kind: "chat", reasoning: true }), "openai/gpt-5");
 });
 
-test("appendModelReviewerAudit does not traverse symlinked ancestor directories", () => {
+test("appendAiReviewerAudit does not traverse symlinked ancestor directories", () => {
   const targetDir = join(dirs.project, "real-target-dir");
   mkdirSync(targetDir, { recursive: true });
   const symlinkDir = join(dirs.project, "symlink-ancestor");
   symlinkSync(targetDir, symlinkDir);
   const nestedAudit = join(symlinkDir, "nested", "audit.jsonl");
 
-  appendModelReviewerAudit(nestedAudit, {
+  appendAiReviewerAudit(nestedAudit, {
     timestamp: new Date().toISOString(),
     kind: "tool",
     model: "anthropic/claude-sonnet",
@@ -1712,7 +1709,7 @@ test("appendModelReviewerAudit does not traverse symlinked ancestor directories"
   assert.equal(existsSync(join(targetDir, "nested", "audit.jsonl")), false);
 });
 
-test("buildModelReviewerPayload omits unrelated tool results and counts relevantResults.omitted", () => {
+test("buildAiReviewerPayload omits unrelated tool results and counts relevantResults.omitted", () => {
   const { ctx } = makeCtx({
     entries: [
       { type: "message", id: "u1", message: { role: "user", content: "Inspect config and check API" } },
@@ -1732,7 +1729,7 @@ test("buildModelReviewerPayload omits unrelated tool results and counts relevant
   });
 
   // Unrelated network request omits earlier read result.
-  const netPayloadText = buildModelReviewerPayload(
+  const netPayloadText = buildAiReviewerPayload(
     {
       requestId: "req-net",
       kind: "sandbox.network",
@@ -1751,7 +1748,7 @@ test("buildModelReviewerPayload omits unrelated tool results and counts relevant
   assert.ok(!netPayloadText.includes("PRIVATE_DOC_BODY_SHOULD_NOT_LEAK"));
 
   // Unrelated bash request also omits earlier read result.
-  const bashPayloadText = buildModelReviewerPayload(
+  const bashPayloadText = buildAiReviewerPayload(
     { requestId: "req-bash", kind: "tool", cwd: dirs.project, tool: "bash", toolCallId: "tc-other", input: { command: "npm test" } },
     ctx,
   );
@@ -1761,7 +1758,7 @@ test("buildModelReviewerPayload omits unrelated tool results and counts relevant
   assert.ok(!bashPayloadText.includes("PRIVATE_DOC_BODY_SHOULD_NOT_LEAK"));
 
   // Related request referencing the same file includes the read result.
-  const relatedPayloadText = buildModelReviewerPayload(
+  const relatedPayloadText = buildAiReviewerPayload(
     { requestId: "req-rel", kind: "tool", cwd: dirs.project, tool: "bash", toolCallId: "tc-rel", input: { command: "wc -l private/notes.txt" } },
     ctx,
   );
@@ -1817,7 +1814,7 @@ test("approval relay two-contender stale-socket recovery with aged lock preserve
   assert.equal(existsSync(`${lockPath}.evict`), false);
 });
 
-test("buildModelReviewerPayload enforces maxContextBytes for UTF-8 and default 240000 byte limit", async () => {
+test("buildAiReviewerPayload enforces maxContextBytes for UTF-8 and default 240000 byte limit", async () => {
   const cjk = "中".repeat(1_000); // 1000 chars, 3000 UTF-8 bytes
   const { ctx } = makeCtx({
     entries: [
@@ -1825,7 +1822,7 @@ test("buildModelReviewerPayload enforces maxContextBytes for UTF-8 and default 2
     ],
   });
   const req = { requestId: "req-bytes", kind: "tool", cwd: dirs.project, tool: "bash", input: { command: "ls" } };
-  const bounded = buildModelReviewerPayload(req, ctx, 1_000_000, 1_200);
+  const bounded = buildAiReviewerPayload(req, ctx, 1_000_000, 1_200);
   assert.ok(Buffer.byteLength(bounded, "utf8") <= 1_200);
   const parsed = JSON.parse(bounded);
   assert.equal(parsed.omissions.contextBudgetExceeded, true);
@@ -1837,15 +1834,15 @@ test("buildModelReviewerPayload enforces maxContextBytes for UTF-8 and default 2
       { type: "message", id: "u1", message: { role: "user", content: "A".repeat(260_000) } },
     ],
   });
-  const defaultBounded = buildModelReviewerPayload(req, bigCtx);
+  const defaultBounded = buildAiReviewerPayload(req, bigCtx);
   assert.ok(Buffer.byteLength(defaultBounded, "utf8") <= 240_000);
 });
 
-test("model-reviewer preserves outer provider prefix for slash-containing responseModel IDs", async () => {
+test("ai-reviewer preserves outer provider prefix for slash-containing responseModel IDs", async () => {
   const auditFile = join(dirs.agent, "openrouter-response-model.jsonl");
   const recorded = [];
-  const widget = new ModelReviewerWidgetController();
-  const reviewer = createModelReviewer(widget, {
+  const widget = new AiReviewerWidgetController();
+  const reviewer = createAiReviewer(widget, {
     recordReviewResult: (rec) => recorded.push(rec),
     callModel: async () => ({
       stopReason: "stop",
@@ -1866,9 +1863,9 @@ test("model-reviewer preserves outer provider prefix for slash-containing respon
     model: openrouterModel,
     models: [openrouterModel],
   });
-  const cfg = validateModelReviewerConfig(
+  const cfg = validateAiReviewerConfig(
     { model: "openrouter/anthropic/claude-sonnet-4.5", auditFile },
-    { location: "reviewers.model-reviewer", name: "model-reviewer" },
+    { location: "reviewers.ai-reviewer", name: "ai-reviewer" },
   );
   const outcome = await reviewer.review(
     cfg,
@@ -1882,8 +1879,8 @@ test("model-reviewer preserves outer provider prefix for slash-containing respon
   const mockTheme = { fg: (color, text) => `<${color}>${text}</${color}>` };
   const finishWidget = widgetCalls.filter((call) => typeof call.lines === "function").at(-1);
   const lines = finishWidget.lines(null, mockTheme).render(200);
-  assert.ok(lines[0].includes("model-reviewer · openrouter/anthropic/claude-sonnet-4.5:low · "));
-  const entries = readModelReviewerAuditEntries(auditFile);
+  assert.ok(lines[0].includes("ai-reviewer · openrouter/anthropic/claude-sonnet-4.5:low · "));
+  const entries = readAiReviewerAuditEntries(auditFile);
   assert.equal(entries[0].model, "openrouter/anthropic/claude-sonnet-4.5:low");
   widget.reset(ctx.ui);
 });

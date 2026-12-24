@@ -886,7 +886,7 @@ test("bare YOLO bypasses tool and sandbox enforcement, and enforce restores Pi2 
 test("permission-groups completions offer only the current standalone and scoped grammar", () => {
   const { completions } = setup();
   const values = (prefix) => completions(prefix)?.map(({ value }) => value) ?? null;
-  assert.deepEqual(values(""), ["tool", "sandbox", "userShell", "model-reviewer", "yolo", "enforce"]);
+  assert.deepEqual(values(""), ["tool", "sandbox", "userShell", "ai-reviewer", "yolo", "enforce"]);
   assert.deepEqual(values("yo"), ["yolo"]);
   assert.deepEqual(values("enforce"), ["enforce"]);
   assert.deepEqual(values("tool "), ["tool allow", "tool deny", "tool default.sandbox", "tool yolo", "tool enforce"]);

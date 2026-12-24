@@ -8,7 +8,6 @@ import {
   BUILTIN_GROUPS,
   BUILTIN_POLICY_TYPES,
   BUILTIN_REVIEWERS,
-  createRegistrar,
   getActivePolicy,
   getEnforcement,
   getLiveEnforcement,
@@ -17,6 +16,7 @@ import {
   listReviewers,
   listTypes,
   registerGroup,
+  registerGroups,
   registerReviewer,
   registerReviewers,
   registerType,
@@ -42,8 +42,8 @@ function clearRegistry() {
   if (registry) {
     registry.types.clear();
     registry.groups.clear();
-    registry.groupOwners.clear();
     registry.reviewers?.clear();
+    registry.slashCommands?.clear();
     registry.activePolicy = undefined;
     registry.activeEnforcement = undefined;
     registry.reviewRunner = undefined;
@@ -143,7 +143,7 @@ test("group names and policy type names occupy separate namespaces", () => {
   assert.equal(policy.sandboxTarget("sandbox.sandbox").domain("example.com"), "deny");
 
   registerType(createPrefixType("mcp", "mcp.mcp"));
-  registerGroup("mcp", { mcp: { "github:": "allow", "": "ask" } }, { owner: "mcp-ext" });
+  registerGroup("mcp", { mcp: { "github:": "allow", "": "ask" } });
   const reloaded = loadPolicy(dirs.project, false);
   assert.equal(reloaded.evaluate("mcp", "github:list")?.target, "allow");
   assert.equal(reloaded.evaluate("mcp", "other:list")?.target, "ask");
@@ -151,7 +151,7 @@ test("group names and policy type names occupy separate namespaces", () => {
 
 test("group and type names reject dots and retired schema keys are rejected", () => {
   assert.throws(() => registerType(createPrefixType("bad.type")), /must not contain "\."/);
-  assert.throws(() => registerGroup("bad.group", { tool: {} }, { owner: "bad-ext" }), /must not contain "\."/);
+  assert.throws(() => registerGroup("bad.group", { tool: {} }), /must not contain "\."/);
   assert.throws(() => registerType(createPrefixType("allowedEnvironmentVariables")), /reserved key/);
   assert.throws(() => registerType(createPrefixType("filesystem")), /reserved key/);
   assert.throws(() => registerType(createPrefixType("network")), /reserved key/);
@@ -175,12 +175,12 @@ test("immutability prevents redefining or extending built-in, 3rd-party, or glob
   assert.throws(() => registerType(createPrefixType("tool")), /cannot redefine policy type "tool"/);
   assert.throws(() => registerType(createPrefixType("userShell")), /cannot redefine policy type "userShell"/);
   assert.throws(() => registerType(createPrefixType("sandbox")), /cannot redefine policy type "sandbox"/);
-  assert.throws(() => registerGroup("default", { tool: {} }, { owner: "dup-default" }), /cannot redefine group "default"/);
+  assert.throws(() => registerGroup("default", { tool: {} }), /cannot redefine group "default"/);
 
   registerType(createPrefixType("ext", "extgrp.ext"));
   assert.throws(() => registerType(createPrefixType("ext")), /cannot redefine policy type "ext"/);
-  registerGroup("extgrp", { ext: { "": "allow" } }, { owner: "extgrp-owner-1" });
-  assert.throws(() => registerGroup("extgrp", { ext: { "": "deny" } }, { owner: "extgrp-owner-2" }), /cannot redefine group "extgrp"/);
+  registerGroup("extgrp", { ext: { "": "allow" } });
+  assert.throws(() => registerGroup("extgrp", { ext: { "": "deny" } }), /cannot redefine group "extgrp"/);
 
   config("global", { groups: { default: { tool: {} } } });
   assert.throws(() => loadPolicy(dirs.project, false), /cannot redefine group "default"/);
@@ -198,26 +198,29 @@ test("immutability prevents redefining or extending built-in, 3rd-party, or glob
   assert.throws(() => loadPolicy(dirs.project, true), /cannot redefine group "corp"/);
 });
 
-test("an extension is limited to registering only one group", () => {
-  const ext = createRegistrar("my-extension");
-  ext.registerTypes([createPrefixType("t1"), createPrefixType("t2")]);
-  ext.registerGroup("myext", { t1: { "": "allow" }, t2: { "": "deny" } });
-  assert.throws(
-    () => ext.registerGroup("myext2", { t1: { "": "ask" } }),
-    /already registered group "myext".*only one group/,
-  );
+test("an extension can register multiple groups individually or atomically via registerGroups", () => {
+  registerTypes([createPrefixType("t1"), createPrefixType("t2")]);
+  registerGroup("myext", { t1: { "": "allow" }, t2: { "": "deny" } });
+  registerGroup("myext2", { t1: { "": "ask" } });
+  assert.equal(listGroups().has("myext"), true);
+  assert.equal(listGroups().has("myext2"), true);
 
-  const owner = Symbol("ext-owner");
-  registerGroup("g1", { t1: { "": "allow" } }, { owner });
-  assert.throws(
-    () => registerGroup("g2", { t1: { "": "deny" } }, { owner }),
-    /already registered group "g1".*only one group/,
-  );
+  registerGroups({
+    g1: { t1: { "": "allow" } },
+    g2: { t1: { "": "deny" }, t2: { "": "ask" } },
+  });
+  assert.equal(listGroups().has("g1"), true);
+  assert.equal(listGroups().has("g2"), true);
 
-  // Ownerless group registration is rejected on all public paths.
-  assert.throws(() => registerGroup("noOwner", { t1: { "": "allow" } }), /expected a non-empty string or symbol owner/);
-  assert.throws(() => registerGroup("noOwner2", { t1: { "": "allow" } }, {}), /expected a non-empty string or symbol owner/);
-  assert.throws(() => createRegistrar(""), /expected a non-empty string or symbol owner/);
+  // registerGroups is atomic: if any entry fails validation, none are committed.
+  assert.throws(
+    () => registerGroups({ g3: { t1: { "": "allow" } }, g1: { t1: { "": "ask" } } }),
+    /cannot redefine group "g1"/,
+  );
+  assert.equal(listGroups().has("g3"), false);
+
+  assert.throws(() => registerGroups(null), /expected an object/);
+  assert.throws(() => registerGroups([]), /expected an object/);
 });
 
 test("built-in policies reject routes to unsupported target types while custom types validate their own routes", () => {
@@ -429,7 +432,7 @@ test("policy.evaluate and policy.evaluateTarget support built-in and custom type
   registerGroup("ext", {
     http: { "https://safe.example/": "allow", "https://audit.example/": "ext.audit", "": "deny" },
     audit: { "": "ask" },
-  }, { owner: "http-ext" });
+  });
   config("global", {
     defaultGroup: "custom",
     groups: {
@@ -475,13 +478,13 @@ test("custom evaluator rejects runtime cycles and undeclared non-terminal target
       return dynamicTargets;
     },
   });
-  registerGroup("cyc", { cyclic: { refs: [] } }, { owner: "cyc-ext" });
+  registerGroup("cyc", { cyclic: { refs: [] } });
   const policy = loadPolicy(dirs.project, false);
   dynamicTargets = [{ target: "cyc.cyclic", specificity: [0] }];
   assert.throws(() => policy.evaluate("cyclic", "x"), PolicyConfigurationError);
 });
 
-test("pi.events registration handles early and late ready listeners, single-group enforcement, and late reloads", () => {
+test("pi.events registration handles early and late ready listeners, multi-group registration, and late reloads", () => {
   const eventListeners = new Map();
   const events = {
     on(name, fn) {
@@ -500,7 +503,7 @@ test("pi.events registration handles early and late ready listeners, single-grou
     assert.equal(api.getActivePolicy(), undefined);
     assert.equal(api.getEnforcement().sandbox, true);
     api.registerType(createPrefixType("early", "earlygrp.early"));
-    api.registerGroup("earlygrp", { early: { "": "allow" } }, { owner: "early-ext" });
+    api.registerGroup("earlygrp", { early: { "": "allow" } });
   });
 
   const hooks = new Map();
@@ -521,7 +524,10 @@ test("pi.events registration handles early and late ready listeners, single-grou
   events.on("pi-permission-groups:ready", (api) => {
     lateCount++;
     api.registerType(createPrefixType("late", "lategrp.late"));
-    api.registerGroup("lategrp", { late: { "": "deny" } }, { owner: "late-ext" });
+    api.registerGroups({
+      lategrp: { late: { "": "deny" } },
+      lategrp2: { late: { "": "allow" } },
+    });
   });
 
   assert.equal(earlyCount, 0);
@@ -533,26 +539,22 @@ test("pi.events registration handles early and late ready listeners, single-grou
   assert.equal(lateCount, 1);
   assert.equal(getActivePolicy()?.evaluate("early", "x")?.target, "allow");
   assert.equal(getActivePolicy()?.evaluate("late", "x")?.target, "deny");
+  assert.equal(getActivePolicy()?.evaluateTarget("lategrp2.late", "x")?.target, "allow");
 
   for (const fn of hooks.get("session_start") ?? []) fn({ reason: "reload" }, ctx);
   assert.equal(earlyCount, 1);
   assert.equal(lateCount, 1);
 
   events.emit("pi-permission-groups:register", {
-    owner: "after-start-ext",
     types: [createPrefixType("afterStart", "aftergrp.afterStart")],
-    group: { name: "aftergrp", definition: { afterStart: { "ok:": "allow", "": "ask" } } },
+    groups: {
+      aftergrp: { afterStart: { "ok:": "allow", "": "ask" } },
+      aftergrp2: { afterStart: { "": "deny" } },
+    },
   });
   // Verify the live reloaded policy directly via getActivePolicy() without calling loadPolicy().
   assert.equal(getActivePolicy()?.evaluate("afterStart", "ok:1")?.target, "allow");
-
-  assert.throws(
-    () => events.emit("pi-permission-groups:register", {
-      owner: "after-start-ext",
-      group: { name: "aftergrp2", definition: { afterStart: { "": "deny" } } },
-    }),
-    /already registered group "aftergrp"/,
-  );
+  assert.equal(getActivePolicy()?.evaluateTarget("aftergrp2.afterStart", "x")?.target, "deny");
 
   assert.throws(
     () => events.emit("pi-permission-groups:register", { types: [createPrefixType("early")] }),
@@ -564,50 +566,46 @@ test("pi.events registration handles early and late ready listeners, single-grou
     /expected types to be an array/,
   );
   assert.throws(
-    () => events.emit("pi-permission-groups:register", { owner: 123, types: [createPrefixType("numOwnerType")] }),
-    /expected a non-empty string or symbol owner/,
+    () => events.emit("pi-permission-groups:register", { groups: [] }),
+    /expected groups to be an object/,
   );
-  assert.equal(listTypes().has("numOwnerType"), false);
   assert.throws(
     () => events.emit("pi-permission-groups:register", {
-      owner: "date-ext",
-      group: { name: "dateGrp", definition: new Date() },
+      groups: { dateGrp: new Date() },
     }),
-    /expected group to be \{ name: string, definition: object \}/,
+    /groups\.dateGrp: expected an object/,
   );
   assert.equal(listGroups().has("dateGrp"), false);
   assert.throws(
     () => events.emit("pi-permission-groups:register", {
-      owner: "bad-late-ext",
       types: [createPrefixType("badLate")],
-      group: { name: "badLateGrp", definition: { badLate: { "": "missing.target" } } },
+      groups: {
+        badLateGrp1: { badLate: { "": "allow" } },
+        badLateGrp2: { badLate: { "": "missing.target" } },
+      },
     }),
     /unknown policy target "missing\.target"/,
   );
-  // Failed late registration rolls back registry and preserves the live policy.
+  // Failed late registration rolls back all types and groups and preserves the live policy.
   assert.equal(listTypes().has("badLate"), false);
-  assert.equal(listGroups().has("badLateGrp"), false);
+  assert.equal(listGroups().has("badLateGrp1"), false);
+  assert.equal(listGroups().has("badLateGrp2"), false);
   assert.equal(getActivePolicy()?.evaluate("afterStart", "ok:1")?.target, "allow");
 
   assert.throws(
     () => events.emit("pi-permission-groups:register", {
       types: [createPrefixType("atomicType")],
-      group: { name: "ownerlessgrp", definition: { atomicType: {} } },
+      groups: { earlygrp: { early: {} } },
     }),
-    /expected a non-empty string or symbol owner/,
-  );
-  // Failed event registration must not leave partial types behind; retrying with a valid owner succeeds.
-  assert.equal(listTypes().has("atomicType"), false);
-  events.emit("pi-permission-groups:register", {
-    owner: "atomic-ext",
-    types: [createPrefixType("atomicType", "atomicgrp.atomicType")],
-    group: { name: "atomicgrp", definition: { atomicType: { "": "allow" } } },
-  });
-  assert.equal(getActivePolicy()?.evaluate("atomicType", "x")?.target, "allow");
-  assert.throws(
-    () => events.emit("pi-permission-groups:register", { owner: "dup-early", group: { name: "earlygrp", definition: { early: {} } } }),
     /cannot redefine group/,
   );
+  // Failed event registration must not leave partial types behind; retrying succeeds.
+  assert.equal(listTypes().has("atomicType"), false);
+  events.emit("pi-permission-groups:register", {
+    types: [createPrefixType("atomicType", "atomicgrp.atomicType")],
+    groups: { atomicgrp: { atomicType: { "": "allow" } } },
+  });
+  assert.equal(getActivePolicy()?.evaluate("atomicType", "x")?.target, "allow");
 });
 
 test("registered group definitions are deep-cloned and snapshots cannot mutate the registry", () => {
@@ -617,7 +615,7 @@ test("registered group definitions are deep-cloned and snapshots cannot mutate t
   registerGroup("snapgrp", {
     allowedEnvironmentVariables: envInput,
     snap: rulesInput,
-  }, { owner: "snap-ext" });
+  });
 
   rulesInput["allow:"] = "deny";
   rulesInput["injected:"] = "allow";
@@ -687,7 +685,7 @@ test("/permission-groups slash command supports extension-registered types for c
       },
     },
   });
-  registerGroup("ext", { mcp: { "": "ask" } }, { owner: "mcp-slash-ext" });
+  registerGroup("ext", { mcp: { "": "ask" } });
 
   const commands = new Map();
   const hooks = new Map();
@@ -834,10 +832,10 @@ test("fresh extension factory instance on reload resets registry on session_shut
     const hooks = new Map();
     // Simulate an ESM extension registering during factory initialization (before session_start).
     registerType(createPrefixType("esmType", "esmGrp.esmType"));
-    registerGroup("esmGrp", { esmType: { "": esmValue } }, { owner: "esm-ext" });
+    registerGroup("esmGrp", { esmType: { "": esmValue } });
     bus.on("pi-permission-groups:ready", (api) => {
       api.registerType(createPrefixType("reloadedType", "reloadedGrp.reloadedType"));
-      api.registerGroup("reloadedGrp", { reloadedType: { "": readyValue } }, { owner: "reload-ext" });
+      api.registerGroup("reloadedGrp", { reloadedType: { "": readyValue } });
     });
     permission({
       events: bus,
@@ -894,7 +892,7 @@ test("userShell ask approval request passes through approval relay with userShel
 
 test("getLiveEnforcement fails closed to all-enforced defaults when signal is aborted before or during query", async (t) => {
   registerType(createPrefixType("mcp", "ext.mcp"));
-  registerGroup("ext", { mcp: { "": "ask" } }, { owner: "mcp-abort-ext" });
+  registerGroup("ext", { mcp: { "": "ask" } });
 
   const commands = new Map();
   const hooks = new Map();
@@ -976,8 +974,7 @@ test("getLiveEnforcement fails closed to all-enforced defaults when signal is ab
 
 test("reviewer registration supports multiple reviewers per extension, snapshots, and separate namespaces", () => {
   assert.ok(BUILTIN_REVIEWERS.has("pi2.nvim"));
-  const registrar = createRegistrar("rev-ext");
-  registrar.registerReviewers([
+  registerReviewers([
     {
       name: "ext.rev1",
       validateConfig(cfg, ctx) {
@@ -1007,9 +1004,9 @@ test("reviewer registration supports multiple reviewers per extension, snapshots
   // Reviewers occupy a separate namespace from targets (<group>.<type>, <type>, builtin actions, and reviewer chains).
   registerReviewer({ name: "default.tool", review: () => ({ decision: "allow" }) });
   registerType(createPrefixType("nvim"));
-  registerGroup("pi2", { nvim: { "": "ask" } }, { owner: "pi2-group-owner" });
+  registerGroup("pi2", { nvim: { "": "ask" } });
   registerType(createPrefixType("rev1"));
-  registerGroup("ext", { rev1: { "": "ask" } }, { owner: "ext-group-owner" });
+  registerGroup("ext", { rev1: { "": "ask" } });
 
   // Policy types cannot conflict with built-in reviewer chains ("review").
   assert.throws(() => registerType(createPrefixType("review")), /conflicts with built-in reviewer chain "review"/);
@@ -1186,8 +1183,8 @@ test("reviewerChains config schema, defaults, immutability, ^/$ composition, cyc
   assert.throws(() => loadPolicy(dirs.project, false), /groups\.g\.reviewerChains\.bad\.r1\.tag: expected string/);
   config("global", { groups: { g: { reviewerChains: { bad: { "pi2.nvim": { fallback: "ask" } } } } } });
   assert.throws(() => loadPolicy(dirs.project, false), /unknown key "fallback"/);
-  config("global", { groups: { g: { reviewerChains: { bad: { "model-reviewer": { fallback: "ask" } } } } } });
-  assert.throws(() => loadPolicy(dirs.project, false), /unknown model-reviewer configuration key/);
+  config("global", { groups: { g: { reviewerChains: { bad: { "ai-reviewer": { fallback: "ask" } } } } } });
+  assert.throws(() => loadPolicy(dirs.project, false), /unknown ai-reviewer configuration key/);
   config("global", { groups: { g: { reviewerChains: { bad: { unknown: {} } } } } });
   assert.throws(() => loadPolicy(dirs.project, false), /unknown reviewer "unknown"/);
   config("global", { groups: { g: { reviewerChains: { bad: { "^r2": {} } } } } });
@@ -1319,8 +1316,8 @@ test("type and reviewer isLooseningGlobal APIs enforce strict fail-closed projec
 
   // Project chain tie-breaking under allowProjectPolicyLooseningGlobal: false:
   // 1) Project chain CAN tighten global "allow", CANNOT loosen global "ask" or "deny".
-  // 2) Against a competing global chain G, project chain P wins iff P is an order-preserving subsequence of G
-  //    and every matched reviewer is not loosening G.
+  // 2) Against a competing global chain G, project chain P wins iff P has the exact same reviewers
+  //    in the exact same order as G and every reviewer is not loosening G.
   config("global", {
     allowProjectPolicyLooseningGlobal: false,
     defaultGroup: "g",
@@ -1329,8 +1326,9 @@ test("type and reviewer isLooseningGlobal APIs enforce strict fail-closed projec
         reviewerChains: {
           review: { revChecked: { threshold: 0.7 }, "pi2.nvim": {} },
           gChain: { revChecked: { threshold: 0.7 }, "pi2.nvim": {} },
+          gEmpty: {},
           gNoCheck: { revNoCheck: {} },
-          gModel: { "model-reviewer": { model: "openai/gpt-5", failureMode: "deny", minConfidence: 0.7 } },
+          gModel: { "ai-reviewer": { model: "openai/gpt-5", failureMode: "deny", minConfidence: 0.7 } },
         },
         tool: {
           allowTool: "allow",
@@ -1341,6 +1339,7 @@ test("type and reviewer isLooseningGlobal APIs enforce strict fail-closed projec
           checkedLoose: "gChain",
           subseqTool: "gChain",
           emptyTool: "gChain",
+          bothEmptyTool: "gEmpty",
           extraTool: "gChain",
           wrongOrderTool: "gChain",
           noCheckTool: "gNoCheck",
@@ -1363,8 +1362,8 @@ test("type and reviewer isLooseningGlobal APIs enforce strict fail-closed projec
           pExtra: { revExtra: {}, revChecked: { threshold: 0.9 }, "pi2.nvim": {} },
           pWrongOrder: { "pi2.nvim": {}, revChecked: { threshold: 0.9 } },
           pNoCheck: { revNoCheck: {} },
-          pModelTight: { "model-reviewer": { model: "openai/gpt-5", failureMode: "deny", minConfidence: 0.9 } },
-          pModelLoose: { "model-reviewer": { model: "openai/gpt-5", failureMode: "fallback", minConfidence: 0.7 } },
+          pModelTight: { "ai-reviewer": { model: "openai/gpt-5", failureMode: "deny", minConfidence: 0.9 } },
+          pModelLoose: { "ai-reviewer": { model: "openai/gpt-5", failureMode: "fallback", minConfidence: 0.7 } },
         },
         tool: {
           "": "g.tool",
@@ -1375,6 +1374,7 @@ test("type and reviewer isLooseningGlobal APIs enforce strict fail-closed projec
           checkedLoose: "pLoose",
           subseqTool: "pSubseq",
           emptyTool: "pEmpty",
+          bothEmptyTool: "pEmpty",
           extraTool: "pExtra",
           wrongOrderTool: "pWrongOrder",
           noCheckTool: "pNoCheck",
@@ -1393,8 +1393,9 @@ test("type and reviewer isLooseningGlobal APIs enforce strict fail-closed projec
   assert.equal(strict("bareReviewTool", {}), "g.review");
   assert.equal(strict("checkedTight", {}), "p.pTight");
   assert.equal(strict("checkedLoose", {}), "g.gChain");
-  assert.equal(strict("subseqTool", {}), "p.pSubseq");
-  assert.equal(strict("emptyTool", {}), "p.pEmpty");
+  assert.equal(strict("subseqTool", {}), "g.gChain");
+  assert.equal(strict("emptyTool", {}), "g.gChain");
+  assert.equal(strict("bothEmptyTool", {}), "p.pEmpty");
   assert.equal(strict("extraTool", {}), "g.gChain");
   assert.equal(strict("wrongOrderTool", {}), "g.gChain");
   assert.equal(strict("noCheckTool", {}), "g.gNoCheck");
@@ -1410,7 +1411,7 @@ test("type and reviewer isLooseningGlobal APIs enforce strict fail-closed projec
       g: {
         reviewerChains: {
           gChain: { revChecked: { threshold: 0.7 }, "pi2.nvim": {} },
-          gModel: { "model-reviewer": { model: "openai/gpt-5", failureMode: "deny", minConfidence: 0.7 } },
+          gModel: { "ai-reviewer": { model: "openai/gpt-5", failureMode: "deny", minConfidence: 0.7 } },
         },
         tool: {
           askTool: "ask",
@@ -1428,7 +1429,7 @@ test("type and reviewer isLooseningGlobal APIs enforce strict fail-closed projec
         reviewerChains: {
           pLoose: { revChecked: { threshold: 0.4 }, "pi2.nvim": {} },
           pExtra: { revExtra: {}, revChecked: { threshold: 0.9 }, "pi2.nvim": {} },
-          pModelLoose: { "model-reviewer": { model: "openai/gpt-5", failureMode: "fallback", minConfidence: 0.7 } },
+          pModelLoose: { "ai-reviewer": { model: "openai/gpt-5", failureMode: "fallback", minConfidence: 0.7 } },
         },
         tool: {
           "": "g.tool",
@@ -1769,8 +1770,7 @@ test("reviewer context, request metadata, fallback reason propagation, and termi
   const statusCalls = [];
   const decisions = [];
 
-  const registrar = createRegistrar("ext-model-reviewer");
-  registrar.registerReviewers([
+  registerReviewers([
     {
       name: "model.first",
       review(_cfg, req, ctx) {
