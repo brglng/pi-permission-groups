@@ -69,7 +69,7 @@ If your extension does not import `@brglng/pi-permission-groups/api` directly, u
 
 ## Registering and Invoking Reviewers
 
-An extension can register one or more reviewers via `registerReviewer(definition)` / `registerReviewers(definitions)` (also on `createRegistrar(owner)` and `"pi-permission-groups:register"`; reviewer names cannot start with `^` or `$`):
+An extension can register one or more reviewers via `registerReviewer(definition)` / `registerReviewers(definitions)` (also on `createRegistrar(owner)` and `"pi-permission-groups:register"`). Reviewer names occupy a separate namespace from policy targets and reviewer chains (only `"^"`, `"$"`, and prototype keys are reserved):
 
 ```ts
 import { registerReviewer, review } from "@brglng/pi-permission-groups/api";
@@ -77,11 +77,11 @@ import { registerReviewer, review } from "@brglng/pi-permission-groups/api";
 registerReviewer({
   name: "my-ext.reviewer",
   validateConfig(config, ctx) {
-    // Validate reviewer-specific keys ("fallback" is handled by the core loader)
+    // Validate reviewer-specific configuration keys
     return config;
   },
   isLooseningGlobal(projectConfig, globalConfig, _ctx) {
-    // Required if trusted project config should be allowed to configure this reviewer
+    // Used when a project rule targeting a reviewer chain ties with a global chain under allowProjectPolicyLooseningGlobal: false
     return globalConfig === undefined;
   },
   async review(compiledConfig, request, ctx) {
@@ -92,8 +92,10 @@ registerReviewer({
 ```
 
 - **`ReviewRequest` & `ReviewContext`:** Requests carry `requestId`, `cwd`, optional `matchedPolicy`, and kind-specific fields (`tool`, `sandbox.filesystem`, `sandbox.network`, `sandbox.unixSockets`, `sandbox.unauthenticatedSocksProxy`, `userShell`, `custom`), including `toolCallId`, `command`, and `toolInput` on sandbox requests when available. `ReviewContext` provides `cwd`, `signal`, `hasUI`, `mode`, `sessionId`, `sessionManager`, `model`, `modelRegistry`, and `ui` (`select`, `notify`, `setWidget`, `setStatus`).
-- **Project loosening checks (`isLooseningGlobal`):** Both `PolicyTypeDefinition` and `ReviewerDefinition` support an optional `isLooseningGlobal` callback checked during project policy loading. If omitted, project config **cannot** configure or loosen that type or reviewer—even when `"allowProjectPolicyLooseningGlobal"` is `true`.
-- **Invoking reviewers:** Third-party policy types can invoke the active reviewer chain via `await review(request, { entry?, signal? })`, which returns `{ decision: "allow" | "deny" | "ask" | "route", reviewer?, reason?, ... }`.
+- **Project loosening checks (`isLooseningGlobal`):**
+  - On `PolicyTypeDefinition`: checked during project policy loading; if omitted, project config **cannot** configure or loosen that type even when `"allowProjectPolicyLooseningGlobal"` is `true`.
+  - On `ReviewerDefinition`: checked when a project rule targeting a reviewer chain competes at equal specificity with a global rule targeting a reviewer chain while `"allowProjectPolicyLooseningGlobal"` is `false`. If omitted, the reviewer fails closed as loosening (so the global chain wins).
+- **Invoking reviewer chains:** Third-party policy types can invoke a named reviewer chain via `await review(request, { entry?, signal? })` (`entry` defaults to `"review"`), which returns `{ decision: "allow" | "deny" | "ask", reviewer?, reason?, ... }`.
 
 ## Evaluating Policies and Querying Runtime State
 

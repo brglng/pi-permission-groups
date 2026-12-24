@@ -11,7 +11,7 @@ A [Pi](https://pi.dev) extension that gives you fine-grained control over which 
 
 - **Granular, flexible policy rules and group fallback:** Compose named groups across built-in defaults, global policies, trusted project policies, and temporary session overrides. Delegate and fall back at any level—per tool, per argument pattern, or per sandbox resource—with cross-branch specificity ranking.
 - **OS-level sandboxing with proactive model retry:** Confine agent shell and search tools—as well as operator `!`/`!!` shells—using macOS Seatbelt or Linux bubblewrap. When sandbox enforcement blocks an operation or requires a confined alias, the extension returns structured diagnostics without terminating the turn so the model can proactively retry with an explicit `filesystemAccess` sandbox permission argument or the matching `sandbox_*` tool.
-- **Review chains and built-in automatic model reviewer:** Separate `"review"` from interactive `"ask"` using single linked-list [reviewer chains](#reviewers) with per-reviewer fallbacks, including the built-in fail-closed [`model-reviewer`](#built-in-model-reviewer) (supporting chat and Pi decision/classifier models, redacted audit logs, and live status display).
+- **Review chains and built-in automatic model reviewer:** Declare multiple immutable named [reviewer chains](#reviewers) inside each group (`groups.<groupName>.reviewerChains`, with order-based fallback to `"ask"` and `"^"`/`"$"` chain composition) and reference them as `<chain>` or `<group>.<chain>`, including the built-in `"default.review"` chain and fail-closed [`model-reviewer`](#built-in-model-reviewer) (supporting chat and Pi decision/classifier models, redacted audit logs, and live status display).
 - **Interactive approvals and `pi2.nvim` integration:** Review prompts in Pi's TUI, forward subagent approvals to a parent session, or review file diffs and approval floats natively in [pi2.nvim](#pi2nvim-integration).
 - **Extensible through API:** Register custom policy types, immutable groups, custom reviewers, and `/permission-groups` subcommands—and query live policy/enforcement state or subscribe to terminal decision events—through the [Third-Party Extension API](docs/extension-api.md).
 
@@ -102,13 +102,13 @@ Every entry under `groups` declares a named **group** mapping policy **types** d
 
 ### Tool Rule Outcomes
 
-Tool rules resolve to a terminal action (`allow`, `ask`, `review`, `deny`), a same-type `tool` group (delegation), or a cross-type `sandbox` group (confined execution). Reserved action names (`allow`, `deny`, `ask`, `review`, `allowRead`) cannot be used as group names under `groups`:
+Tool rules resolve to a terminal action (`allow`, `ask`, `deny`), a [reviewer chain](#reviewers) (`<chain>` or `<group>.<chain>`, e.g. `review` / `default.review`), a same-type `tool` group (delegation), or a cross-type `sandbox` group (confined execution). Reserved action names (`allow`, `deny`, `ask`, `allowRead`) cannot be used as group names under `groups`:
 
 | Outcome | Meaning |
 | --- | --- |
 | `allow` | Permit this call and **bypass the sandbox** for canonical tools. |
 | `<sandbox-group>` | Permit tool approval and **run confined** under that `sandbox` group (e.g. `"default.sandbox"`). |
-| `review` | Run the configured [reviewer chain](#reviewers), falling back as configured. |
+| `<chain>` or `<group>.<chain>` (e.g. `review`, `default.review`) | Run the named [reviewer chain](#reviewers) from `groups.<groupName>.reviewerChains`, falling back through its reviewers in declaration order and finally to `ask`. |
 | `ask` | Require interactive approval directly without invoking reviewers, then continue with any applicable sandbox enforcement (using the active `defaultGroup`'s `sandbox` policy). |
 | `deny` | Block immediately before execution. |
 
@@ -353,7 +353,7 @@ Pi's operator shell is controlled by the `userShell` policy type (default entry 
 | `userShell` value | Effect |
 | --- | --- |
 | `<group>.sandbox` or `sandbox` | Wrap without prompting under that `sandbox` policy (bare `sandbox` routes to the referencing group's `sandbox`; explicit `<group>.sandbox` routes to that exact group). |
-| `review` | Invoke the configured [reviewer chain](#reviewers), falling back as configured. |
+| `<chain>` or `<group>.<chain>` (e.g. `review`, `default.review`) | Invoke the named [reviewer chain](#reviewers) from `groups.<groupName>.reviewerChains`, falling back through its reviewers in order to `ask`. |
 | `ask` | Prompt for single-command approval (`Allow` / `Deny`); on `Allow`, still run confined inside the sandbox. |
 | `deny` | Block. |
 | `allow` | Run outside the sandbox. |
@@ -585,35 +585,41 @@ See [Parameter Matching](#parameter-matching) for what a session grant covers.
 
 ## Reviewers
 
-Policy rules separate `"review"` from `"ask"`:
+Policy rules separate named reviewer chains from `"ask"`:
 
 - `"ask"` opens the interactive permission prompt directly without invoking any reviewer (and is the only path that can grant session approvals).
-- `"review"` invokes the configured reviewer chain starting at the first entry under top-level `"reviewers"`. When `"reviewers"` is empty (`{}` or `null`), `"review"` falls straight through to `"ask"`.
+- Any named reviewer chain declared inside a group's `"reviewerChains"` (`groups.<groupName>.reviewerChains.<chainName>`) can be referenced directly as a policy target (in `tool`, `userShell`, `sandbox`, or custom policy types) using either bare `"<chain>"` or explicit `"<group>.<chain>"`. The built-in `"default"` group provides `"default.review"` (`{ "pi2.nvim": {} }`).
 
-Reviewers are configured as a strict single linked list under top-level `"reviewers"`:
+Multiple named reviewer chains are configured under each group's `"reviewerChains"`:
 
 ```json
 {
-  "reviewers": {
-    "model-reviewer": {
-      "model": "openrouter/~typesafe/jev-latest",
-      "fallback": "pi2.nvim"
-    },
-    "pi2.nvim": {
-      "fallback": "ask"
+  "defaultGroup": "work",
+  "groups": {
+    "work": {
+      "reviewerChains": {
+        "aiReview": {
+          "model-reviewer": {
+            "model": "openrouter/~typesafe/jev-latest"
+          },
+          "$": "review"
+        }
+      },
+      "tool": {
+        "write": "aiReview",
+        "edit": "default.review"
+      }
     }
   }
 }
 ```
 
-- **Single linked list:** The first key in `"reviewers"` is the chain entry. Every configured reviewer must be reachable from the entry in a single chain (disconnected nodes and cycles are rejected). Each entry holds its own schema plus an optional `"fallback"` target (`null` or omitted means `"ask"`).
-- **Fallback targets:** `"fallback"` may name another configured reviewer, a terminal action (`"allow"`, `"deny"`, `"ask"`), or a `<group>.<type>` policy target (such as `"default.sandbox"`). Reviewers and `<group>.<type>` targets share one namespace and cannot conflict. When a reviewer returns `{ decision: "fallback", reason }`, the reason is shown in the subsequent `ask` prompt.
+- **Group-scoped resolution:** Explicit `"<group>.<chain>"` always references that exact group's chain (for example, `"default.review"` or `"work.review"`). Bare `"<chain>"` resolves in the referencing group first (`<referencingGroup>.<chain>`), then falls back to the global default group's chain (`<globalDefaultGroup>.<chain>`), and finally to `"default.<chain>"`. When a referenced group uses bare `"<chain>"`, it resolves against the referencing group's namespace first, falling back to the global chain if the referencing group does not define it.
+- **Declaration-order fallback to `"ask"`:** Reviewers inside a chain run in their declaration order. Whenever a reviewer returns `{ decision: "fallback", reason? }`, execution advances to the next reviewer; after the final reviewer (or for an empty chain `{}`), it always falls back to `"ask"`, showing the last fallback reason in the prompt.
+- **Chain composition (`"^"` and `"$"`):** Inside any chain, `"^": "<chain>"` prepends another visible chain's reviewers before the current chain's reviewers, and `"$": "<chain>"` appends another visible chain's reviewers after them (both bare `"<chain>"` and explicit `"<group>.<chain>"` are supported; cycles and unknown chain names are rejected).
+- **Namespaces & immutability:** Reviewer chain names are scoped under each group (`<group>.<chain>`) and cannot collide with built-in terminal actions (`allow`, `deny`, `ask`, `allowRead`), policy types (`<type>`), or `"allowedEnvironmentVariables"` / `"reviewerChains"`, while reviewers remain global in a separate namespace. Groups and their reviewer chains are immutable across layers. Built-in/registered reviewers and global chains are visible to project configs.
 - **One-time approval & fail-closed:** A reviewer can only approve once, deny (optionally with a reason), or fall back—never grant a session approval. Unhandled reviewer errors fail closed (`deny`).
-- **Project `reviewers` overlays:**
-- Global `permission-groups.json` replaces the built-in `"reviewers"` map (`reviewers: null` or `{}` disables all reviewers).
-- Trusted project `permission-groups.json` can always clear reviewers (`reviewers: null` or `{}`) or splice-remove inherited reviewers via `"<reviewer>": null`, even when `"allowProjectPolicyLooseningGlobal"` is `false`.
-- Trusted project `permission-groups.json` can prepend (`"^<reviewer>"`) or append (`"$<reviewer>"`) reviewers onto the inherited linked list (auto-wiring `fallback`, optionally combined with `null` removals) **only** when `"allowProjectPolicyLooseningGlobal"` is `true`.
-  - Configuring or overriding any reviewer in project config requires that reviewer to implement `isLooseningGlobal`: reviewers without `isLooseningGlobal` cannot be configured in project config even when `"allowProjectPolicyLooseningGlobal"` is `true`; when implemented, non-loosening overrides are allowed under `false`, while loosening overrides require `true`.
+- **Project rules & `allowProjectPolicyLooseningGlobal`:** Trusted project configs can declare new groups with `reviewerChains` and target them from project rules. When `"allowProjectPolicyLooseningGlobal"` is `false`, a project rule targeting a reviewer chain wins on an equal-specificity tie only if: (1) it is not looser than the competing global rule (`deny` > `ask` > reviewer chain > route > `allow`), and (2) when the competing global rule also targets a reviewer chain, the project chain contains the same or fewer reviewers in the same relative order and none loosens the corresponding global reviewer via `isLooseningGlobal` (reviewers omitting `isLooseningGlobal` fail closed as loosening).
 
 ### Built-in `model-reviewer`
 
@@ -631,7 +637,6 @@ Reviewers are configured as a strict single linked list under top-level `"review
 | `retries` | `number` | `10` | Retry count for retryable transient / format errors within `timeoutMs`. |
 | `retryDelayMs` | `number` | `1000` | Base delay in milliseconds between retries. |
 | `failureMode` | `"deny" \| "fallback"` | `"deny"` | Outcome when the reviewer is unavailable or fails after retries. |
-| `reviewFileEdits` | `boolean` | `false` | Whether to send `write` and `edit` tool calls to the model. When `false`, immediately returns `fallback` (e.g. to `pi2.nvim` or `ask`). |
 | `minConfidence` | `number` (`0`–`1`) | unset | For decision (`classifier`) models, downgrades `allow` to `fallback` when `outcome` confidence is below this threshold. |
 | `widgetAutoHide` | `boolean` | `false` | Whether to automatically hide the above-editor widget when idle. When `false` (default), the widget stays visible and shows `idle` when no review is active. |
 | `widgetIdleDelayMs` | `number` | `8000` | Delay in milliseconds after a review finishes before returning the widget to `idle` (or hiding it when `widgetAutoHide` is `true`). `0` keeps the last review visible until the next review. |
@@ -647,7 +652,7 @@ This integration requires a pi2.nvim version with the native float, but not its 
 
 ### File Diff Review
 
-`pi2.nvim` is registered as a built-in reviewer (`"pi2.nvim"`) and is the default entry in `extensions/default-config.json` (with `"fallback": "ask"`). When pi2.nvim launches Pi in interactive RPC mode, `"review"` for an eligible stock `write` or `edit` opens a Neovim diff review; all other tools or non-pi2 sessions fall back to the configured `fallback`. With filesystem enforcement active, filesystem policy must permit the path before review.
+`pi2.nvim` is registered as a built-in reviewer (`"pi2.nvim"`) and is the sole reviewer in the built-in `"review"` chain in `extensions/default-config.json`. When pi2.nvim launches Pi in interactive RPC mode, a chain containing `"pi2.nvim"` for an eligible stock `write` or `edit` opens a Neovim diff review; all other tools or non-pi2 sessions fall back to the next reviewer in the chain (or `"ask"`). With filesystem enforcement active, filesystem policy must permit the path before review.
 
 - Accept the proposal as is, accept it with modifications, or reject it; review notes go back to the agent.
 - Neovim reviews a disposable copy. The extension revalidates the actual target and base contents before applying approval, and checks policy again immediately before native file access. These user-space checks are not atomic protection against concurrent filesystem changes.

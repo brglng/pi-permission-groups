@@ -69,7 +69,7 @@ export default function myExtension(_pi: ExtensionAPI) {
 
 ## 注册与调用审查器
 
-扩展可通过 `registerReviewer(definition)` / `registerReviewers(definitions)` 注册一个或多个审查器（`createRegistrar(owner)` 与 `"pi-permission-groups:register"` 同样支持；审查器名称不能以 `^` 或 `$` 开头）：
+扩展可通过 `registerReviewer(definition)` / `registerReviewers(definitions)` 注册一个或多个审查器（`createRegistrar(owner)` 与 `"pi-permission-groups:register"` 同样支持）。审查器名称与策略目标、审查器链分属不同命名空间（仅 `"^"`、`"$"` 与原型键为保留名）：
 
 ```ts
 import { registerReviewer, review } from "@brglng/pi-permission-groups/api";
@@ -77,11 +77,11 @@ import { registerReviewer, review } from "@brglng/pi-permission-groups/api";
 registerReviewer({
   name: "my-ext.reviewer",
   validateConfig(config, ctx) {
-    // 校验审查器专属配置项（"fallback" 由核心加载器统一处理）
+    // 校验审查器专属配置项
     return config;
   },
   isLooseningGlobal(projectConfig, globalConfig, _ctx) {
-    // 若允许项目配置修改该审查器，必须实现此方法
+    // 当 allowProjectPolicyLooseningGlobal 为 false 且项目规则指向的审查器链与全局链打平时调用
     return globalConfig === undefined;
   },
   async review(compiledConfig, request, ctx) {
@@ -92,8 +92,10 @@ registerReviewer({
 ```
 
 - **`ReviewRequest` 与 `ReviewContext`：** 请求对象包含 `requestId`、`cwd`、可选 `matchedPolicy` 以及各类型字段（`tool`、`sandbox.filesystem`、`sandbox.network`、`sandbox.unixSockets`、`sandbox.unauthenticatedSocksProxy`、`userShell`、`custom`），其中沙箱请求在可用时附带 `toolCallId`、`command` 与 `toolInput`。`ReviewContext` 提供 `cwd`、`signal`、`hasUI`、`mode`、`sessionId`、`sessionManager`、`model`、`modelRegistry` 以及 `ui`（`select`、`notify`、`setWidget`、`setStatus`）。
-- **项目放松校验（`isLooseningGlobal`）：** `PolicyTypeDefinition` 与 `ReviewerDefinition` 均提供可选的 `isLooseningGlobal` 回调，在加载项目配置时调用。如果扩展未实现该方法，则项目配置**一律不能**配置或放松该类型 / 审查器——即使 `"allowProjectPolicyLooseningGlobal"` 为 `true`。
-- **主动调用审查器链：** 第三方策略类型可通过 `await review(request, { entry?, signal? })` 触发当前生效的审查器链，返回 `{ decision: "allow" | "deny" | "ask" | "route", reviewer?, reason?, ... }`。
+- **项目放松校验（`isLooseningGlobal`）：**
+  - `PolicyTypeDefinition`：在加载项目配置时调用；如果未实现，项目配置**一律不能**配置或放松该策略类型——即使 `"allowProjectPolicyLooseningGlobal"` 为 `true`。
+  - `ReviewerDefinition`：当 `"allowProjectPolicyLooseningGlobal"` 为 `false` 且指向审查器链的项目规则与指向审查器链的全局规则在同等具体程度打平时调用；如果未实现，按故障关闭视为放宽（全局链胜出）。
+- **主动调用审查器链：** 第三方策略类型可通过 `await review(request, { entry?, signal? })` 调用具名审查器链（`entry` 默认为 `"review"`），返回 `{ decision: "allow" | "deny" | "ask", reviewer?, reason?, ... }`。
 
 ## 评估策略与查询运行时状态
 

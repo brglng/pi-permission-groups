@@ -11,7 +11,7 @@
 
 - **极为精细且自由度极高的策略规则与组回退：** 将内置默认策略、全局策略、受信任项目策略与临时会话规则自由组合；支持按工具名、按参数模式、按沙箱资源在任意层级委派与回退具名权限组，并跨分支按具体程度裁决。
 - **操作系统级沙箱与模型主动重试：** 基于 macOS Seatbelt 或 Linux bubblewrap，隔离 Agent 的 Shell 与搜索工具以及手动执行的 `!` / `!!` 命令。启用沙箱强制执行时，遇到路径受限或需要改用沙箱别名不会终止当前轮次，而是返回结构化诊断与重试引导，使模型可以携带显式 `filesystemAccess` 沙箱权限参数或改用对应的 `sandbox_*` 工具主动重试。
-- **审查器链与内置自动模型审查器：** 通过单链表式[审查器链](#审查器reviewers)将 `"review"` 与交互式 `"ask"` 分离并按序回退；内置故障关闭的自动模型审查器 [`model-reviewer`](#内置-model-reviewer)（支持普通对话模型与 Pi 决策/分类模型、脱敏审计日志及实时状态展示）。
+- **审查器链与内置自动模型审查器：** 在每个权限组内（`groups.<groupName>.reviewerChains`）声明多条不可变的具名[审查器链](#审查器reviewers)（按配置顺序回退并最终落到 `"ask"`，支持 `"^"`/`"$"` 链式组合），并在策略规则中以 `<chain>` 或 `<group>.<chain>` 引用；内置 `"default.review"` 链与故障关闭的自动模型审查器 [`model-reviewer`](#内置-model-reviewer)（支持普通对话模型与 Pi 决策/分类模型、脱敏审计日志及实时状态展示）。
 - **交互式审批与 `pi2.nvim` 集成：** 可在 Pi 的 TUI 中直接审批、将子 Agent 的审批请求转发给父会话，或在 [pi2.nvim](#pi2nvim-集成) 中原生审查文件差异与审批浮窗。
 - **通过 API 扩展：** 第三方扩展可通过[第三方扩展 API](docs/extension-api.zh-CN.md) 注册自定义策略类型、不可变权限组、自定义审查器和 `/permission-groups` 子命令，并查询实时策略/强制执行状态或订阅终结裁决事件。
 
@@ -102,13 +102,13 @@
 
 ### 工具规则结果
 
-工具规则可以解析为终结动作（`allow`、`ask`、`review`、`deny`）、同类型 `tool` 组（委托），或跨类型 `sandbox` 组（沙箱执行）。保留动作名（`allow`、`deny`、`ask`、`review`、`allowRead`）不能用作 `groups` 下的组名：
+工具规则可以解析为终结动作（`allow`、`ask`、`deny`）、[审查器链](#审查器reviewers)（`<chain>` 或 `<group>.<chain>`，如 `review`、`default.review`）、同类型 `tool` 组（委托），或跨类型 `sandbox` 组（沙箱执行）。保留动作名（`allow`、`deny`、`ask`、`allowRead`）不能用作 `groups` 下的组名：
 
 | 结果 | 含义 |
 | --- | --- |
 | `allow` | 允许此次调用，并对原名工具**绕过沙箱**。 |
 | `<sandbox-group>` | 跳过工具审批，并在该 `sandbox` 组的沙箱约束下**受限运行**（例如 `"default.sandbox"`）。 |
-| `review` | 交由已配置的[审查器链](#审查器reviewers)审批，未决时按配置回退。 |
+| `<chain>` 或 `<group>.<chain>`（如 `review`、`default.review`） | 交由 `groups.<groupName>.reviewerChains` 中的具名[审查器链](#审查器reviewers)审批，按声明顺序回退并最终落到 `ask`。 |
 | `ask` | 跳过审查器直接要求人工审批，通过后继续执行适用的沙箱限制（使用当前 `defaultGroup` 的 `sandbox` 策略）。 |
 | `deny` | 在执行前直接拦截。 |
 
@@ -353,7 +353,7 @@ Pi 中手动执行的 `!` / `!!` 命令由独立的 `userShell` 策略类型控�
 | `userShell` 取值 | 效果 |
 | --- | --- |
 | `<group>.sandbox` 或 `sandbox` | 不弹窗，在指定的 `sandbox` 策略约束下运行（裸 `sandbox` 路由回引用方组的 `sandbox`；显式 `<group>.sandbox` 路由到精确组）。 |
-| `review` | 交由已配置的[审查器链](#审查器reviewers)审批，未决时按配置回退。 |
+| `<chain>` 或 `<group>.<chain>`（如 `review`、`default.review`） | 交由 `groups.<groupName>.reviewerChains` 中的具名[审查器链](#审查器reviewers)审批，按声明顺序回退并最终落到 `ask`。 |
 | `ask` | 弹窗要求单次命令审批（`Allow` / `Deny`）；选择 `Allow` 后仍在沙箱约束下受限运行。 |
 | `deny` | 直接拦截。 |
 | `allow` | 在沙箱外运行。 |
@@ -585,35 +585,41 @@ Pi 可能会在一批工具调用实际开始前就先把它们全部批准。
 
 ## 审查器（Reviewers）
 
-策略规则将 `"review"` 与 `"ask"` 明确区分：
+策略规则将具名审查器链与 `"ask"` 明确区分：
 
 - `"ask"` 不经过任何审查器，直接弹出人工审批（也是唯一可以授予会话级授权的路径）。
-- `"review"` 从顶层 `"reviewers"` 的第一个条目开始依次调用审查器链。当 `"reviewers"` 为空（`{}` 或 `null`）时，`"review"` 直接回退到 `"ask"`。
+- 在任意权限组内 `"reviewerChains"`（`groups.<groupName>.reviewerChains.<chainName>`）声明的具名审查器链都可以直接作为策略目标引用（适用于 `tool`、`userShell`、`sandbox` 及自定义策略类型），既可用裸名 `"<chain>"` 也可用显式 `"<group>.<chain>"`。内置 `"default"` 组提供了 `"default.review"`（`{ "pi2.nvim": {} }`）。
 
-审查器在顶层 `"reviewers"` 下以严格单链表形式配置：
+在各权限组的 `"reviewerChains"` 下声明多条具名审查器链：
 
 ```json
 {
-  "reviewers": {
-    "model-reviewer": {
-      "model": "openrouter/~typesafe/jev-latest",
-      "fallback": "pi2.nvim"
-    },
-    "pi2.nvim": {
-      "fallback": "ask"
+  "defaultGroup": "work",
+  "groups": {
+    "work": {
+      "reviewerChains": {
+        "aiReview": {
+          "model-reviewer": {
+            "model": "openrouter/~typesafe/jev-latest"
+          },
+          "$": "review"
+        }
+      },
+      "tool": {
+        "write": "aiReview",
+        "edit": "default.review"
+      }
     }
   }
 }
 ```
 
-- **严格单链表：** `"reviewers"` 的第一个键是链入口。所有配置的审查器必须从入口沿单一链表可达（孤立节点和环都会报错）。每个条目包含自身配置以及可选的 `"fallback"`（省略或 `null` 表示 `"ask"`）。
-- **回退目标：** `"fallback"` 可指向另一个已配置的审查器、终结动作（`"allow"`、`"deny"`、`"ask"`）或 `<group>.<type>` 策略目标（如 `"default.sandbox"`）。审查器与 `<group>.<type>` 共享命名空间且不可冲突。当审查器返回 `{ decision: "fallback", reason }` 时，理由会显示在后续的 `ask` 弹窗中。
+- **组内命名空间与解析规则：** 显式 `"<group>.<chain>"` 始终精确指向对应组的审查器链（例如 `"default.review"` 或 `"work.review"`）。裸名 `"<chain>"` 优先解析为当前引用方组下的 `<referencingGroup>.<chain>`，若未定义则回退到全局默认组的 `<globalDefaultGroup>.<chain>`，最终回退到 `"default.<chain>"`。当被引用组中引用裸名 `"<chain>"` 时，同样优先解析为引用方组下的同名链，未定义时回退到全局链。
+- **按声明顺序回退至 `"ask"`：** 链内审查器按配置顺序依次执行。任一审查器返回 `{ decision: "fallback", reason? }` 时继续执行下一个审查器；最后一个审查器仍未决（或空链 `{}`）时始终回退到 `"ask"`，并在弹窗中展示最后一条回退理由。
+- **链组合（`"^"` 与 `"$"`）：** 在任意审查器链中，`"^": "<chain>"` 可将另一条可见链前置拼接到当前链之前，`"$": "<chain>"` 可将其追加拼接到当前链之后（支持裸名 `"<chain>"` 与显式 `"<group>.<chain>"`；环引用与未知链名会报错）。
+- **命名空间与不可变性：** 审查器链归属于各组的命名空间（`<group>.<chain>`），链名不能与内置终结动作（`allow`、`deny`、`ask`、`allowRead`）、策略类型（`<type>`）或 `"allowedEnvironmentVariables"` / `"reviewerChains"` 冲突；审查器本身仍处于独立的全局命名空间。组及其审查器链跨层不可变；内置/注册审查器与全局审查器链对项目配置均可见。
 - **单次授权与故障关闭：** 审查器只能单次放行、拒绝（可选附理由）或回退，绝不能授予会话级授权。未捕获的审查器异常一律故障关闭（`deny`）。
-- **项目级 `reviewers` 叠加规则：**
-- 全局 `permission-groups.json` 会替换内置的 `"reviewers"`（设为 `null` 或 `{}` 可清空全部审查器）。
-- 受信任的项目 `permission-groups.json` 始终可以通过 `reviewers: null` / `{}` 清空审查器，或通过 `"<reviewer>": null` 从继承链表中摘除指定节点（即使 `"allowProjectPolicyLooseningGlobal"` 为 `false`）。
-- 受信任的项目 `permission-groups.json` 可使用 `"^<reviewer>"`（头插）和 `"$<reviewer>"`（尾追）向继承链表插入新审查器（自动重连 `fallback`，可与 `null` 删除混用），但该语法**仅在** `"allowProjectPolicyLooseningGlobal"` 为 `true` 时可用。
-  - 项目配置修改或新增任意审查器时，要求该审查器实现 `isLooseningGlobal`：未实现时即使 `"allowProjectPolicyLooseningGlobal"` 为 `true` 也一律拒绝；已实现时，未放松全局配置（返回 `false`）在 `false` 下亦放行，放松全局配置（返回 `true`）需 `"allowProjectPolicyLooseningGlobal": true`。
+- **项目规则与 `allowProjectPolicyLooseningGlobal`：** 受信任的项目配置可在项目组内声明 `reviewerChains` 并在项目规则中引用。当 `"allowProjectPolicyLooseningGlobal"` 为 `false` 时，指向审查器链的项目规则在具体程度打平时仅在满足以下条件时胜出：（1）不比竞争的全局规则更宽松（`deny` > `ask` > 审查器链 > 路由 > `allow`）；（2）若竞争的全局规则同样指向某条审查器链，项目链包含的审查器数量必须不超过全局链、按相同相对顺序出现在全局链中，且每个对应审查器通过 `isLooseningGlobal` 判定均未放宽全局配置（未实现 `isLooseningGlobal` 的审查器按故障关闭视为放宽）。
 
 ### 内置 `model-reviewer`
 
@@ -631,7 +637,6 @@ Pi 可能会在一批工具调用实际开始前就先把它们全部批准。
 | `retries` | `number` | `10` | 在 `timeoutMs` 内对可重试瞬时错误 / 格式错误的重试次数。 |
 | `retryDelayMs` | `number` | `1000` | 重试基础间隔（毫秒）。 |
 | `failureMode` | `"deny" \| "fallback"` | `"deny"` | 模型不可用或重试耗尽时的处理方式。 |
-| `reviewFileEdits` | `boolean` | `false` | 是否将 `write` 和 `edit` 交由模型审批；默认 `false`，直接返回 `fallback`（例如交给 `pi2.nvim` 或 `ask`）。 |
 | `minConfidence` | `number`（`0`–`1`） | 未设置 | 对决策（`classifier`）模型生效：当 `allow` 裁决的 `outcome` 置信度低于该阈值时自动降级为 `fallback`。 |
 | `widgetAutoHide` | `boolean` | `false` | 空闲时是否自动隐藏编辑器上方 Widget；默认 `false`（保持显示为 `idle`）。 |
 | `widgetIdleDelayMs` | `number` | `8000` | 审批完成后延迟多少毫秒回到 `idle` 状态（当 `widgetAutoHide` 为 `true` 时改为隐藏）；`0` 表示保持显示上次审批结果。 |
@@ -647,7 +652,7 @@ Pi 可能会在一批工具调用实际开始前就先把它们全部批准。
 
 ### 文件差异审查
 
-`pi2.nvim` 已注册为内置审查器（`"pi2.nvim"`），也是 `extensions/default-config.json` 中的默认入口（`"fallback": "ask"`）。当 pi2.nvim 以交互式 RPC 模式启动 Pi 时，对符合条件的原生 `write` 或 `edit` 触发 `"review"` 会打开 Neovim 差异审查；其他工具或非 pi2 会话会回退到配置的 `fallback`。启用文件系统强制执行时，路径必须先通过文件系统策略检查才会进入审查。
+`pi2.nvim` 已注册为内置审查器（`"pi2.nvim"`），也是 `extensions/default-config.json` 中内置 `"review"` 链的默认审查器。当 pi2.nvim 以交互式 RPC 模式启动 Pi 时，对符合条件的原生 `write` 或 `edit` 命中包含 `"pi2.nvim"` 的审查器链会打开 Neovim 差异审查；其他工具或非 pi2 会话会回退到链中的下一个审查器（或 `"ask"`）。启用文件系统强制执行时，路径必须先通过文件系统策略检查才会进入审查。
 
 - 你可以按原样接受、修改后接受，或直接拒绝；审查备注会回传给 Agent。
 - Neovim 审查的是临时副本。扩展在应用审批结果前会重新核对真实目标和基础内容，并在执行原生文件访问前再次检查策略。这些用户态检查不是原子操作，不能防备并发文件系统变更。

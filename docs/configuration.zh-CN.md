@@ -12,9 +12,9 @@
   - [`allowProjectPolicyLooseningGlobal`](#allowprojectpolicylooseningglobal)
   - [`approvalTimeoutMs`](#approvaltimeoutms)
   - [`groups`](#groups)
-  - [`reviewers`](#reviewers)
 - [组内配置项（`groups.<groupName>`）](#组内配置项groupsgroupname)
   - [`allowedEnvironmentVariables`](#allowedenvironmentvariables)
+  - [`reviewerChains`](#reviewerchains)
   - [`tool`](#tool)
   - [`userShell`](#usershell)
   - [`sandbox`](#sandbox)
@@ -23,8 +23,8 @@
     - [`sandbox.unixSockets`](#sandboxunixsockets)
     - [`sandbox.unauthenticatedSocksProxy`](#sandboxunauthenticatedsocksproxy)
   - [自定义策略类型（`groups.<groupName>.<customType>`）](#自定义策略类型groupsgroupnamecustomtype)
-- [审查器配置项（`reviewers.<reviewerName>`）](#审查器配置项reviewersreviewername)
-  - [通用键：`fallback`](#通用键fallback)
+- [审查器链配置项（`groups.<groupName>.reviewerChains.<chainName>`）](#审查器链配置项groupsgroupnamereviewerchainschainname)
+  - [特殊组合键（`^` 与 `$`）](#特殊组合键-与-)
   - [内置 `pi2.nvim`](#内置-pi2nvim)
   - [内置 `model-reviewer`](#内置-model-reviewer)
   - [第三方审查器](#第三方审查器)
@@ -51,8 +51,7 @@
 | [`defaultGroup`](#defaultgroup) | 全局、项目 | `string` | 当前文件 `groups` 中声明的第一个组（或交由下层决定，最终为 `"default"`） | 策略评估的入口组。 |
 | [`allowProjectPolicyLooseningGlobal`](#allowprojectpolicylooseningglobal) | **仅全局** | `boolean` | `false` | 是否允许受信任的项目配置放宽全局平局规则、自定义策略类型和审查器。 |
 | [`approvalTimeoutMs`](#approvaltimeoutms) | **仅全局** | `integer`（`0`–`2147483647`） | `0` | 交互审批弹窗与子 Agent 转发审批的超时时间（毫秒，`0` 表示不超时）。 |
-| [`groups`](#groups) | 全局、项目 | `Record<string, GroupDefinition>` | `{}` | 具名权限组映射，每个组包含各类策略规则。 |
-| [`reviewers`](#reviewers) | 全局、项目 | `Record<string, ReviewerEntry> \| null` | `{ "pi2.nvim": { "fallback": "ask" } }` | 由 `"review"` 动作触发的审查器单链表。 |
+| [`groups`](#groups) | 全局、项目 | `Record<string, GroupDefinition>` | `{}` | 具名权限组映射，每个组包含各类策略规则与组内 `reviewerChains`。 |
 
 任何未知顶层键都会报错。
 
@@ -74,8 +73,7 @@
 - **类型：** `boolean`。
 - **默认值：** `false`。
 - **行为：**
-  - 设为 `true` 时，具体程度相同的规则打平时，项目级的终结规则优先于非项目级终结规则，即使项目规则更宽松（例如项目的 `allow` 可盖过同等具体程度的全局 `ask` 或 `deny`）。不会影响全局与内置之间的平局，也不影响独立的安全与沙箱校验。
-  - 允许项目配置在 `reviewers` 中使用 `"^<name>"`（头插）/ `"$<name>"`（尾追）以及对继承审查器进行放宽覆盖（前提是该审查器实现了 `isLooseningGlobal`）。
+  - 设为 `true` 时，具体程度相同的规则打平时，项目级的终结规则优先于非项目级终结规则，即使项目规则更宽松（例如项目的 `allow` 可盖过同等具体程度的全局 `ask` 或 `deny`，或项目审查器链盖过同等具体程度的全局审查器链）。不会影响全局与内置之间的平局，也不影响独立的安全与沙箱校验。
   - 允许项目配置放宽实现了 `isLooseningGlobal` 的第三方自定义策略类型。
 
 ### `approvalTimeoutMs`
@@ -91,22 +89,9 @@
 - **类型：** `object`，键为组名，值为[组内配置对象](#组内配置项groupsgroupname)。
 - **校验规则：**
   - 组名不能为空、不能为纯空白、不能包含 NUL，且**不能包含 `.`**。
-  - 保留名不能作为组名：`"*"`、`"**"`、`"allow"`、`"deny"`、`"ask"`、`"review"`、`"allowRead"`。
+  - 保留名不能作为组名：`"*"`、`"**"`、`"allow"`、`"deny"`、`"ask"`、`"allowRead"`。
   - 组名与策略类型名分属不同命名空间（例如可以把组命名为 `"tool"` 或 `"sandbox"`）。
   - 组在各层之间不可变：全局配置不能重定义 `"default"` 或第三方注册组；项目配置不能重定义全局组、内置组或第三方注册组。
-
-### `reviewers`
-
-- **作用域：** 全局、项目。
-- **类型：** `object | null`。
-- **默认值：** 内置 `{ "pi2.nvim": { "fallback": "ask" } }`。
-- **全局行为：** 替换内置的 `reviewers` 映射。设为 `null` 或 `{}` 可禁用全部审查器（`"review"` 会直接落到 `"ask"`）。全局配置中禁止使用 `"^<name>"` 与 `"$<name>"` 语法。
-- **项目叠加行为：**
-  - `null` 或 `{}`：清空所有审查器（始终允许，即使 `allowProjectPolicyLooseningGlobal` 为 `false`）。
-  - `"<reviewer>": null`：从继承链表中摘除指定审查器（始终允许）。
-  - `"^<reviewer>": { ... }` / `"$<reviewer>": { ... }`：向继承链表头部插入或尾部追加审查器并自动重连 `fallback`（`^`/`$` 条目中禁止显式写 `"fallback"`；可与 `null` 删除混用，但不可与完整审查器定义混用）。要求 `allowProjectPolicyLooseningGlobal: true` 且该审查器实现了 `isLooseningGlobal`。
-  - 完整审查器对象定义：替换或覆盖审查器链。每个被配置的审查器都必须实现 `isLooseningGlobal`；新增审查器、改写已有审查器的 `fallback` 或放宽审查器配置均要求 `allowProjectPolicyLooseningGlobal: true`。
-- **链表约束：** 第一个键为链入口。所有配置的审查器必须从入口沿单一链表可达，禁止环与孤立节点。审查器名与 `<group>.<type>` 目标共享命名空间且不可冲突。
 
 ---
 
@@ -115,6 +100,7 @@
 | 配置项 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | [`allowedEnvironmentVariables`](#allowedenvironmentvariables) | `string[]` | `[]` | 本组策略允许通过 `${VAR}` 引用的环境变量白名单。 |
+| [`reviewerChains`](#reviewerchains) | `Record<string, ReviewerChain>` | `{}`（内置 `default` 组定义了 `"review": { "pi2.nvim": {} }`） | 归属于本组的不可变审查器链，可通过 `<chain>` 或 `<group>.<chain>` 引用。 |
 | [`tool`](#tool) | `Record<string, string \| Record<string, string>>` | 未命中时默认 `"review"` | Agent 工具调用的权限规则。 |
 | [`userShell`](#usershell) | `string` | `"sandbox"` | 用户手动执行 `!` / `!!` 命令的策略。 |
 | [`sandbox`](#sandbox) | `string \| SandboxConfig` | 未命中时默认 `"review"` | 操作系统级沙箱的网络、文件系统、Unix 套接字与无认证 SOCKS 代理规则。 |
@@ -128,19 +114,30 @@
 - **默认值：** `[]`（默认不允许任何环境变量）。
 - **行为：** 扩展绝不会隐式放行任何环境变量。组内规则使用的每一个 `${VAR}`（如 `tool` 路径 glob、内置 `default.sandbox.unixSockets` 的 `${SSH_AUTH_SOCK}`，或 `sandbox.unauthenticatedSocksProxy` 的 `${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}`）都必须在此显式列出。
 
+### `reviewerChains`
+
+- **类型：** `object`，键为审查器链名，值为[审查器链配置对象](#审查器链配置项groupsgroupnamereviewerchainschainname)。
+- **默认值：** `{}`（内置 `"default"` 组定义了 `default.review` 为 `{ "pi2.nvim": {} }`）。
+- **不可变性与可见性：** 组及其审查器链跨层不可变。内置/注册审查器处于全局命名空间，内置/全局审查器链对项目配置均可见。
+- **解析规则：**
+  - 显式 `"<group>.<chain>"` 始终精确指向该组的审查器链（如 `"default.review"`、`"work.review"`）。
+  - 裸名 `"<chain>"` 优先解析为当前引用方组下的 `<referencingGroup>.<chain>`，未定义时回退到 `<globalDefaultGroup>.<chain>`，最终回退到 `"default.<chain>"`。当被引用组中引用裸名 `"<chain>"` 时，同样优先解析为引用方组下的同名链，未定义时回退到全局链。
+- **回退顺序：** 链内审查器按配置声明顺序依次回退，最后一个审查器（或空链 `{}`）始终回退到 `"ask"`。
+- **项目平局校验（`allowProjectPolicyLooseningGlobal: false`）：** 项目规则指向项目定义的审查器链时，仅在满足以下条件时可在平局中胜出：（1）不比竞争的全局规则更宽松（`deny` > `ask` > 审查器链 > 路由 > `allow`）；（2）若竞争的全局规则也指向审查器链，项目链包含的审查器数量必须不超过全局链、按相同相对顺序出现在全局链中，且每个对应审查器通过 `isLooseningGlobal` 判定均未放宽全局配置（未实现 `isLooseningGlobal` 的审查器按故障关闭视为放宽）。
+
 ### `tool`
 
 - **类型：** `object`，键为工具选择器（精确工具名、工具名 glob，或等同于 `"**"` 的 `""`），值为目标字符串或参数映射对象。不支持数组。
 - **未命中时的默认行为：** `"review"`。
 - **字符串值（整工具规则）：**
-  - 终结动作：
+  - 终结动作与审查器链：
     - `"allow"` — 放行本次调用，并对原名工具绕过沙箱（不绕过 `sandbox_*` 别名的沙箱检查）。
     - `"ask"` — 跳过审查器直接要求人工审批，通过后继续执行适用的沙箱限制。
-    - `"review"` — 调用已配置的 `reviewers` 链。
+    - `"<chain>"` 或 `"<group>.<chain>"`（如 `"review"`、`"default.review"`）— 调用对应审查器链，按顺序回退至 `"ask"`。
     - `"deny"` — 执行前立即拦截。
   - 同类型委托：`"<group>.tool"` 或裸 `"tool"`。
   - 跨类型沙箱路由：`"<group>.sandbox"` 或裸 `"sandbox"`。**仅对支持沙箱路由的精确工具名有效**：`read`、`write`、`edit`、`bash`、`powershell`、`grep`、`find`、`ls`、`fffind`、`ffgrep`、`fff-multi-grep`。对 glob（`*`/`**`）、`codemode`、任意扩展工具或 `sandbox_*` 别名配置沙箱路由属于配置错误。
-  - 禁止的值：`"allowRead"`、直接指向具名审查器，或指向 `userShell`。
+  - 禁止的值：`"allowRead"`、裸审查器名称（除非声明为同名链），或指向 `userShell`。
 - **对象值（参数映射 `Record<string, string>`）：**
   - 一律使用**原始工具名**配置（例如写 `grep`，不要写 `sandbox_grep`）。
   - `read`、`write`、`edit`：用路径 glob 匹配 `path`（支持白名单 `${VAR}`），或使用 `""` 回退。
@@ -159,7 +156,7 @@
   - `"sandbox"` 或 `"<group>.sandbox"` — 不弹窗，直接在对应沙箱策略下运行 `!`/`!!`。
   - `"allow"` — 在沙箱外运行。
   - `"ask"` — 单次弹窗审批（`Allow` / `Deny`），批准后仍在沙箱内运行。
-  - `"review"` — 调用已配置的 `reviewers` 链。
+  - `"<chain>"` 或 `"<group>.<chain>"`（如 `"review"`、`"default.review"`）— 调用对应审查器链，按顺序回退至 `"ask"`。
   - `"deny"` — 拦截。
   - `"<group>.userShell"` — 委托给另一个 `userShell` 策略。
   - `"<customType>"` 或 `"<group>.<customType>"` — 路由至第三方注册的自定义策略类型（传入 `{ command, cwd }`）。
@@ -170,7 +167,7 @@
 - **类型：** `string`（简写）或包含 `network`、`filesystem`、`unixSockets`、`unauthenticatedSocksProxy` 任意子集的对象。
 - **未命中时的默认行为：** `network`、`filesystem`、`unixSockets` 默认 `"review"`；`unauthenticatedSocksProxy` 默认故障关闭（`"deny"`）。
 - **字符串简写（`sandbox: "<value>"`）：**
-  - 终结动作（`"allow"`、`"deny"`、`"ask"`、`"review"`；顶层 `sandbox` 不允许 `"allowRead"`）：同时作用于全部四类资源（`network: "*"`、`filesystem: "/"`、`unauthenticatedSocksProxy: "127.0.0.1:*"`、`unixSockets` 通配符）。
+  - 终结动作（`"allow"`、`"deny"`、`"ask"`；顶层 `sandbox` 不允许 `"allowRead"`）或审查器链（`"<chain>"` / `"<group>.<chain>"`，如 `"review"`）：同时作用于全部四类资源（`network: "*"`、`filesystem: "/"`、`unauthenticatedSocksProxy: "127.0.0.1:*"`、`unixSockets` 通配符）。
   - 策略目标（`"<group>.sandbox"` 或 `"sandbox"`）：四类资源统一通过 `""` 回退委托给该目标。
 - **禁止的跨类型目标：** `sandbox` 规则不能直接或间接路由至 `tool`、`userShell`、`<group>.tool` 或 `<group>.userShell`。
 
@@ -178,7 +175,7 @@
 
 - **类型：** `string` 简写或 `Record<string, string>` 模式映射。
 - **字符串简写：**
-  - `"allow"`、`"deny"`、`"ask"`、`"review"` — 作用于所有主机（`*`）。
+  - `"allow"`、`"deny"`、`"ask"` 或审查器链（`"<chain>"` / `"<group>.<chain>"`，如 `"review"`）— 作用于所有主机（`*`）。
   - `"<group>.sandbox"` 或 `"sandbox"` — 通过 `""` 回退委托。
   - 禁止 `"allowRead"`。
 - **模式键（对象形式）：**
@@ -237,26 +234,23 @@
 
 ---
 
-## 审查器配置项（`reviewers.<reviewerName>`）
+## 审查器链配置项（`groups.<groupName>.reviewerChains.<chainName>`）
 
-审查器名不能为空、不能有首尾空白、不能以 `^` 或 `$` 开头（保留给项目叠加插入前缀）、不能使用保留名（`allow`、`deny`、`ask`、`review`、`allowRead`、`__proto__`、`constructor`、`prototype`、`*`、`**`），且必须是内置审查器（`"pi2.nvim"`、`"model-reviewer"`）或第三方扩展已注册的审查器。
+审查器链名不能为空、不能有首尾空白、NUL 或 `.`，不能使用保留名（`allow`、`deny`、`ask`、`allowRead`、`allowedEnvironmentVariables`、`reviewerChains`、`__proto__`、`constructor`、`prototype`、`*`、`**`、`^`、`$`），也不能与策略类型（`<type>`）重名。
 
-### 通用键：`fallback`
+审查器链对象内的每个键要么是特殊组合键（`"^"` / `"$"`），要么是全局审查器名（内置 `"pi2.nvim"`、`"model-reviewer"` 或第三方注册审查器）及其配置对象。链内审查器按声明顺序执行，最后一个审查器始终回退至 `"ask"`。
 
-- **类型：** `string | null`（可选）。
-- **默认值：** `"ask"`（省略或为 `null` 时）。
-- **允许的值：** 另一个已配置的审查器名、终结动作（`"allow"`、`"deny"`、`"ask"`）或 `<group>.<type>` 策略目标（如 `"default.sandbox"`）。禁止 `"allowRead"`。
-- **限制：** 在项目的 `"^<reviewer>"` 和 `"$<reviewer>"` 条目中禁止显式填写 `fallback`（由加载器自动重连）。
+### 特殊组合键（`^` 与 `$`）
+
+- `"^": "<chain>"` 或 `"^": "<group>.<chain>"` — 将目标链中的所有审查器前置拼接到当前链之前。
+- `"$": "<chain>"` 或 `"$": "<group>.<chain>"` — 将目标链中的所有审查器追加拼接到当前链之后。
+- 裸名 `"<chain>"` 优先在声明组内解析，未定义时回退到全局默认组，最终回退到 `"default"`；显式 `"<group>.<chain>"` 精确指向该组的链。未知链名和环引用都会报错。
 
 ### 内置 `pi2.nvim`
 
-在 `pi2.nvim` 交互式 RPC 模式下，为符合条件的原生 `write` 与 `edit` 调用打开 Neovim 差异审查；其余情况走 `fallback`。
+在 `pi2.nvim` 交互式 RPC 模式下，为符合条件的原生 `write` 与 `edit` 调用打开 Neovim 差异审查；其余情况回退到链中的下一个审查器（或 `"ask"`）。
 
-| 配置项 | 类型 | 默认值 | 说明 |
-| --- | --- | --- | --- |
-| `fallback` | `string \| null` | `"ask"` | 不适用差异审查或回退时的下一个审查器、终结动作或 `<group>.<type>` 目标。 |
-
-不接受任何其他键。在项目配置中，`pi2.nvim` 的 `isLooseningGlobal` 始终返回 `false`。
+配置为 `{}`——不接受任何配置键。`pi2.nvim` 的 `isLooseningGlobal` 始终返回 `false`。
 
 ### 内置 `model-reviewer`
 
@@ -264,7 +258,6 @@
 
 | 配置项 | 类型 | 默认值 | 校验与约束 | 说明 |
 | --- | --- | --- | --- | --- |
-| `fallback` | `string \| null` | `"ask"` | 同[通用 `fallback`](#通用键fallback) | 审查器返回 `defer`、跳过文件编辑或在 `failureMode: "fallback"` 下失败时的目标。 |
 | `model` | `string` | `"current"` | 非空字符串 | `"current"`（当前会话 chat 模型）或显式 `"<provider>/<modelId>"` / `"<modelId>"`。 |
 | `modelType` | `"auto" \| "chat" \| "classifier"` | `"auto"` | `"classifier"` 不能与 `model: "current"` 同时使用 | `"auto"` 优先解析 chat 模型，其次解析 Pi `classifier` 模型；`"chat"` 或 `"classifier"` 强制对应模式。 |
 | `thinkingLevel` | `"off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` | `"low"` | 须为所列枚举值之一 | chat 模型的思考 / 推理强度。 |
@@ -275,7 +268,6 @@
 | `retries` | `integer` | `10` | `>= 0` | 在 `timeoutMs` 内对可重试瞬时错误 / 格式错误的重试次数。 |
 | `retryDelayMs` | `integer` | `1000` | `0`–`2147483647` | 重试基础间隔（毫秒）。 |
 | `failureMode` | `"deny" \| "fallback"` | `"deny"` | 须为 `"deny"` 或 `"fallback"` | 模型不可用或重试耗尽时的处理方式。 |
-| `reviewFileEdits` | `boolean` | `false` | 布尔值 | 是否将 `write` 和 `edit` 交由模型审查；为 `false` 时直接返回 `fallback`。 |
 | `minConfidence` | `number` | 未设置 | `[0, 1]` 内的有限数字 | 仅对 `classifier` 模型生效：当 `allow` 裁决的 `outcome` 置信度低于该阈值时降级为 `fallback`。 |
 | `widgetAutoHide` | `boolean` | `false` | 布尔值 | 空闲时是否自动隐藏编辑器上方 TUI Widget（`false` 保持显示 `idle`）。 |
 | `widgetIdleDelayMs` | `integer` | `8000` | `0`–`2147483647` | 审批完成后延迟多少毫秒回到 `idle`（`widgetAutoHide` 为 `true` 时改为隐藏）；`0` 表示保持显示上次审批结果。 |
@@ -284,13 +276,13 @@
 
 `model-reviewer` 下任何未知键都会报错。
 
-**`model-reviewer` 的项目放宽判定（`isLooseningGlobal`）：** 若全局配置中原本没有 `model-reviewer`，或项目配置修改了 `model`、`modelType`、`thinkingLevel`、`reviewFileEdits`、`auditFile`；将 `failureMode` 从 `"deny"` 改为 `"fallback"`；降低了 `minConfidence`、`maxContextTokens` 或 `maxContextBytes`；关闭了 `auditEnabled`；或在任一方使用 `failureMode: "fallback"` 时降低了 `timeoutMs`、`maxTokens`、`retries` 或增大了 `retryDelayMs`，均视为放宽全局配置（需要 `allowProjectPolicyLooseningGlobal: true`）。
+**`model-reviewer` 的项目放宽判定（`isLooseningGlobal`）：** 在 `allowProjectPolicyLooseningGlobal: false` 下将项目链中的 `model-reviewer` 与竞争全局链中的 `model-reviewer` 对比时，若修改了 `model`、`modelType`、`thinkingLevel`、`auditFile`；将 `failureMode` 从 `"deny"` 改为 `"fallback"`；降低了 `minConfidence`、`maxContextTokens` 或 `maxContextBytes`；关闭了 `auditEnabled`；或在任一方使用 `failureMode: "fallback"` 时降低了 `timeoutMs`、`maxTokens`、`retries` 或增大了 `retryDelayMs`，均视为放宽全局配置。
 
 ### 第三方审查器
 
 - 通过 `@brglng/pi-permission-groups/api` 的 `registerReviewer` / `registerReviewers` 或 `"pi-permission-groups:register"` 注册。
-- 接受 `fallback` 以及由审查器的 `validateConfig` 校验的自定义配置键。
-- 未实现 `isLooseningGlobal` 时，禁止在项目配置中配置。
+- 接受由审查器的 `validateConfig` 校验的自定义配置键。
+- 在 `allowProjectPolicyLooseningGlobal: false` 下项目链与全局链打平时，未实现 `isLooseningGlobal` 的审查器按故障关闭视为放宽（全局链胜出）。
 
 ---
 
@@ -306,6 +298,6 @@
   1. 命中临时会话规则（`/permission-groups` 或会话授权）时始终优先。
   2. 从 `"<defaultGroup>.<type>"` 开始沿同类型可达分支评估，最具体的匹配规则胜出。
   3. 具体程度相同时：
-     - **动作 / 路由优先级：** `deny` > `ask` > `review` > 跨类型路由（如 `"default.sandbox"`）> `allow` / `allowRead`。
+     - **动作 / 路由优先级：** `deny` > `ask` > 审查器链（如 `"review"`）> 跨类型路由（如 `"default.sandbox"`）> `allow` / `allowRead`。
      - **层级优先级：** 项目 > 全局 > 内置 / 第三方（开启 `allowProjectPolicyLooseningGlobal: true` 时，项目级终结规则在平局时优先于非项目级终结规则，不受动作严格程度限制）。
      - **遍历顺序：** 以上仍相同时按稳定遍历顺序决出。
