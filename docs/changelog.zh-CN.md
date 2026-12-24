@@ -2,6 +2,13 @@
 
 每一条记录都汇总了对应版本的需求与设计要点。新版本添加在最上方。
 
+## 0.28.0
+
+- 移除顶层 `reviewers` 链表配置，改为组内不可变的 `reviewerChains`（`groups.<groupName>.reviewerChains.<chainName>`），将内置 `review` 链（`{ "pi2.nvim": {} }`）移入 `groups.default.reviewerChains`，审查器本身仍保持全局命名空间。
+- 支持按声明顺序回退至 `"ask"`（即使审查器名为纯数字也保留 JSON 源码顺序）、`"^"`/`"$"` 链式组合、裸 `<chain>` 解析（`<referencingGroup>.<chain>` → `<globalDefaultGroup>.<chain>` → `default.<chain>`，并在 `allowProjectPolicyLooseningGlobal: false` 下防止项目链放宽全局规则），以及显式 `<group>.<chain>` 目标。
+- 修复通过通用回退键（`""`）委托给同类型 `<group>.<type>` 策略时丢失 `exactLiteral` 或未解析裸链/裸类型引用的问题。
+- 移除 `model-reviewer` 的 `reviewFileEdits` 配置项（改由独立审查器链实现），在 Widget、工具文本与通知中保留 `<provider>/` 模型前缀（包含带 `/` 的 `responseModel` ID）、将前缀统一为小写 `model-reviewer`，并在无原因可展示时将编辑器上方 Widget 的主状态行置于第二行（第一行留空）。
+
 ## 0.27.0
 
 - 禁止在策略规则（`tool`、`userShell`、`sandbox` 及自定义策略类型）中直接指向具名 `<reviewer>`；仅允许使用 `"review"` 调用已配置的审查器链。

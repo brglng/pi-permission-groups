@@ -3,6 +3,13 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.28.0
+
+- Replace the top-level `reviewers` linked-list with group-scoped immutable `reviewerChains` (`groups.<groupName>.reviewerChains.<chainName>`), moving the built-in `review` chain (`{ "pi2.nvim": {} }`) into `groups.default.reviewerChains` while keeping reviewers global.
+- Support declaration-order fallback to `"ask"` (preserving JSON source order even for numeric reviewer names), `"^"`/`"$"` chain composition, bare `<chain>` resolution (`<referencingGroup>.<chain>` → `<globalDefaultGroup>.<chain>` → `default.<chain>`, with project loosening protection when `allowProjectPolicyLooseningGlobal` is `false`), and explicit `<group>.<chain>` targets.
+- Preserve `exactLiteral` and bare chain/type resolution when delegating via a universal fallback key (`""`) to a same-type `<group>.<type>` policy.
+- Remove the `reviewFileEdits` option from `model-reviewer` (use separate reviewer chains instead), prefix `<provider>/` to displayed model names (including slash-containing `responseModel` IDs), lowercase `model-reviewer` in widget/tool/notification prefixes, and place the above-editor widget status line on line 2 whenever no reason is shown.
+
 ## 0.27.0
 
 - Disallow targeting named `<reviewer>` entries directly from policy rules (`tool`, `userShell`, `sandbox`, and custom policy types); only `"review"` is allowed to invoke the configured reviewer chain.
