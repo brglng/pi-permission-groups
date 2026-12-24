@@ -2335,7 +2335,7 @@ test("shipped rules grant the project subtree but deny explicit credential paths
   for (const policy of [builtin, global, project]) {
     const sandbox = policy.sandbox("read", {});
     for (const [path, read, write] of [[".", "allow", "allow"], ["missing.txt", "allow", "allow"],
-      ["outside-link", "review", "review"], ["../outside.txt", "review", "review"], ["credential-link", "deny", "deny"],
+      ["outside-link", "default.review", "default.review"], ["../outside.txt", "default.review", "default.review"], ["credential-link", "deny", "deny"],
       [".env", "deny", "deny"], [".ssh/id_rsa", "deny", "deny"], ["src/.ssh/credentials", "allow", "allow"],
       ["server.key", "allow", "allow"]]) {
       const paths = nativeFilesystemPaths(dirs.project, path, true);
@@ -2369,7 +2369,7 @@ test("shipped tool defaults route supported tools to default.sandbox", () => {
     assert.equal(policy("codemode", { code: "text(1);" }), "allow");
     for (const tool of ["read_file", "Read", "bash", "powershell", "write", "edit", "fff-multi-grep",
       "sandbox_ls", "sandbox_fffind", "other/tool"]) {
-      assert.equal(policy(tool, { path: "." }), "review", tool);
+      assert.equal(policy(tool, { path: "." }), "default.review", tool);
     }
     assert.equal(policy("read", { path: "@docs/leaf" }), "default.sandbox");
     assert.equal(policy("read", { path: "@../outside.txt" }), "default.sandbox");
@@ -2536,7 +2536,7 @@ test("named recursive path delegation treats omitted and empty search paths as t
     assert.equal(policy(tool, {}), "allow", tool);
     assert.equal(policy(tool, { path: "" }), "allow", tool);
     assert.equal(policy(tool, { path: "private" }), "deny", tool);
-    assert.equal(policy(tool, { path: " " }), "review", tool);
+    assert.equal(policy(tool, { path: " " }), "default.review", tool);
     for (const path of [null, 3, ".\0"]) assert.equal(policy(tool, { path }), "deny", tool);
   }
   assert.equal(policy("read", { path: "." }), "allow");
@@ -2722,7 +2722,7 @@ test("tool path globs reject escaping or externally anchored links while keeping
   const policy = loadPolicy(project, true);
   for (const path of ["d/e", "c/e", "nested/hop/e"]) assert.equal(policy("write", { path }), "allow", path);
   for (const path of ["a/e", "a/../e", "nested/escape/e", "dangling/new", join(outside, "e"), join(externalBacklink, "e")]) {
-    assert.equal(policy("write", { path }), "review", path);
+    assert.equal(policy("write", { path }), "default.review", path);
   }
   assert.equal(policy("edit", { path: join(outside, "e") }), "allow");
   assert.equal(policy("edit", { path: join(externalAlias, "e") }), "default.review");
@@ -3016,7 +3016,7 @@ test("sandbox ranks resource terminals by specificity and opted-in project origi
   assert.equal(trusted("bash", { command: "git status" }), "projectEntry.sandbox");
   const rules = trusted.sandbox("bash", { command: "git status" });
   for (const [domain, expected] of [["secret.example.com.", "deny"], ["blocked.example.com", "deny"], ["API.Example.com.", "allow"],
-    ["public.example.com", "allow"], ["extra.public.example.com", "allow"], ["example.com", "review"], ["outside.test", "allow"], ["https://example.com", "deny"]]) {
+    ["public.example.com", "allow"], ["extra.public.example.com", "allow"], ["example.com", "default.review"], ["outside.test", "allow"], ["https://example.com", "deny"]]) {
     assert.equal(rules.domain(domain), expected, domain);
   }
   const globalPath = [join(dirs.project, "global", "file")];
