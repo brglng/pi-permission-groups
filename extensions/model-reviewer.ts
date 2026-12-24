@@ -1309,7 +1309,7 @@ export function parseClassifierDecision(
     notes.push(`deferred because confidence ${formatConfidencePct(outcomeAnswer.confidence)} < ${formatConfidencePct(minConfidence)}`);
   }
 
-  const summary = `Decision model: ${outcome} (${formatConfidencePct(outcomeAnswer.confidence)}), risk=${riskLevel} (${formatConfidencePct(riskAnswer.confidence)}), auth=${userAuth} (${formatConfidencePct(authAnswer.confidence)})`;
+  const summary = `${outcome} (${formatConfidencePct(outcomeAnswer.confidence)}), risk=${riskLevel} (${formatConfidencePct(riskAnswer.confidence)}), auth=${userAuth} (${formatConfidencePct(authAnswer.confidence)})`;
   const rationale = notes.length > 0 ? `${summary}; ${notes.join("; ")}.` : `${summary}.`;
   return {
     outcome,
@@ -2376,11 +2376,12 @@ export class ModelReviewerWidgetController {
     rationaleLine?: string,
   ): void {
     if (!ctx.hasUI || !ctx.ui || typeof ctx.ui.setWidget !== "function") return;
-    const normalizedReason = rationaleLine?.trim() ? compactText(rationaleLine, 400) : undefined;
+    const singleLineReason = rationaleLine?.trim() ? `Reason: ${rationaleLine.replace(/\s+/g, " ").trim()}` : undefined;
     try {
       if (ctx.mode === "rpc") {
         const status = formatStatusLine(state, statusLabel, modelLabel, kind, target, rightParts);
-        ctx.ui.setWidget(MODEL_REVIEWER_WIDGET_KEY, [status, normalizedReason ?? ""], { placement: "aboveEditor" });
+        const rpcReason = singleLineReason ? compactText(singleLineReason, 400) : "";
+        ctx.ui.setWidget(MODEL_REVIEWER_WIDGET_KEY, [status, rpcReason], { placement: "aboveEditor" });
         return;
       }
       // Clear first so the updated widget is always re-inserted at the bottom
@@ -2394,8 +2395,8 @@ export class ModelReviewerWidgetController {
             const out: string[] = [
               formatStatusLine(state, statusLabel, modelLabel, kind, target, rightParts, safeWidth, theme),
             ];
-            if (normalizedReason) {
-              out.push(...new Text(theme.fg("dim", normalizedReason), 0, 0).render(safeWidth));
+            if (singleLineReason) {
+              out.push(theme.fg("dim", truncateToWidth(singleLineReason, safeWidth, "…")));
             } else {
               out.push("");
             }

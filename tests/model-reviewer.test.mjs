@@ -365,7 +365,7 @@ test("model-reviewer omits rationale from widget, posts outcome/target/rationale
   assert.equal(finishedRendered.length, 2);
   assert.ok(finishedRendered[0].includes("<dim>Model-reviewer · claude-sonnet:low · </dim><success>allowed</success><dim> · tool.bash</dim><dim> · curl https://example.com"));
   assert.ok(finishedRendered[0].includes("4 calls"));
-  assert.ok(finishedRendered[1].includes("<dim>Detailed rationale text"));
+  assert.ok(finishedRendered[1].includes("<dim>Reason: Detailed rationale text"));
 
   // Recorded tool-call review renders as dim inline text attached to tool result.
   assert.equal(recordedResults.length, 1);
@@ -702,7 +702,7 @@ test("model-reviewer widget shows idle, target, reason, colored status, and resp
     const rendered = latest.lines(null, mockTheme).render(200);
     assert.equal(rendered.length, 2);
     assert.ok(rendered[0].includes(`<dim>Model-reviewer · gpt-5 · </dim><${color}>${verb}</${color}><dim> · tool</dim><dim> · echo hi</dim>`));
-    assert.equal(rendered[1].trim(), `<dim>Reason for ${outcome}</dim>`);
+    assert.equal(rendered[1].trim(), `<dim>Reason: Reason for ${outcome}</dim>`);
   }
   widget.reset(ctx.ui);
 
@@ -721,7 +721,7 @@ test("model-reviewer widget shows idle, target, reason, colored status, and resp
   assert.equal(Array.isArray(rpc.widgetCalls.at(-1).lines), true);
   assert.equal(rpc.widgetCalls.at(-1).lines.length, 2);
   assert.match(rpc.widgetCalls.at(-1).lines[0], /Model-reviewer · gpt-5 · denied · userShell · !rm -rf tmp/);
-  assert.equal(rpc.widgetCalls.at(-1).lines[1], "Destructive command");
+  assert.equal(rpc.widgetCalls.at(-1).lines[1], "Reason: Destructive command");
   widget.reset(rpc.ctx.ui);
 
   // Idle state in RPC mode.
@@ -846,7 +846,8 @@ test("parseClassifierDecision enforces fail-closed safety invariants and minConf
 
   const allowed = parseClassifierDecision(makeResult("allow", "low", "high", 0.94), 0.8);
   assert.equal(allowed.outcome, "allow");
-  assert.match(allowed.rationale, /Decision model: allow \(94%\), risk=low \(90%\), auth=high \(88%\)/);
+  assert.match(allowed.rationale, /^allow \(94%\), risk=low \(90%\), auth=high \(88%\)\.$/);
+  assert.ok(!allowed.rationale.includes("Decision model:"));
 
   // Critical risk always escalates to deny.
   const escalated = parseClassifierDecision(makeResult("allow", "critical", "high", 0.99));
@@ -988,7 +989,8 @@ test("model-reviewer supports decision models (classifier) in auto and explicit 
 
   assert.equal(recordedResults.length, 2);
   assert.equal(recordedResults[0].attempts, 2);
-  assert.match(recordedResults[0].rationale, /Decision model: allow \(96%\)/);
+  assert.match(recordedResults[0].rationale, /^allow \(96%\)/);
+  assert.ok(!recordedResults[0].rationale.includes("Decision model:"));
   const entries = readModelReviewerAuditEntries(auditFile);
   assert.equal(entries.length, 2);
   assert.equal(entries[0].usage.totalTokens, 212);
@@ -1115,7 +1117,28 @@ test("model-reviewer widget truncates overflowing Target to one line and re-inse
   assert.ok(plainFinishStatus.includes("…"));
   assert.ok(plainFinishStatus.endsWith("· 1.2k in · 45 out · 1.3s"));
   assert.ok(plainFinishStatus.length <= 80);
-  assert.equal(stripVTControlCharacters(renderedFinish[1]).trim(), "Safe command");
+  assert.equal(stripVTControlCharacters(renderedFinish[1]).trim(), "Reason: Safe command");
+
+  // Long / multi-line reason must stay single-line and truncate to screen width.
+  const genLongReason = widget.begin(ctx, "tool", "ls", "openai/gpt-5");
+  widget.finish(ctx, genLongReason, {
+    outcome: "deny",
+    kind: "tool",
+    target: "ls",
+    rationale: "Line one\nLine two " + "z".repeat(120),
+    model: "openai/gpt-5",
+    usage: { input: 100, output: 20 },
+    durationMs: 250,
+    attempts: 1,
+    autoHide: false,
+    idleDelayMs: 0,
+  });
+  const renderedLongReason = widgetCalls.at(-1).lines(null, mockTheme).render(40);
+  assert.equal(renderedLongReason.length, 2);
+  const plainReason = stripVTControlCharacters(renderedLongReason[1]);
+  assert.ok(plainReason.startsWith("Reason: Line one Line two "));
+  assert.ok(plainReason.length <= 40);
+  assert.ok(plainReason.endsWith("…"));
   widget.reset(ctx.ui);
 });
 
@@ -1217,7 +1240,7 @@ test("approval relay recovers stale Unix sockets and relays subagent model-revie
   assert.equal(Array.isArray(parentLines), true);
   assert.equal(parentLines.length, 2);
   assert.match(parentLines[0], /Model-reviewer · claude-sonnet:low · allowed · subagent · tool\.bash · git status/);
-  assert.equal(parentLines[1], "Subagent read-only git inspection");
+  assert.equal(parentLines[1], "Reason: Subagent read-only git inspection");
   parentWidget.reset(parentCtx.ctx.ui);
 });
 
