@@ -13,7 +13,7 @@
 - **操作系统级沙箱与模型主动重试：** 基于 macOS Seatbelt 或 Linux bubblewrap，隔离 Agent 的 Shell 与搜索工具以及手动执行的 `!` / `!!` 命令。启用沙箱强制执行时，遇到路径受限或需要改用沙箱别名不会终止当前轮次，而是返回结构化诊断与重试引导，使模型可以携带显式 `filesystemAccess` 沙箱权限参数或改用对应的 `sandbox_*` 工具主动重试。
 - **审查器链与内置自动模型审查器：** 通过单链表式[审查器链](#审查器reviewers)将 `"review"` 与交互式 `"ask"` 分离并按序回退；内置故障关闭的自动模型审查器 [`model-reviewer`](#内置-model-reviewer)（支持普通对话模型与 Pi 决策/分类模型、脱敏审计日志及实时状态展示）。
 - **交互式审批与 `pi2.nvim` 集成：** 可在 Pi 的 TUI 中直接审批、将子 Agent 的审批请求转发给父会话，或在 [pi2.nvim](#pi2nvim-集成) 中原生审查文件差异与审批浮窗。
-- **通过 API 扩展：** 第三方扩展可通过[第三方扩展 API](#第三方扩展-api) 注册自定义策略类型、不可变权限组、自定义审查器和 `/permission-groups` 子命令，并查询实时策略/强制执行状态或订阅终结裁决事件。
+- **通过 API 扩展：** 第三方扩展可通过[第三方扩展 API](docs/extension-api.zh-CN.md) 注册自定义策略类型、不可变权限组、自定义审查器和 `/permission-groups` 子命令，并查询实时策略/强制执行状态或订阅终结裁决事件。
 
 ## 目录
 
@@ -26,7 +26,7 @@
 - [审查器（Reviewers）](#审查器reviewers)
 - [pi2.nvim 集成](#pi2nvim-集成)
 - [第三方扩展 API](#第三方扩展-api)
-- [版本历史与许可证](#版本历史与许可证)
+- [更新日志与许可证](#更新日志与许可证)
 - [致谢](#致谢)
 
 ## 安装
@@ -662,110 +662,11 @@ Pi 可能会在一批工具调用实际开始前就先把它们全部批准。
 
 ## 第三方扩展 API
 
-第三方 Pi 扩展可以注册自定义的策略类型（type），且每个扩展最多可注册一个不可变的组（group），使用户可以在全局和项目 `permission-groups.json` 中与内置的 `tool`、`userShell`、`sandbox` 策略统一配置���
+第三方 Pi 扩展可以注册自定义策略类型、每个扩展最多一个不可变组、自定义审查器以及 `/permission-groups` 子命令，并可评估生效策略或订阅终结裁决事件。完整 API 说明与示例请参阅 [docs/extension-api.zh-CN.md](docs/extension-api.zh-CN.md)。
 
-### 通过 ESM 注册
+## 更新日志与许可证
 
-从 `@brglng/pi-permission-groups/api` 导入，并在扩展工厂函数内（或 `"pi-permission-groups:ready"` 监听器内）注册——不要在模块顶层注册——以确保 Pi 会话重建或重载时能干净地重新注册最新回调：
-
-```ts
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import {
-  registerType,
-  registerTypes,
-  registerGroup,
-  createRegistrar,
-} from "@brglng/pi-permission-groups/api";
-
-export default function myExtension(_pi: ExtensionAPI) {
-  registerType({
-    name: "mcp",
-    defaultTarget: "myext.mcp",
-    terminalActions: ["allow", "deny", "ask"],
-    validateRules(rules, ctx) {
-      // 校验规则与路由约束，返回 { compiled, references? }
-      const entries = Object.entries(rules as Record<string, string>);
-      return {
-        compiled: entries,
-        references: entries.map(([, target]) => target).filter((t) => !ctx.isTerminalAction(t)),
-      };
-    },
-    evaluate(compiled, input) {
-      // 返回候选 { target, specificity, metadata? } 列表
-      return compiled
-        .filter(([prefix]) => prefix === "" || String(input).startsWith(prefix))
-        .map(([prefix, target]) => ({ target, specificity: prefix === "" ? [2] : [1, -prefix.length] }));
-    },
-    isLooseningGlobal(projectCompiled, globalCompiled, _ctx) {
-      // 判断项目配置是否放松了全局配置（允许项目配置该类型时必须实现）
-      return globalCompiled === undefined || projectCompiled.length > globalCompiled.length;
-    },
-  });
-
-  // 每个扩展仅允许注册一个组（通过 owner / createRegistrar 强制限制）。
-  const registrar = createRegistrar("my-extension");
-  registrar.registerGroup("myext", {
-    mcp: { "github:": "allow", "": "ask" },
-  });
-}
-```
-
-使用 `registerTypes([...])` 可原子化地批量注册多个策略类型。`registerGroup(name, definition, { owner })` 必须传入非空字符串或 `symbol` 类型的 `owner`（或使用 `createRegistrar(owner)`），以强制限制每个扩展最多注册一个组。已注册的定义会在注册时被深拷贝并冻结；可通过 `listTypes()` 和 `listGroups()` 读取只读快照。
-
-### 通过 `pi.events` 注册
-
-如果不直接导入 `@brglng/pi-permission-groups/api`，也可以通过 Pi 的事件总线注册：
-
-- **初始注册：** 监听 `"pi-permission-groups:ready"`（会在首次 `session_start` 加载策略前触发一次），回调参数提供 `{ registerType, registerTypes, registerGroup, registerReviewer, registerReviewers, listReviewers, registerSlashCommand, registerSlashCommands, listSlashCommands, review, createRegistrar, getActivePolicy, getEnforcement, getLiveEnforcement, isTypeEnforced }`。使用 `"pi-permission-groups:ready"` 可避免扩展加载顺序依赖。
-- **就绪后 / 延迟注册：** 在 `"pi-permission-groups:ready"` 触发后发射 `"pi-permission-groups:register"`，传入 `{ owner?: string | symbol, types?: PolicyTypeDefinition[], reviewers?: ReviewerDefinition[], slashCommands?: SlashCommandDefinition[], group?: { name: string, definition: PolicyGroupInput } }`（注册 `group` 时必须提供 `owner`）；生效中的策略会自动重新加载（校验失败时自动回滚）。
-- **终结裁决事件广播：** 监听 `pi.events` 上的 `"pi-permission-groups:decision"`，可接收每次终结权限裁决的只读 `PermissionDecisionEvent` 载荷（`{ requestId, kind, cwd, decision: "allow" | "deny", source: "policy" | "session-grant" | "reviewer" | "ask" | "error", tool?, toolCallId?, path?, access?, host?, socketPath?, endpoint?, command?, selection?, reviewer?, reason?, matchedPolicy?, timestamp }`）。
-
-### 注册与调用审查器
-
-扩展可通过 `registerReviewer(definition)` / `registerReviewers(definitions)` 注册一个或多个审查器（`createRegistrar(owner)` 与 `"pi-permission-groups:register"` 同样支持；审查器名称不能以 `^` 或 `$` 开头）：
-
-```ts
-import { registerReviewer, review } from "@brglng/pi-permission-groups/api";
-
-registerReviewer({
-  name: "my-ext.reviewer",
-  validateConfig(config, ctx) {
-    // 校验审查器专属配置项（"fallback" 由核心加载器统一处理）
-    return config;
-  },
-  isLooseningGlobal(projectConfig, globalConfig, _ctx) {
-    // 若允许项目配置修改该审查器，必须实现此方法
-    return globalConfig === undefined;
-  },
-  async review(compiledConfig, request, ctx) {
-    // 返回 { decision: "allow", reason? }、{ decision: "deny", reason? } 或 { decision: "fallback", reason? }
-    return { decision: "fallback" };
-  },
-});
-```
-
-- **`ReviewRequest` 与 `ReviewContext`：** 请求对象包含 `requestId`、`cwd`、可选 `matchedPolicy` 以及各类型字段（`tool`、`sandbox.filesystem`、`sandbox.network`、`sandbox.unixSockets`、`sandbox.unauthenticatedSocksProxy`、`userShell`、`custom`），其中沙箱请求在可用时附带 `toolCallId`、`command` 与 `toolInput`。`ReviewContext` 提供 `cwd`、`signal`、`hasUI`、`mode`、`sessionId`、`sessionManager`、`model`、`modelRegistry` 以及 `ui`（`select`、`notify`、`setWidget`、`setStatus`）。
-- **项目放松校验（`isLooseningGlobal`）：** `PolicyTypeDefinition` 与 `ReviewerDefinition` 均提供可选的 `isLooseningGlobal` 回调，在加载项目配置时调用。如果扩展未实现该方法，则项目配置**一律不能**配置或放松该类型 / 审查器——即使 `"allowProjectPolicyLooseningGlobal"` 为 `true`。
-- **主动调用审查器链：** 第三方策略类型可通过 `await review(request, { entry?, signal? })` 触发当前生效的审查器链，返回 `{ decision: "allow" | "deny" | "ask" | "route", reviewer?, reason?, ... }`。
-
-### 评估策略与查询运行时状态
-
-第三方扩展可通过 `@brglng/pi-permission-groups/api`（或 `"pi-permission-groups:ready"` 回调参数）查询当前生效的策略和强制执行状态：
-
-- `getActivePolicy()` — 返回当前已加载的策略对象（含 `defaultGroup`、`evaluate` 和 `evaluateTarget`）；加载前或配置错误时返回 `undefined`。
-- `getLiveEnforcement(signal?)` — 异步、故障关闭（fail-closed）查询，在子会话中会向父会话拉取实时强制执行状态（用于实际权限裁决）。
-- `getEnforcement()` / `isTypeEnforced(typeName)` — 返回最近一次已知强制执行状态的同步快照（含通过 `/permission-groups <type> yolo|enforce` 切换的自定义策略类型）。
-
-- `policy.evaluate(typeName, input, options?)` — 评估 `"<defaultGroup>.<typeName>"`（若项目定义的组省略了 `<typeName>` 则路由至全局 `<typeName>`，自定义类型则可回退到注册的 `defaultTarget`），返回 `{ target, isTerminal, targetType?, specificity, policy?, metadata? }`。未命中的 `tool` 与 `sandbox` 规则默认返回 `{ target: "review", isTerminal: true, specificity: [] }`，省略的 `userShell` 默认返回 `{ target: "<defaultGroup>.sandbox" | "sandbox", isTerminal: false, targetType: "sandbox", specificity: [] }`，未配置 `defaultTarget` 的自定义类型默认返回 `{ target: "ask", isTerminal: true, specificity: [] }`。可在 `options` 中传入 `{ session }`，为内置策略类型（`tool`、`sandbox`）叠加会话覆盖规则。
-- `policy.evaluateTarget(target, input, options?)` — 直接评估指定的 `"<group>.<type>"` 策略目标。
-- 评估 `sandbox` 策略时，`input` 格式为 `{ resource: "network" | "filesystem" | "unixSockets" | "unauthenticatedSocksProxy", value: string | string[], access?: "read" | "write", native?: boolean }`。
-- **斜杠命令对扩展的支持：**
-  - 任何已注册的策略类型 `<type>` 都会自动出现在 `/permission-groups` 补全中，并支持 `/permission-groups <type> yolo|enforce`。也可在 `PolicyTypeDefinition` 中可选提供 `slashCommand: { completions?(prefix), execute(words, ctx) }` 以支持自定义子命令。
-  - 扩展也可通过 `registerSlashCommand(definition)` / `registerSlashCommands(definitions)` 注册独立的 `/permission-groups <name> ...` 子命令（可通过 `listSlashCommands()` 查询），传入 `{ name, description?, completions?(prefix), execute(words, ctx) }`。
-
-## 版本历史与许可证
-
-发布要求与设计演变请参阅[版本历史](https://github.com/brglng/pi-permission-groups/blob/main/HISTORY.zh-CN.md)。本项目基于 [MITNC-1.0](LICENSE)（MIT + NO CLAUDE License）许可证发布。
+发布要求与设计演变请参阅[更新日志](docs/changelog.zh-CN.md)。本项目基于 [MITNC-1.0](LICENSE)（MIT + NO CLAUDE License）许可证发布。
 
 ## 致谢
 

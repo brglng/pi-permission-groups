@@ -13,7 +13,7 @@ A [Pi](https://pi.dev) extension that gives you fine-grained control over which 
 - **OS-level sandboxing with proactive model retry:** Confine agent shell and search tools—as well as operator `!`/`!!` shells—using macOS Seatbelt or Linux bubblewrap. When sandbox enforcement blocks an operation or requires a confined alias, the extension returns structured diagnostics without terminating the turn so the model can proactively retry with an explicit `filesystemAccess` sandbox permission argument or the matching `sandbox_*` tool.
 - **Review chains and built-in automatic model reviewer:** Separate `"review"` from interactive `"ask"` using single linked-list [reviewer chains](#reviewers) with per-reviewer fallbacks, including the built-in fail-closed [`model-reviewer`](#built-in-model-reviewer) (supporting chat and Pi decision/classifier models, redacted audit logs, and live status display).
 - **Interactive approvals and `pi2.nvim` integration:** Review prompts in Pi's TUI, forward subagent approvals to a parent session, or review file diffs and approval floats natively in [pi2.nvim](#pi2nvim-integration).
-- **Extensible through API:** Register custom policy types, immutable groups, custom reviewers, and `/permission-groups` subcommands—and query live policy/enforcement state or subscribe to terminal decision events—through the [Third-Party Extension API](#third-party-extension-api).
+- **Extensible through API:** Register custom policy types, immutable groups, custom reviewers, and `/permission-groups` subcommands—and query live policy/enforcement state or subscribe to terminal decision events—through the [Third-Party Extension API](docs/extension-api.md).
 
 ## Table of Contents
 
@@ -26,7 +26,7 @@ A [Pi](https://pi.dev) extension that gives you fine-grained control over which 
 - [Reviewers](#reviewers)
 - [pi2.nvim Integration](#pi2nvim-integration)
 - [Third-Party Extension API](#third-party-extension-api)
-- [Version History and License](#version-history-and-license)
+- [Changelog and License](#changelog-and-license)
 - [Credits](#credits)
 
 ## Install
@@ -662,110 +662,11 @@ For other `ask` calls, pi2.nvim opens its native `ask` float with the same choic
 
 ## Third-Party Extension API
 
-Third-party Pi extensions can register custom policy types and one immutable group per extension so users can configure them in global and project `permission-groups.json` files alongside built-in `tool`, `userShell`, and `sandbox` policies.
+Third-party Pi extensions can register custom policy types, one immutable group per extension, custom reviewers, and `/permission-groups` subcommands, as well as evaluate active policies and subscribe to terminal decision events. See [docs/extension-api.md](docs/extension-api.md) for the full API reference and examples.
 
-### Registration via ESM
+## Changelog and License
 
-Import from `@brglng/pi-permission-groups/api` and register inside your extension factory (or in a `"pi-permission-groups:ready"` listener)—not at module top-level—so Pi's session teardown/reload lifecycle cleanly re-registers fresh callbacks:
-
-```ts
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import {
-  registerType,
-  registerTypes,
-  registerGroup,
-  createRegistrar,
-} from "@brglng/pi-permission-groups/api";
-
-export default function myExtension(_pi: ExtensionAPI) {
-  registerType({
-    name: "mcp",
-    defaultTarget: "myext.mcp",
-    terminalActions: ["allow", "deny", "ask"],
-    validateRules(rules, ctx) {
-      // Validate rules and route constraints, returning { compiled, references? }
-      const entries = Object.entries(rules as Record<string, string>);
-      return {
-        compiled: entries,
-        references: entries.map(([, target]) => target).filter((t) => !ctx.isTerminalAction(t)),
-      };
-    },
-    evaluate(compiled, input) {
-      // Return candidate { target, specificity, metadata? } entries
-      return compiled
-        .filter(([prefix]) => prefix === "" || String(input).startsWith(prefix))
-        .map(([prefix, target]) => ({ target, specificity: prefix === "" ? [2] : [1, -prefix.length] }));
-    },
-    isLooseningGlobal(projectCompiled, globalCompiled, _ctx) {
-      // Return true if project rules loosen global rules (required to allow project config for this type)
-      return globalCompiled === undefined || projectCompiled.length > globalCompiled.length;
-    },
-  });
-
-  // An extension may register only one group (enforced via owner / createRegistrar).
-  const registrar = createRegistrar("my-extension");
-  registrar.registerGroup("myext", {
-    mcp: { "github:": "allow", "": "ask" },
-  });
-}
-```
-
-Use `registerTypes([...])` to register multiple policy types atomically. `registerGroup(name, definition, { owner })` requires a non-empty string or symbol `owner` (or use `createRegistrar(owner)`), enforcing at most one group per extension. Registered definitions are cloned and frozen on registration; inspect them via `listTypes()` and `listGroups()`, which return frozen snapshots.
-
-### Registration via `pi.events`
-
-If your extension does not import `@brglng/pi-permission-groups/api` directly, use Pi's event bus:
-
-- **Initial registration:** Listen for `"pi-permission-groups:ready"` (emitted once on the first `session_start` before policy loading), which passes `{ registerType, registerTypes, registerGroup, registerReviewer, registerReviewers, listReviewers, registerSlashCommand, registerSlashCommands, listSlashCommands, review, createRegistrar, getActivePolicy, getEnforcement, getLiveEnforcement, isTypeEnforced }`. Using `"pi-permission-groups:ready"` avoids extension load-order dependencies.
-- **Post-`ready` / late registration:** Emit `"pi-permission-groups:register"` after `"pi-permission-groups:ready"` has fired with `{ owner?: string | symbol, types?: PolicyTypeDefinition[], reviewers?: ReviewerDefinition[], slashCommands?: SlashCommandDefinition[], group?: { name: string, definition: PolicyGroupInput } }` (`owner` is required whenever `group` is provided); the active policy is reloaded automatically (and rolled back if validation fails).
-- **Terminal decision observation:** Listen for `"pi-permission-groups:decision"` on `pi.events` to receive frozen `PermissionDecisionEvent` payloads (`{ requestId, kind, cwd, decision: "allow" | "deny", source: "policy" | "session-grant" | "reviewer" | "ask" | "error", tool?, toolCallId?, path?, access?, host?, socketPath?, endpoint?, command?, selection?, reviewer?, reason?, matchedPolicy?, timestamp }`) for every terminal permission decision.
-
-### Registering and Invoking Reviewers
-
-An extension can register one or more reviewers via `registerReviewer(definition)` / `registerReviewers(definitions)` (also on `createRegistrar(owner)` and `"pi-permission-groups:register"`; reviewer names cannot start with `^` or `$`):
-
-```ts
-import { registerReviewer, review } from "@brglng/pi-permission-groups/api";
-
-registerReviewer({
-  name: "my-ext.reviewer",
-  validateConfig(config, ctx) {
-    // Validate reviewer-specific keys ("fallback" is handled by the core loader)
-    return config;
-  },
-  isLooseningGlobal(projectConfig, globalConfig, _ctx) {
-    // Required if trusted project config should be allowed to configure this reviewer
-    return globalConfig === undefined;
-  },
-  async review(compiledConfig, request, ctx) {
-    // Return { decision: "allow", reason? }, { decision: "deny", reason? }, or { decision: "fallback", reason? }
-    return { decision: "fallback" };
-  },
-});
-```
-
-- **`ReviewRequest` & `ReviewContext`:** Requests carry `requestId`, `cwd`, optional `matchedPolicy`, and kind-specific fields (`tool`, `sandbox.filesystem`, `sandbox.network`, `sandbox.unixSockets`, `sandbox.unauthenticatedSocksProxy`, `userShell`, `custom`), including `toolCallId`, `command`, and `toolInput` on sandbox requests when available. `ReviewContext` provides `cwd`, `signal`, `hasUI`, `mode`, `sessionId`, `sessionManager`, `model`, `modelRegistry`, and `ui` (`select`, `notify`, `setWidget`, `setStatus`).
-- **Project loosening checks (`isLooseningGlobal`):** Both `PolicyTypeDefinition` and `ReviewerDefinition` support an optional `isLooseningGlobal` callback checked during project policy loading. If omitted, project config **cannot** configure or loosen that type or reviewer—even when `"allowProjectPolicyLooseningGlobal"` is `true`.
-- **Invoking reviewers:** Third-party policy types can invoke the active reviewer chain via `await review(request, { entry?, signal? })`, which returns `{ decision: "allow" | "deny" | "ask" | "route", reviewer?, reason?, ... }`.
-
-### Evaluating Policies and Querying Runtime State
-
-Third-party extensions can query the active policy and enforcement state via `@brglng/pi-permission-groups/api` (or the `"pi-permission-groups:ready"` payload):
-
-- `getActivePolicy()` — returns the currently loaded policy (with `defaultGroup`, `evaluate`, and `evaluateTarget`), or `undefined` before load / on load error.
-- `getLiveEnforcement(signal?)` — async, fail-closed query that fetches live parent enforcement flags in child sessions (use this for authorization decisions).
-- `getEnforcement()` / `isTypeEnforced(typeName)` — synchronous snapshots of the last known enforcement flags (including custom types toggled via `/permission-groups <type> yolo|enforce`).
-
-- `policy.evaluate(typeName, input, options?)` — evaluates `"<defaultGroup>.<typeName>"` (or the global `<typeName>` when omitted on a project-defined group, or the type's registered `defaultTarget` for custom types) and returns `{ target, isTerminal, targetType?, specificity, policy?, metadata? }`. Unmatched `tool` and `sandbox` rules default to `{ target: "review", isTerminal: true, specificity: [] }`, omitted `userShell` defaults to `{ target: "<defaultGroup>.sandbox" | "sandbox", isTerminal: false, targetType: "sandbox", specificity: [] }`, and omitted custom types without `defaultTarget` default to `{ target: "ask", isTerminal: true, specificity: [] }`. Pass `{ session }` in `options` to include session overrides for built-in types (`tool`, `sandbox`).
-- `policy.evaluateTarget(target, input, options?)` — evaluates a specific `"<group>.<type>"` policy target directly.
-- For `sandbox` policies, pass `{ resource: "network" | "filesystem" | "unixSockets" | "unauthenticatedSocksProxy", value: string | string[], access?: "read" | "write", native?: boolean }` as `input`.
-- **Slash command support for extensions:**
-  - Any registered policy type `<type>` automatically appears in `/permission-groups` completions and supports `/permission-groups <type> yolo|enforce`. Optionally provide `slashCommand: { completions?(prefix), execute(words, ctx) }` on `PolicyTypeDefinition` to handle custom subcommands for your type.
-  - Extensions can also register standalone `/permission-groups <name> ...` subcommands via `registerSlashCommand(definition)` / `registerSlashCommands(definitions)` (and inspect them via `listSlashCommands()`), providing `{ name, description?, completions?(prefix), execute(words, ctx) }`.
-
-## Version History and License
-
-See the [version history](https://github.com/brglng/pi-permission-groups/blob/main/HISTORY.md) for release requirements and design. Licensed under [MITNC-1.0](LICENSE) (MIT + NO CLAUDE License).
+See the [changelog](docs/changelog.md) for release requirements and design. Licensed under [MITNC-1.0](LICENSE) (MIT + NO CLAUDE License).
 
 ## Credits
 
