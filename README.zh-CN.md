@@ -7,11 +7,13 @@
 
 [English](README.md) | **简体中文**
 
-一个用于 [Pi](https://pi.dev) 的权限控制扩展，提供极为精细且自由度极高的组回退规则与操作系统级沙箱隔离，让你能精确控制哪些工具调用自动放行、哪些需要审批、哪些直接拦截，并在启用沙箱时支持模型主动重试。
+一个用于 [Pi](https://pi.dev) 的权限控制扩展，提供极为精细且自由度极高的策略规则与组回退机制、支持模型主动重试的操作系统级沙箱隔离、可组合的审查器链与内置自动模型审查器、[pi2.nvim](#pi2nvim-集成) 集成以及第三方扩展 API，让你能精确控制哪些工具调用自动放行、哪些需要审批、哪些直接拦截。
 
-- **极为精细且自由度极高的组回退规则：** 将内置默认策略、全局策略、受信任项目策略与临时会话规则自由组合；支持按工具名、按参数模式、按沙箱资源在任意层级委派与回退具名权限组，并跨分支按具体程度裁决。
-- **操作系统级沙箱与模型主动重试：** 基于 macOS Seatbelt 或 Linux bubblewrap，隔离 Agent 的 Shell 与搜索工具以及手动执行的 `!` / `!!` 命令。启用沙箱强制执行时，遇到路径受限或需要改用沙箱别名不会终止当前轮次，而是返回结构化诊断与重试引导，使模型可以携带显式 `filesystemAccess` 或改用对应的 `sandbox_*` 工具主动重试。
-- **交互式审批与 Neovim 集成：** 可在 Pi 的 TUI 中直接审批、将子 Agent 的审批请求转发给父会话，或在 [pi2.nvim](#pi2nvim-集成) 中原生审查文件差异。
+- **极为精细且自由度极高的策略规则与组回退：** 将内置默认策略、全局策略、受信任项目策略与临时会话规则自由组合；支持按工具名、按参数模式、按沙箱资源在任意层级委派与回退具名权限组，并跨分支按具体程度裁决。
+- **操作系统级沙箱与模型主动重试：** 基于 macOS Seatbelt 或 Linux bubblewrap，隔离 Agent 的 Shell 与搜索工具以及手动执行的 `!` / `!!` 命令。启用沙箱强制执行时，遇到路径受限或需要改用沙箱别名不会终止当前轮次，而是返回结构化诊断与重试引导，使模型可以携带显式 `filesystemAccess` 沙箱权限参数或改用对应的 `sandbox_*` 工具主动重试。
+- **审查器链与内置自动模型审查器：** 通过单链表式[审查器链](#审查器reviewers)将 `"review"` 与交互式 `"ask"` 分离并按序回退；内置故障关闭的自动模型审查器 [`model-reviewer`](#内置-model-reviewer)（支持普通对话模型与 Pi 决策/分类模型、脱敏审计日志及实时状态展示）。
+- **交互式审批与 `pi2.nvim` 集成：** 可在 Pi 的 TUI 中直接审批、将子 Agent 的审批请求转发给父会话，或在 [pi2.nvim](#pi2nvim-集成) 中原生审查文件差异与审批浮窗。
+- **通过 API 扩展：** 第三方扩展可通过[第三方扩展 API](#第三方扩展-api) 注册自定义策略类型、不可变权限组、自定义审查器和 `/permission-groups` 子命令，并查询实时策略/强制执行状态或订阅终结裁决事件。
 
 ## 目录
 
@@ -41,6 +43,8 @@
 
 ## 配置
 
+关于所有配置项的键名、类型、默认值与校验规则的完整说明，请参阅 [配置参考（docs/configuration.zh-CN.md）](docs/configuration.zh-CN.md)。
+
 策略文件存放在以下两个位置：
 
 | 层级 | 路径 | 说明 |
@@ -65,7 +69,6 @@
 
 ```json
 {
-  "defaultGroup": "workspace",
   "groups": {
     "workspace": {
       "tool": {
@@ -135,7 +138,6 @@
 
 ```json
 {
-  "defaultGroup": "workspace",
   "groups": {
     "workspace": {
       "tool": { "codemode": { "text(1);\ntext(2);": "allow" } }
@@ -195,7 +197,6 @@
 
 ```json
 {
-  "defaultGroup": "workspace",
   "groups": {
     "workspace": {
       "tool": {
@@ -768,4 +769,6 @@ registerReviewer({
 
 ## 致谢
 
-- 感谢 [`@erichll/pi-auto-review`](https://github.com/erichll/pi-packages/tree/main/packages/pi-auto-review) 为内置 `model-reviewer` 提供的设计灵感（包括不可信证据构建、严格 JSON 裁决解析、脱敏审计日志以及审批状态展示）。
+- 感谢 [`carderne/pi-sandbox`](https://github.com/carderne/pi-sandbox)，本扩展参考了其在 Pi 中集成操作系统级沙箱的实现。
+- 感谢 [`carderne/sandbox-runtime`](https://github.com/carderne/sandbox-runtime) 作为 `@brglng/sandbox-runtime` 所基于的上游操作系统级沙箱运行时。
+- 感谢 [`@erichll/pi-auto-review`](https://github.com/erichll/pi-packages/tree/main/packages/pi-auto-review)，本扩展参考了其实现来设计内置 `model-reviewer`（包括不可信证据构建、严格 JSON 裁决解析、脱敏审计日志以及审批状态展示）。

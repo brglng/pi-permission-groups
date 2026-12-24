@@ -7,11 +7,13 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-A [Pi](https://pi.dev) extension that gives you fine-grained control over which tool calls run automatically, which require approval, and which are blocked—built around highly flexible, granular group fallback rules and OS-level sandboxing where the model can proactively retry blocked calls.
+A [Pi](https://pi.dev) extension that gives you fine-grained control over which tool calls run automatically, which require approval, and which are blocked—built around highly flexible, granular policy rules with group fallback, OS-level sandboxing with proactive model retry, composable review chains with a built-in automatic model reviewer, [pi2.nvim](#pi2nvim-integration) integration, and a third-party extension API.
 
-- **Granular, flexible group fallback rules:** Compose named groups across built-in defaults, global policies, trusted project policies, and temporary session overrides. Delegate and fall back at any level—per tool, per argument pattern, or per sandbox resource—with cross-branch specificity ranking.
-- **OS-level sandboxing with proactive model retry:** Confine agent shell and search tools—as well as operator `!`/`!!` shells—using macOS Seatbelt or Linux bubblewrap. When sandbox enforcement blocks an operation or requires a confined alias, the extension returns structured diagnostics without terminating the turn so the model can proactively retry with explicit `filesystemAccess` or the matching `sandbox_*` tool.
-- **Interactive approvals and Neovim integration:** Review prompts in Pi's TUI, forward subagent approvals to a parent session, or review file diffs natively in [pi2.nvim](#pi2nvim-integration).
+- **Granular, flexible policy rules and group fallback:** Compose named groups across built-in defaults, global policies, trusted project policies, and temporary session overrides. Delegate and fall back at any level—per tool, per argument pattern, or per sandbox resource—with cross-branch specificity ranking.
+- **OS-level sandboxing with proactive model retry:** Confine agent shell and search tools—as well as operator `!`/`!!` shells—using macOS Seatbelt or Linux bubblewrap. When sandbox enforcement blocks an operation or requires a confined alias, the extension returns structured diagnostics without terminating the turn so the model can proactively retry with an explicit `filesystemAccess` sandbox permission argument or the matching `sandbox_*` tool.
+- **Review chains and built-in automatic model reviewer:** Separate `"review"` from interactive `"ask"` using single linked-list [reviewer chains](#reviewers) with per-reviewer fallbacks, including the built-in fail-closed [`model-reviewer`](#built-in-model-reviewer) (supporting chat and Pi decision/classifier models, redacted audit logs, and live status display).
+- **Interactive approvals and `pi2.nvim` integration:** Review prompts in Pi's TUI, forward subagent approvals to a parent session, or review file diffs and approval floats natively in [pi2.nvim](#pi2nvim-integration).
+- **Extensible through API:** Register custom policy types, immutable groups, custom reviewers, and `/permission-groups` subcommands—and query live policy/enforcement state or subscribe to terminal decision events—through the [Third-Party Extension API](#third-party-extension-api).
 
 ## Table of Contents
 
@@ -41,6 +43,8 @@ A [Pi](https://pi.dev) extension that gives you fine-grained control over which 
 
 ## Configuration
 
+For a complete item-by-item reference of every configuration key, type, default value, and validation rule, see [docs/configuration.md](docs/configuration.md).
+
 Policy files live in two places:
 
 | Layer | Path | Notes |
@@ -65,7 +69,6 @@ Example configuration:
 
 ```json
 {
-  "defaultGroup": "workspace",
   "groups": {
     "workspace": {
       "tool": {
@@ -135,7 +138,6 @@ For example, to allow one exact `codemode` snippet in a trusted project and ask 
 
 ```json
 {
-  "defaultGroup": "workspace",
   "groups": {
     "workspace": {
       "tool": { "codemode": { "text(1);\ntext(2);": "allow" } }
@@ -195,7 +197,6 @@ For example, with this global config (assuming no project policy and no symlinks
 
 ```json
 {
-  "defaultGroup": "workspace",
   "groups": {
     "workspace": {
       "tool": {
@@ -768,4 +769,6 @@ See the [version history](https://github.com/brglng/pi-permission-groups/blob/ma
 
 ## Credits
 
-- Thanks to [`@erichll/pi-auto-review`](https://github.com/erichll/pi-packages/tree/main/packages/pi-auto-review) for the design inspiration behind the built-in `model-reviewer` (including untrusted evidence construction, strict JSON decision parsing, redacted audit logging, and review status presentation).
+- Thanks to [`carderne/pi-sandbox`](https://github.com/carderne/pi-sandbox): this extension references its implementation of OS-level sandboxing integration in Pi.
+- Thanks to [`carderne/sandbox-runtime`](https://github.com/carderne/sandbox-runtime) as the upstream OS-level sandbox runtime behind `@brglng/sandbox-runtime`.
+- Thanks to [`@erichll/pi-auto-review`](https://github.com/erichll/pi-packages/tree/main/packages/pi-auto-review): this extension references its implementation for the built-in `model-reviewer` (including untrusted evidence construction, strict JSON decision parsing, redacted audit logging, and review status presentation).

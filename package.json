@@ -1,7 +1,7 @@
 {
   "name": "@brglng/pi-permission-groups",
   "version": "0.27.0",
-  "description": "Fine-grained tool-call permission groups for Pi with fallback rules, OS-level sandboxing, proactive model retry, subagent approvals, and pi2.nvim diff review",
+  "description": "Fine-grained tool-call permission groups for Pi with flexible policy rules and group fallback, OS-level sandboxing, proactive model retry with sandbox permission arguments, review chains and built-in automatic model reviewer, subagent approvals, pi2.nvim integration and diff review, and an extension API",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",
   "keywords": [
@@ -36,6 +36,8 @@
   },
   "files": [
     "README.zh-CN.md",
+    "docs/configuration.md",
+    "docs/configuration.zh-CN.md",
     "extensions/api.ts",
     "extensions/model-reviewer.ts",
     "extensions/permission.ts",
