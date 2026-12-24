@@ -30,7 +30,6 @@ export type ModelReviewerConfig = {
   retries: number;
   retryDelayMs: number;
   failureMode: "deny" | "fallback";
-  reviewFileEdits: boolean;
   minConfidence?: number;
   widgetAutoHide: boolean;
   widgetIdleDelayMs: number;
@@ -49,7 +48,6 @@ export const DEFAULT_MODEL_REVIEWER_CONFIG: Readonly<ModelReviewerConfig> = Obje
   retries: 10,
   retryDelayMs: 1_000,
   failureMode: "deny",
-  reviewFileEdits: false,
   widgetAutoHide: false,
   widgetIdleDelayMs: 8_000,
   auditEnabled: true,
@@ -68,7 +66,6 @@ const VALID_CONFIG_KEYS = new Set([
   "retries",
   "retryDelayMs",
   "failureMode",
-  "reviewFileEdits",
   "minConfidence",
   "widgetAutoHide",
   "widgetIdleDelayMs",
@@ -330,13 +327,6 @@ export function validateModelReviewerConfig(
     }
     failureMode = raw.failureMode;
   }
-  let reviewFileEdits = DEFAULT_MODEL_REVIEWER_CONFIG.reviewFileEdits;
-  if (raw.reviewFileEdits !== undefined) {
-    if (typeof raw.reviewFileEdits !== "boolean") {
-      throw new Error(`${ctx.location}.reviewFileEdits: expected a boolean`);
-    }
-    reviewFileEdits = raw.reviewFileEdits;
-  }
   let minConfidence: number | undefined;
   if (raw.minConfidence !== undefined) {
     if (typeof raw.minConfidence !== "number" || !Number.isFinite(raw.minConfidence) || raw.minConfidence < 0 || raw.minConfidence > 1) {
@@ -383,7 +373,6 @@ export function validateModelReviewerConfig(
     retries,
     retryDelayMs,
     failureMode,
-    reviewFileEdits,
     ...(minConfidence !== undefined ? { minConfidence } : {}),
     widgetAutoHide,
     widgetIdleDelayMs,
@@ -401,7 +390,6 @@ export function isModelReviewerLooseningGlobal(
   if (projectConfig.modelType !== globalConfig.modelType) return true;
   if (projectConfig.thinkingLevel !== globalConfig.thinkingLevel) return true;
   if (projectConfig.failureMode === "fallback" && globalConfig.failureMode === "deny") return true;
-  if (projectConfig.reviewFileEdits !== globalConfig.reviewFileEdits) return true;
   if ((projectConfig.minConfidence ?? 0) < (globalConfig.minConfidence ?? 0)) return true;
   if (projectConfig.maxContextTokens < globalConfig.maxContextTokens) return true;
   if (projectConfig.maxContextBytes < globalConfig.maxContextBytes) return true;
@@ -2051,9 +2039,7 @@ function formatUsageLine(usage: ModelReviewerUsage | undefined): string | undefi
 }
 
 function formatModelLabel(model: string): string {
-  const slash = model.indexOf("/");
-  const bare = slash > 0 && slash < model.length - 1 ? model.slice(slash + 1) : model;
-  return compactText(bare, 42);
+  return compactText(model, 64);
 }
 
 type ModelReviewerDisplayState = "idle" | "reviewing" | "allow" | "deny" | "fallback" | "error";
@@ -2086,7 +2072,6 @@ function outcomeThemeColor(state: ModelReviewerDisplayState): ThemeColor {
 
 function formatRecordMeta(record: ModelReviewerResultRecord): string {
   return [
-    formatModelLabel(record.model),
     formatDuration(record.durationMs),
     record.attempts > 1 ? `${record.attempts} calls` : undefined,
   ]
@@ -2107,12 +2092,14 @@ export function formatModelReviewerToolResultLines(
 ): string[] {
   const lines: string[] = [];
   for (const record of records) {
+    const modelLabel = formatModelLabel(record.model);
+    const prefix = modelLabel ? `model-reviewer · ${modelLabel} · ` : "model-reviewer · ";
     const verb = outcomeVerb(record.outcome);
     const risk = record.riskLevel ? ` (${record.riskLevel} risk)` : "";
     const meta = formatRecordMeta(record);
     const tail = ` · ${record.kind}${risk}${meta ? ` · ${meta}` : ""}`;
     lines.push(
-      theme.fg("dim", "Model-reviewer · ") + theme.fg(outcomeThemeColor(record.outcome), verb) + theme.fg("dim", tail),
+      theme.fg("dim", prefix) + theme.fg(outcomeThemeColor(record.outcome), verb) + theme.fg("dim", tail),
     );
     if (record.target) lines.push(theme.fg("dim", `  Target: ${compactText(record.target, 200)}`));
     if (record.rationale) lines.push(theme.fg("dim", `  Reason: ${compactText(record.rationale, 400)}`));
@@ -2134,9 +2121,11 @@ function outcomeNotifyLevel(outcome: ModelReviewerResultRecord["outcome"]): "inf
 }
 
 export function formatModelReviewerNotification(record: ModelReviewerResultRecord): string {
+  const modelLabel = formatModelLabel(record.model);
+  const prefix = modelLabel ? `model-reviewer · ${modelLabel} · ` : "model-reviewer · ";
   const verb = outcomeVerb(record.outcome);
   const risk = record.riskLevel ? ` (${record.riskLevel} risk)` : "";
-  const lines = [`Model-reviewer · ${verb} · ${record.kind}${risk}`];
+  const lines = [`${prefix}${verb} · ${record.kind}${risk}`];
   if (record.target) lines.push(`Target: ${compactText(record.target, 200)}`);
   if (record.rationale) lines.push(`Reason: ${compactText(record.rationale, 400)}`);
   const meta = formatRecordMeta(record);
@@ -2167,7 +2156,7 @@ function formatStatusLine(
   maxWidth?: number,
   theme?: Theme,
 ): string {
-  const prefix = modelLabel ? `Model-reviewer · ${modelLabel} · ` : "Model-reviewer · ";
+  const prefix = modelLabel ? `model-reviewer · ${modelLabel} · ` : "model-reviewer · ";
   const kindSuffix = kind ? ` · ${kind}` : "";
   const rightTail = rightParts.filter((part): part is string => Boolean(part)).join(" · ");
   const rightSuffix = rightTail ? ` · ${rightTail}` : "";
@@ -2380,8 +2369,11 @@ export class ModelReviewerWidgetController {
     try {
       if (ctx.mode === "rpc") {
         const status = formatStatusLine(state, statusLabel, modelLabel, kind, target, rightParts);
-        const rpcReason = singleLineReason ? compactText(singleLineReason, 400) : "";
-        ctx.ui.setWidget(MODEL_REVIEWER_WIDGET_KEY, [status, rpcReason], { placement: "aboveEditor" });
+        if (!singleLineReason) {
+          ctx.ui.setWidget(MODEL_REVIEWER_WIDGET_KEY, ["", status], { placement: "aboveEditor" });
+          return;
+        }
+        ctx.ui.setWidget(MODEL_REVIEWER_WIDGET_KEY, [status, compactText(singleLineReason, 400)], { placement: "aboveEditor" });
         return;
       }
       // Clear first so the updated widget is always re-inserted at the bottom
@@ -2392,15 +2384,14 @@ export class ModelReviewerWidgetController {
         (_tui, theme) => ({
           render(width: number) {
             const safeWidth = Math.max(1, width);
-            const out: string[] = [
-              formatStatusLine(state, statusLabel, modelLabel, kind, target, rightParts, safeWidth, theme),
-            ];
-            if (singleLineReason) {
-              out.push(theme.fg("dim", truncateToWidth(singleLineReason, safeWidth, "…")));
-            } else {
-              out.push("");
+            const status = formatStatusLine(state, statusLabel, modelLabel, kind, target, rightParts, safeWidth, theme);
+            if (!singleLineReason) {
+              return ["", status];
             }
-            return out;
+            return [
+              status,
+              theme.fg("dim", truncateToWidth(singleLineReason, safeWidth, "…")),
+            ];
           },
           invalidate() {},
         }),
@@ -2443,9 +2434,6 @@ export function createModelReviewer(
     validateConfig: validateModelReviewerConfig,
     isLooseningGlobal: isModelReviewerLooseningGlobal,
     async review(config, request, ctx): Promise<ReviewOutcome> {
-      if (!config.reviewFileEdits && request.kind === "tool" && (request.tool === "write" || request.tool === "edit")) {
-        return { decision: "fallback" };
-      }
       const started = now();
       const auditPath = config.auditFile ?? defaultModelReviewerAuditPath();
       lastConfiguredAuditPath = auditPath;
@@ -2655,7 +2643,11 @@ export function createModelReviewer(
               );
               totalUsage = mergeUsage(totalUsage, extractUsage(message));
               if (message.responseModel) {
-                resolvedModelLabel = formatModelReviewerDisplayModel(config, message.responseModel, {
+                const providerPrefix = `${meta.model.provider}/`;
+                const responseModelWithProvider = message.responseModel.startsWith(providerPrefix)
+                  ? message.responseModel
+                  : `${providerPrefix}${message.responseModel}`;
+                resolvedModelLabel = formatModelReviewerDisplayModel(config, responseModelWithProvider, {
                   kind: "chat",
                   reasoning: (meta.model as { reasoning?: boolean }).reasoning,
                 });

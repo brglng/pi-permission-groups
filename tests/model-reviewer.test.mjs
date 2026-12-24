@@ -136,7 +136,6 @@ test("model-reviewer config defaults (timeoutMs=300000, retries=10) and validati
   assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.model, "current");
   assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.modelType, "auto");
   assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.retryDelayMs, 1000);
-  assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.reviewFileEdits, false);
   assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.widgetAutoHide, false);
   assert.equal(DEFAULT_MODEL_REVIEWER_CONFIG.widgetIdleDelayMs, 8_000);
 
@@ -144,7 +143,7 @@ test("model-reviewer config defaults (timeoutMs=300000, retries=10) and validati
   assert.deepEqual(cfg, DEFAULT_MODEL_REVIEWER_CONFIG);
 
   const custom = validateModelReviewerConfig(
-    { model: "openai/gpt-5", thinkingLevel: "high", retries: 15, retryDelayMs: 250, timeoutMs: 30000, failureMode: "fallback", reviewFileEdits: true, auditFile: "/tmp/a.jsonl" },
+    { model: "openai/gpt-5", thinkingLevel: "high", retries: 15, retryDelayMs: 250, timeoutMs: 30000, failureMode: "fallback", auditFile: "/tmp/a.jsonl" },
     { location: "reviewers.model-reviewer", name: "model-reviewer" },
   );
   assert.equal(custom.model, "openai/gpt-5");
@@ -153,11 +152,10 @@ test("model-reviewer config defaults (timeoutMs=300000, retries=10) and validati
   assert.equal(custom.retryDelayMs, 250);
   assert.equal(custom.timeoutMs, 30000);
   assert.equal(custom.failureMode, "fallback");
-  assert.equal(custom.reviewFileEdits, true);
 
   assert.throws(
-    () => validateModelReviewerConfig({ reviewFileEdits: "yes" }, { location: "reviewers.model-reviewer", name: "model-reviewer" }),
-    /reviewFileEdits: expected a boolean/,
+    () => validateModelReviewerConfig({ reviewFileEdits: true }, { location: "reviewers.model-reviewer", name: "model-reviewer" }),
+    /unknown model-reviewer configuration key/,
   );
   const classifierCfg = validateModelReviewerConfig(
     { model: "openai/gpt-6-luna", modelType: "classifier", minConfidence: 0.85 },
@@ -236,20 +234,29 @@ test("model-reviewer config defaults (timeoutMs=300000, retries=10) and validati
   writeFileSync(
     configPath,
     JSON.stringify({
-      reviewers: {
-        "model-reviewer": { model: "current", retries: 4, retryDelayMs: 50, fallback: "ask" },
+      defaultGroup: "entry",
+      groups: {
+        entry: {
+          reviewerChains: {
+            ai: {
+              "model-reviewer": { model: "current", retries: 4, retryDelayMs: 50 },
+            },
+          },
+        },
       },
     }),
   );
   const policy = loadPolicy(dirs.project, false);
-  assert.equal(policy.reviewerEntry, "model-reviewer");
-  assert.equal(policy.reviewers.get("model-reviewer")?.config.retries, 4);
-  assert.equal(policy.reviewers.get("model-reviewer")?.config.retryDelayMs, 50);
-  assert.equal(policy.reviewers.get("model-reviewer")?.config.timeoutMs, 300_000);
+  const aiChain = policy.reviewerChains.get("entry.ai");
+  assert.equal(aiChain?.steps.length, 1);
+  assert.equal(aiChain?.steps[0]?.name, "model-reviewer");
+  assert.equal(aiChain?.steps[0]?.config.retries, 4);
+  assert.equal(aiChain?.steps[0]?.config.retryDelayMs, 50);
+  assert.equal(aiChain?.steps[0]?.config.timeoutMs, 300_000);
 
   writeFileSync(
     configPath,
-    JSON.stringify({ reviewers: { "model-reviewer": { retries: -2, fallback: "ask" } } }),
+    JSON.stringify({ groups: { entry: { reviewerChains: { ai: { "model-reviewer": { retries: -2 } } } } } }),
   );
   assert.throws(() => loadPolicy(dirs.project, false), /expected a non-negative integer/);
 });
@@ -360,10 +367,10 @@ test("model-reviewer omits rationale from widget, posts outcome/target/rationale
   const reviewingRendered = renderedCalls[0].lines(null, mockTheme).render(200);
   const finishedRendered = renderedCalls[1].lines(null, mockTheme).render(200);
   assert.equal(reviewingRendered.length, 2);
-  assert.ok(reviewingRendered[0].includes("<dim>Model-reviewer · claude-sonnet:low · </dim><accent>reviewing</accent><dim> · tool.bash</dim><dim> · curl https://example.com"));
-  assert.equal(reviewingRendered[1], "");
+  assert.equal(reviewingRendered[0], "");
+  assert.ok(reviewingRendered[1].includes("<dim>model-reviewer · anthropic/claude-sonnet:low · </dim><accent>reviewing</accent><dim> · tool.bash</dim><dim> · curl https://example.com"));
   assert.equal(finishedRendered.length, 2);
-  assert.ok(finishedRendered[0].includes("<dim>Model-reviewer · claude-sonnet:low · </dim><success>allowed</success><dim> · tool.bash</dim><dim> · curl https://example.com"));
+  assert.ok(finishedRendered[0].includes("<dim>model-reviewer · anthropic/claude-sonnet:low · </dim><success>allowed</success><dim> · tool.bash</dim><dim> · curl https://example.com"));
   assert.ok(finishedRendered[0].includes("4 calls"));
   assert.ok(finishedRendered[1].includes("<dim>Reason: Detailed rationale text"));
 
@@ -377,7 +384,8 @@ test("model-reviewer omits rationale from widget, posts outcome/target/rationale
   const renderedComp = renderModelReviewerToolResultComponent(recordedResults, mockTheme);
   const compLines = renderedComp.render(200);
   assert.equal(compLines[0].trim(), "");
-  assert.ok(compLines[1].includes("<dim>Model-reviewer · </dim><success>allowed</success><dim> · tool.bash "));
+  assert.ok(compLines[1].includes("<dim>model-reviewer · anthropic/claude-sonnet:low · </dim><success>allowed</success><dim> · tool.bash "));
+  assert.ok(!compLines[1].split("<success>allowed</success>")[1].includes("claude-sonnet:low"));
   assert.ok(compLines.some((line) => line.includes("<dim>  Target: curl https://example.com")));
   assert.ok(compLines.some((line) => line.includes("<dim>  Reason: Detailed rationale text")));
   assert.deepEqual(extractModelReviewerRecords({ [MODEL_REVIEWER_DETAILS_KEY]: recordedResults }), recordedResults);
@@ -587,7 +595,7 @@ test("registerSlashCommand API integrates with /permission-groups completions an
   assert.ok(notices.some((n) => n.msg === "ran my-audit status"));
 });
 
-test("model-reviewer falls back on write/edit by default and reviews them when reviewFileEdits is true", async () => {
+test("model-reviewer reviews write, edit, and bash directly", async () => {
   const auditFile = join(dirs.agent, "file-edits-audit.jsonl");
   const recordedResults = [];
   let modelCalls = 0;
@@ -611,57 +619,30 @@ test("model-reviewer falls back on write/edit by default and reviews them when r
     },
   });
 
-  const { ctx, widgetCalls } = makeCtx();
+  const { ctx } = makeCtx();
   const defaultCfg = validateModelReviewerConfig(
     { auditFile },
     { location: "reviewers.model-reviewer", name: "model-reviewer" },
   );
-  assert.equal(defaultCfg.reviewFileEdits, false);
 
-  const writeFallback = await reviewer.review(
+  const writeReviewed = await reviewer.review(
     defaultCfg,
     { requestId: "req-w1", kind: "tool", cwd: dirs.project, tool: "write", input: { path: "a.txt", content: "hi" } },
     ctx,
   );
-  assert.deepEqual(writeFallback, { decision: "fallback" });
-
-  const editFallback = await reviewer.review(
+  const editReviewed = await reviewer.review(
     defaultCfg,
     { requestId: "req-e1", kind: "tool", cwd: dirs.project, tool: "edit", input: { path: "a.txt" } },
     ctx,
   );
-  assert.deepEqual(editFallback, { decision: "fallback" });
-  assert.equal(modelCalls, 0);
-  assert.equal(widgetCalls.length, 0);
-  assert.equal(recordedResults.length, 0);
-  assert.deepEqual(readModelReviewerAuditEntries(auditFile), []);
-
-  // Non-write/edit tools are still reviewed normally under default config.
   const bashOutcome = await reviewer.review(
     defaultCfg,
     { requestId: "req-b1", kind: "tool", cwd: dirs.project, tool: "bash", input: { command: "echo hi" } },
     ctx,
   );
-  assert.equal(bashOutcome.decision, "allow");
-  assert.equal(modelCalls, 1);
-
-  // When reviewFileEdits is enabled, write and edit are sent to the model.
-  const enabledCfg = validateModelReviewerConfig(
-    { reviewFileEdits: true, auditFile },
-    { location: "reviewers.model-reviewer", name: "model-reviewer" },
-  );
-  const writeReviewed = await reviewer.review(
-    enabledCfg,
-    { requestId: "req-w2", kind: "tool", cwd: dirs.project, tool: "write", input: { path: "a.txt", content: "hi" } },
-    ctx,
-  );
-  const editReviewed = await reviewer.review(
-    enabledCfg,
-    { requestId: "req-e2", kind: "tool", cwd: dirs.project, tool: "edit", input: { path: "a.txt" } },
-    ctx,
-  );
   assert.equal(writeReviewed.decision, "allow");
   assert.equal(editReviewed.decision, "allow");
+  assert.equal(bashOutcome.decision, "allow");
   assert.equal(modelCalls, 3);
   assert.equal(recordedResults.length, 3);
 });
@@ -671,14 +652,14 @@ test("model-reviewer widget shows idle, target, reason, colored status, and resp
   const mockTheme = { fg: (color, text) => `<${color}>${text}</${color}>` };
   const { ctx, widgetCalls, notifyCalls } = makeCtx();
 
-  // Idle state renders dim idle status in TUI mode.
+  // Idle state renders blank first line and dim idle status on second line in TUI mode.
   widget.idle(ctx, "openai/gpt-5");
   const idleLatest = widgetCalls.at(-1);
   assert.deepEqual(idleLatest.opts, { placement: "aboveEditor" });
   const idleRendered = idleLatest.lines(null, mockTheme).render(200);
   assert.equal(idleRendered.length, 2);
-  assert.equal(idleRendered[0], "<dim>Model-reviewer · gpt-5 · </dim><dim>idle</dim>");
-  assert.equal(idleRendered[1], "");
+  assert.equal(idleRendered[0], "");
+  assert.equal(idleRendered[1], "<dim>model-reviewer · openai/gpt-5 · </dim><dim>idle</dim>");
 
   const cases = [
     ["allow", "success", "allowed"],
@@ -701,12 +682,12 @@ test("model-reviewer widget shows idle, target, reason, colored status, and resp
     assert.deepEqual(latest.opts, { placement: "aboveEditor" });
     const rendered = latest.lines(null, mockTheme).render(200);
     assert.equal(rendered.length, 2);
-    assert.ok(rendered[0].includes(`<dim>Model-reviewer · gpt-5 · </dim><${color}>${verb}</${color}><dim> · tool</dim><dim> · echo hi</dim>`));
+    assert.ok(rendered[0].includes(`<dim>model-reviewer · openai/gpt-5 · </dim><${color}>${verb}</${color}><dim> · tool</dim><dim> · echo hi</dim>`));
     assert.equal(rendered[1].trim(), `<dim>Reason: Reason for ${outcome}</dim>`);
   }
   widget.reset(ctx.ui);
 
-  // RPC mode emits status, Target, and Reason lines.
+  // RPC mode emits status on 1st line and Reason on 2nd line when active.
   const rpc = makeCtx({ ctxExtra: { mode: "rpc" } });
   const rpcGen = widget.begin(rpc.ctx, "userShell", "!rm -rf tmp", "openai/gpt-5");
   widget.finish(rpc.ctx, rpcGen, {
@@ -720,13 +701,13 @@ test("model-reviewer widget shows idle, target, reason, colored status, and resp
   });
   assert.equal(Array.isArray(rpc.widgetCalls.at(-1).lines), true);
   assert.equal(rpc.widgetCalls.at(-1).lines.length, 2);
-  assert.match(rpc.widgetCalls.at(-1).lines[0], /Model-reviewer · gpt-5 · denied · userShell · !rm -rf tmp/);
+  assert.match(rpc.widgetCalls.at(-1).lines[0], /model-reviewer · openai\/gpt-5 · denied · userShell · !rm -rf tmp/);
   assert.equal(rpc.widgetCalls.at(-1).lines[1], "Reason: Destructive command");
   widget.reset(rpc.ctx.ui);
 
-  // Idle state in RPC mode.
+  // Idle state in RPC mode keeps 1st line blank and places idle status on 2nd line.
   widget.idle(rpc.ctx, "openai/gpt-5");
-  assert.deepEqual(rpc.widgetCalls.at(-1).lines, ["Model-reviewer · gpt-5 · idle", ""]);
+  assert.deepEqual(rpc.widgetCalls.at(-1).lines, ["", "model-reviewer · openai/gpt-5 · idle"]);
   widget.reset(rpc.ctx.ui);
 
   // idleDelayMs=0 keeps finished result visible.
@@ -764,8 +745,8 @@ test("model-reviewer widget shows idle, target, reason, colored status, and resp
   });
   await new Promise((resolve) => setTimeout(resolve, 60));
   const afterIdleLines = idleCtx.widgetCalls.at(-1).lines(null, mockTheme).render(200);
-  assert.equal(afterIdleLines[0], "<dim>Model-reviewer · gpt-5 · </dim><dim>idle</dim>");
-  assert.equal(afterIdleLines[1], "");
+  assert.equal(afterIdleLines[0], "");
+  assert.equal(afterIdleLines[1], "<dim>model-reviewer · openai/gpt-5 · </dim><dim>idle</dim>");
   widget.reset(idleCtx.ctx.ui);
 
   // autoHide=true with idleDelayMs>0 hides widget after delay.
@@ -824,7 +805,8 @@ test("model-reviewer sends normal ui.notify in pi2.nvim RPC mode and not in TUI 
   await reviewer.review(cfg, { requestId: "req-pi2", kind: "tool", toolCallId: "tc-pi2", cwd: dirs.project, tool: "bash", input: { command: "date" } }, pi2.ctx);
   assert.equal(pi2.notifyCalls.length, 1);
   assert.equal(pi2.notifyCalls[0].level, "info");
-  assert.match(pi2.notifyCalls[0].message, /Model-reviewer · allowed · tool\.bash \(low risk\)/);
+  assert.match(pi2.notifyCalls[0].message, /model-reviewer · anthropic\/claude-sonnet:low · allowed · tool\.bash \(low risk\)/);
+  assert.ok(!pi2.notifyCalls[0].message.split("\n").slice(1).some((line) => line.includes("claude-sonnet:low")));
   assert.match(pi2.notifyCalls[0].message, /Target: date/);
   assert.match(pi2.notifyCalls[0].message, /Reason: Safe command in pi2/);
   widget.reset(pi2.ctx.ui);
@@ -1088,13 +1070,13 @@ test("model-reviewer widget truncates overflowing Target to one line and re-inse
   // Updating the widget must move model-reviewer to the bottom (directly above editor).
   const gen = widget.begin(ctx, "tool", "echo line1\nline2_" + "x".repeat(120), "openai/gpt-5");
   assert.deepEqual([...widgetOrder.keys()], ["other-ext", "model-reviewer"]);
-  const renderedBegin = widgetCalls.at(-1).lines(null, mockTheme).render(50);
+  const renderedBegin = widgetCalls.at(-1).lines(null, mockTheme).render(60);
   assert.equal(renderedBegin.length, 2);
-  const plainBeginStatus = stripVTControlCharacters(renderedBegin[0]);
-  assert.ok(plainBeginStatus.startsWith("Model-reviewer · gpt-5 · reviewing · tool · echo"));
-  assert.ok(plainBeginStatus.length <= 50);
+  assert.equal(renderedBegin[0], "");
+  const plainBeginStatus = stripVTControlCharacters(renderedBegin[1]);
+  assert.ok(plainBeginStatus.startsWith("model-reviewer · openai/gpt-5 · reviewing · tool · echo"));
+  assert.ok(plainBeginStatus.length <= 60);
   assert.ok(plainBeginStatus.endsWith("…"));
-  assert.equal(renderedBegin[1], "");
 
   widgetOrder.set("another-ext", ["another"]);
   widget.finish(ctx, gen, {
@@ -1110,13 +1092,13 @@ test("model-reviewer widget truncates overflowing Target to one line and re-inse
     idleDelayMs: 0,
   });
   assert.deepEqual([...widgetOrder.keys()], ["other-ext", "another-ext", "model-reviewer"]);
-  const renderedFinish = widgetCalls.at(-1).lines(null, mockTheme).render(80);
+  const renderedFinish = widgetCalls.at(-1).lines(null, mockTheme).render(85);
   assert.equal(renderedFinish.length, 2);
   const plainFinishStatus = stripVTControlCharacters(renderedFinish[0]);
-  assert.ok(plainFinishStatus.startsWith("Model-reviewer · gpt-5 · allowed · tool · echo"));
+  assert.ok(plainFinishStatus.startsWith("model-reviewer · openai/gpt-5 · allowed · tool · echo"));
   assert.ok(plainFinishStatus.includes("…"));
   assert.ok(plainFinishStatus.endsWith("· 1.2k in · 45 out · 1.3s"));
-  assert.ok(plainFinishStatus.length <= 80);
+  assert.ok(plainFinishStatus.length <= 85);
   assert.equal(stripVTControlCharacters(renderedFinish[1]).trim(), "Reason: Safe command");
 
   // Long / multi-line reason must stay single-line and truncate to screen width.
@@ -1239,7 +1221,7 @@ test("approval relay recovers stale Unix sockets and relays subagent model-revie
   const parentLines = parentCtx.widgetCalls.at(-1)?.lines;
   assert.equal(Array.isArray(parentLines), true);
   assert.equal(parentLines.length, 2);
-  assert.match(parentLines[0], /Model-reviewer · claude-sonnet:low · allowed · subagent · tool\.bash · git status/);
+  assert.match(parentLines[0], /model-reviewer · anthropic\/claude-sonnet:low · allowed · subagent · tool\.bash · git status/);
   assert.equal(parentLines[1], "Reason: Subagent read-only git inspection");
   parentWidget.reset(parentCtx.ctx.ui);
 });
@@ -1290,17 +1272,18 @@ test("blocked model-reviewer tool calls persist details in message_end for rende
   mkdirSync(dirname(configPath), { recursive: true });
   writeFileSync(configPath, JSON.stringify({
     defaultGroup: "entry",
-    reviewers: {
-      "model-reviewer": {
-        model: "openai/gpt-5",
-        auditEnabled: false,
-        failureMode: "deny",
-        fallback: "ask",
-      },
-    },
     groups: {
       entry: {
-        tool: { custom_tool: "review" },
+        reviewerChains: {
+          ai: {
+            "model-reviewer": {
+              model: "openai/gpt-5",
+              auditEnabled: false,
+              failureMode: "deny",
+            },
+          },
+        },
+        tool: { custom_tool: "ai" },
         sandbox: "default.sandbox",
       },
     },
@@ -1369,11 +1352,9 @@ test("blocked model-reviewer tool calls persist details in message_end for rende
   assert.equal(persisted[0].toolCallId, toolCallId);
 });
 
-test("isModelReviewerLooseningGlobal rejects reviewFileEdits changes and fallback-mode budget/retry weakening", () => {
-  const baseDeny = { ...DEFAULT_MODEL_REVIEWER_CONFIG, failureMode: "deny", reviewFileEdits: true };
+test("isModelReviewerLooseningGlobal rejects fallback-mode budget/retry weakening", () => {
+  const baseDeny = { ...DEFAULT_MODEL_REVIEWER_CONFIG, failureMode: "deny" };
   assert.equal(isModelReviewerLooseningGlobal({ ...baseDeny }, baseDeny), false);
-  assert.equal(isModelReviewerLooseningGlobal({ ...baseDeny, reviewFileEdits: false }, baseDeny), true);
-  assert.equal(isModelReviewerLooseningGlobal({ ...baseDeny, reviewFileEdits: true }, { ...baseDeny, reviewFileEdits: false }), true);
 
   const baseFallback = { ...DEFAULT_MODEL_REVIEWER_CONFIG, failureMode: "fallback", timeoutMs: 30_000, maxTokens: 1024, maxContextTokens: 100_000, retries: 5, retryDelayMs: 500 };
   assert.equal(isModelReviewerLooseningGlobal({ ...baseFallback }, baseFallback), false);
@@ -1858,4 +1839,51 @@ test("buildModelReviewerPayload enforces maxContextBytes for UTF-8 and default 2
   });
   const defaultBounded = buildModelReviewerPayload(req, bigCtx);
   assert.ok(Buffer.byteLength(defaultBounded, "utf8") <= 240_000);
+});
+
+test("model-reviewer preserves outer provider prefix for slash-containing responseModel IDs", async () => {
+  const auditFile = join(dirs.agent, "openrouter-response-model.jsonl");
+  const recorded = [];
+  const widget = new ModelReviewerWidgetController();
+  const reviewer = createModelReviewer(widget, {
+    recordReviewResult: (rec) => recorded.push(rec),
+    callModel: async () => ({
+      stopReason: "stop",
+      responseModel: "anthropic/claude-sonnet-4.5",
+      content: [{
+        type: "text",
+        text: JSON.stringify({
+          outcome: "allow",
+          risk_level: "low",
+          user_authorization: "high",
+          rationale: "Safe command",
+        }),
+      }],
+    }),
+  });
+  const openrouterModel = { provider: "openrouter", id: "anthropic/claude-sonnet-4.5", api: "openai-completions", reasoning: true };
+  const { ctx, widgetCalls } = makeCtx({
+    model: openrouterModel,
+    models: [openrouterModel],
+  });
+  const cfg = validateModelReviewerConfig(
+    { model: "openrouter/anthropic/claude-sonnet-4.5", auditFile },
+    { location: "reviewers.model-reviewer", name: "model-reviewer" },
+  );
+  const outcome = await reviewer.review(
+    cfg,
+    { requestId: "req-or", kind: "tool", toolCallId: "tc-or", cwd: dirs.project, tool: "bash", input: { command: "ls" } },
+    ctx,
+  );
+  assert.equal(outcome.decision, "allow");
+  assert.equal(recorded.length, 1);
+  assert.equal(recorded[0].model, "openrouter/anthropic/claude-sonnet-4.5:low");
+
+  const mockTheme = { fg: (color, text) => `<${color}>${text}</${color}>` };
+  const finishWidget = widgetCalls.filter((call) => typeof call.lines === "function").at(-1);
+  const lines = finishWidget.lines(null, mockTheme).render(200);
+  assert.ok(lines[0].includes("model-reviewer · openrouter/anthropic/claude-sonnet-4.5:low · "));
+  const entries = readModelReviewerAuditEntries(auditFile);
+  assert.equal(entries[0].model, "openrouter/anthropic/claude-sonnet-4.5:low");
+  widget.reset(ctx.ui);
 });
