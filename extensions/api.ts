@@ -85,6 +85,7 @@ export type PolicyTypeDefinition<TCompiled = unknown, TInput = unknown> = {
 
 export type PolicyGroupInput = {
   allowedEnvironmentVariables?: readonly string[];
+  reviewerChains?: Record<string, Record<string, unknown>>;
   [policyType: string]: unknown;
 };
 
@@ -209,8 +210,7 @@ export type ReviewOutcome =
 export type ReviewChainResult =
   | { decision: "allow"; reason?: string; reviewer?: string; applied?: boolean; appliedResult?: { content: { type: "text"; text: string }[]; details?: unknown } }
   | { decision: "deny"; reason?: string; reviewer?: string }
-  | { decision: "ask"; reason?: string; reviewer?: string }
-  | { decision: "route"; target: string; targetType?: string; reason?: string; reviewer?: string };
+  | { decision: "ask"; reason?: string; reviewer?: string };
 
 export type PermissionDecisionSource = "policy" | "session-grant" | "reviewer" | "ask" | "error";
 
@@ -286,10 +286,11 @@ export type ScopedPolicyRegistrationAPI = {
 export const BUILTIN_POLICY_TYPES: ReadonlySet<string> = new Set(["tool", "userShell", "sandbox"]);
 export const BUILTIN_GROUPS: ReadonlySet<string> = new Set(Object.keys(defaultConfig.groups));
 export const BUILTIN_REVIEWERS: ReadonlySet<string> = new Set(["pi2.nvim", "model-reviewer"]);
+export const BUILTIN_REVIEWER_CHAINS: ReadonlySet<string> = new Set(Object.keys(defaultConfig.groups.default.reviewerChains));
 export const BUILTIN_SLASH_COMMANDS: ReadonlySet<string> = new Set(["model-reviewer"]);
-const RESERVED_GROUP_NAMES = new Set(["allow", "deny", "ask", "review", "allowRead", "__proto__", "constructor", "prototype", "*", "**"]);
-const RESERVED_TYPE_KEYS = new Set(["allowedEnvironmentVariables", "allow", "deny", "ask", "review", "allowRead", "filesystem", "network", "__proto__", "constructor", "prototype", "*", "**"]);
-const RESERVED_REVIEWER_NAMES = new Set(["allow", "deny", "ask", "review", "allowRead", "__proto__", "constructor", "prototype", "*", "**"]);
+const RESERVED_GROUP_NAMES = new Set(["allow", "deny", "ask", "allowRead", "__proto__", "constructor", "prototype", "*", "**"]);
+const RESERVED_TYPE_KEYS = new Set(["allowedEnvironmentVariables", "reviewerChains", "allow", "deny", "ask", "allowRead", "filesystem", "network", "__proto__", "constructor", "prototype", "*", "**", "^", "$"]);
+const RESERVED_REVIEWER_NAMES = new Set(["^", "$", "__proto__", "constructor", "prototype"]);
 const RESERVED_SLASH_COMMAND_NAMES = new Set(["tool", "sandbox", "userShell", "yolo", "enforce", "model-reviewer", "__proto__", "constructor", "prototype"]);
 const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -490,17 +491,6 @@ export function registerSlashCommands(definitions: readonly SlashCommandDefiniti
   }
 }
 
-function builtinPolicyTargetNames(): Set<string> {
-  const names = new Set<string>();
-  for (const [groupName, groupDef] of Object.entries(defaultConfig.groups)) {
-    if (!isPlainObject(groupDef)) continue;
-    for (const key of Object.keys(groupDef)) {
-      if (key !== "allowedEnvironmentVariables") names.add(`${groupName}.${key}`);
-    }
-  }
-  return names;
-}
-
 function validateReviewerDefinition(definition: unknown, pendingNames?: ReadonlySet<string>): ReviewerDefinition<any> {
   if (!isPlainObject(definition)) {
     throw new Error("reviewer definition: expected an object");
@@ -509,25 +499,12 @@ function validateReviewerDefinition(definition: unknown, pendingNames?: Readonly
   if (typeof name !== "string" || !name.trim() || name.trim() !== name || name.includes("\0")) {
     throw new Error("reviewer name: expected a non-empty string without leading/trailing whitespace or NUL characters");
   }
-  if (name.startsWith("^") || name.startsWith("$")) {
-    throw new Error(`reviewer ${JSON.stringify(name)}: reviewer name cannot start with "^" or "$"`);
-  }
   if (RESERVED_REVIEWER_NAMES.has(name)) {
     throw new Error(`reviewer ${JSON.stringify(name)}: reserved name cannot be a reviewer name`);
   }
   const registry = getMutableRegistry();
   if (BUILTIN_REVIEWERS.has(name) || registry.reviewers.has(name) || pendingNames?.has(name)) {
     throw new Error(`cannot redefine reviewer ${JSON.stringify(name)}`);
-  }
-  if (builtinPolicyTargetNames().has(name)) {
-    throw new Error(`reviewer ${JSON.stringify(name)}: conflicts with built-in policy target ${JSON.stringify(name)}`);
-  }
-  for (const [groupName, groupDef] of registry.groups) {
-    for (const key of Object.keys(groupDef)) {
-      if (key !== "allowedEnvironmentVariables" && `${groupName}.${key}` === name) {
-        throw new Error(`reviewer ${JSON.stringify(name)}: conflicts with registered policy target ${JSON.stringify(name)}`);
-      }
-    }
   }
   if (validateConfig !== undefined && typeof validateConfig !== "function") {
     throw new Error(`reviewer ${JSON.stringify(name)}.validateConfig: expected a function`);
@@ -554,6 +531,9 @@ function validateTypeDefinition(definition: unknown, pendingNames?: ReadonlySet<
   assertValidSegment(name, "policy type name");
   if (RESERVED_TYPE_KEYS.has(name)) {
     throw new Error(`policy type ${JSON.stringify(name)}: reserved key cannot be a policy type name`);
+  }
+  if (BUILTIN_REVIEWER_CHAINS.has(name)) {
+    throw new Error(`policy type ${JSON.stringify(name)}: conflicts with built-in reviewer chain ${JSON.stringify(name)}`);
   }
   const registry = getMutableRegistry();
   if (BUILTIN_POLICY_TYPES.has(name) || registry.types.has(name) || pendingNames?.has(name)) {
@@ -621,13 +601,25 @@ function validateGroupDefinition(name: unknown, definition: unknown): [string, P
       }
       continue;
     }
+    if (key === "reviewerChains") {
+      if (value !== undefined) {
+        if (!isPlainObject(value)) {
+          throw new Error(`groups.${name}.reviewerChains: expected an object`);
+        }
+        try {
+          copy[key] = structuredClone(value);
+        } catch {
+          throw new Error(`groups.${name}.reviewerChains: reviewer chains must be structured-cloneable data`);
+        }
+      }
+      continue;
+    }
     assertValidSegment(key, `groups.${name} policy type`);
     if (RESERVED_TYPE_KEYS.has(key)) {
       throw new Error(`groups.${name}.${key}: reserved key cannot be a policy type name`);
     }
-    const targetId = `${name}.${key}`;
-    if (BUILTIN_REVIEWERS.has(targetId) || getMutableRegistry().reviewers.has(targetId)) {
-      throw new Error(`groups.${name}.${key}: conflicts with reviewer ${JSON.stringify(targetId)}`);
+    if (BUILTIN_REVIEWER_CHAINS.has(key)) {
+      throw new Error(`groups.${name}.${key}: conflicts with built-in reviewer chain ${JSON.stringify(key)}`);
     }
     try {
       copy[key] = structuredClone(value);

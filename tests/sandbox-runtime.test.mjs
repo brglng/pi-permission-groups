@@ -829,7 +829,7 @@ test("buildSandboxFilesystem only restores verified public SSH files under the h
 
 test("buildSandboxFilesystem compiles root miss as root denyRead/denyWrite until granted", (t) => {
   const { cwd, rules } = fixture(t, { custom: { sandbox: { filesystem: { ".": "allow" } } } }, false);
-  assert.equal(rules.path(["/outside-fixture"], true), "review");
+  assert.equal(rules.path(["/outside-fixture"], true), "default.review");
   assert.equal(rules.hasExactLiteralReadAsk(join(cwd, "missing")), false);
   for (const platform of ["darwin", "linux"]) {
     const ungranted = buildSandboxFilesystem(rules, cwd, [], platform);

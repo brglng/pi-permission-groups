@@ -799,16 +799,16 @@ test("omitted rules default to review (and userShell to sandbox) without falling
   });
   const policy = loadPolicy(dirs.project, false);
   assert.equal(policy("read", { path: "a.txt" }), "allow");
-  // Unmatched tool defaults to review (does NOT fall back to default.tool where bash -> sandbox).
-  assert.equal(policy("bash", { command: "echo hi" }), "review");
-  assert.equal(policy.evaluate("tool", { tool: "bash", input: { command: "echo hi" } })?.target, "review");
-  // Omitted sandbox defaults to review across all resources (does NOT fall back to default.sandbox).
-  assert.equal(policy.defaultSandbox().domain("example.com"), "review");
+  // Unmatched tool defaults to default.review (does NOT fall back to default.tool where bash -> sandbox).
+  assert.equal(policy("bash", { command: "echo hi" }), "default.review");
+  assert.equal(policy.evaluate("tool", { tool: "bash", input: { command: "echo hi" } })?.target, "default.review");
+  // Omitted sandbox defaults to default.review across all resources (does NOT fall back to default.sandbox).
+  assert.equal(policy.defaultSandbox().domain("example.com"), "default.review");
   assert.equal(selectionKey(policy.defaultSandbox().selection), true);
-  assert.equal(policy.evaluate("sandbox", { resource: "network", value: "example.com" })?.target, "review");
-  assert.equal(policy.evaluate("sandbox", { resource: "filesystem", value: "a.txt" })?.target, "review");
-  assert.equal(policy.evaluate("sandbox", { resource: "unixSockets", value: "/tmp/test.sock" })?.target, "review");
-  assert.equal(policy.evaluate("sandbox", { resource: "unauthenticatedSocksProxy", value: "127.0.0.1:45678" })?.target, "review");
+  assert.equal(policy.evaluate("sandbox", { resource: "network", value: "example.com" })?.target, "default.review");
+  assert.equal(policy.evaluate("sandbox", { resource: "filesystem", value: "a.txt" })?.target, "default.review");
+  assert.equal(policy.evaluate("sandbox", { resource: "unixSockets", value: "/tmp/test.sock" })?.target, "default.review");
+  assert.equal(policy.evaluate("sandbox", { resource: "unauthenticatedSocksProxy", value: "127.0.0.1:45678" })?.target, "default.review");
   // Omitted userShell defaults to "sandbox" (does NOT fall back to default.sandbox).
   assert.equal(policy.userShell(), "sandbox");
   assert.equal(policy.evaluate("userShell", {})?.target, "sandbox");
@@ -974,7 +974,7 @@ test("getLiveEnforcement fails closed to all-enforced defaults when signal is ab
   assert.deepEqual(await pendingCustomQuery, expectedAllEnforced);
 });
 
-test("reviewer registration supports multiple reviewers per extension, snapshots, and namespace conflict checks", () => {
+test("reviewer registration supports multiple reviewers per extension, snapshots, and separate namespaces", () => {
   assert.ok(BUILTIN_REVIEWERS.has("pi2.nvim"));
   const registrar = createRegistrar("rev-ext");
   registrar.registerReviewers([
@@ -997,32 +997,43 @@ test("reviewer registration supports multiple reviewers per extension, snapshots
   assert.deepEqual([...snapshot.keys()], ["ext.rev1", "ext.rev2"]);
   assert.ok(Object.isFrozen(snapshot.get("ext.rev1")));
 
-  // Cannot redefine built-in or already-registered reviewers, or use reserved names.
+  // Cannot redefine built-in or already-registered reviewers, or use reserved reviewer names (^ / $ / prototype).
   assert.throws(() => registerReviewer({ name: "pi2.nvim", review: () => ({ decision: "allow" }) }), /cannot redefine reviewer/);
   assert.throws(() => registerReviewer({ name: "ext.rev1", review: () => ({ decision: "allow" }) }), /cannot redefine reviewer/);
-  for (const reserved of ["allow", "deny", "ask", "review", "allowRead", "*", "**"]) {
+  for (const reserved of ["^", "$", "__proto__", "constructor", "prototype"]) {
     assert.throws(() => registerReviewer({ name: reserved, review: () => ({ decision: "allow" }) }), /reserved name/);
   }
 
-  // Namespace conflicts between reviewers and <group>.<type>.
-  assert.throws(() => registerReviewer({ name: "default.tool", review: () => ({ decision: "allow" }) }), /conflicts with built-in policy target/);
+  // Reviewers occupy a separate namespace from targets (<group>.<type>, <type>, builtin actions, and reviewer chains).
+  registerReviewer({ name: "default.tool", review: () => ({ decision: "allow" }) });
   registerType(createPrefixType("nvim"));
-  assert.throws(() => registerGroup("pi2", { nvim: { "": "ask" } }, { owner: "pi2-group-owner" }), /conflicts with reviewer "pi2\.nvim"/);
+  registerGroup("pi2", { nvim: { "": "ask" } }, { owner: "pi2-group-owner" });
   registerType(createPrefixType("rev1"));
-  assert.throws(() => registerGroup("ext", { rev1: { "": "ask" } }, { owner: "ext-group-owner" }), /conflicts with reviewer "ext\.rev1"/);
+  registerGroup("ext", { rev1: { "": "ask" } }, { owner: "ext-group-owner" });
 
-  // Config-level namespace conflict between config groups and registered reviewers.
+  // Policy types cannot conflict with built-in reviewer chains ("review").
+  assert.throws(() => registerType(createPrefixType("review")), /conflicts with built-in reviewer chain "review"/);
+
+  // Config groups can share names with registered reviewers without conflict.
   config("global", {
-    groups: { pi2: { nvim: { "": "ask" } } },
+    groups: { customPi2: { nvim: { "": "ask" } } },
   });
-  assert.throws(() => loadPolicy(dirs.project, false), /conflicts with reviewer "pi2\.nvim"/);
+  assert.ok(loadPolicy(dirs.project, false));
 });
 
-test("reviewers linked-list config schema, defaults, fallback validation, cycles, and project loosening gate", () => {
-  // Default config has pi2.nvim -> ask.
+test("reviewerChains config schema, defaults, immutability, ^/$ composition, cycles, and namespace checks", () => {
+  // Default config has immutable "default.review" chain with pi2.nvim.
   const shipped = loadPolicy(dirs.project, false);
-  assert.equal(shipped.reviewerEntry, "pi2.nvim");
-  assert.deepEqual(shipped.reviewers.get("pi2.nvim"), { name: "pi2.nvim", config: {}, fallback: "ask" });
+  assert.deepEqual(
+    shipped.reviewerChains.get("default.review")?.steps,
+    [{ name: "pi2.nvim", config: {} }],
+  );
+
+  // Legacy top-level "reviewers" and top-level "reviewerChains" keys are rejected.
+  config("global", { reviewers: { "pi2.nvim": {} } });
+  assert.throws(() => loadPolicy(dirs.project, false), /unknown key "reviewers"/);
+  config("global", { reviewerChains: { myChain: {} } });
+  assert.throws(() => loadPolicy(dirs.project, false), /unknown key "reviewerChains"/);
 
   registerReviewers([
     {
@@ -1041,134 +1052,179 @@ test("reviewers linked-list config schema, defaults, fallback validation, cycles
     },
   ]);
 
-  // Linked list order, null/missing fallback -> ask, and <group>.<type> fallback.
+  // Multiple named chains inside a group, order-based fallback, and ^/$ composition.
   config("global", {
-    reviewers: {
-      r1: { tag: "first", fallback: "r2" },
-      r2: { fallback: "pi2.nvim" },
-      "pi2.nvim": { fallback: null },
+    defaultGroup: "g",
+    groups: {
+      g: {
+        reviewerChains: {
+          chainA: { r1: { tag: "first" }, r2: {} },
+          chainB: { "^": "chainA", "$": "review" },
+          emptyChain: {},
+        },
+      },
     },
   });
-  const linked = loadPolicy(dirs.project, false);
-  assert.equal(linked.reviewerEntry, "r1");
-  assert.deepEqual([...linked.reviewers.keys()], ["r1", "r2", "pi2.nvim"]);
-  assert.deepEqual(linked.reviewers.get("r1"), { name: "r1", config: { tag: "first" }, fallback: "r2" });
-  assert.equal(linked.reviewers.get("r2")?.fallback, "pi2.nvim");
-  assert.equal(linked.reviewers.get("pi2.nvim")?.fallback, "ask");
+  const loaded = loadPolicy(dirs.project, false);
+  assert.deepEqual(
+    loaded.reviewerChains.get("g.chainA")?.steps,
+    [{ name: "r1", config: { tag: "first" } }, { name: "r2", config: {} }],
+  );
+  assert.deepEqual(
+    loaded.reviewerChains.get("g.chainB")?.steps,
+    [{ name: "r1", config: { tag: "first" } }, { name: "r2", config: {} }, { name: "pi2.nvim", config: {} }],
+  );
+  assert.deepEqual(loaded.reviewerChains.get("g.emptyChain")?.steps, []);
 
-  // Missing fallback defaults to ask.
-  config("global", { reviewers: { "pi2.nvim": {} } });
-  assert.equal(loadPolicy(dirs.project, false).reviewers.get("pi2.nvim")?.fallback, "ask");
-
-  // Unreferenced / disconnected reviewers or non-head entry order are rejected.
-  config("global", { reviewers: { r1: { tag: "a", fallback: "ask" }, r2: { fallback: "ask" } } });
-  assert.throws(() => loadPolicy(dirs.project, false), /reviewers must form a single linked list/);
-  config("global", { reviewers: { r2: { fallback: "ask" }, r1: { tag: "a", fallback: "r2" } } });
-  assert.throws(() => loadPolicy(dirs.project, false), /reviewers must form a single linked list/);
-
-  // Empty reviewers disables all reviewers.
-  config("global", { reviewers: {} });
-  const empty = loadPolicy(dirs.project, false);
-  assert.equal(empty.reviewerEntry, undefined);
-  assert.equal(empty.reviewers.size, 0);
-
-  // Reviewer-specific schema validation.
-  config("global", { reviewers: { r1: { tag: 123 } } });
-  assert.throws(() => loadPolicy(dirs.project, false), /reviewers\.r1\.tag: expected string/);
-  config("global", { reviewers: { "pi2.nvim": { extra: true } } });
-  assert.throws(() => loadPolicy(dirs.project, false), /unknown key "extra"/);
-  config("global", { reviewers: { unknown: {} } });
-  assert.throws(() => loadPolicy(dirs.project, false), /unknown reviewer "unknown"/);
-  config("global", { reviewers: { r2: { fallback: "missing.target" } } });
-  assert.throws(() => loadPolicy(dirs.project, false), /unknown fallback target/);
-
-  // Cycle detection: self, 2-node, review entry, and group->reviewer->group.
-  config("global", { reviewers: { r2: { fallback: "r2" } } });
-  assert.throws(() => loadPolicy(dirs.project, false), /cycle/);
-  config("global", { reviewers: { r1: { tag: "a", fallback: "r2" }, r2: { fallback: "r1" } } });
-  assert.throws(() => loadPolicy(dirs.project, false), /cycle/);
-  config("global", { reviewers: { r2: { fallback: "review" } } });
-  assert.throws(() => loadPolicy(dirs.project, false), /cycle/);
+  // A group can define its own "review" chain (<group>.review), and other chains in the group resolve bare "review" to it.
   config("global", {
-    reviewers: { r2: { fallback: "g.tool" } },
-    groups: { g: { tool: { bash: "review" } } },
-  });
-  assert.throws(() => loadPolicy(dirs.project, false), /cycle/);
-
-  // Duplicate keys in reviewers object are rejected.
-  config("global", '{"reviewers":{"r2":{},"r2":{}}}');
-  assert.throws(() => loadPolicy(dirs.project, false), /duplicate key "r2"/);
-
-  // Project config cannot add/override reviewers unless allowProjectPolicyLooseningGlobal is true,
-  // but CAN remove inherited reviewers via "<name>": null (splicing the linked list) or clear with {} / null.
-  config("global", {
-    allowProjectPolicyLooseningGlobal: false,
-    reviewers: {
-      r1: { tag: "a", fallback: "r2" },
-      r2: { fallback: "pi2.nvim" },
-      "pi2.nvim": { fallback: "deny" },
+    defaultGroup: "g",
+    groups: {
+      g: {
+        reviewerChains: {
+          review: { r2: {} },
+          wrappedReview: { r1: { tag: "g" }, "$": "review" },
+          wrappedDefault: { r1: { tag: "d" }, "$": "default.review" },
+        },
+        tool: {
+          a: "review",
+          b: "default.review",
+          c: "g.review",
+        },
+      },
     },
   });
-  config("project", { reviewers: { r2: { fallback: "allow" } } });
-  assert.throws(
-    () => loadPolicy(dirs.project, true),
-    /project config cannot redirect reviewer "r2" fallback unless allowProjectPolicyLooseningGlobal is true/,
+  const customReview = loadPolicy(dirs.project, false);
+  assert.deepEqual(customReview.reviewerChains.get("g.review")?.steps, [{ name: "r2", config: {} }]);
+  assert.deepEqual(
+    customReview.reviewerChains.get("g.wrappedReview")?.steps,
+    [{ name: "r1", config: { tag: "g" } }, { name: "r2", config: {} }],
+  );
+  assert.deepEqual(
+    customReview.reviewerChains.get("g.wrappedDefault")?.steps,
+    [{ name: "r1", config: { tag: "d" } }, { name: "pi2.nvim", config: {} }],
+  );
+  assert.equal(customReview("a", {}), "g.review");
+  assert.equal(customReview("b", {}), "default.review");
+  assert.equal(customReview("c", {}), "g.review");
+
+  // Self-reference in <group>.review is a cycle.
+  config("global", { groups: { g: { reviewerChains: { review: { "$": "review" } } } } });
+  assert.throws(() => loadPolicy(dirs.project, false), /cycle involving reviewer chain "g\.review"/);
+
+  // Immutability: cannot redefine built-in "default" or global groups.
+  config("global", { defaultGroup: "g", groups: { g: { reviewerChains: { globalChain: { r2: {} } } } } });
+  config("project", { groups: { default: { reviewerChains: { review: {} } } } });
+  assert.throws(() => loadPolicy(dirs.project, true), /cannot redefine group "default"/);
+  config("project", { groups: { g: { reviewerChains: { globalChain: {} } } } });
+  assert.throws(() => loadPolicy(dirs.project, true), /cannot redefine group "g"/);
+
+  // Project can define new groups with chains and compose global / built-in chains via bare or explicit names.
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        reviewerChains: {
+          projChain: { "^": "globalChain", r1: { tag: "p" }, "$": "review" },
+          explicitChain: { "^": "g.globalChain", "$": "default.review" },
+        },
+      },
+    },
+  });
+  const composed = loadPolicy(dirs.project, true);
+  assert.deepEqual(
+    composed.reviewerChains.get("p.projChain")?.steps,
+    [{ name: "r2", config: {} }, { name: "r1", config: { tag: "p" } }, { name: "pi2.nvim", config: {} }],
+  );
+  assert.deepEqual(
+    composed.reviewerChains.get("p.explicitChain")?.steps,
+    [{ name: "r2", config: {} }, { name: "pi2.nvim", config: {} }],
   );
 
-  // Remove middle node r2: r1 -> pi2.nvim -> deny.
-  config("project", { reviewers: { r2: null } });
-  const splicedMiddle = loadPolicy(dirs.project, true);
-  assert.deepEqual([...splicedMiddle.reviewers.keys()], ["r1", "pi2.nvim"]);
-  assert.equal(splicedMiddle.reviewerEntry, "r1");
-  assert.equal(splicedMiddle.reviewers.get("r1")?.fallback, "pi2.nvim");
-  assert.equal(splicedMiddle.reviewers.get("pi2.nvim")?.fallback, "deny");
+  // Referenced group referencing bare <chain> resolves in referencing group, falling back to global chain; explicit <group>.<chain> always resolves to that exact group.
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        reviewerChains: {
+          shared: { r2: {} },
+          globalOnly: { r1: { tag: "go" } },
+        },
+      },
+      lib: {
+        reviewerChains: {
+          localOnly: { r1: { tag: "lib" } },
+        },
+        tool: {
+          bareShared: "shared",
+          bareGlobal: "globalOnly",
+          explicitLib: "lib.localOnly",
+          explicitGlobal: "g.shared",
+        },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        reviewerChains: {
+          shared: { r2: {} },
+        },
+        tool: { "": "lib.tool" },
+      },
+    },
+  });
+  const scoped = loadPolicy(dirs.project, true);
+  assert.equal(scoped("bareShared", {}), "p.shared");
+  assert.equal(scoped("bareGlobal", {}), "g.globalOnly");
+  assert.equal(scoped("explicitLib", {}), "lib.localOnly");
+  assert.equal(scoped("explicitGlobal", {}), "g.shared");
 
-  // Remove head node r1: entry becomes r2 -> pi2.nvim -> deny.
-  config("project", { reviewers: { r1: null } });
-  const splicedHead = loadPolicy(dirs.project, true);
-  assert.deepEqual([...splicedHead.reviewers.keys()], ["r2", "pi2.nvim"]);
-  assert.equal(splicedHead.reviewerEntry, "r2");
+  // Reviewer-specific schema validation & rejection of legacy "fallback" and "^reviewer"/"$reviewer" syntax.
+  config("global", { groups: { g: { reviewerChains: { bad: { r1: { tag: 123 } } } } } });
+  assert.throws(() => loadPolicy(dirs.project, false), /groups\.g\.reviewerChains\.bad\.r1\.tag: expected string/);
+  config("global", { groups: { g: { reviewerChains: { bad: { "pi2.nvim": { fallback: "ask" } } } } } });
+  assert.throws(() => loadPolicy(dirs.project, false), /unknown key "fallback"/);
+  config("global", { groups: { g: { reviewerChains: { bad: { "model-reviewer": { fallback: "ask" } } } } } });
+  assert.throws(() => loadPolicy(dirs.project, false), /unknown model-reviewer configuration key/);
+  config("global", { groups: { g: { reviewerChains: { bad: { unknown: {} } } } } });
+  assert.throws(() => loadPolicy(dirs.project, false), /unknown reviewer "unknown"/);
+  config("global", { groups: { g: { reviewerChains: { bad: { "^r2": {} } } } } });
+  assert.throws(() => loadPolicy(dirs.project, false), /unknown reviewer "\^r2"/);
+  config("global", { groups: { g: { reviewerChains: { bad: { "$r2": {} } } } } });
+  assert.throws(() => loadPolicy(dirs.project, false), /unknown reviewer "\$r2"/);
 
-  // Remove consecutive nodes in reverse order ("pi2.nvim": null, "r2": null): r1 -> deny.
-  config("project", { reviewers: { "pi2.nvim": null, r2: null } });
-  const splicedTwo = loadPolicy(dirs.project, true);
-  assert.deepEqual([...splicedTwo.reviewers.keys()], ["r1"]);
-  assert.equal(splicedTwo.reviewers.get("r1")?.fallback, "deny");
+  // Unknown ^/$ target and cycles are rejected.
+  config("global", { groups: { g: { reviewerChains: { bad: { "^": "missing" } } } } });
+  assert.throws(() => loadPolicy(dirs.project, false), /unknown reviewer chain "missing"/);
+  config("global", { groups: { g: { reviewerChains: { bad: { "$": "missing" } } } } });
+  assert.throws(() => loadPolicy(dirs.project, false), /unknown reviewer chain "missing"/);
+  config("global", { groups: { g: { reviewerChains: { selfLoop: { "$": "selfLoop" } } } } });
+  assert.throws(() => loadPolicy(dirs.project, false), /cycle involving reviewer chain/);
+  config("global", { groups: { g: { reviewerChains: { c1: { "$": "c2" }, c2: { "^": "c1" } } } } });
+  assert.throws(() => loadPolicy(dirs.project, false), /cycle involving reviewer chain/);
 
-  // Clearing reviewers to {} or null is allowed even when allowProjectPolicyLooseningGlobal is false.
-  config("project", { reviewers: {} });
-  const clearedProject = loadPolicy(dirs.project, true);
-  assert.equal(clearedProject.reviewers.size, 0);
-  assert.equal(clearedProject.reviewerEntry, undefined);
+  // Target namespace collisions: chain names cannot contain ".", or collide with built-in actions or policy types.
+  for (const reserved of ["allow", "deny", "ask", "allowRead", "^", "$"]) {
+    config("global", { groups: { g: { reviewerChains: { [reserved]: {} } } } });
+    assert.throws(() => loadPolicy(dirs.project, false), /reserved name/);
+  }
+  for (const typeName of ["tool", "userShell", "sandbox"]) {
+    config("global", { groups: { g: { reviewerChains: { [typeName]: {} } } } });
+    assert.throws(() => loadPolicy(dirs.project, false), /conflicts with policy type/);
+  }
+  config("global", { groups: { g: { reviewerChains: { "a.b": {} } } } });
+  assert.throws(() => loadPolicy(dirs.project, false), /must not contain "\."/);
 
-  config("project", { reviewers: null });
-  const nulledProject = loadPolicy(dirs.project, true);
-  assert.equal(nulledProject.reviewers.size, 0);
-  assert.equal(nulledProject.reviewerEntry, undefined);
-
-  // "-<name>" is no longer treated as a removal and is rejected as an unknown reviewer.
-  config("project", { reviewers: { "-r2": {} } });
-  assert.throws(() => loadPolicy(dirs.project, true), /unknown reviewer "-r2"/);
-
-  // Mixing null removals with full reviewer definitions is rejected even when allowProjectPolicyLooseningGlobal is true.
-  config("global", { allowProjectPolicyLooseningGlobal: true, reviewers: { r2: { fallback: "deny" } } });
-  config("project", { reviewers: { r2: null, r1: { tag: "a", fallback: "ask" } } });
-  assert.throws(() => loadPolicy(dirs.project, true), /cannot mix full reviewer definitions with null removals/);
-
-  // Global reviewers: null clears built-in reviewers too.
-  config("global", { reviewers: null });
-  const nulledGlobal = loadPolicy(dirs.project, false);
-  assert.equal(nulledGlobal.reviewers.size, 0);
-  assert.equal(nulledGlobal.reviewerEntry, undefined);
-
-  // With allowProjectPolicyLooseningGlobal: true, project can override reviewers completely.
-  config("global", { allowProjectPolicyLooseningGlobal: true, reviewers: { r2: { fallback: "deny" } } });
-  config("project", { reviewers: { r2: { fallback: "allow" } } });
-  const projectOverride = loadPolicy(dirs.project, true);
-  assert.equal(projectOverride.reviewers.get("r2")?.fallback, "allow");
+  // Duplicate keys in reviewerChains or a chain are rejected.
+  config("global", '{"groups":{"g":{"reviewerChains":{"c":{},"c":{}}}}}');
+  assert.throws(() => loadPolicy(dirs.project, false), /duplicate key "c"/);
+  config("global", '{"groups":{"g":{"reviewerChains":{"c":{"r2":{},"r2":{}}}}}}');
+  assert.throws(() => loadPolicy(dirs.project, false), /duplicate key "r2"/);
 });
 
-test("type and reviewer isLooseningGlobal APIs enforce strict fail-closed project overrides", () => {
+test("type and reviewer isLooseningGlobal APIs enforce strict fail-closed project rules and chain tie-breaks", () => {
   const seenTypeChecks = [];
   const seenReviewerChecks = [];
 
@@ -1212,11 +1268,12 @@ test("type and reviewer isLooseningGlobal APIs enforce strict fail-closed projec
       },
       review: () => ({ decision: "fallback" }),
     },
+    {
+      name: "revExtra",
+      isLooseningGlobal: () => false,
+      review: () => ({ decision: "fallback" }),
+    },
   ]);
-
-  // Reviewer names cannot start with ^ or $.
-  assert.throws(() => registerReviewer({ name: "^bad", review: () => ({ decision: "fallback" }) }), /cannot start with/);
-  assert.throws(() => registerReviewer({ name: "$bad", review: () => ({ decision: "fallback" }) }), /cannot start with/);
 
   // Type without isLooseningGlobal is ALWAYS rejected in project config, even with allowProjectPolicyLooseningGlobal: true.
   config("global", {
@@ -1228,14 +1285,6 @@ test("type and reviewer isLooseningGlobal APIs enforce strict fail-closed projec
     defaultGroup: "p",
     groups: { p: { strictType: { level: 0 } } },
   });
-  assert.throws(() => loadPolicy(dirs.project, true), /does not implement isLooseningGlobal/);
-
-  // Reviewer without isLooseningGlobal is ALWAYS rejected in project config, even with allowProjectPolicyLooseningGlobal: true.
-  config("global", {
-    allowProjectPolicyLooseningGlobal: true,
-    reviewers: { revNoCheck: { fallback: "ask" } },
-  });
-  config("project", { reviewers: { revNoCheck: { fallback: "ask" } } });
   assert.throws(() => loadPolicy(dirs.project, true), /does not implement isLooseningGlobal/);
 
   // Type WITH isLooseningGlobal: tightening is allowed when allowProjectPolicyLooseningGlobal is false; loosening requires true.
@@ -1268,40 +1317,137 @@ test("type and reviewer isLooseningGlobal APIs enforce strict fail-closed projec
   });
   loadPolicy(dirs.project, true);
 
-  // Reviewer WITH isLooseningGlobal: tightening allowed under false, loosening rejected under false and allowed under true.
+  // Project chain tie-breaking under allowProjectPolicyLooseningGlobal: false:
+  // 1) Project chain CAN tighten global "allow", CANNOT loosen global "ask" or "deny".
+  // 2) Against a competing global chain G, project chain P wins iff P is an order-preserving subsequence of G
+  //    and every matched reviewer is not loosening G.
   config("global", {
     allowProjectPolicyLooseningGlobal: false,
-    reviewers: { revChecked: { threshold: 0.7, fallback: "ask" } },
+    defaultGroup: "g",
+    groups: {
+      g: {
+        reviewerChains: {
+          review: { revChecked: { threshold: 0.7 }, "pi2.nvim": {} },
+          gChain: { revChecked: { threshold: 0.7 }, "pi2.nvim": {} },
+          gNoCheck: { revNoCheck: {} },
+          gModel: { "model-reviewer": { model: "openai/gpt-5", failureMode: "deny", minConfidence: 0.7 } },
+        },
+        tool: {
+          allowTool: "allow",
+          askTool: "ask",
+          denyTool: "deny",
+          bareReviewTool: "review",
+          checkedTight: "gChain",
+          checkedLoose: "gChain",
+          subseqTool: "gChain",
+          emptyTool: "gChain",
+          extraTool: "gChain",
+          wrongOrderTool: "gChain",
+          noCheckTool: "gNoCheck",
+          modelTight: "gModel",
+          modelLoose: "gModel",
+        },
+      },
+    },
   });
-  config("project", { reviewers: { revChecked: { threshold: 0.9, fallback: "ask" } } });
-  loadPolicy(dirs.project, true);
-  assert.equal(seenReviewerChecks.length, 1);
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        reviewerChains: {
+          review: { revChecked: { threshold: 0.4 }, "pi2.nvim": {} },
+          pTight: { revChecked: { threshold: 0.9 }, "pi2.nvim": {} },
+          pLoose: { revChecked: { threshold: 0.4 }, "pi2.nvim": {} },
+          pSubseq: { "pi2.nvim": {} },
+          pEmpty: {},
+          pExtra: { revExtra: {}, revChecked: { threshold: 0.9 }, "pi2.nvim": {} },
+          pWrongOrder: { "pi2.nvim": {}, revChecked: { threshold: 0.9 } },
+          pNoCheck: { revNoCheck: {} },
+          pModelTight: { "model-reviewer": { model: "openai/gpt-5", failureMode: "deny", minConfidence: 0.9 } },
+          pModelLoose: { "model-reviewer": { model: "openai/gpt-5", failureMode: "fallback", minConfidence: 0.7 } },
+        },
+        tool: {
+          "": "g.tool",
+          allowTool: "pExtra",
+          askTool: "pTight",
+          denyTool: "pTight",
+          checkedTight: "pTight",
+          checkedLoose: "pLoose",
+          subseqTool: "pSubseq",
+          emptyTool: "pEmpty",
+          extraTool: "pExtra",
+          wrongOrderTool: "pWrongOrder",
+          noCheckTool: "pNoCheck",
+          modelTight: "pModelTight",
+          modelLoose: "pModelLoose",
+        },
+      },
+    },
+  });
 
-  config("project", { reviewers: { revChecked: { threshold: 0.4, fallback: "ask" } } });
-  assert.throws(() => loadPolicy(dirs.project, true), /loosens global reviewer "revChecked"/);
+  const strict = loadPolicy(dirs.project, true);
+  assert.equal(strict("allowTool", {}), "p.pExtra");
+  assert.equal(strict("askTool", {}), "ask");
+  assert.equal(strict("denyTool", {}), "deny");
+  // Global bare "review" cannot be loosened by a looser project p.review when allowProjectPolicyLooseningGlobal is false.
+  assert.equal(strict("bareReviewTool", {}), "g.review");
+  assert.equal(strict("checkedTight", {}), "p.pTight");
+  assert.equal(strict("checkedLoose", {}), "g.gChain");
+  assert.equal(strict("subseqTool", {}), "p.pSubseq");
+  assert.equal(strict("emptyTool", {}), "p.pEmpty");
+  assert.equal(strict("extraTool", {}), "g.gChain");
+  assert.equal(strict("wrongOrderTool", {}), "g.gChain");
+  assert.equal(strict("noCheckTool", {}), "g.gNoCheck");
+  assert.equal(strict("modelTight", {}), "p.pModelTight");
+  assert.equal(strict("modelLoose", {}), "g.gModel");
+  assert.ok(seenReviewerChecks.length >= 1);
 
+  // Under allowProjectPolicyLooseningGlobal: true, project chains win tied rules.
   config("global", {
     allowProjectPolicyLooseningGlobal: true,
-    reviewers: { revChecked: { threshold: 0.7, fallback: "ask" } },
-  });
-  loadPolicy(dirs.project, true);
-
-  // Built-in model-reviewer implements isLooseningGlobal.
-  config("global", {
-    allowProjectPolicyLooseningGlobal: false,
-    reviewers: { "model-reviewer": { model: "openai/gpt-5", failureMode: "deny", minConfidence: 0.7, fallback: "ask" } },
+    defaultGroup: "g",
+    groups: {
+      g: {
+        reviewerChains: {
+          gChain: { revChecked: { threshold: 0.7 }, "pi2.nvim": {} },
+          gModel: { "model-reviewer": { model: "openai/gpt-5", failureMode: "deny", minConfidence: 0.7 } },
+        },
+        tool: {
+          askTool: "ask",
+          checkedLoose: "gChain",
+          extraTool: "gChain",
+          modelLoose: "gModel",
+        },
+      },
+    },
   });
   config("project", {
-    reviewers: { "model-reviewer": { model: "openai/gpt-5", failureMode: "deny", minConfidence: 0.9, fallback: "ask" } },
+    defaultGroup: "p",
+    groups: {
+      p: {
+        reviewerChains: {
+          pLoose: { revChecked: { threshold: 0.4 }, "pi2.nvim": {} },
+          pExtra: { revExtra: {}, revChecked: { threshold: 0.9 }, "pi2.nvim": {} },
+          pModelLoose: { "model-reviewer": { model: "openai/gpt-5", failureMode: "fallback", minConfidence: 0.7 } },
+        },
+        tool: {
+          "": "g.tool",
+          askTool: "pLoose",
+          checkedLoose: "pLoose",
+          extraTool: "pExtra",
+          modelLoose: "pModelLoose",
+        },
+      },
+    },
   });
-  loadPolicy(dirs.project, true);
-  config("project", {
-    reviewers: { "model-reviewer": { model: "openai/gpt-5", failureMode: "fallback", minConfidence: 0.7, fallback: "ask" } },
-  });
-  assert.throws(() => loadPolicy(dirs.project, true), /loosens global reviewer "model-reviewer"/);
+  const loose = loadPolicy(dirs.project, true);
+  assert.equal(loose("askTool", {}), "p.pLoose");
+  assert.equal(loose("checkedLoose", {}), "p.pLoose");
+  assert.equal(loose("extraTool", {}), "p.pExtra");
+  assert.equal(loose("modelLoose", {}), "p.pModelLoose");
 });
 
-test("project reviewers support ^<reviewer> prepend and $<reviewer> append linked-list syntax", () => {
+test("reviewerChains support ^ and $ chain composition in global and project configs", () => {
   registerReviewers([
     { name: "p1", isLooseningGlobal: () => false, review: () => ({ decision: "fallback" }) },
     { name: "p2", isLooseningGlobal: () => false, review: () => ({ decision: "fallback" }) },
@@ -1309,85 +1455,118 @@ test("project reviewers support ^<reviewer> prepend and $<reviewer> append linke
     { name: "mid2", isLooseningGlobal: () => false, review: () => ({ decision: "fallback" }) },
     { name: "a1", isLooseningGlobal: () => false, review: () => ({ decision: "fallback" }) },
     { name: "a2", isLooseningGlobal: () => false, review: () => ({ decision: "fallback" }) },
-    { name: "noCheck", review: () => ({ decision: "fallback" }) },
   ]);
 
-  // Rejected in global config.
-  config("global", { reviewers: { "^p1": {} } });
-  assert.throws(() => loadPolicy(dirs.project, false), /only valid in project config/);
-  config("global", { reviewers: { "$a1": {} } });
-  assert.throws(() => loadPolicy(dirs.project, false), /only valid in project config/);
-
-  // Rejected in project config when allowProjectPolicyLooseningGlobal is false.
   config("global", {
-    allowProjectPolicyLooseningGlobal: false,
-    reviewers: { mid1: { fallback: "mid2" }, mid2: { fallback: "deny" } },
-  });
-  config("project", { reviewers: { "^p1": {} } });
-  assert.throws(() => loadPolicy(dirs.project, true), /unless allowProjectPolicyLooseningGlobal is true/);
-  config("project", { reviewers: { "$a1": {} } });
-  assert.throws(() => loadPolicy(dirs.project, true), /unless allowProjectPolicyLooseningGlobal is true/);
-
-  // With allowProjectPolicyLooseningGlobal: true, prepend and append wire the linked list cleanly.
-  config("global", {
-    allowProjectPolicyLooseningGlobal: true,
-    reviewers: { mid1: { fallback: "mid2" }, mid2: { fallback: "deny" } },
+    defaultGroup: "g",
+    groups: {
+      g: {
+        reviewerChains: {
+          mid: { mid1: {}, mid2: {} },
+          pre: { p1: {}, p2: {} },
+          app: { a1: {}, a2: {} },
+          fullGlobal: { "^": "pre", "$": "app" },
+        },
+      },
+    },
   });
   config("project", {
-    reviewers: {
-      "^p1": {},
-      "^p2": {},
-      "$a1": {},
-      "$a2": {},
+    defaultGroup: "p",
+    groups: {
+      p: {
+        reviewerChains: {
+          projWrapped: { "^": "pre", mid1: {}, "$": "app" },
+          projWithMid: { "^": "g.mid", "$": "review" },
+        },
+      },
     },
   });
   const wired = loadPolicy(dirs.project, true);
-  assert.equal(wired.reviewerEntry, "p1");
-  assert.deepEqual([...wired.reviewers.keys()], ["p1", "p2", "mid1", "mid2", "a1", "a2"]);
-  assert.equal(wired.reviewers.get("p1")?.fallback, "p2");
-  assert.equal(wired.reviewers.get("p2")?.fallback, "mid1");
-  assert.equal(wired.reviewers.get("mid1")?.fallback, "mid2");
-  assert.equal(wired.reviewers.get("mid2")?.fallback, "a1");
-  assert.equal(wired.reviewers.get("a1")?.fallback, "a2");
-  assert.equal(wired.reviewers.get("a2")?.fallback, "deny");
+  assert.deepEqual(wired.reviewerChains.get("g.fullGlobal")?.steps.map((s) => s.name), ["p1", "p2", "a1", "a2"]);
+  assert.deepEqual(wired.reviewerChains.get("p.projWrapped")?.steps.map((s) => s.name), ["p1", "p2", "mid1", "a1", "a2"]);
+  assert.deepEqual(wired.reviewerChains.get("p.projWithMid")?.steps.map((s) => s.name), ["mid1", "mid2", "pi2.nvim"]);
+});
 
-  // Can combine null removal with ^ and $ insertions.
-  config("project", {
-    reviewers: {
-      mid2: null,
-      "^p1": {},
-      "$a1": {},
+test("reviewerChains preserve source declaration order for numeric reviewer names", async (t) => {
+  const invoked = [];
+  const hooks = new Map();
+  const eventHandlers = new Map();
+  const registeredTools = new Map();
+  const pi = {
+    on(name, fn) {
+      const list = hooks.get(name) ?? [];
+      list.push(fn);
+      hooks.set(name, list);
     },
-  });
-  const edited = loadPolicy(dirs.project, true);
-  assert.equal(edited.reviewerEntry, "p1");
-  assert.deepEqual([...edited.reviewers.keys()], ["p1", "mid1", "a1"]);
-  assert.equal(edited.reviewers.get("p1")?.fallback, "mid1");
-  assert.equal(edited.reviewers.get("mid1")?.fallback, "a1");
-  assert.equal(edited.reviewers.get("a1")?.fallback, "deny");
+    registerCommand() {},
+    registerTool(def) { registeredTools.set(def.name, def); },
+    getAllTools: () => [...registeredTools.values()].map((tool) => ({ name: tool.name, parameters: tool.parameters, sourceInfo: { source: "path", path: realpathSync("extensions/permission.ts") } })),
+    getActiveTools: () => [...registeredTools.keys()],
+    setActiveTools() {},
+    events: {
+      on(name, fn) {
+        const list = eventHandlers.get(name) ?? [];
+        list.push(fn);
+        eventHandlers.set(name, list);
+      },
+      emit(name, payload) {
+        for (const fn of eventHandlers.get(name) ?? []) fn(payload);
+      },
+    },
+  };
 
-  // Works on empty inherited chain.
-  config("global", { allowProjectPolicyLooseningGlobal: true, reviewers: {} });
-  config("project", { reviewers: { "^p1": {}, "$a1": {} } });
-  const fromEmpty = loadPolicy(dirs.project, true);
-  assert.equal(fromEmpty.reviewerEntry, "p1");
-  assert.deepEqual([...fromEmpty.reviewers.keys()], ["p1", "a1"]);
-  assert.equal(fromEmpty.reviewers.get("p1")?.fallback, "a1");
-  assert.equal(fromEmpty.reviewers.get("a1")?.fallback, "ask");
-
-  // Rejects explicit fallback on ^/$ entries, duplicates, mixing with full definitions, and reviewers without isLooseningGlobal.
-  config("global", {
-    allowProjectPolicyLooseningGlobal: true,
-    reviewers: { mid1: { fallback: "ask" } },
+  permission(pi);
+  pi.events.emit("pi-permission-groups:register", {
+    reviewers: [
+      {
+        name: "10",
+        review() {
+          invoked.push("10");
+          return { decision: "deny", reason: "denied by 10" };
+        },
+      },
+      {
+        name: "2",
+        review() {
+          invoked.push("2");
+          return { decision: "allow" };
+        },
+      },
+    ],
   });
-  config("project", { reviewers: { "^p1": { fallback: "ask" } } });
-  assert.throws(() => loadPolicy(dirs.project, true), /"fallback" is not allowed on "\^" or "\$"/);
-  config("project", { reviewers: { "^mid1": {} } });
-  assert.throws(() => loadPolicy(dirs.project, true), /duplicate reviewer "mid1"/);
-  config("project", { reviewers: { "^p1": {}, a1: { fallback: "ask" } } });
-  assert.throws(() => loadPolicy(dirs.project, true), /cannot mix full reviewer definitions/);
-  config("project", { reviewers: { "^noCheck": {} } });
-  assert.throws(() => loadPolicy(dirs.project, true), /does not implement isLooseningGlobal/);
+
+  // Literal JSON string preserves "10" before "2" (JSON.stringify would reorder numeric keys).
+  config("global", '{"defaultGroup":"g","groups":{"g":{"reviewerChains":{"ordered":{"10":{},"2":{}}},"tool":{"t":"ordered"}}}}');
+
+  const policy = loadPolicy(dirs.project, false);
+  assert.deepEqual(policy.reviewerChains.get("g.ordered")?.steps.map((s) => s.name), ["10", "2"]);
+
+  const ctx = {
+    cwd: dirs.project,
+    mode: "tui",
+    hasUI: true,
+    ui: {
+      notify() {},
+      select: async () => "Allow",
+      custom: async () => "Allow",
+    },
+    isProjectTrusted: () => false,
+  };
+  for (const fn of hooks.get("session_start") ?? []) fn({ reason: "startup" }, ctx);
+  t.after(() => {
+    for (const fn of hooks.get("session_shutdown") ?? []) fn({ reason: "exit" }, ctx);
+  });
+
+  let result;
+  for (const fn of hooks.get("tool_call") ?? []) {
+    const res = await fn({ toolName: "t", toolCallId: "id-num-order", input: {} }, ctx);
+    if (res !== undefined) {
+      result = res;
+      break;
+    }
+  }
+  assert.deepEqual(invoked, ["10"]);
+  assert.deepEqual(result, { block: true, reason: "[rejected] denied by 10" });
 });
 
 test("reviewer runtime separates review from ask, chains fallbacks, approves once only, fails closed, and supports 3rd-party review helper", async (t) => {
@@ -1455,21 +1634,27 @@ test("reviewer runtime separates review from ask, chains fallbacks, approves onc
 
   config("global", {
     defaultGroup: "entry",
-    reviewers: {
-      "audit.allowOnce": { tag: "v1", fallback: "audit.second" },
-      "audit.second": { fallback: "ask" },
-    },
     groups: {
       entry: {
-        tool: {
-          once_tool: "review",
-          deny_tool: "review",
-          throw_tool: "review",
-          second_tool: "review",
-          prompt_tool: "review",
-          direct_ask: "ask",
+        reviewerChains: {
+          auditChain: {
+            "audit.allowOnce": { tag: "v1" },
+            "audit.second": {},
+          },
+          secondOnly: {
+            "audit.second": {},
+          },
         },
-        userShell: "review",
+        tool: {
+          once_tool: "auditChain",
+          deny_tool: "auditChain",
+          throw_tool: "auditChain",
+          second_tool: "auditChain",
+          prompt_tool: "auditChain",
+          direct_ask: "ask",
+          second_chain_tool: "secondOnly",
+        },
+        userShell: "auditChain",
         sandbox: "default.sandbox",
       },
     },
@@ -1529,7 +1714,7 @@ test("reviewer runtime separates review from ask, chains fallbacks, approves onc
   assert.equal(await toolCall("second_tool", {}), undefined);
   assert.deepEqual(calls.map((c) => c.reviewer), ["audit.allowOnce", "audit.second"]);
 
-  // 6. Policy rules cannot target a named reviewer directly; only "review" is allowed.
+  // 6. Policy rules cannot target a reviewer name unless a chain has that name (unknown policy target).
   for (const [label, groupDef] of [
     ["tool", { tool: { direct_second: "audit.second" } }],
     ["userShell", { userShell: "audit.second" }],
@@ -1537,66 +1722,31 @@ test("reviewer runtime separates review from ask, chains fallbacks, approves onc
   ]) {
     config("global", {
       defaultGroup: "bad",
-      reviewers: {
-        "audit.allowOnce": { tag: "v1", fallback: "audit.second" },
-        "audit.second": { fallback: "ask" },
+      groups: {
+        bad: {
+          reviewerChains: {
+            auditChain: {
+              "audit.allowOnce": { tag: "v1" },
+              "audit.second": {},
+            },
+          },
+          ...groupDef,
+        },
       },
-      groups: { bad: groupDef },
     });
     assert.throws(
       () => loadPolicy(dirs.project, false),
-      /cannot target reviewer "audit\.second"; use "review" instead/,
-      `${label} should reject named reviewer target`,
+      /unknown policy target "audit\.second"/,
+      `${label} should reject bare reviewer name when no chain has that name`,
     );
   }
 
-  // 7. Reviewer fallback to <group>.<type> (default.sandbox) routes cleanly via "review".
-  config("global", {
-    defaultGroup: "entry",
-    reviewers: {
-      "audit.toSandbox": { fallback: "default.sandbox" },
-    },
-    groups: {
-      entry: {
-        tool: {
-          read: "review",
-        },
-        userShell: "review",
-        sandbox: "default.sandbox",
-      },
-    },
-  });
-  for (const fn of hooks.get("session_start") ?? []) fn({ reason: "reload" }, ctx);
+  // 7. Targeting a different named chain (secondOnly) invokes only that chain.
   calls.length = 0;
-  writeFileSync(join(dirs.project, "ok.txt"), "hi");
-  assert.equal(await toolCall("sandbox_read", { path: "ok.txt" }), undefined);
-  assert.deepEqual(calls.map((c) => c.reviewer), ["audit.toSandbox"]);
+  assert.equal(await toolCall("second_chain_tool", {}), undefined);
+  assert.deepEqual(calls.map((c) => c.reviewer), ["audit.second"]);
 
-  // Restore original chain for remaining checks.
-  config("global", {
-    defaultGroup: "entry",
-    reviewers: {
-      "audit.allowOnce": { tag: "v1", fallback: "audit.second" },
-      "audit.second": { fallback: "ask" },
-    },
-    groups: {
-      entry: {
-        tool: {
-          once_tool: "review",
-          deny_tool: "review",
-          throw_tool: "review",
-          second_tool: "review",
-          prompt_tool: "review",
-          direct_ask: "ask",
-        },
-        userShell: "review",
-        sandbox: "default.sandbox",
-      },
-    },
-  });
-  for (const fn of hooks.get("session_start") ?? []) fn({ reason: "reload" }, ctx);
-
-  // 8. userShell "review" invokes reviewer chain.
+  // 8. userShell targeting named chain invokes that reviewer chain.
   calls.length = 0;
   for (const fn of hooks.get("user_bash") ?? []) {
     const res = await fn({ command: "echo ok", cwd: dirs.project }, ctx);
@@ -1604,11 +1754,13 @@ test("reviewer runtime separates review from ask, chains fallbacks, approves onc
   }
   assert.deepEqual(calls.map((c) => c.reviewer), ["audit.allowOnce", "audit.second"]);
 
-  // 9. 3rd-party review() helper invokes the active reviewer chain.
-  const customAllow = await review({ kind: "custom", cwd: dirs.project, type: "mcp", input: "ok" });
+  // 9. 3rd-party review() helper invokes the specified reviewer chain (and defaults to "review").
+  const customAllow = await review({ kind: "custom", cwd: dirs.project, type: "mcp", input: "ok" }, { entry: "auditChain" });
   assert.deepEqual(customAllow, { decision: "allow", reviewer: "audit.allowOnce", reason: "custom ok" });
-  const customAsk = await review({ kind: "custom", cwd: dirs.project, type: "mcp", input: "other" });
+  const customAsk = await review({ kind: "custom", cwd: dirs.project, type: "mcp", input: "other" }, { entry: "auditChain" });
   assert.deepEqual(customAsk, { decision: "ask" });
+  const defaultReviewAsk = await review({ kind: "custom", cwd: dirs.project, type: "mcp", input: "ok" });
+  assert.deepEqual(defaultReviewAsk, { decision: "ask" });
 });
 
 test("reviewer context, request metadata, fallback reason propagation, and terminal decision broadcast", async (t) => {
@@ -1654,21 +1806,23 @@ test("reviewer context, request metadata, fallback reason propagation, and termi
 
   config("global", {
     defaultGroup: "work",
-    reviewers: {
-      "model.first": { fallback: "model.second" },
-      "model.second": { fallback: "ask" },
-    },
     groups: {
       work: {
+        reviewerChains: {
+          modelChain: {
+            "model.first": {},
+            "model.second": {},
+          },
+        },
         tool: {
           allow_policy_tool: "allow",
           deny_policy_tool: "deny",
-          allow_tool: "review",
-          deny_tool: "review",
-          fallback_tool: "review",
-          invalid_ask_tool: "review",
+          allow_tool: "modelChain",
+          deny_tool: "modelChain",
+          fallback_tool: "modelChain",
+          invalid_ask_tool: "modelChain",
         },
-        userShell: "review",
+        userShell: "modelChain",
       },
     },
   });
@@ -1766,7 +1920,7 @@ test("reviewer context, request metadata, fallback reason propagation, and termi
   assert.equal(firstCall.ctx.model, fakeModel);
   assert.equal(firstCall.ctx.modelRegistry, fakeModelRegistry);
   assert.equal(typeof firstCall.req.requestId, "string");
-  assert.deepEqual(firstCall.req.matchedPolicy, { target: "review" });
+  assert.deepEqual(firstCall.req.matchedPolicy, { target: "work.modelChain" });
   assert.deepEqual(widgetCalls.at(-1), { key: "model-review", content: ["reviewing"] });
   assert.deepEqual(statusCalls.at(-1), { key: "model-review", text: "running" });
   assert.equal(decisions.length, 1);
@@ -1814,11 +1968,11 @@ test("reviewer context, request metadata, fallback reason propagation, and termi
 
   // 6. 3rd-party review() preserves fallback reason on ask result and emits decision only on terminal allow/deny.
   decisions.length = 0;
-  const customAsk = await review({ kind: "custom", cwd: dirs.project, type: "mcp", input: "unsure" });
+  const customAsk = await review({ kind: "custom", cwd: dirs.project, type: "mcp", input: "unsure" }, { entry: "modelChain" });
   assert.deepEqual(customAsk, { decision: "ask", reviewer: "model.first", reason: "high risk: uncertain intent" });
   assert.equal(decisions.length, 0);
 
-  const customAllow = await review({ kind: "custom", cwd: dirs.project, type: "mcp", input: "allow" });
+  const customAllow = await review({ kind: "custom", cwd: dirs.project, type: "mcp", input: "allow" }, { entry: "modelChain" });
   assert.deepEqual(customAllow, { decision: "allow", reviewer: "model.first", reason: "custom approved" });
   assert.equal(decisions.length, 1);
   assert.equal(decisions[0].kind, "custom");
@@ -1826,194 +1980,7 @@ test("reviewer context, request metadata, fallback reason propagation, and termi
   assert.equal(decisions[0].source, "reviewer");
 });
 
-test("reviewer-selected sandbox is enforced for non-shell tools", async (t) => {
-  registerReviewer({
-    name: "route.strict",
-    isLooseningGlobal: () => false,
-    review: () => ({ decision: "fallback" }),
-  });
-  config("global", {
-    defaultGroup: "entry",
-    reviewers: {
-      "route.strict": { fallback: "strict.sandbox" },
-    },
-    groups: {
-      entry: {
-        tool: { read: "review" },
-        sandbox: {
-          filesystem: { ".": "allow", "**": "allow" },
-        },
-      },
-      strict: {
-        sandbox: {
-          filesystem: { "secret.txt": "deny", "public.txt": "allow" },
-        },
-      },
-    },
-  });
-  writeFileSync(join(dirs.project, "secret.txt"), "top secret");
-  writeFileSync(join(dirs.project, "public.txt"), "hello");
-
-  const hooks = new Map();
-  const registeredTools = new Map();
-  const pi = {
-    on(event, fn) {
-      const list = hooks.get(event) ?? [];
-      list.push(fn);
-      hooks.set(event, list);
-    },
-    registerCommand() {},
-    registerTool(def) { registeredTools.set(def.name, def); },
-    getAllTools: () => [...registeredTools.values()].map((t) => ({ name: t.name, parameters: t.parameters, sourceInfo: { path: realpathSync("extensions/permission.ts") } })),
-    getActiveTools: () => [...registeredTools.keys()],
-    setActiveTools() {},
-    appendEntry() {},
-    events: { on() {}, emit() {} },
-  };
-  permission(pi);
-  const ctx = {
-    cwd: dirs.project,
-    mode: "tui",
-    hasUI: true,
-    ui: { notify() {}, select: async () => "Deny", custom: async () => "Deny" },
-    isProjectTrusted: () => false,
-  };
-  for (const fn of hooks.get("session_start") ?? []) fn({ reason: "startup" }, ctx);
-  t.after(() => {
-    for (const fn of hooks.get("session_shutdown") ?? []) fn({ reason: "exit" }, ctx);
-  });
-
-  const toolCall = async (toolName, input) => {
-    for (const fn of hooks.get("tool_call") ?? []) {
-      const res = await fn({ toolName, toolCallId: `id-${Math.random()}`, input }, ctx);
-      if (res !== undefined) return res;
-    }
-  };
-
-  const denied = await toolCall("sandbox_read", { path: "secret.txt" });
-  assert.equal(denied?.block, true);
-  assert.match(denied?.reason ?? "", /Sandbox policy denied read read access/);
-
-  const allowed = await toolCall("sandbox_read", { path: "public.txt" });
-  assert.equal(allowed, undefined);
-});
-
-test("project reviewer replacement cannot bypass global loosening gate", () => {
-  // Global disables all reviewers; trusted project cannot add pi2.nvim with fallback allow or ask.
-  config("global", {
-    allowProjectPolicyLooseningGlobal: false,
-    reviewers: {},
-  });
-  config("project", {
-    reviewers: { "pi2.nvim": { fallback: "allow" } },
-  });
-  assert.throws(
-    () => loadPolicy(dirs.project, true),
-    /project config cannot add reviewer "pi2\.nvim" unless allowProjectPolicyLooseningGlobal is true/,
-  );
-  config("project", {
-    reviewers: { "pi2.nvim": {} },
-  });
-  assert.throws(
-    () => loadPolicy(dirs.project, true),
-    /project config cannot add reviewer "pi2\.nvim" unless allowProjectPolicyLooseningGlobal is true/,
-  );
-
-  // Global has pi2.nvim with fallback deny; trusted project cannot loosen fallback to ask or allow.
-  config("global", {
-    allowProjectPolicyLooseningGlobal: false,
-    reviewers: { "pi2.nvim": { fallback: "deny" } },
-  });
-  config("project", {
-    reviewers: { "pi2.nvim": { fallback: "ask" } },
-  });
-  assert.throws(
-    () => loadPolicy(dirs.project, true),
-    /project config cannot redirect reviewer "pi2\.nvim" fallback unless allowProjectPolicyLooseningGlobal is true/,
-  );
-  config("project", {
-    reviewers: { "pi2.nvim": { fallback: "allow" } },
-  });
-  assert.throws(
-    () => loadPolicy(dirs.project, true),
-    /project config cannot redirect reviewer "pi2\.nvim" fallback unless allowProjectPolicyLooseningGlobal is true/,
-  );
-  // Keeping deny is allowed.
-  config("project", {
-    reviewers: { "pi2.nvim": { fallback: "deny" } },
-  });
-  assert.equal(loadPolicy(dirs.project, true).reviewers.get("pi2.nvim")?.fallback, "deny");
-});
-
-test("changing project defaultGroup cannot bypass custom-type loosening checks", () => {
-  const regSecret = createRegistrar("ext-secret");
-  regSecret.registerType({
-    name: "secretPolicy",
-    defaultTarget: "extSecret.secretPolicy",
-    validateRules(raw) {
-      return { compiled: { mode: raw.mode } };
-    },
-    evaluate(compiled) {
-      return [{ target: compiled.mode, specificity: [0] }];
-    },
-    isLooseningGlobal(projectCompiled, globalCompiled) {
-      return projectCompiled.mode === "allow" && globalCompiled?.mode === "deny";
-    },
-  });
-  regSecret.registerGroup("extSecret", { secretPolicy: { mode: "allow" } });
-
-  config("global", {
-    allowProjectPolicyLooseningGlobal: false,
-    defaultGroup: "strict",
-    groups: {
-      strict: { secretPolicy: { mode: "deny" } },
-    },
-  });
-  config("project", { defaultGroup: "default" });
-  assert.throws(
-    () => loadPolicy(dirs.project, true),
-    /project defaultGroup "default" loosens global policy for type "secretPolicy" unless allowProjectPolicyLooseningGlobal is true/,
-  );
-
-  // With allowProjectPolicyLooseningGlobal: true, switching defaultGroup is permitted.
-  config("global", {
-    allowProjectPolicyLooseningGlobal: true,
-    defaultGroup: "strict",
-    groups: {
-      strict: { secretPolicy: { mode: "deny" } },
-    },
-  });
-  const allowed = loadPolicy(dirs.project, true);
-  assert.equal(allowed.evaluate("secretPolicy", {})?.target, "allow");
-
-  // Custom type omitting isLooseningGlobal fails closed if defaultGroup changes its effective target.
-  const regOpaque = createRegistrar("ext-opaque");
-  regOpaque.registerType({
-    name: "opaquePolicy",
-    defaultTarget: "extOpaque.opaquePolicy",
-    validateRules(raw) {
-      return { compiled: { mode: raw.mode } };
-    },
-    evaluate(compiled) {
-      return [{ target: compiled.mode, specificity: [0] }];
-    },
-  });
-  regOpaque.registerGroup("extOpaque", { opaquePolicy: { mode: "allow" } });
-  config("global", {
-    allowProjectPolicyLooseningGlobal: false,
-    defaultGroup: "strictOpaque",
-    groups: {
-      strictOpaque: { opaquePolicy: { mode: "deny" } },
-    },
-  });
-  config("project", { defaultGroup: "default" });
-  assert.throws(
-    () => loadPolicy(dirs.project, true),
-    /policy type "opaquePolicy" does not implement isLooseningGlobal/,
-  );
-});
-
-test("sandbox delegation through a custom type rejects named reviewers and preserves review", () => {
+test("sandbox delegation through a custom type rejects bare reviewer names and supports reviewer chains", () => {
   registerReviewer({
     name: "net.rev",
     isLooseningGlobal: () => false,
@@ -2030,11 +1997,11 @@ test("sandbox delegation through a custom type rejects named reviewers and prese
   });
   config("global", {
     defaultGroup: "entry",
-    reviewers: {
-      "net.rev": { fallback: "ask" },
-    },
     groups: {
       entry: {
+        reviewerChains: {
+          netChain: { "net.rev": {} },
+        },
         netGate: { target: "net.rev" },
         sandbox: {
           network: { "example.com": "entry.netGate" },
@@ -2042,16 +2009,16 @@ test("sandbox delegation through a custom type rejects named reviewers and prese
       },
     },
   });
-  assert.throws(() => loadPolicy(dirs.project, false), /policy cannot target reviewer "net\.rev"; use "review" instead/);
+  assert.throws(() => loadPolicy(dirs.project, false), /unknown policy target "net\.rev"/);
 
   config("global", {
     defaultGroup: "entry",
-    reviewers: {
-      "net.rev": { fallback: "ask" },
-    },
     groups: {
       entry: {
-        netGate: { target: "review" },
+        reviewerChains: {
+          netChain: { "net.rev": {} },
+        },
+        netGate: { target: "netChain" },
         sandbox: {
           network: { "example.com": "entry.netGate" },
         },
@@ -2059,18 +2026,18 @@ test("sandbox delegation through a custom type rejects named reviewers and prese
     },
   });
   const policy = loadPolicy(dirs.project, false);
-  assert.equal(policy.defaultSandbox().domain("example.com"), "review");
+  assert.equal(policy.defaultSandbox().domain("example.com"), "entry.netChain");
 });
 
 test("late reviewer registration restores both policy enforcement and review() runner", async (t) => {
   config("global", {
     defaultGroup: "entry",
-    reviewers: {
-      "late.rev": { fallback: "ask" },
-    },
     groups: {
       entry: {
-        tool: { read: "review" },
+        reviewerChains: {
+          lateChain: { "late.rev": {} },
+        },
+        tool: { read: "lateChain" },
         sandbox: "default.sandbox",
       },
     },
@@ -2126,7 +2093,7 @@ test("late reviewer registration restores both policy enforcement and review() r
     }],
   });
   assert.ok(getActivePolicy());
-  const res = await review({ kind: "custom", cwd: dirs.project, type: "mcp", input: { op: "test" } });
+  const res = await review({ kind: "custom", cwd: dirs.project, type: "mcp", input: { op: "test" } }, { entry: "lateChain" });
   assert.deepEqual(res, { decision: "allow", reviewer: "late.rev", reason: "late ok" });
 });
 
@@ -2144,13 +2111,13 @@ test("in-flight reviewer cancellation and operator shell state revocation fail c
   });
   config("global", {
     defaultGroup: "entry",
-    reviewers: {
-      "slow.rev": { fallback: "ask" },
-    },
     groups: {
       entry: {
-        tool: { read: "review" },
-        userShell: "review",
+        reviewerChains: {
+          slowChain: { "slow.rev": {} },
+        },
+        tool: { read: "slowChain" },
+        userShell: "slowChain",
         sandbox: "default.sandbox",
       },
     },
@@ -2185,7 +2152,7 @@ test("in-flight reviewer cancellation and operator shell state revocation fail c
 
   // 1. Aborting signal while reviewer is in flight denies even if reviewer resolves allow.
   const controller = new AbortController();
-  const reviewPromise = review({ kind: "custom", cwd: dirs.project, type: "mcp", input: {} }, { signal: controller.signal });
+  const reviewPromise = review({ kind: "custom", cwd: dirs.project, type: "mcp", input: {} }, { entry: "slowChain", signal: controller.signal });
   await reviewerStarted;
   controller.abort();
   resolvePending();
@@ -2199,71 +2166,6 @@ test("in-flight reviewer cancellation and operator shell state revocation fail c
   const bashPromise = userBashHook({ command: "echo hi", cwd: dirs.project }, ctx);
   await reviewerStarted;
   // Trigger reload to rotate session state version while review is pending.
-  for (const fn of hooks.get("session_start") ?? []) fn({ reason: "reload" }, ctx);
-  resolvePending();
-  await assert.rejects(bashPromise, /Permission state or working directory changed|Review cancelled/);
-});
-
-test("user_bash delayed reviewer fallback to allow userShell group fails closed after state reload", async (t) => {
-  let resolvePending;
-  let notifyStarted;
-  const reviewerStarted = new Promise((r) => { notifyStarted = r; });
-  registerReviewer({
-    name: "slow.fallback.rev",
-    isLooseningGlobal: () => false,
-    review: () => new Promise((resolve) => {
-      resolvePending = () => resolve({ decision: "fallback", reason: "timed out" });
-      notifyStarted();
-    }),
-  });
-  config("global", {
-    defaultGroup: "entry",
-    reviewers: {
-      "slow.fallback.rev": { fallback: "allowShell.userShell" },
-    },
-    groups: {
-      entry: {
-        tool: { read: "review" },
-        userShell: "review",
-        sandbox: "default.sandbox",
-      },
-      allowShell: {
-        userShell: "allow",
-      },
-    },
-  });
-  const hooks = new Map();
-  const pi = {
-    on(event, fn) {
-      const list = hooks.get(event) ?? [];
-      list.push(fn);
-      hooks.set(event, list);
-    },
-    registerCommand() {},
-    registerTool() {},
-    getAllTools: () => [],
-    getActiveTools: () => [],
-    setActiveTools() {},
-    appendEntry() {},
-    events: { on() {}, emit() {} },
-  };
-  permission(pi);
-  const ctx = {
-    cwd: dirs.project,
-    mode: "tui",
-    hasUI: true,
-    ui: { notify() {}, select: async () => "Deny", custom: async () => "Deny" },
-    isProjectTrusted: () => false,
-  };
-  for (const fn of hooks.get("session_start") ?? []) fn({ reason: "startup" }, ctx);
-  t.after(() => {
-    for (const fn of hooks.get("session_shutdown") ?? []) fn({ reason: "exit" }, ctx);
-  });
-
-  const userBashHook = (hooks.get("user_bash") ?? [])[0];
-  const bashPromise = userBashHook({ command: "echo hi", cwd: dirs.project }, ctx);
-  await reviewerStarted;
-  // Rotate session state version while reviewer is in flight before it falls back to allowShell.userShell.
   for (const fn of hooks.get("session_start") ?? []) fn({ reason: "reload" }, ctx);
   resolvePending();
   await assert.rejects(bashPromise, /Permission state or working directory changed|Review cancelled/);
@@ -2283,12 +2185,12 @@ test("public review() without caller signal denies stale allow on session_shutdo
   });
   config("global", {
     defaultGroup: "entry",
-    reviewers: {
-      "slow.public.rev": { fallback: "ask" },
-    },
     groups: {
       entry: {
-        tool: { read: "review" },
+        reviewerChains: {
+          slowPublic: { "slow.public.rev": {} },
+        },
+        tool: { read: "slowPublic" },
         sandbox: "default.sandbox",
       },
     },
@@ -2328,7 +2230,7 @@ test("public review() without caller signal denies stale allow on session_shutdo
   });
 
   // (a) Policy reload / session version change while review(request) (no caller signal) is awaiting denies stale allow.
-  const reloadPromise = review({ kind: "custom", cwd: dirs.project, type: "mcp", input: { op: "reload" } });
+  const reloadPromise = review({ kind: "custom", cwd: dirs.project, type: "mcp", input: { op: "reload" } }, { entry: "slowPublic" });
   await reviewerStarted;
   for (const fn of hooks.get("session_start") ?? []) fn({ reason: "reload" }, ctx);
   resolvePending();
@@ -2341,7 +2243,7 @@ test("public review() without caller signal denies stale allow on session_shutdo
 
   // (b) session_shutdown while review(request) (no caller signal) is awaiting denies stale allow.
   reviewerStarted = new Promise((r) => { notifyStarted = r; });
-  const shutdownPromise = review({ kind: "custom", cwd: dirs.project, type: "mcp", input: { op: "shutdown" } });
+  const shutdownPromise = review({ kind: "custom", cwd: dirs.project, type: "mcp", input: { op: "shutdown" } }, { entry: "slowPublic" });
   await reviewerStarted;
   for (const fn of hooks.get("session_shutdown") ?? []) fn({ reason: "exit" }, ctx);
   resolvePending();
@@ -2448,12 +2350,12 @@ test("omitted project <type> routes to global <type>, while declared project too
   });
   let policy = loadPolicy(dirs.project, true);
   assert.equal(policy("read", { path: "a.txt" }), "proj.sandbox");
-  assert.equal(policy("write", { path: "a.txt" }), "review");
+  assert.equal(policy("write", { path: "a.txt" }), "default.review");
   assert.equal(policy("codemode", {}), "allow");
-  assert.equal(policy("unknown_tool", {}), "review");
+  assert.equal(policy("unknown_tool", {}), "default.review");
   assert.equal(policy.userShell(), "proj.sandbox");
 
-  // Project declares tool without fallback: undeclared tools default to review (not global.tool, not ask).
+  // Project declares tool without fallback: undeclared tools default to default.review (not global.tool, not ask).
   config("project", {
     defaultGroup: "projStrict",
     groups: {
@@ -2467,9 +2369,9 @@ test("omitted project <type> routes to global <type>, while declared project too
   policy = loadPolicy(dirs.project, true);
   // projStrict omits sandbox -> bare "sandbox" routes to global.sandbox.
   assert.equal(policy("read", { path: "a.txt" }), "global.sandbox");
-  assert.equal(policy("codemode", {}), "review");
-  assert.equal(policy("bash", { command: "echo hi" }), "review");
-  assert.equal(policy.evaluate("tool", { tool: "bash", input: {} })?.target, "review");
+  assert.equal(policy("codemode", {}), "default.review");
+  assert.equal(policy("bash", { command: "echo hi" }), "default.review");
+  assert.equal(policy.evaluate("tool", { tool: "bash", input: {} })?.target, "default.review");
 });
 
 test("userShell defaults to referencing group's sandbox when omitted and supports review, reviewers, and routing", () => {
@@ -2535,12 +2437,15 @@ test("userShell defaults to referencing group's sandbox when omitted and support
   policy = loadPolicy(dirs.project, true);
   assert.equal(policy.userShell(), "proj.sandbox");
 
-  // 4. userShell supports "review" and delegation to "review", and rejects named reviewers.
+  // 4. userShell supports reviewer chains and delegation, and rejects bare reviewer names.
   config("global", {
     defaultGroup: "global",
-    reviewers: { "shell-rev": { fallback: "ask" } },
     groups: {
-      global: { userShell: "review", sandbox: { network: "allow" } },
+      global: {
+        reviewerChains: { shellChain: { "shell-rev": {} } },
+        userShell: "shellChain",
+        sandbox: { network: "allow" },
+      },
       reviewDeleg: { userShell: "global.userShell" },
     },
   });
@@ -2551,8 +2456,8 @@ test("userShell defaults to referencing group's sandbox when omitted and support
     },
   });
   policy = loadPolicy(dirs.project, true);
-  assert.equal(policy.userShell(), "review");
-  assert.equal(policy.evaluate("userShell", {})?.target, "review");
+  assert.equal(policy.userShell(), "global.shellChain");
+  assert.equal(policy.evaluate("userShell", {})?.target, "global.shellChain");
 
   config("project", {
     defaultGroup: "proj",
@@ -2561,17 +2466,19 @@ test("userShell defaults to referencing group's sandbox when omitted and support
     },
   });
   policy = loadPolicy(dirs.project, true);
-  assert.equal(policy.userShell(), "review");
-  assert.equal(policy.evaluate("userShell", {})?.target, "review");
+  assert.equal(policy.userShell(), "global.shellChain");
+  assert.equal(policy.evaluate("userShell", {})?.target, "global.shellChain");
 
   config("global", {
     defaultGroup: "badRevShell",
-    reviewers: { "shell-rev": { fallback: "ask" } },
     groups: {
-      badRevShell: { userShell: "shell-rev" },
+      badRevShell: {
+        reviewerChains: { shellChain: { "shell-rev": {} } },
+        userShell: "shell-rev",
+      },
     },
   });
-  assert.throws(() => loadPolicy(dirs.project, false), /userShell cannot target reviewer "shell-rev"; use "review" instead/);
+  assert.throws(() => loadPolicy(dirs.project, false), /unknown policy target "shell-rev"/);
 
   // 5. userShell still rejects routing to bare "tool" or "<group>.tool".
   config("global", {
@@ -2699,159 +2606,6 @@ test("cycle validation detects cross-group bare-type cycles matching runtime rou
     },
   });
   assert.throws(() => loadPolicy(dirs.project, true), /cycle involving/);
-});
-
-test("reviewer fallback to tool group returning bare sandbox uses defaultSandbox without throwing", async (t) => {
-  registerReviewer({
-    name: "fallback.rev",
-    isLooseningGlobal: () => false,
-    review: () => ({ decision: "fallback", reason: "defer to secondary tool group" }),
-  });
-  config("global", {
-    defaultGroup: "entry",
-    reviewers: {
-      "fallback.rev": { fallback: "secondary.tool" },
-    },
-    groups: {
-      entry: {
-        tool: { read: "review" },
-        sandbox: {
-          filesystem: {
-            "./secret.txt": "deny",
-            "./public.txt": "allow",
-          },
-        },
-      },
-      secondary: {
-        tool: { read: "sandbox" },
-      },
-    },
-  });
-  writeFileSync(join(dirs.project, "secret.txt"), "top secret");
-  writeFileSync(join(dirs.project, "public.txt"), "hello");
-
-  const hooks = new Map();
-  const registeredTools = new Map();
-  const pi = {
-    on(event, fn) {
-      const list = hooks.get(event) ?? [];
-      list.push(fn);
-      hooks.set(event, list);
-    },
-    registerCommand() {},
-    registerTool(def) { registeredTools.set(def.name, def); },
-    getAllTools: () => [...registeredTools.values()].map((toolDef) => ({ name: toolDef.name, parameters: toolDef.parameters, sourceInfo: { path: realpathSync("extensions/permission.ts") } })),
-    getActiveTools: () => [...registeredTools.keys()],
-    setActiveTools() {},
-    appendEntry() {},
-    events: { on() {}, emit() {} },
-  };
-  permission(pi);
-  const ctx = {
-    cwd: dirs.project,
-    mode: "tui",
-    hasUI: true,
-    ui: { notify() {}, select: async () => "Deny", custom: async () => "Deny" },
-    isProjectTrusted: () => false,
-  };
-  for (const fn of hooks.get("session_start") ?? []) fn({ reason: "startup" }, ctx);
-  t.after(() => {
-    for (const fn of hooks.get("session_shutdown") ?? []) fn({ reason: "exit" }, ctx);
-  });
-
-  const toolCall = async (toolName, input) => {
-    for (const fn of hooks.get("tool_call") ?? []) {
-      const res = await fn({ toolName, toolCallId: `id-${Math.random()}`, input }, ctx);
-      if (res !== undefined) return res;
-    }
-  };
-
-  const denied = await toolCall("sandbox_read", { path: "secret.txt" });
-  assert.equal(denied?.block, true);
-  assert.match(denied?.reason ?? "", /Sandbox policy denied read read access/);
-  assert.doesNotMatch(denied?.reason ?? "", /unknown sandbox group/);
-
-  const allowed = await toolCall("sandbox_read", { path: "public.txt" });
-  assert.equal(allowed, undefined);
-});
-
-test("reviewer fallback to tool group returning bare sandbox routes to defaultGroup sandbox over target group sandbox", async (t) => {
-  registerReviewer({
-    name: "fallback.rev",
-    isLooseningGlobal: () => false,
-    review: () => ({ decision: "fallback", reason: "defer to secondary tool group" }),
-  });
-  config("global", {
-    defaultGroup: "entry",
-    reviewers: {
-      "fallback.rev": { fallback: "secondary.tool" },
-    },
-    groups: {
-      entry: {
-        tool: { read: "review" },
-        sandbox: {
-          filesystem: {
-            "./secret.txt": "deny",
-            "./public.txt": "allow",
-          },
-        },
-      },
-      secondary: {
-        tool: { read: "sandbox" },
-        sandbox: {
-          filesystem: {
-            "./secret.txt": "allow",
-            "./public.txt": "deny",
-          },
-        },
-      },
-    },
-  });
-  writeFileSync(join(dirs.project, "secret.txt"), "top secret");
-  writeFileSync(join(dirs.project, "public.txt"), "hello");
-
-  const hooks = new Map();
-  const registeredTools = new Map();
-  const pi = {
-    on(event, fn) {
-      const list = hooks.get(event) ?? [];
-      list.push(fn);
-      hooks.set(event, list);
-    },
-    registerCommand() {},
-    registerTool(def) { registeredTools.set(def.name, def); },
-    getAllTools: () => [...registeredTools.values()].map((toolDef) => ({ name: toolDef.name, parameters: toolDef.parameters, sourceInfo: { path: realpathSync("extensions/permission.ts") } })),
-    getActiveTools: () => [...registeredTools.keys()],
-    setActiveTools() {},
-    appendEntry() {},
-    events: { on() {}, emit() {} },
-  };
-  permission(pi);
-  const ctx = {
-    cwd: dirs.project,
-    mode: "tui",
-    hasUI: true,
-    ui: { notify() {}, select: async () => "Deny", custom: async () => "Deny" },
-    isProjectTrusted: () => false,
-  };
-  for (const fn of hooks.get("session_start") ?? []) fn({ reason: "startup" }, ctx);
-  t.after(() => {
-    for (const fn of hooks.get("session_shutdown") ?? []) fn({ reason: "exit" }, ctx);
-  });
-
-  const toolCall = async (toolName, input) => {
-    for (const fn of hooks.get("tool_call") ?? []) {
-      const res = await fn({ toolName, toolCallId: `id-${Math.random()}`, input }, ctx);
-      if (res !== undefined) return res;
-    }
-  };
-
-  const denied = await toolCall("sandbox_read", { path: "secret.txt" });
-  assert.equal(denied?.block, true);
-  assert.match(denied?.reason ?? "", /Sandbox policy denied read read access/);
-
-  const allowed = await toolCall("sandbox_read", { path: "public.txt" });
-  assert.equal(allowed, undefined);
 });
 
 test("userShell can route to bare and explicit custom policy types while rejecting transitive tool routes", () => {
@@ -3017,19 +2771,19 @@ test("user_bash routes through custom policy type to allow, deny, review, sandbo
 
   config("global", {
     defaultGroup: "entry",
-    reviewers: {
-      "shell.rev": { fallback: "deny" },
-    },
     groups: {
       altSb: {
         sandbox: { network: "deny", filesystem: { "./**": "allow" } },
       },
       entry: {
+        reviewerChains: {
+          shellReview: { "shell.rev": {} },
+        },
         userShell: "cmdGate",
         cmdGate: {
           "allow-cmd": "allow",
           "deny-cmd": "deny",
-          "review-cmd": "review",
+          "review-cmd": "shellReview",
           "bare-sb-cmd": "sandbox",
           "explicit-sb-cmd": "altSb.sandbox",
         },
@@ -3173,4 +2927,81 @@ test("omitted defaultGroup selects the first declared group and still enforces p
     () => loadPolicy(dirs.project, true),
     /project config loosens global policy for type "guarded"/,
   );
+});
+
+test("universal fallback key targeting same-type <group>.<type> behaves like inline rules", () => {
+  registerReviewer({
+    name: "fb.rev",
+    isLooseningGlobal: () => false,
+    review: () => ({ decision: "fallback" }),
+  });
+
+  // 1. sandbox.filesystem universal fallback "" preserves exactLiteral (hasExactLiteralReadAsk),
+  //    filesystemRoots with bare chain fallback, and specificity vs local rules.
+  config("global", {
+    defaultGroup: "entry",
+    groups: {
+      base: {
+        sandbox: {
+          filesystem: {
+            "./secret.txt": "ask",
+            "./deep/file.txt": "deny",
+            "": "review",
+          },
+          network: {
+            "exact.example.com": "allow",
+            "*.example.com": "deny",
+          },
+        },
+        tool: {
+          read: "sandbox",
+          write: "review",
+          bash: { "git status": "allow", "": "ask" },
+        },
+      },
+      entry: {
+        reviewerChains: {
+          review: { "fb.rev": {} },
+        },
+        tool: {
+          edit: "allow",
+          "": "base.tool",
+        },
+        sandbox: {
+          filesystem: {
+            "./**": "allow",
+            "": "base.sandbox",
+          },
+          network: {
+            "other.test": "allow",
+            "": "base.sandbox",
+          },
+        },
+      },
+    },
+  });
+
+  const delegated = loadPolicy(dirs.project, false);
+  const sb = delegated.defaultSandbox();
+  // Tool delegation via "" resolves bare "sandbox" and bare "review" in referencing group "entry".
+  assert.equal(delegated("read", { path: "a.txt" }), "entry.sandbox");
+  assert.equal(delegated("write", { path: "a.txt" }), "entry.review");
+  assert.equal(delegated("bash", { command: "git status" }), "allow");
+  assert.equal(delegated("bash", { command: "rm -rf /" }), "ask");
+  assert.equal(delegated("edit", { path: "a.txt" }), "allow");
+
+  // Sandbox filesystem delegation via "" preserves exactLiteral and specificity against "./**": "allow".
+  const secretPath = join(dirs.project, "secret.txt");
+  const deepPath = join(dirs.project, "deep", "file.txt");
+  assert.equal(sb.path([secretPath], true, "read"), "ask");
+  assert.equal(sb.hasExactLiteralReadAsk(secretPath), true);
+  assert.equal(sb.path([deepPath], true, "read"), "deny");
+  // Bare "review" in delegated "" fallback still emits "/" root in filesystemRoots and resolves to entry.review.
+  assert.ok(sb.filesystemRoots().includes("/"));
+  assert.equal(sb.path(["/outside-workspace"], true, "read"), "entry.review");
+
+  // Sandbox network delegation via "" preserves exact vs wildcard specificity.
+  assert.equal(sb.domain("exact.example.com"), "allow");
+  assert.equal(sb.domain("sub.example.com"), "deny");
+  assert.equal(sb.domain("other.test"), "allow");
 });

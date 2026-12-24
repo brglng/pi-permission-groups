@@ -2,14 +2,14 @@
   "allowProjectPolicyLooseningGlobal": false,
   "approvalTimeoutMs": 0,
   "defaultGroup": "default",
-  "reviewers": {
-    "pi2.nvim": {
-      "fallback": "ask"
-    }
-  },
   "groups": {
     "default": {
       "allowedEnvironmentVariables": ["SSH_AUTH_SOCK", "PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT"],
+      "reviewerChains": {
+        "review": {
+          "pi2.nvim": {}
+        }
+      },
       "tool": {
         "read": "sandbox",
         "write": "review",

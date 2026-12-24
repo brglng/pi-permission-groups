@@ -1,9 +1,11 @@
 {
-  "reviewers": {
-    "model-reviewer": null
-  },
   "groups": {
     "pi-permission-groups": {
+      "reviewerChains": {
+        "review": {
+          "pi2.nvim": {}
+        }
+      },
       "tool": {
         "grep": "sandbox",
         "find": "sandbox",

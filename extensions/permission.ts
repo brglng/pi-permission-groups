@@ -1333,8 +1333,8 @@ async function disposablePreview(guard: NativeGuard) {
   }
 }
 
-function isReviewTarget(action: string | undefined, _current?: Policy): action is "review" {
-  return action === "review";
+function isReviewTarget(action: string | undefined, current?: Policy): action is string {
+  return action !== undefined && Boolean(current?.reviewerChains.has(action));
 }
 
 function needsApprovalOrReview(action: string | undefined, current: Policy | undefined): boolean {
@@ -1377,45 +1377,21 @@ async function runReviewerChain(
   ctx: ReviewContext,
 ): Promise<ReviewChainResult> {
   const normalizedRequest: ReviewRequest = request.requestId ? request : { ...request, requestId: randomUUID() };
-  let current = startTarget === "review" ? activePolicy.reviewerEntry : startTarget;
-  if (current === undefined) return { decision: "ask" };
-  const visited = new Set<string>();
+  if (ctx.signal?.aborted) return { decision: "deny", reason: "Review cancelled." };
+  if (startTarget === "allow") return { decision: "allow" };
+  if (startTarget === "deny") return { decision: "deny" };
+  if (startTarget === "ask") return { decision: "ask" };
+  const resolvedTarget = activePolicy.resolveReviewerChain(startTarget);
+  const chain = resolvedTarget !== undefined ? activePolicy.reviewerChains.get(resolvedTarget) : undefined;
+  if (!chain) {
+    return { decision: "deny", reason: `Unknown reviewer chain ${JSON.stringify(startTarget)}.` };
+  }
   const registered = listReviewers();
   let lastFallbackReason: string | undefined;
   let lastFallbackReviewer: string | undefined;
-  while (true) {
+  for (const step of chain.steps) {
     if (ctx.signal?.aborted) return { decision: "deny", reason: "Review cancelled." };
-    if (current === "allow") return { decision: "allow" };
-    if (current === "deny") return { decision: "deny" };
-    if (current === "ask") {
-      return {
-        decision: "ask",
-        ...(lastFallbackReason ? { reason: lastFallbackReason, reviewer: lastFallbackReviewer } : {}),
-      };
-    }
-    if (current === "review") {
-      if (!activePolicy.reviewerEntry) {
-        return {
-          decision: "ask",
-          ...(lastFallbackReason ? { reason: lastFallbackReason, reviewer: lastFallbackReviewer } : {}),
-        };
-      }
-      current = activePolicy.reviewerEntry;
-      continue;
-    }
-    const compiled = activePolicy.reviewers.get(current);
-    if (!compiled) {
-      return {
-        decision: "route",
-        target: current,
-        targetType: activePolicy.targetType(current),
-        ...(lastFallbackReason ? { reason: lastFallbackReason, reviewer: lastFallbackReviewer } : {}),
-      };
-    }
-    if (visited.has(current)) {
-      return { decision: "deny", reviewer: current, reason: `Reviewer cycle detected at ${JSON.stringify(current)}.` };
-    }
-    visited.add(current);
+    const current = step.name;
     const definition = current === "pi2.nvim"
       ? pi2NvimReviewer
       : current === "model-reviewer"
@@ -1426,7 +1402,7 @@ async function runReviewerChain(
     }
     let outcome: ReviewOutcome;
     try {
-      outcome = await definition.review(compiled.config, normalizedRequest, ctx);
+      outcome = await definition.review(step.config, normalizedRequest, ctx);
     } catch (error) {
       return {
         decision: "deny",
@@ -1465,11 +1441,14 @@ async function runReviewerChain(
         lastFallbackReason = outcome.reason.trim();
         lastFallbackReviewer = current;
       }
-      current = compiled.fallback;
       continue;
     }
     return { decision: "deny", reviewer: current, reason: `Reviewer ${JSON.stringify(current)} returned an invalid decision.` };
   }
+  return {
+    decision: "ask",
+    ...(lastFallbackReason ? { reason: lastFallbackReason, reviewer: lastFallbackReviewer } : {}),
+  };
 }
 
 export async function authorizeSocksListener(endpoint: string, tool: string, cwd: string, policy: Policy,
@@ -1496,48 +1475,31 @@ export async function authorizeSocksListener(endpoint: string, tool: string, cwd
   if (!currentDecision) return;
   const initialVersion = currentDecision.version;
   let once: { version: string; key: string; action: string } | undefined;
-  let routedSandbox: string | undefined;
   let reviewNote: ReviewNote | undefined;
-  const seenRoutes = new Set<string>();
-  while (isReviewTarget(currentDecision.action, policy)) {
+  if (isReviewTarget(currentDecision.action, policy)) {
     if (!reviewAction) {
       onDecision?.("deny", "error", { selection: currentDecision.selection, target: currentDecision.action });
       return;
     }
     const reviewed = await reviewAction(currentDecision.action, currentDecision.selection);
     if (reviewed.decision === "allow") {
-      const latest = await decision(routedSandbox);
+      const latest = await decision();
       if (!latest || latest.version !== initialVersion || latest.action !== currentDecision.action) {
         onDecision?.("deny", "error", { selection: currentDecision.selection, target: currentDecision.action });
         return;
       }
       once = { version: initialVersion, key: latest.key ?? "", action: latest.action };
       onDecision?.("allow", "reviewer", { reviewer: reviewed.reviewer, reason: reviewed.reason, selection: currentDecision.selection, target: currentDecision.action });
-      break;
-    }
-    if (reviewed.decision === "deny") {
+    } else if (reviewed.decision === "deny") {
       onDecision?.("deny", "reviewer", { reviewer: reviewed.reviewer, reason: reviewed.reason, selection: currentDecision.selection, target: currentDecision.action });
       return;
-    }
-    if (reviewed.decision === "ask") {
+    } else if (reviewed.decision === "ask") {
       if (reviewed.reason) reviewNote = { reviewer: reviewed.reviewer, reason: reviewed.reason };
       currentDecision = { ...currentDecision, action: "ask" };
-      break;
+    } else {
+      onDecision?.("deny", "error", { selection: currentDecision.selection, target: currentDecision.action });
+      return;
     }
-    if (reviewed.decision === "route" && reviewed.targetType === "sandbox" && !seenRoutes.has(reviewed.target)) {
-      if (reviewed.reason) reviewNote = { reviewer: reviewed.reviewer, reason: reviewed.reason };
-      seenRoutes.add(reviewed.target);
-      routedSandbox = reviewed.target;
-      const next = await decision(routedSandbox);
-      if (!next || next.version !== initialVersion) {
-        onDecision?.("deny", "error", { selection: currentDecision.selection, target: reviewed.target });
-        return;
-      }
-      currentDecision = next;
-      continue;
-    }
-    onDecision?.("deny", "error", { selection: currentDecision.selection, target: currentDecision.action });
-    return;
   }
   if (!once) {
     if (currentDecision.action === "ask" && currentDecision.scope && currentDecision.key && !currentDecision.granted) {
@@ -1548,7 +1510,7 @@ export async function authorizeSocksListener(endpoint: string, tool: string, cwd
         onDecision?.("deny", "ask", { selection: currentDecision.selection, target: currentDecision.action });
         return;
       }
-      const latest = await decision(routedSandbox);
+      const latest = await decision();
       if (!latest || !needsApprovalOrReview(latest.action, policy) || latest.key !== key || latest.version !== version) {
         onDecision?.("deny", "error", { selection: currentDecision.selection, target: currentDecision.action });
         return;
@@ -1559,7 +1521,7 @@ export async function authorizeSocksListener(endpoint: string, tool: string, cwd
           onDecision?.("deny", "error", { selection: currentDecision.selection, target: currentDecision.action });
           return;
         }
-        const acknowledged = await decision(routedSandbox);
+        const acknowledged = await decision();
         if (acknowledged?.version !== version || acknowledged.key !== key || !acknowledged.granted) {
           onDecision?.("deny", "error", { selection: currentDecision.selection, target: currentDecision.action });
           return;
@@ -1576,7 +1538,7 @@ export async function authorizeSocksListener(endpoint: string, tool: string, cwd
   // Grant-only updates preserve the version. Any policy revision invalidates
   // the destination decision even if the listener rule did not change.
   return async () => {
-    const latest = await decision(routedSandbox);
+    const latest = await decision();
     return latest?.version === initialVersion && (allowed(latest.action) || latest.granted ||
       (once !== undefined && latest.action === once.action && (latest.key ?? "") === once.key && latest.version === once.version));
   };
@@ -1755,14 +1717,11 @@ export default function permission(pi: ExtensionAPI) {
     request: ReviewRequest,
     ctx: ExtensionContext | undefined,
     signal?: AbortSignal,
-    reevaluateSandbox?: (sandboxName: string) => string,
+    _reevaluateSandbox?: (sandboxName: string) => string,
     internal?: Record<string, unknown>,
   ): Promise<{ outcome: "allow" | "ask"; reason?: string; reviewer?: string; applied?: boolean; appliedResult?: { content: { type: "text"; text: string }[]; details?: unknown } } | { outcome: "deny"; reason?: string; reviewer?: string }> {
-    let action = initialAction;
-    let lastReason: string | undefined;
-    let lastReviewer: string | undefined;
-    const seenRoutes = new Set<string>();
-    while (isReviewTarget(action, current)) {
+    const action = initialAction;
+    if (isReviewTarget(action, current)) {
       const res = await runReviewerChain(current, action, request, makeReviewContext(ctx, request.cwd, signal, internal));
       if (res.decision === "allow") {
         return { outcome: "allow", reason: res.reason, reviewer: res.reviewer, applied: res.applied, appliedResult: res.appliedResult };
@@ -1773,27 +1732,32 @@ export default function permission(pi: ExtensionAPI) {
       if (res.decision === "ask") {
         return {
           outcome: "ask",
-          ...(res.reason ? { reason: res.reason, reviewer: res.reviewer } : lastReason ? { reason: lastReason, reviewer: lastReviewer } : {}),
+          ...(res.reason ? { reason: res.reason, reviewer: res.reviewer } : {}),
         };
       }
-      if (res.decision === "route" && res.targetType === "sandbox" && reevaluateSandbox && !seenRoutes.has(res.target)) {
-        if (res.reason) {
-          lastReason = res.reason;
-          lastReviewer = res.reviewer;
-        }
-        seenRoutes.add(res.target);
-        action = reevaluateSandbox(res.target);
-        continue;
-      }
-      return { outcome: "deny", reason: `Reviewer fallback target ${JSON.stringify(res.target)} is not supported for ${request.kind}.` };
+      return { outcome: "deny" };
     }
     if (action === "allow") return { outcome: "allow" };
-    if (action === "ask") return { outcome: "ask", ...(lastReason ? { reason: lastReason, reviewer: lastReviewer } : {}) };
+    if (action === "ask") return { outcome: "ask" };
     return { outcome: "deny" };
   }
 
   function syncModelReviewerWidget(ctx: ExtensionContext | undefined, activePolicy: Policy | undefined): void {
-    const compiled = activePolicy?.reviewers.get("model-reviewer")?.config as ModelReviewerConfig | undefined;
+    let compiled: ModelReviewerConfig | undefined;
+    if (activePolicy) {
+      for (const chain of activePolicy.reviewerChains.values()) {
+        for (const step of chain.steps) {
+          if (step.name === "model-reviewer") {
+            const cfg = step.config as ModelReviewerConfig;
+            if (!cfg.widgetAutoHide) {
+              compiled = cfg;
+              break;
+            }
+          }
+        }
+        if (compiled) break;
+      }
+    }
     if (ctx?.hasUI && compiled && !compiled.widgetAutoHide) {
       const reviewCtx = makeReviewContext(ctx, ctx.cwd);
       modelReviewerWidget.idle(reviewCtx, resolveModelReviewerDisplayModel(reviewCtx, compiled));
@@ -2545,25 +2509,6 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
           shellTarget = "ask";
           break;
         }
-        if (res.decision === "route" && !seenShellRoutes.has(res.target)) {
-          if (res.reason) shellReviewNote = { reviewer: res.reviewer, reason: res.reason };
-          if (res.targetType === "sandbox") {
-            seenShellRoutes.add(res.target);
-            shellTarget = res.target;
-            break;
-          }
-          if (res.targetType === "userShell") {
-            seenShellRoutes.add(res.target);
-            const next = current.evaluateTarget(res.target, {}, { referencingGroup: current.defaultGroup });
-            if (!next) throw shellError(res.target);
-            shellTarget = next.target;
-            continue;
-          }
-          if (res.targetType && res.targetType !== "tool") {
-            shellTarget = res.target;
-            continue;
-          }
-        }
         throw shellError(shellTarget);
       }
       const targetType = current.targetType(shellTarget);
@@ -2586,7 +2531,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
         }
         if (!next) throw shellError(shellTarget);
         if (next.isTerminal) {
-          if (next.target === "allow" || next.target === "deny" || next.target === "ask" || next.target === "review") {
+          if (next.target === "allow" || next.target === "deny" || next.target === "ask" || isReviewTarget(next.target, current)) {
             shellTarget = next.target;
             continue;
           }
@@ -3353,12 +3298,14 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
           if (request.scope && !candidate) return;
           const isPi2 = ctx.mode === "rpc" && Boolean(process.env.PI_NVIM_SCOPE_FILE);
           const fileReview = request.tool === "write" || request.tool === "edit";
-          if (fileReview && request.pi2DiffReview === true && request.reviewTarget !== undefined && policy?.reviewers.has("pi2.nvim")) {
+          const hasPi2Reviewer = (p: Policy | undefined) =>
+            p !== undefined && [...p.reviewerChains.values()].some((chain) => chain.steps.some((step) => step.name === "pi2.nvim"));
+          if (fileReview && request.pi2DiffReview === true && request.reviewTarget !== undefined && hasPi2Reviewer(policy)) {
             if (transitionClosed) return;
             const previewPath = reviewPath(request.tool as DiffTool, request.input);
             if (request.scope?.kind !== "tool" || !candidate || !previewPath || !isAbsolute(previewPath) ||
                 nativeAbsolutePath(request.cwd, previewPath) === request.reviewTarget) return;
-            const reviewed = await runReviewerChain(policy, "pi2.nvim", {
+            const reviewed = await pi2NvimReviewer.review({}, {
               kind: "tool",
               cwd: request.cwd,
               tool: request.tool,
@@ -3377,7 +3324,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
             if (reviewed.decision === "allow") return "Allow";
             if (reviewed.decision === "deny") return reviewed.reason ? { denialReason: reviewed.reason } : undefined;
             // Fallback to "ask" falls through to selectPermission below.
-          } else if (isPi2 && fileReview && request.pi2DiffReview === true && policy?.reviewers.has("pi2.nvim")) {
+          } else if (isPi2 && fileReview && request.pi2DiffReview === true && hasPi2Reviewer(policy)) {
             if (transitionClosed) return;
             // The child sends an unscoped generic request only for a replacement
             // whose applicable sandbox is explicitly off.
@@ -3882,10 +3829,9 @@ Registered parameter schema for ${alias}: ${schema}`;
       }
       return rejected(`Permission policy failed for ${toolName}.`);
     }
-    const seenToolRoutes = new Set<string>();
     let toolReviewNote: ReviewNote | undefined;
     let pi2DiffReview = false;
-    while (isReviewTarget(action, loaded)) {
+    if (isReviewTarget(action, loaded)) {
       let rawDirectDenial: string | undefined;
       const directDiffReview = !isChild && ctx.hasUI && path !== undefined
         ? async (): Promise<ReviewOutcome> => {
@@ -4004,69 +3950,10 @@ Registered parameter schema for ${alias}: ${schema}`;
       if (reviewed.decision === "ask") {
         if (reviewed.reason) toolReviewNote = { reviewer: reviewed.reviewer, reason: reviewed.reason };
         action = "ask";
-        break;
+      } else {
+        emitToolDecision("deny", "error", { reason: `Reviewer chain returned an unsupported decision for ${toolName}.` });
+        return rejected(`Reviewer chain returned an unsupported decision for ${toolName}.`);
       }
-      if (reviewed.decision === "route" && !seenToolRoutes.has(reviewed.target)) {
-        if (reviewed.reason) toolReviewNote = { reviewer: reviewed.reviewer, reason: reviewed.reason };
-        seenToolRoutes.add(reviewed.target);
-        if (loaded!.sandboxTargets().has(reviewed.target)) {
-          if (tool && !supportsSandboxRoute()) return unavailableSandboxRoute(reviewed.target);
-          try {
-            const reauthorized = await authorizeFilesystemGuard?.(reviewed.target);
-            if (reauthorized) {
-              emitToolDecision("deny", "policy", { reviewer: reviewed.reviewer, reason: reauthorized.reason, target: reviewed.target });
-              return reauthorized;
-            }
-            await guard?.check();
-            await checkVersion();
-            const permitted = await permit(true, undefined, true, reviewed.target);
-            if (permitted === undefined) emitToolDecision("allow", "reviewer", { reviewer: reviewed.reviewer, reason: reviewed.reason, target: reviewed.target });
-            return permitted;
-          } catch (error) {
-            const msg = error instanceof Error ? error.message : `Sandbox policy failed for ${toolName}.`;
-            emitToolDecision("deny", "error", { reason: msg });
-            return rejected(msg);
-          }
-        }
-        if (reviewed.targetType === "tool") {
-          const next = loaded!.evaluateTarget(reviewed.target, { tool: toolName, input: stockInput }, { session: state.rules, referencingGroup: loaded!.defaultGroup });
-          action = next?.target ?? "ask";
-          if (action === "allow") {
-            await guard?.check();
-            await checkVersion();
-            const permitted = await permit(true);
-            if (permitted === undefined) emitToolDecision("allow", "policy", { target: reviewed.target });
-            return permitted;
-          }
-          if (action === "deny") {
-            emitToolDecision("deny", "policy", { target: reviewed.target, reason: `Permission policy denied ${toolName}.` });
-            return rejected(`Permission policy denied ${toolName}.`);
-          }
-          if (action === "sandbox" || loaded!.sandboxTargets().has(action)) {
-            if (tool && !supportsSandboxRoute()) return unavailableSandboxRoute(action);
-            try {
-              const selectedTarget = loaded!.sandboxTargets().has(action) ? action : undefined;
-              const reauthorized = await authorizeFilesystemGuard?.(selectedTarget);
-              if (reauthorized) {
-                emitToolDecision("deny", "policy", { reason: reauthorized.reason, target: action });
-                return reauthorized;
-              }
-              await guard?.check();
-              await checkVersion();
-              const permitted = await permit(true, undefined, true, selectedTarget);
-              if (permitted === undefined) emitToolDecision("allow", "policy", { target: action });
-              return permitted;
-            } catch (error) {
-              const msg = error instanceof Error ? error.message : `Sandbox policy failed for ${toolName}.`;
-              emitToolDecision("deny", "error", { reason: msg });
-              return rejected(msg);
-            }
-          }
-          continue;
-        }
-      }
-      emitToolDecision("deny", "error", { reason: `Reviewer fallback target ${JSON.stringify(reviewed.target)} is not supported for ${toolName}.` });
-      return rejected(`Reviewer fallback target ${JSON.stringify(reviewed.target)} is not supported for ${toolName}.`);
     }
 
     if (!canRequestApproval(ctx, state)) {
