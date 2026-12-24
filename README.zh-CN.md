@@ -11,7 +11,7 @@
 
 - **极为精细且自由度极高的策略规则与组回退：** 将内置默认策略、全局策略、受信任项目策略与临时会话规则自由组合；支持按工具名、按参数模式、按沙箱资源在任意层级委派与回退具名权限组，并跨分支按具体程度裁决。
 - **操作系统级沙箱与模型主动重试：** 基于 macOS Seatbelt 或 Linux bubblewrap，隔离 Agent 的 Shell 与搜索工具以及手动执行的 `!` / `!!` 命令。启用沙箱强制执行时，遇到路径受限或需要改用沙箱别名不会终止当前轮次，而是返回结构化诊断与重试引导，使模型可以携带显式 `filesystemAccess` 沙箱权限参数或改用对应的 `sandbox_*` 工具主动重试。
-- **审查器链与内置自动模型审查器：** 在每个权限组内（`groups.<groupName>.reviewerChains`）声明多条不可变的具名[审查器链](#审查器reviewers)（按配置顺序回退并最终落到 `"ask"`，支持 `"^"`/`"$"` 链式组合），并在策略规则中以 `<chain>` 或 `<group>.<chain>` 引用；内置 `"default.review"` 链与故障关闭的自动模型审查器 [`model-reviewer`](#内置-model-reviewer)（支持普通对话模型与 Pi 决策/分类模型、脱敏审计日志及实时状态展示）。
+- **审查器链与内置自动模型审查器：** 在每个权限组内（`groups.<groupName>.reviewerChains`）声明多条不可变的具名[审查器链](#审查器reviewers)（按配置顺序回退并最终落到 `"ask"`，支持 `"^"`/`"$"` 链式组合），并在策略规则中以 `<chain>` 或 `<group>.<chain>` 引用；内置 `"default.review"` 链与故障关闭的自动模型审查器 [`ai-reviewer`](#内置-ai-reviewer)（支持普通对话模型与 Pi 决策/分类模型、脱敏审计日志及实时状态展示）。
 - **交互式审批与 `pi2.nvim` 集成：** 可在 Pi 的 TUI 中直接审批、将子 Agent 的审批请求转发给父会话，或在 [pi2.nvim](#pi2nvim-集成) 中原生审查文件差异与审批浮窗。
 - **通过 API 扩展：** 第三方扩展可通过[第三方扩展 API](docs/extension-api.zh-CN.md) 注册自定义策略类型、不可变权限组、自定义审查器和 `/permission-groups` 子命令，并查询实时策略/强制执行状态或订阅终结裁决事件。
 
@@ -251,7 +251,7 @@
 | `userShell yolo\|enforce` | 让手动执行的 `!` / `!!` 命令在沙箱外运行。 |
 | `sandbox yolo\|enforce` | 同时关闭文件系统和网络两层沙箱。 |
 | `yolo\|enforce` | 同时关闭全部三层。 |
-| `model-reviewer [audit]` | 打开脱敏后的 `model-reviewer` 审计日志（TUI 中为可滚动浮层，`pi2.nvim` 下在 Neovim 中打开）。 |
+| `ai-reviewer [audit]` | 打开脱敏后的 `ai-reviewer` 审计日志（TUI 中为可滚动浮层，`pi2.nvim` 下在 Neovim 中打开）。 |
 
 切回 `enforce` 会恢复对应层的强制执行，并保留已有的会话规则和会话授权。
 
@@ -599,7 +599,7 @@ Pi 可能会在一批工具调用实际开始前就先把它们全部批准。
     "work": {
       "reviewerChains": {
         "aiReview": {
-          "model-reviewer": {
+          "ai-reviewer": {
             "model": "openrouter/~typesafe/jev-latest"
           },
           "$": "review"
@@ -619,11 +619,11 @@ Pi 可能会在一批工具调用实际开始前就先把它们全部批准。
 - **链组合（`"^"` 与 `"$"`）：** 在任意审查器链中，`"^": "<chain>"` 可将另一条可见链前置拼接到当前链之前，`"$": "<chain>"` 可将其追加拼接到当前链之后（支持裸名 `"<chain>"` 与显式 `"<group>.<chain>"`；环引用与未知链名会报错）。
 - **命名空间与不可变性：** 审查器链归属于各组的命名空间（`<group>.<chain>`），链名不能与内置终结动作（`allow`、`deny`、`ask`、`allowRead`）、策略类型（`<type>`）或 `"allowedEnvironmentVariables"` / `"reviewerChains"` 冲突；审查器本身仍处于独立的全局命名空间。组及其审查器链跨层不可变；内置/注册审查器与全局审查器链对项目配置均可见。
 - **单次授权与故障关闭：** 审查器只能单次放行、拒绝（可选附理由）或回退，绝不能授予会话级授权。未捕获的审查器异常一律故障关闭（`deny`）。
-- **项目规则与 `allowProjectPolicyLooseningGlobal`：** 受信任的项目配置可在项目组内声明 `reviewerChains` 并在项目规则中引用。当 `"allowProjectPolicyLooseningGlobal"` 为 `false` 时，指向审查器链的项目规则在具体程度打平时仅在满足以下条件时胜出：（1）不比竞争的全局规则更宽松（`deny` > `ask` > 审查器链 > 路由 > `allow`）；（2）若竞争的全局规则同样指向某条审查器链，项目链包含的审查器数量必须不超过全局链、按相同相对顺序出现在全局链中，且每个对应审查器通过 `isLooseningGlobal` 判定均未放宽全局配置（未实现 `isLooseningGlobal` 的审查器按故障关闭视为放宽）。
+- **项目规则与 `allowProjectPolicyLooseningGlobal`：** 受信任的项目配置可在项目组内声明 `reviewerChains` 并在项目规则中引用。当 `"allowProjectPolicyLooseningGlobal"` 为 `false` 时，指向审查器链的项目规则在具体程度打平时仅在满足以下条件时胜出：（1）不比竞争的全局规则更宽松（`deny` > `ask` > 审查器链 > 路由 > `allow`）；（2）若竞争的全局规则同样指向某条审查器链，项目链必须与全局链包含完全相同的审查器且顺序一致，且每个对应审查器通过 `isLooseningGlobal` 判定均未放宽全局配置（未实现 `isLooseningGlobal` 的审查器按故障关闭视为放宽）。
 
-### 内置 `model-reviewer`
+### 内置 `ai-reviewer`
 
-`model-reviewer` 是内置的故障关闭（fail-closed）AI 审查器，支持直接调用普通对话模型（chat）或 Pi 决策模型（`classifier`），完全不暴露工具调用，并基于当前会话提取的不可信证据（最近一条原始用户消息、当前轮次工具调用与相关工具结果；不采信 Agent 压缩摘要和助手正文）做出裁决。
+`ai-reviewer` 是内置的故障关闭（fail-closed）AI 审查器，支持直接调用普通对话模型（chat）或 Pi 决策模型（`classifier`），完全不暴露工具调用，并基于当前会话提取的不可信证据（最近一条原始用户消息、当前轮次工具调用与相关工具结果；不采信 Agent 压缩摘要和助手正文）做出裁决。
 
 | 配置项 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
@@ -641,10 +641,10 @@ Pi 可能会在一批工具调用实际开始前就先把它们全部批准。
 | `widgetAutoHide` | `boolean` | `false` | 空闲时是否自动隐藏编辑器上方 Widget；默认 `false`（保持显示为 `idle`）。 |
 | `widgetIdleDelayMs` | `number` | `8000` | 审批完成后延迟多少毫秒回到 `idle` 状态（当 `widgetAutoHide` 为 `true` 时改为隐藏）；`0` 表示保持显示上次审批结果。 |
 | `auditEnabled` | `boolean` | `true` | 是否写入脱敏 JSONL 审计日志（权限 `0o600`）。 |
-| `auditFile` | `string` | `~/.pi/agent/extensions/pi-permission-groups/model-reviewer-audit.jsonl` | 自定义审计日志路径。 |
+| `auditFile` | `string` | `~/.pi/agent/extensions/pi-permission-groups/ai-reviewer-audit.jsonl` | 自定义审计日志路径。 |
 
 - **展示方式：** 在 Pi TUI 中，编辑器上方 Widget 会实时以淡字和分色状态显示目标、理由与状态，工具调用的审批结果通过 `pi.registerToolRenderer` 直接附着在工具输出下方（可随 `pi-tidy` 等折叠插件一并收起，且不污染发给主模型的上下文）。在 `pi2.nvim` 中通过普通 `ui.notify` 通知展示审批结果。
-- **审计查看：** 运行 `/permission-groups model-reviewer` 或 `/permission-groups model-reviewer audit` 查看最近的脱敏审计记录。
+- **审计查看：** 运行 `/permission-groups ai-reviewer` 或 `/permission-groups ai-reviewer audit` 查看最近的脱敏审计记录。
 
 ## pi2.nvim 集成
 
@@ -667,7 +667,7 @@ Pi 可能会在一批工具调用实际开始前就先把它们全部批准。
 
 ## 第三方扩展 API
 
-第三方 Pi 扩展可以注册自定义策略类型、每个扩展最多一个不可变组、自定义审查器以及 `/permission-groups` 子命令，并可评估生效策略或订阅终结裁决事件。完整 API 说明与示例请参阅 [docs/extension-api.zh-CN.md](docs/extension-api.zh-CN.md)。
+第三方 Pi 扩展可以注册自定义策略类型、多个不可变组、自定义审查器以及 `/permission-groups` 子命令，并可评估生效策略或订阅终结裁决事件。完整 API 说明与示例请参阅 [docs/extension-api.zh-CN.md](docs/extension-api.zh-CN.md)。
 
 ## 更新日志与许可证
 
@@ -677,4 +677,4 @@ Pi 可能会在一批工具调用实际开始前就先把它们全部批准。
 
 - 感谢 [`carderne/pi-sandbox`](https://github.com/carderne/pi-sandbox)，本扩展参考了其在 Pi 中集成操作系统级沙箱的实现。
 - 感谢 [`carderne/sandbox-runtime`](https://github.com/carderne/sandbox-runtime) 作为 `@brglng/sandbox-runtime` 所基于的上游操作系统级沙箱运行时。
-- 感谢 [`@erichll/pi-auto-review`](https://github.com/erichll/pi-packages/tree/main/packages/pi-auto-review)，本扩展参考了其实现来设计内置 `model-reviewer`（包括不可信证据构建、严格 JSON 裁决解析、脱敏审计日志以及审批状态展示）。
+- 感谢 [`@erichll/pi-auto-review`](https://github.com/erichll/pi-packages/tree/main/packages/pi-auto-review)，本扩展参考了其实现来设计内置 `ai-reviewer`（包括不可信证据构建、严格 JSON 裁决解析、脱敏审计日志以及审批状态展示）。

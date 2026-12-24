@@ -2,7 +2,7 @@
 
 **English** | [简体中文](extension-api.zh-CN.md) · [Back to README](../README.md)
 
-Third-party Pi extensions can register custom policy types, one immutable group per extension, custom reviewers, and `/permission-groups` subcommands so users can configure them in global and project `permission-groups.json` files alongside built-in `tool`, `userShell`, and `sandbox` policies.
+Third-party Pi extensions can register custom policy types, immutable groups, custom reviewers, and `/permission-groups` subcommands so users can configure them in global and project `permission-groups.json` files alongside built-in `tool`, `userShell`, and `sandbox` policies.
 
 ## Table of Contents
 
@@ -21,7 +21,7 @@ import {
   registerType,
   registerTypes,
   registerGroup,
-  createRegistrar,
+  registerGroups,
 } from "@brglng/pi-permission-groups/api";
 
 export default function myExtension(_pi: ExtensionAPI) {
@@ -49,27 +49,26 @@ export default function myExtension(_pi: ExtensionAPI) {
     },
   });
 
-  // An extension may register only one group (enforced via owner / createRegistrar).
-  const registrar = createRegistrar("my-extension");
-  registrar.registerGroup("myext", {
+  // Register one or more immutable groups for your extension.
+  registerGroup("myext", {
     mcp: { "github:": "allow", "": "ask" },
   });
 }
 ```
 
-Use `registerTypes([...])` to register multiple policy types atomically. `registerGroup(name, definition, { owner })` requires a non-empty string or symbol `owner` (or use `createRegistrar(owner)`), enforcing at most one group per extension. Registered definitions are cloned and frozen on registration; inspect them via `listTypes()` and `listGroups()`, which return frozen snapshots.
+Use `registerTypes([...])` to register multiple policy types atomically and `registerGroups({ ... })` to register multiple groups atomically. Registered definitions are cloned and frozen on registration; inspect them via `listTypes()` and `listGroups()`, which return frozen snapshots.
 
 ## Registration via `pi.events`
 
 If your extension does not import `@brglng/pi-permission-groups/api` directly, use Pi's event bus:
 
-- **Initial registration:** Listen for `"pi-permission-groups:ready"` (emitted once on the first `session_start` before policy loading), which passes `{ registerType, registerTypes, registerGroup, registerReviewer, registerReviewers, listReviewers, registerSlashCommand, registerSlashCommands, listSlashCommands, review, createRegistrar, getActivePolicy, getEnforcement, getLiveEnforcement, isTypeEnforced }`. Using `"pi-permission-groups:ready"` avoids extension load-order dependencies.
-- **Post-`ready` / late registration:** Emit `"pi-permission-groups:register"` after `"pi-permission-groups:ready"` has fired with `{ owner?: string | symbol, types?: PolicyTypeDefinition[], reviewers?: ReviewerDefinition[], slashCommands?: SlashCommandDefinition[], group?: { name: string, definition: PolicyGroupInput } }` (`owner` is required whenever `group` is provided); the active policy is reloaded automatically (and rolled back if validation fails).
+- **Initial registration:** Listen for `"pi-permission-groups:ready"` (emitted once on the first `session_start` before policy loading), which passes `{ registerType, registerTypes, registerGroup, registerGroups, registerReviewer, registerReviewers, listReviewers, registerSlashCommand, registerSlashCommands, listSlashCommands, review, getActivePolicy, getEnforcement, getLiveEnforcement, isTypeEnforced }`. Using `"pi-permission-groups:ready"` avoids extension load-order dependencies.
+- **Post-`ready` / late registration:** Emit `"pi-permission-groups:register"` after `"pi-permission-groups:ready"` has fired with `{ types?: PolicyTypeDefinition[], reviewers?: ReviewerDefinition[], slashCommands?: SlashCommandDefinition[], groups?: Record<string, PolicyGroupInput> }`; the active policy is reloaded automatically (and rolled back if validation fails).
 - **Terminal decision observation:** Listen for `"pi-permission-groups:decision"` on `pi.events` to receive frozen `PermissionDecisionEvent` payloads (`{ requestId, kind, cwd, decision: "allow" | "deny", source: "policy" | "session-grant" | "reviewer" | "ask" | "error", tool?, toolCallId?, path?, access?, host?, socketPath?, endpoint?, command?, selection?, reviewer?, reason?, matchedPolicy?, timestamp }`) for every terminal permission decision.
 
 ## Registering and Invoking Reviewers
 
-An extension can register one or more reviewers via `registerReviewer(definition)` / `registerReviewers(definitions)` (also on `createRegistrar(owner)` and `"pi-permission-groups:register"`). Reviewer names occupy a separate namespace from policy targets and reviewer chains (only `"^"`, `"$"`, and prototype keys are reserved):
+An extension can register one or more reviewers via `registerReviewer(definition)` / `registerReviewers(definitions)` (also on `"pi-permission-groups:register"`). Reviewer names occupy a separate namespace from policy targets and reviewer chains (only `"^"`, `"$"`, and prototype keys are reserved):
 
 ```ts
 import { registerReviewer, review } from "@brglng/pi-permission-groups/api";

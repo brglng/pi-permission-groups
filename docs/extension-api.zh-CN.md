@@ -2,7 +2,7 @@
 
 [English](extension-api.md) | **简体中文** · [返回 README](../README.zh-CN.md)
 
-第三方 Pi 扩展可以注册自定义的策略类型（type）、每个扩展最多一个不可变的组（group）、自定义审查器以及 `/permission-groups` 子命令，使用户可以在全局和项目 `permission-groups.json` 中与内置的 `tool`、`userShell`、`sandbox` 策略统一配置。
+第三方 Pi 扩展可以注册自定义的策略类型（type）、多个不可变的组（group）、自定义审查器以及 `/permission-groups` 子命令，使用户可以在全局和项目 `permission-groups.json` 中与内置的 `tool`、`userShell`、`sandbox` 策略统一配置。
 
 ## 目录
 
@@ -21,7 +21,7 @@ import {
   registerType,
   registerTypes,
   registerGroup,
-  createRegistrar,
+  registerGroups,
 } from "@brglng/pi-permission-groups/api";
 
 export default function myExtension(_pi: ExtensionAPI) {
@@ -49,27 +49,26 @@ export default function myExtension(_pi: ExtensionAPI) {
     },
   });
 
-  // 每个扩展仅允许注册一个组（通过 owner / createRegistrar 强制限制）。
-  const registrar = createRegistrar("my-extension");
-  registrar.registerGroup("myext", {
+  // 可为扩展注册一个或多个不可变组。
+  registerGroup("myext", {
     mcp: { "github:": "allow", "": "ask" },
   });
 }
 ```
 
-使用 `registerTypes([...])` 可原子化地批量注册多个策略类型。`registerGroup(name, definition, { owner })` 必须传入非空字符串或 `symbol` 类型的 `owner`（或使用 `createRegistrar(owner)`），以强制限制每个扩展最多注册一个组。已注册的定义会在注册时被深拷贝并冻结；可通过 `listTypes()` 和 `listGroups()` 读取只读快照。
+使用 `registerTypes([...])` 可原子化地批量注册多个策略类型，使用 `registerGroups({ ... })` 可原子化地批量注册多个组。已注册的定义会在注册时被深拷贝并冻结；可通过 `listTypes()` 和 `listGroups()` 读取只读快照。
 
 ## 通过 `pi.events` 注册
 
 如果不直接导入 `@brglng/pi-permission-groups/api`，也可以通过 Pi 的事件总线注册：
 
-- **初始注册：** 监听 `"pi-permission-groups:ready"`（会在首次 `session_start` 加载策略前触发一次），回调参数提供 `{ registerType, registerTypes, registerGroup, registerReviewer, registerReviewers, listReviewers, registerSlashCommand, registerSlashCommands, listSlashCommands, review, createRegistrar, getActivePolicy, getEnforcement, getLiveEnforcement, isTypeEnforced }`。使用 `"pi-permission-groups:ready"` 可避免扩展加载顺序依赖。
-- **就绪后 / 延迟注册：** 在 `"pi-permission-groups:ready"` 触发后发射 `"pi-permission-groups:register"`，传入 `{ owner?: string | symbol, types?: PolicyTypeDefinition[], reviewers?: ReviewerDefinition[], slashCommands?: SlashCommandDefinition[], group?: { name: string, definition: PolicyGroupInput } }`（注册 `group` 时必须提供 `owner`）；生效中的策略会自动重新加载（校验失败时自动回滚）。
+- **初始注册：** 监听 `"pi-permission-groups:ready"`（会在首次 `session_start` 加载策略前触发一次），回调参数提供 `{ registerType, registerTypes, registerGroup, registerGroups, registerReviewer, registerReviewers, listReviewers, registerSlashCommand, registerSlashCommands, listSlashCommands, review, getActivePolicy, getEnforcement, getLiveEnforcement, isTypeEnforced }`。使用 `"pi-permission-groups:ready"` 可避免扩展加载顺序依赖。
+- **就绪后 / 延迟注册：** 在 `"pi-permission-groups:ready"` 触发后发射 `"pi-permission-groups:register"`，传入 `{ types?: PolicyTypeDefinition[], reviewers?: ReviewerDefinition[], slashCommands?: SlashCommandDefinition[], groups?: Record<string, PolicyGroupInput> }`；生效中的策略会自动重新加载（校验失败时自动回滚）。
 - **终结裁决事件广播：** 监听 `pi.events` 上的 `"pi-permission-groups:decision"`，可接收每次终结权限裁决的只读 `PermissionDecisionEvent` 载荷（`{ requestId, kind, cwd, decision: "allow" | "deny", source: "policy" | "session-grant" | "reviewer" | "ask" | "error", tool?, toolCallId?, path?, access?, host?, socketPath?, endpoint?, command?, selection?, reviewer?, reason?, matchedPolicy?, timestamp }`）。
 
 ## 注册与调用审查器
 
-扩展可通过 `registerReviewer(definition)` / `registerReviewers(definitions)` 注册一个或多个审查器（`createRegistrar(owner)` 与 `"pi-permission-groups:register"` 同样支持）。审查器名称与策略目标、审查器链分属不同命名空间（仅 `"^"`、`"$"` 与原型键为保留名）：
+扩展可通过 `registerReviewer(definition)` / `registerReviewers(definitions)` 注册一个或多个审查器（`"pi-permission-groups:register"` 同样支持）。审查器名称与策略目标、审查器链分属不同命名空间（仅 `"^"`、`"$"` 与原型键为保留名）：
 
 ```ts
 import { registerReviewer, review } from "@brglng/pi-permission-groups/api";

@@ -26,7 +26,7 @@
 - [审查器链配置项（`groups.<groupName>.reviewerChains.<chainName>`）](#审查器链配置项groupsgroupnamereviewerchainschainname)
   - [特殊组合键（`^` 与 `$`）](#特殊组合键-与-)
   - [内置 `pi2.nvim`](#内置-pi2nvim)
-  - [内置 `model-reviewer`](#内置-model-reviewer)
+  - [内置 `ai-reviewer`](#内置-ai-reviewer)
   - [第三方审查器](#第三方审查器)
 - [动作、目标与判定顺序速查](#动作目标与判定顺序速查)
 
@@ -238,7 +238,7 @@
 
 审查器链名不能为空、不能有首尾空白、NUL 或 `.`，不能使用保留名（`allow`、`deny`、`ask`、`allowRead`、`allowedEnvironmentVariables`、`reviewerChains`、`__proto__`、`constructor`、`prototype`、`*`、`**`、`^`、`$`），也不能与策略类型（`<type>`）重名。
 
-审查器链对象内的每个键要么是特殊组合键（`"^"` / `"$"`），要么是全局审查器名（内置 `"pi2.nvim"`、`"model-reviewer"` 或第三方注册审查器）及其配置对象。链内审查器按声明顺序执行，最后一个审查器始终回退至 `"ask"`。
+审查器链对象内的每个键要么是特殊组合键（`"^"` / `"$"`），要么是全局审查器名（内置 `"pi2.nvim"`、`"ai-reviewer"` 或第三方注册审查器）及其配置对象。链内审查器按声明顺序执行，最后一个审查器始终回退至 `"ask"`。
 
 ### 特殊组合键（`^` 与 `$`）
 
@@ -252,7 +252,7 @@
 
 配置为 `{}`——不接受任何配置键。`pi2.nvim` 的 `isLooseningGlobal` 始终返回 `false`。
 
-### 内置 `model-reviewer`
+### 内置 `ai-reviewer`
 
 故障关闭（fail-closed）的 AI 审查器，直接调用对话模型（chat）或 Pi 决策模型（`classifier`）评估工具、沙箱或 Shell 请求，不暴露任何工具调用。
 
@@ -272,11 +272,11 @@
 | `widgetAutoHide` | `boolean` | `false` | 布尔值 | 空闲时是否自动隐藏编辑器上方 TUI Widget（`false` 保持显示 `idle`）。 |
 | `widgetIdleDelayMs` | `integer` | `8000` | `0`–`2147483647` | 审批完成后延迟多少毫秒回到 `idle`（`widgetAutoHide` 为 `true` 时改为隐藏）；`0` 表示保持显示上次审批结果。 |
 | `auditEnabled` | `boolean` | `true` | 布尔值 | 是否写入脱敏 JSONL 审计日志（权限 `0o600`）。 |
-| `auditFile` | `string` | `~/.pi/agent/extensions/pi-permission-groups/model-reviewer-audit.jsonl` | 非空文件路径字符串 | 自定义审计日志路径。 |
+| `auditFile` | `string` | `~/.pi/agent/extensions/pi-permission-groups/ai-reviewer-audit.jsonl` | 非空文件路径字符串 | 自定义审计日志路径。 |
 
-`model-reviewer` 下任何未知键都会报错。
+`ai-reviewer` 下任何未知键都会报错。
 
-**`model-reviewer` 的项目放宽判定（`isLooseningGlobal`）：** 在 `allowProjectPolicyLooseningGlobal: false` 下将项目链中的 `model-reviewer` 与竞争全局链中的 `model-reviewer` 对比时，若修改了 `model`、`modelType`、`thinkingLevel`、`auditFile`；将 `failureMode` 从 `"deny"` 改为 `"fallback"`；降低了 `minConfidence`、`maxContextTokens` 或 `maxContextBytes`；关闭了 `auditEnabled`；或在任一方使用 `failureMode: "fallback"` 时降低了 `timeoutMs`、`maxTokens`、`retries` 或增大了 `retryDelayMs`，均视为放宽全局配置。
+**`ai-reviewer` 的项目放宽判定（`isLooseningGlobal`）：** 在 `allowProjectPolicyLooseningGlobal: false` 下将项目链中的 `ai-reviewer` 与竞争全局链中的 `ai-reviewer` 对比时，若修改了 `model`、`modelType`、`thinkingLevel`、`auditFile`；将 `failureMode` 从 `"deny"` 改为 `"fallback"`；降低了 `minConfidence`、`maxContextTokens` 或 `maxContextBytes`；关闭了 `auditEnabled`；或在任一方使用 `failureMode: "fallback"` 时降低了 `timeoutMs`、`maxTokens`、`retries` 或增大了 `retryDelayMs`，均视为放宽全局配置。
 
 ### 第三方审查器
 

@@ -26,7 +26,7 @@ This document describes every configuration item accepted in `permission-groups.
 - [Reviewer Chain Keys (`groups.<groupName>.reviewerChains.<chainName>`)](#reviewer-chain-keys-groupsgroupnamereviewerchainschainname)
   - [Special Composition Keys (`^` and `$`)](#special-composition-keys--and-)
   - [Built-in `pi2.nvim`](#built-in-pi2nvim)
-  - [Built-in `model-reviewer`](#built-in-model-reviewer)
+  - [Built-in `ai-reviewer`](#built-in-ai-reviewer)
   - [Third-Party Reviewers](#third-party-reviewers)
 - [Actions, Targets, and Resolution Summary](#actions-targets-and-resolution-summary)
 
@@ -238,7 +238,7 @@ Policy type names cannot contain `.`. Unknown policy types are rejected.
 
 Chain names must be non-empty without leading/trailing whitespace, NUL, or `.`, cannot be reserved names (`allow`, `deny`, `ask`, `allowRead`, `allowedEnvironmentVariables`, `reviewerChains`, `__proto__`, `constructor`, `prototype`, `*`, `**`, `^`, `$`), and cannot collide with policy types (`<type>`).
 
-Inside a chain object, each key is either a special composition key (`"^"` / `"$"`) or a global reviewer name (built-in `"pi2.nvim"`, `"model-reviewer"`, or a third-party registered reviewer) mapped to its configuration object. Reviewers execute in declaration order, and the final reviewer always falls back to `"ask"`.
+Inside a chain object, each key is either a special composition key (`"^"` / `"$"`) or a global reviewer name (built-in `"pi2.nvim"`, `"ai-reviewer"`, or a third-party registered reviewer) mapped to its configuration object. Reviewers execute in declaration order, and the final reviewer always falls back to `"ask"`.
 
 ### Special Composition Keys (`^` and `$`)
 
@@ -252,7 +252,7 @@ Opens Neovim diff review for eligible stock `write` and `edit` tool calls when r
 
 Configure as `{}` — no configuration keys are accepted. `pi2.nvim`'s `isLooseningGlobal` always returns `false`.
 
-### Built-in `model-reviewer`
+### Built-in `ai-reviewer`
 
 Fail-closed AI reviewer that evaluates tool/sandbox/shell requests using a chat model or Pi decision (`classifier`) model without tool access.
 
@@ -272,11 +272,11 @@ Fail-closed AI reviewer that evaluates tool/sandbox/shell requests using a chat 
 | `widgetAutoHide` | `boolean` | `false` | Boolean | Automatically hide the above-editor TUI widget when idle (`false` keeps it visible showing `idle`). |
 | `widgetIdleDelayMs` | `integer` | `8000` | `0`–`2147483647` | Delay in ms after a review completes before returning the widget to `idle` (or hiding when `widgetAutoHide` is `true`). `0` keeps the last result visible until the next review. |
 | `auditEnabled` | `boolean` | `true` | Boolean | Write redacted JSONL audit entries (`0o600`). |
-| `auditFile` | `string` | `~/.pi/agent/extensions/pi-permission-groups/model-reviewer-audit.jsonl` | Non-empty file path string | Custom audit log path. |
+| `auditFile` | `string` | `~/.pi/agent/extensions/pi-permission-groups/ai-reviewer-audit.jsonl` | Non-empty file path string | Custom audit log path. |
 
-Unknown keys under `model-reviewer` are rejected.
+Unknown keys under `ai-reviewer` are rejected.
 
-**Project loosening rules for `model-reviewer` (`isLooseningGlobal`):** When comparing a project chain's `model-reviewer` against a competing global chain's `model-reviewer` under `allowProjectPolicyLooseningGlobal: false`, it is treated as loosening if it changes `model`, `modelType`, `thinkingLevel`, or `auditFile`; changes `failureMode` from `"deny"` to `"fallback"`; lowers `minConfidence`, `maxContextTokens`, or `maxContextBytes`; disables `auditEnabled`; or (when either config uses `failureMode: "fallback"`) lowers `timeoutMs`, `maxTokens`, `retries`, or raises `retryDelayMs`.
+**Project loosening rules for `ai-reviewer` (`isLooseningGlobal`):** When comparing a project chain's `ai-reviewer` against a competing global chain's `ai-reviewer` under `allowProjectPolicyLooseningGlobal: false`, it is treated as loosening if it changes `model`, `modelType`, `thinkingLevel`, or `auditFile`; changes `failureMode` from `"deny"` to `"fallback"`; lowers `minConfidence`, `maxContextTokens`, or `maxContextBytes`; disables `auditEnabled`; or (when either config uses `failureMode: "fallback"`) lowers `timeoutMs`, `maxTokens`, `retries`, or raises `retryDelayMs`.
 
 ### Third-Party Reviewers
 

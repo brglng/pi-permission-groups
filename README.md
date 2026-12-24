@@ -11,7 +11,7 @@ A [Pi](https://pi.dev) extension that gives you fine-grained control over which 
 
 - **Granular, flexible policy rules and group fallback:** Compose named groups across built-in defaults, global policies, trusted project policies, and temporary session overrides. Delegate and fall back at any level—per tool, per argument pattern, or per sandbox resource—with cross-branch specificity ranking.
 - **OS-level sandboxing with proactive model retry:** Confine agent shell and search tools—as well as operator `!`/`!!` shells—using macOS Seatbelt or Linux bubblewrap. When sandbox enforcement blocks an operation or requires a confined alias, the extension returns structured diagnostics without terminating the turn so the model can proactively retry with an explicit `filesystemAccess` sandbox permission argument or the matching `sandbox_*` tool.
-- **Review chains and built-in automatic model reviewer:** Declare multiple immutable named [reviewer chains](#reviewers) inside each group (`groups.<groupName>.reviewerChains`, with order-based fallback to `"ask"` and `"^"`/`"$"` chain composition) and reference them as `<chain>` or `<group>.<chain>`, including the built-in `"default.review"` chain and fail-closed [`model-reviewer`](#built-in-model-reviewer) (supporting chat and Pi decision/classifier models, redacted audit logs, and live status display).
+- **Review chains and built-in automatic model reviewer:** Declare multiple immutable named [reviewer chains](#reviewers) inside each group (`groups.<groupName>.reviewerChains`, with order-based fallback to `"ask"` and `"^"`/`"$"` chain composition) and reference them as `<chain>` or `<group>.<chain>`, including the built-in `"default.review"` chain and fail-closed [`ai-reviewer`](#built-in-ai-reviewer) (supporting chat and Pi decision/classifier models, redacted audit logs, and live status display).
 - **Interactive approvals and `pi2.nvim` integration:** Review prompts in Pi's TUI, forward subagent approvals to a parent session, or review file diffs and approval floats natively in [pi2.nvim](#pi2nvim-integration).
 - **Extensible through API:** Register custom policy types, immutable groups, custom reviewers, and `/permission-groups` subcommands—and query live policy/enforcement state or subscribe to terminal decision events—through the [Third-Party Extension API](docs/extension-api.md).
 
@@ -251,7 +251,7 @@ Use `/permission-groups` to temporarily turn enforcement off (`yolo`) or back on
 | `userShell yolo\|enforce` | Run operator `!`/`!!` outside the sandbox. |
 | `sandbox yolo\|enforce` | Turn off both sandbox resource layers together. |
 | `yolo\|enforce` | Turn off all three layers together. |
-| `model-reviewer [audit]` | Open the redacted `model-reviewer` audit log (scrollable TUI overlay, or opened in Neovim under `pi2.nvim`). |
+| `ai-reviewer [audit]` | Open the redacted `ai-reviewer` audit log (scrollable TUI overlay, or opened in Neovim under `pi2.nvim`). |
 
 `enforce` resumes the selected layers while keeping their existing session rules and grants.
 
@@ -599,7 +599,7 @@ Multiple named reviewer chains are configured under each group's `"reviewerChain
     "work": {
       "reviewerChains": {
         "aiReview": {
-          "model-reviewer": {
+          "ai-reviewer": {
             "model": "openrouter/~typesafe/jev-latest"
           },
           "$": "review"
@@ -619,11 +619,11 @@ Multiple named reviewer chains are configured under each group's `"reviewerChain
 - **Chain composition (`"^"` and `"$"`):** Inside any chain, `"^": "<chain>"` prepends another visible chain's reviewers before the current chain's reviewers, and `"$": "<chain>"` appends another visible chain's reviewers after them (both bare `"<chain>"` and explicit `"<group>.<chain>"` are supported; cycles and unknown chain names are rejected).
 - **Namespaces & immutability:** Reviewer chain names are scoped under each group (`<group>.<chain>`) and cannot collide with built-in terminal actions (`allow`, `deny`, `ask`, `allowRead`), policy types (`<type>`), or `"allowedEnvironmentVariables"` / `"reviewerChains"`, while reviewers remain global in a separate namespace. Groups and their reviewer chains are immutable across layers. Built-in/registered reviewers and global chains are visible to project configs.
 - **One-time approval & fail-closed:** A reviewer can only approve once, deny (optionally with a reason), or fall back—never grant a session approval. Unhandled reviewer errors fail closed (`deny`).
-- **Project rules & `allowProjectPolicyLooseningGlobal`:** Trusted project configs can declare new groups with `reviewerChains` and target them from project rules. When `"allowProjectPolicyLooseningGlobal"` is `false`, a project rule targeting a reviewer chain wins on an equal-specificity tie only if: (1) it is not looser than the competing global rule (`deny` > `ask` > reviewer chain > route > `allow`), and (2) when the competing global rule also targets a reviewer chain, the project chain contains the same or fewer reviewers in the same relative order and none loosens the corresponding global reviewer via `isLooseningGlobal` (reviewers omitting `isLooseningGlobal` fail closed as loosening).
+- **Project rules & `allowProjectPolicyLooseningGlobal`:** Trusted project configs can declare new groups with `reviewerChains` and target them from project rules. When `"allowProjectPolicyLooseningGlobal"` is `false`, a project rule targeting a reviewer chain wins on an equal-specificity tie only if: (1) it is not looser than the competing global rule (`deny` > `ask` > reviewer chain > route > `allow`), and (2) when the competing global rule also targets a reviewer chain, the project chain has the exact same reviewers in the same order and none loosens the corresponding global reviewer via `isLooseningGlobal` (reviewers omitting `isLooseningGlobal` fail closed as loosening).
 
-### Built-in `model-reviewer`
+### Built-in `ai-reviewer`
 
-`model-reviewer` is a built-in fail-closed AI reviewer that calls a chat model or Pi decision model (`classifier`) directly without tools, using untrusted evidence extracted from the current session (latest raw user message, current-turn tool calls, and relevant tool results; agent summaries and assistant prose are excluded from authorization).
+`ai-reviewer` is a built-in fail-closed AI reviewer that calls a chat model or Pi decision model (`classifier`) directly without tools, using untrusted evidence extracted from the current session (latest raw user message, current-turn tool calls, and relevant tool results; agent summaries and assistant prose are excluded from authorization).
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -641,10 +641,10 @@ Multiple named reviewer chains are configured under each group's `"reviewerChain
 | `widgetAutoHide` | `boolean` | `false` | Whether to automatically hide the above-editor widget when idle. When `false` (default), the widget stays visible and shows `idle` when no review is active. |
 | `widgetIdleDelayMs` | `number` | `8000` | Delay in milliseconds after a review finishes before returning the widget to `idle` (or hiding it when `widgetAutoHide` is `true`). `0` keeps the last review visible until the next review. |
 | `auditEnabled` | `boolean` | `true` | Write redacted JSONL audit entries (`0o600`). |
-| `auditFile` | `string` | `~/.pi/agent/extensions/pi-permission-groups/model-reviewer-audit.jsonl` | Custom audit log path. |
+| `auditFile` | `string` | `~/.pi/agent/extensions/pi-permission-groups/ai-reviewer-audit.jsonl` | Custom audit log path. |
 
 - **Presentation:** In Pi TUI, review status (with target, reason, and color-coded outcome) appears in an above-editor widget, and tool-call review results are attached directly below the tool output via `pi.registerToolRenderer` (so transcript folders such as `pi-tidy` fold them automatically without polluting LLM context). In `pi2.nvim`, completed reviews are shown via standard `ui.notify` notifications.
-- **Audit viewer:** Run `/permission-groups model-reviewer` or `/permission-groups model-reviewer audit` to inspect recent redacted audit entries.
+- **Audit viewer:** Run `/permission-groups ai-reviewer` or `/permission-groups ai-reviewer audit` to inspect recent redacted audit entries.
 
 ## pi2.nvim Integration
 
@@ -667,7 +667,7 @@ For other `ask` calls, pi2.nvim opens its native `ask` float with the same choic
 
 ## Third-Party Extension API
 
-Third-party Pi extensions can register custom policy types, one immutable group per extension, custom reviewers, and `/permission-groups` subcommands, as well as evaluate active policies and subscribe to terminal decision events. See [docs/extension-api.md](docs/extension-api.md) for the full API reference and examples.
+Third-party Pi extensions can register custom policy types, immutable groups, custom reviewers, and `/permission-groups` subcommands, as well as evaluate active policies and subscribe to terminal decision events. See [docs/extension-api.md](docs/extension-api.md) for the full API reference and examples.
 
 ## Changelog and License
 
@@ -677,4 +677,4 @@ See the [changelog](docs/changelog.md) for release requirements and design. Lice
 
 - Thanks to [`carderne/pi-sandbox`](https://github.com/carderne/pi-sandbox): this extension references its implementation of OS-level sandboxing integration in Pi.
 - Thanks to [`carderne/sandbox-runtime`](https://github.com/carderne/sandbox-runtime) as the upstream OS-level sandbox runtime behind `@brglng/sandbox-runtime`.
-- Thanks to [`@erichll/pi-auto-review`](https://github.com/erichll/pi-packages/tree/main/packages/pi-auto-review): this extension references its implementation for the built-in `model-reviewer` (including untrusted evidence construction, strict JSON decision parsing, redacted audit logging, and review status presentation).
+- Thanks to [`@erichll/pi-auto-review`](https://github.com/erichll/pi-packages/tree/main/packages/pi-auto-review): this extension references its implementation for the built-in `ai-reviewer` (including untrusted evidence construction, strict JSON decision parsing, redacted audit logging, and review status presentation).
