@@ -60,7 +60,7 @@
 2. **入口组选择：** `defaultGroup` 指定当前生效的入口组（省略时默认使用 `groups` 中声明的第一个组）：受信任项目的入口组覆盖全局配置的入口组，全局配置再覆盖 `"default"`。评估任意策略类型 `<type>` 时从 `"<defaultGroup>.<type>"` 开始（例如 `default.tool`、`default.userShell`、`default.sandbox`）。若项目定义的组省略了某个 `<type>`，则自动路由到全局的 `<type>`（并保留该项目组作为引用方组）。
 3. **同类型可达分支按具体程度裁决：** 在同一策略类型内，会沿同类型 `<group>.<type>` 引用递归遍历，并将所有可达且命中的候选结果按具体程度统一比较，最具体的规则胜出（哪怕另一条更宽泛的规则是 `deny`）。跨类型引用（例如 `tool` 规则指向一个 `<group>.sandbox` 策略）对发起类型来说就是终结结果——最先到达的跨类型目标胜出，而更具体的同类型规则仍优先于较宽泛的跨类型路由。如果没有任何规则命中（或非项目 `defaultGroup` 省略了该策略类型），未声明的 `tool` 与 `sandbox` 规则默认回退为 `review`；`userShell` 默认回退为 `sandbox`（即当前组的 `sandbox` 策略，若未定义则为空沙箱且未声明资源默认 `review`）；未配置 `defaultTarget` 的自定义类型省略时默认回退为 `ask`。全局组除非显式引用，否则绝不会隐式回退到 `default.<type>`。
 4. **具体程度相同时的决胜顺序：**
-   - **动作 / 路由优先级：** `deny` > `ask` > `review` > 跨类型策略路由（如 `"default.sandbox"`）> `allow` / `allowRead`（在 `sandbox` 的 `filesystem` 中，`allowRead` 读取时解析为 `allow`、写入时解析为 `deny`）
+   - **动作 / 路由优先级：** `deny` > `ask` > `review` > 跨类型策略路由（如 `"default.sandbox"`）> `allow` / `allowRead`（在 `sandbox` 的 `filesystem` 中，`allowRead` 读取时解析为 `allow`、写入时交由其余匹配规则中更具体者决定，若无其余规则匹配则回退为 `review`）
    - **层级优先级：** 项目 > 全局 > 内置 / 第三方（按该条规则本身定义在哪个层级计算，而非它所属的目标在哪里被引用）
    - **遍历顺序：** 若以上仍完全相同（以及同等具体程度的跨类型路由竞争），则按稳定的遍历顺序决定。
 5. **允许项目规则在平局时放宽全局限制：** 在**全局**配置中设置 `"allowProjectPolicyLooseningGlobal": true`（默认 `false`），即可在具体程度打平时让项目级的终结规则优先于非项目级规则，即使项目规则更宽松（例如同等具体程度下，项目的 `allow` 可以盖过全局的 `ask` 或 `deny`）。该选项不会改变全局与内置之间的平局规则，也只影响规则排序，不影响独立的安全校验和沙箱限制。
@@ -376,7 +376,7 @@ Pi 中手动执行的 `!` / `!!` 命令由独立的 `userShell` 策略类型控�
 | `sandbox.<resource>: { ... }` | 模式到目标的映射，值可填 `allow`、`deny`、`ask`、其他可见 `sandbox` 策略目标（`filesystem` 还支持 `allowRead`）。 |
 
 - **省略资源不会隐式回退：** 任何省略的资源键（`network`、`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`）都**不会**自动回退到 `"default.sandbox"` 或当前全局组。未命中的查询默认回退到 `review`，Unix 套接字和无认证 SOCKS 在未明确放行时一律拦截。如需复用，请用简写或 `""` 委托（例如 `"network": "default.sandbox"`、`"network": { "": "default.sandbox" }`、`"filesystem": { "": "default.sandbox", "/**": "allowRead" }` 或 `"sandbox": "default.sandbox"`）。
-- **动作语义：** 在 `sandbox` 策略内，`allow` 授予对应的资源权限（在 `filesystem` 中同时允许读和写），`ask` 弹窗审批，`deny` 拦截。`allowRead` 是仅限 `filesystem` 的保留动作，读取时解析为 `allow`、写入时解析为 `deny` 且不弹窗；在 `tool`、`userShell` 或非 `filesystem` 沙箱资源中使用 `allowRead` 会在加载配置时报错。
+- **动作语义：** 在 `sandbox` 策略内，`allow` 授予对应的资源权限（在 `filesystem` 中同时允许读和写），`ask` 弹窗审批，`deny` 拦截。`allowRead` 是仅限 `filesystem` 的保留动作，读取时解析为 `allow`，写入时交由其余匹配规则中最具体的规则决定（若无其余规则匹配则回退为 `review`）；在 `tool`、`userShell` 或非 `filesystem` 沙箱资源中使用 `allowRead` 会在加载配置时报错。
 - **生效的沙箱策略：** 当 `tool` 规则直接路由到某个 `sandbox` 策略时，本次调用评估该沙箱策略；否则使用当前 `defaultGroup` 的 `sandbox` 策略。资源引用本身只起门控作用，具体程度由最终命中的资源模式决定。工具审批与沙箱审批始终相互独立。
 
 #### 网络（`network`）
@@ -484,7 +484,7 @@ Pi 中手动执行的 `!` / `!!` 命令由独立的 `userShell` 策略类型控�
 - **沙箱内 Shell 调用：** 审批在启动前完成。请求里不要写 glob。每项不同的 `ask` 请求都需要单独审批，`allow` 路径不会弹窗。Shell 的目录授权覆盖其子树——能申请单文件时尽量申请单文件。
 - **沙箱内 `grep` 与 `find`（原生及 Pi2 伴生）：** 接受一个或多个面向 `ask` 路径的 `filesystemAccess` 请求（不限于匹配 `input.path`，即使省略 `path` 也可以传）。
 - **受保护的 `ls`、`read`、`write`、`edit`（原名工具及 `sandbox_*` 别名）：** 通过工具自身的文件系统审批弹窗接受 `filesystemAccess` 请求（包括省略 `path` 的 `ls` 和 `write` 所需的父目录）。
-- **拒绝处理：** 只有 `ask` 级别的访问会弹窗——硬性 `deny` 和对 `allowRead` 路径的写入无法审批通过。被拒请求会终止该次操作。选择 **Deny with Reason**（在 Pi TUI / 选择器中）或在 `pi2.nvim` 的 `ask` 浮窗中输入自定义内容，会把你的理由直接反馈给 Agent。
+- **拒绝处理：** 只有 `ask` / `review` 级别的访问会弹窗——硬性 `deny` 无法审批通过。被拒请求会终止该次操作。选择 **Deny with Reason**（在 Pi TUI / 选择器中）或在 `pi2.nvim` 的 `ask` 浮窗中输入自定义内容，会把你的理由直接反馈给 Agent。
 
 #### 沙箱内 FFF 的权限申请
 
