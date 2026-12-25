@@ -8,9 +8,9 @@ This document describes every configuration item accepted in `permission-groups.
 
 - [Configuration Files and Layers](#configuration-files-and-layers)
 - [Top-Level Keys](#top-level-keys)
-  - [`defaultGroup`](#defaultgroup)
-  - [`allowProjectPolicyLooseningGlobal`](#allowprojectpolicylooseningglobal)
-  - [`approvalTimeoutMs`](#approvaltimeoutms)
+- [`defaultGroup`](#defaultgroup)
+- [`approvalTimeoutMs`](#approvaltimeoutms)
+- [Project Policy Loosening Trust (`trusted-projects.json`)](#project-policy-loosening-trust-trusted-projectsjson)
   - [`groups`](#groups)
 - [Group Keys (`groups.<groupName>`)](#group-keys-groupsgroupname)
   - [`allowedEnvironmentVariables`](#allowedenvironmentvariables)
@@ -49,7 +49,6 @@ Policy files are read on session start and `/reload`. Missing files are allowed;
 | Key | Scope | Type | Default | Description |
 | --- | --- | --- | --- | --- |
 | [`defaultGroup`](#defaultgroup) | Global, Project | `string` | First key in `groups` (or inherited layer's default, else `"default"`) | Active entry group for policy evaluation. |
-| [`allowProjectPolicyLooseningGlobal`](#allowprojectpolicylooseningglobal) | **Global only** | `boolean` | `false` | Allows trusted project policies to loosen global ties, custom types, and reviewers. |
 | [`approvalTimeoutMs`](#approvaltimeoutms) | **Global only** | `integer` (`0`–`2147483647`) | `0` | Timeout in milliseconds for approval prompts and forwarded subagent approvals (`0` = no timeout). |
 | [`groups`](#groups) | Global, Project | `Record<string, GroupDefinition>` | `{}` | Named permission groups containing typed policies and group-scoped `reviewerChains`. |
 
@@ -58,23 +57,23 @@ Unknown top-level keys are rejected.
 ### `defaultGroup`
 
 - **Scope:** Global and Project.
-- **Type:** Non-empty `string` (cannot contain NUL, cannot be whitespace-only, cannot be `"allowRead"`).
+- **Type:** Non-empty `string` (cannot contain NUL, cannot be whitespace-only, cannot be `"allowRead"` or `"denyWrite"`).
 - **Default:** When omitted, the **first group declared in `groups`** of that file becomes that layer's default group. If `groups` is omitted or empty, entry selection falls through to the next layer (`project` → `global` → `"default"`).
 - **Behavior:**
   - Must reference a visible group (built-in `"default"`, a third-party registered group, an inherited global group, or a group declared in the current file's `groups`).
   - Evaluating policy type `<type>` starts at `"<defaultGroup>.<type>"`.
   - When a project-defined group omits `<type>`, evaluation routes to the active global `<type>` while preserving the project group as the referencing group.
   - Omit `groups` if you only want to select an already-defined group via `defaultGroup`.
-  - In project config, changing `defaultGroup` cannot drop or loosen an active global custom policy type unless `allowProjectPolicyLooseningGlobal` is `true` (and the custom type implements `isLooseningGlobal`).
+  - In project config, changing `defaultGroup` cannot drop or loosen an active global custom policy type unless the project's current configuration hashes are trusted in `trusted-projects.json` (and the custom type implements `isLooseningGlobal`).
 
-### `allowProjectPolicyLooseningGlobal`
+### Project Policy Loosening Trust (`trusted-projects.json`)
 
-- **Scope:** **Global only** (rejected if present in project config).
-- **Type:** `boolean`.
-- **Default:** `false`.
+- **State file:** `~/.local/state/pi/permission-groups/trusted-projects.json` (respecting `XDG_STATE_HOME` on POSIX or `LOCALAPPDATA` on Windows; when `PI_CODING_AGENT_DIR` is set, stored at `<agent-dir>/state/permission-groups/trusted-projects.json`).
+- **Format:** A JSON object mapping resolved absolute project paths (no `~` expansion) to `{ "globalHash": string | null, "projectHash": string }`, storing the SHA-256 digests of the global configuration file (or `null` when none exists) and project configuration file separately.
 - **Behavior:**
-  - When `true`, a project terminal rule beats an equally specific non-project terminal rule even when the project rule is less strict (e.g., project `allow` beats a tied global `ask` or `deny`, or a project reviewer chain beats a tied global reviewer chain). Does not affect global vs. built-in ties or independent confinement checks.
-  - Allows project config to loosen global rules for third-party policy types that implement `isLooseningGlobal`.
+  - On session start in a trusted Pi project, if a project configuration file exists and loosens global policies, Pi prompts the user (in TUI or via the `pi2.nvim` ask floating window) to allow or deny loosening. Approving records the project's resolved path and current `{ globalHash, projectHash }`; denying enforces global policies without loosening (falling back to global-only if project custom types fail strict checks).
+  - On subsequent sessions, if both hashes match, loosening is permitted without re-prompting. If either the global or project configuration changes, the new configurations are re-checked: if they no longer loosen global policies, the stored hashes are updated silently; otherwise, the user is prompted again.
+  - When approved for the current hashes, a project terminal rule beats an equally specific non-project terminal rule even when the project rule is less strict (e.g., project `allow` beats a tied global `ask` or `deny`, or a project reviewer chain beats a tied global reviewer chain), and project configs may loosen global rules for third-party policy types that implement `isLooseningGlobal`. Does not affect global vs. built-in ties or independent confinement checks.
 
 ### `approvalTimeoutMs`
 
@@ -89,7 +88,7 @@ Unknown top-level keys are rejected.
 - **Type:** `object` mapping group names to [group definitions](#group-keys-groupsgroupname).
 - **Validation:**
   - Group names must be non-empty, trimmed-non-empty, contain no NUL, and must **not** contain `.`.
-  - Reserved names cannot be used as group names: `"*"`, `"**"`, `"allow"`, `"deny"`, `"ask"`, `"allowRead"`.
+  - Reserved names cannot be used as group names: `"*"`, `"**"`, `"allow"`, `"deny"`, `"ask"`, `"allowRead"`, `"denyWrite"`.
   - Group names and policy type names occupy separate namespaces (e.g., a group may be named `"tool"` or `"sandbox"`).
   - Groups are immutable across layers: global config cannot redefine `"default"` or any third-party registered group; project config cannot redefine any global, built-in, or third-party group.
 
@@ -123,7 +122,7 @@ Policy type names cannot contain `.`. Unknown policy types are rejected.
   - Explicit `"<group>.<chain>"` always references that exact group's chain (e.g., `"default.review"`, `"work.review"`).
   - Bare `"<chain>"` resolves in the referencing group first (`<referencingGroup>.<chain>`), then falls back to `<globalDefaultGroup>.<chain>`, and finally to `"default.<chain>"`. When a referenced group uses bare `"<chain>"`, it resolves against the referencing group first, falling back to the global chain if the referencing group does not define it.
 - **Fallback order:** Reviewers inside a chain fall back in declaration order; the final reviewer (or an empty chain `{}`) always falls back to `"ask"`.
-- **Project tie-breaking (`allowProjectPolicyLooseningGlobal: false`):** Project rules can target project-defined chains as long as: (1) the rule is not looser than the competing global rule (`deny` > `ask` > reviewer chain > route > `allow`), and (2) when the competing global rule targets a reviewer chain, the project chain has the same or fewer reviewers in the same relative order and each matched reviewer is not loosening the corresponding global reviewer via `isLooseningGlobal` (reviewers omitting `isLooseningGlobal` fail closed as loosening).
+- **Project tie-breaking (when project loosening is not trusted):** Project rules can target project-defined chains as long as: (1) the rule is not looser than the competing global rule (`deny` > `ask` > reviewer chain > route > `allow`), and (2) when the competing global rule targets a reviewer chain, the project chain has the same or fewer reviewers in the same relative order and each matched reviewer is not loosening the corresponding global reviewer via `isLooseningGlobal` (reviewers omitting `isLooseningGlobal` fail closed as loosening).
 
 ### `tool`
 
@@ -137,7 +136,7 @@ Policy type names cannot contain `.`. Unknown policy types are rejected.
     - `"deny"` — Blocks immediately before execution.
   - Same-type delegation: `"<group>.tool"` or bare `"tool"`.
   - Cross-type sandbox route: `"<group>.sandbox"` or bare `"sandbox"`. Valid **only** for exact supported sandbox tool names: `read`, `write`, `edit`, `bash`, `powershell`, `grep`, `find`, `ls`, `fffind`, `ffgrep`, `fff-multi-grep`. Targeting a `sandbox` group from globs (`*`/`**`), `codemode`, arbitrary extension tools, or `sandbox_*` alias names is a configuration error.
-  - Invalid targets: `"allowRead"`, bare reviewer names (unless declared as a chain), or `userShell` targets.
+  - Invalid targets: `"allowRead"`, `"denyWrite"`, bare reviewer names (unless declared as a chain), or `userShell` targets.
 - **Object-valued argument maps (`Record<string, string>`):**
   - Always key rules by the **original** tool name (e.g., `grep`, not `sandbox_grep`).
   - `read`, `write`, `edit`: Matches `path` against path globs (supports `${VAR}` if allowlisted) or `""` fallback.
@@ -160,14 +159,14 @@ Policy type names cannot contain `.`. Unknown policy types are rejected.
   - `"deny"` — Block execution.
   - `"<group>.userShell"` — Delegate to another `userShell` policy.
   - `"<customType>"` or `"<group>.<customType>"` — Route to a registered custom policy type with `{ command, cwd }`.
-- **Disallowed values:** `"allowRead"`, or routing (directly or indirectly) to `tool` or `<group>.tool`.
+- **Disallowed values:** `"allowRead"`, `"denyWrite"`, or routing (directly or indirectly) to `tool` or `<group>.tool`.
 
 ### `sandbox`
 
 - **Type:** `string` (shorthand) or `object` with any combination of `network`, `filesystem`, `unixSockets`, and `unauthenticatedSocksProxy`.
 - **Default when unmatched:** `"review"` for `network`, `filesystem`, and `unixSockets`; fail-closed (`"deny"`) for `unauthenticatedSocksProxy`.
 - **Shorthand string (`sandbox: "<value>"`):**
-  - Terminal action (`"allow"`, `"deny"`, `"ask"` — `"allowRead"` is rejected at the top `sandbox` level) or reviewer chain (`"<chain>"` / `"<group>.<chain>"`, e.g. `"review"`): applies to all four resources (`network: "*"`, `filesystem: "/"`, `unauthenticatedSocksProxy: "127.0.0.1:*"`, `unixSockets` wildcard).
+  - Terminal action (`"allow"`, `"deny"`, `"ask"` — `"allowRead"` and `"denyWrite"` are rejected at the top `sandbox` level) or reviewer chain (`"<chain>"` / `"<group>.<chain>"`, e.g. `"review"`): applies to all four resources (`network: "*"`, `filesystem: "/"`, `unauthenticatedSocksProxy: "127.0.0.1:*"`, `unixSockets` wildcard).
   - Policy target (`"<group>.sandbox"` or `"sandbox"`): delegates all four resources via `""` fallback.
 - **Disallowed cross-type targets:** `sandbox` rules cannot route (directly or indirectly) to `tool`, `userShell`, `<group>.tool`, or `<group>.userShell`.
 
@@ -177,7 +176,7 @@ Policy type names cannot contain `.`. Unknown policy types are rejected.
 - **String shorthand:**
   - `"allow"`, `"deny"`, `"ask"`, or reviewer chain (`"<chain>"` / `"<group>.<chain>"`, e.g. `"review"`) — Applies to all hosts (`*`).
   - `"<group>.sandbox"` or `"sandbox"` — Delegates via `""` fallback.
-  - `"allowRead"` is rejected.
+  - `"allowRead"` and `"denyWrite"` are rejected.
 - **Pattern keys (object form):**
   - Exact hostname, IPv4, or IPv6 (e.g., `"example.com"`, `"127.0.0.1"`, `"[::1]"`).
   - Wildcard subdomain (`"*.example.com"` — matches subdomains only, not bare `example.com` or IP addresses).
@@ -188,14 +187,14 @@ Policy type names cannot contain `.`. Unknown policy types are rejected.
 
 - **Type:** `string` shorthand or `Record<string, string>` pattern map.
 - **String shorthand:**
-  - `"allow"`, `"allowRead"`, `"deny"`, `"ask"`, `"review"` — Applies to `"/"`.
+  - `"allow"`, `"allowRead"`, `"denyWrite"`, `"deny"`, `"ask"`, `"review"` — Applies to `"/"`.
   - `"<group>.sandbox"` or `"sandbox"` — Delegates via `""` fallback.
 - **Pattern keys (object form):**
   - Literal paths: project-relative (`"./"`, `"./.env"`), home-relative (`"~/.ssh"`), or absolute (`"/tmp"`, `"/"`).
   - Subtree paths: `<path>/**` (e.g., `"./**"`, `"/**"`).
   - Platform globs: on POSIX (macOS, Linux, Android), `*`, `**`, `?`, and `[...]` are supported; on Windows, only `*` and `?` trigger globbing. Paths containing `..`, `\`, `{`, `}`, `(`, `)`, control characters, or `${...}` are rejected.
-  - `""` — Universal fallback (accepts `<group>.sandbox` or `"allow"`, `"allowRead"`, `"deny"`, `"ask"`, `"review"`).
-- **Actions:** Only `sandbox.filesystem` supports `"allowRead"` (resolves to `"allow"` for reads; for writes, defers to the most specific matching remaining rule and falls back to `"review"` if none matches).
+  - `""` — Universal fallback (accepts `<group>.sandbox` or `"allow"`, `"allowRead"`, `"denyWrite"`, `"deny"`, `"ask"`, `"review"`).
+- **Actions:** Only `sandbox.filesystem` supports `"allowRead"` (resolves to `"allow"` for reads; for writes, defers to the most specific matching remaining rule and falls back to `"review"` if none matches) and `"denyWrite"` (resolves to `"allow"` for reads; for writes, directly resolves to `"deny"` without checking other policies).
 
 #### `sandbox.unixSockets`
 
@@ -204,7 +203,7 @@ Policy type names cannot contain `.`. Unknown policy types are rejected.
   - `"allow"` — Enables `allowAllUnixSockets` (on macOS and Linux; also lifts `AF_VSOCK` restriction on Linux). Cannot overlap with explicit `deny` or `ask` Unix socket rules.
   - `"deny"`, `"ask"`, `"review"` — Applies as wildcard default.
   - `"<group>.sandbox"` or `"sandbox"` — Delegates via `""` fallback.
-  - `"allowRead"` is rejected.
+  - `"allowRead"` and `"denyWrite"` are rejected.
 - **Pattern keys (object form):**
   - Literal absolute/normalized socket path (excluding `"/"`) or `<path>/**` subtree.
   - `""` — Universal fallback.
@@ -218,7 +217,7 @@ Policy type names cannot contain `.`. Unknown policy types are rejected.
 - **String shorthand:**
   - `"allow"`, `"deny"`, `"ask"`, `"review"` — Applies to `"127.0.0.1:*"`.
   - `"<group>.sandbox"` or `"sandbox"` — Delegates via `""` fallback.
-  - `"allowRead"` is rejected.
+  - `"allowRead"` and `"denyWrite"` are rejected.
 - **Pattern keys (object form):**
   - Exact loopback listener endpoint: `"127.0.0.1:<port>"` (port `1`–`65535`; `"localhost:<port>"` normalizes to `"127.0.0.1:<port>"`).
   - Loopback listener glob: e.g., `"127.0.0.1:*"` or `"127.0.0.1:45[0-9]??"` (supports `*`, `?`, and digit character classes).
@@ -230,13 +229,13 @@ Policy type names cannot contain `.`. Unknown policy types are rejected.
 
 - Registered by third-party Pi extensions via `@brglng/pi-permission-groups/api` or `pi.events`.
 - Schema and terminal actions are defined by the registering extension's `PolicyTypeDefinition`.
-- In project config, configuring a custom type requires the type to implement `isLooseningGlobal`; loosening changes require `allowProjectPolicyLooseningGlobal: true`.
+- In project config, configuring a custom type requires the type to implement `isLooseningGlobal`; loosening changes require trusted hashes in `trusted-projects.json`.
 
 ---
 
 ## Reviewer Chain Keys (`groups.<groupName>.reviewerChains.<chainName>`)
 
-Chain names must be non-empty without leading/trailing whitespace, NUL, or `.`, cannot be reserved names (`allow`, `deny`, `ask`, `allowRead`, `allowedEnvironmentVariables`, `reviewerChains`, `__proto__`, `constructor`, `prototype`, `*`, `**`, `^`, `$`), and cannot collide with policy types (`<type>`).
+Chain names must be non-empty without leading/trailing whitespace, NUL, or `.`, cannot be reserved names (`allow`, `deny`, `ask`, `allowRead`, `denyWrite`, `allowedEnvironmentVariables`, `reviewerChains`, `__proto__`, `constructor`, `prototype`, `*`, `**`, `^`, `$`), and cannot collide with policy types (`<type>`).
 
 Inside a chain object, each key is either a special composition key (`"^"` / `"$"`) or a global reviewer name (built-in `"pi2.nvim"`, `"ai-reviewer"`, or a third-party registered reviewer) mapped to its configuration object. Reviewers execute in declaration order, and the final reviewer always falls back to `"ask"`.
 
@@ -276,13 +275,13 @@ Fail-closed AI reviewer that evaluates tool/sandbox/shell requests using a chat 
 
 Unknown keys under `ai-reviewer` are rejected.
 
-**Project loosening rules for `ai-reviewer` (`isLooseningGlobal`):** When comparing a project chain's `ai-reviewer` against a competing global chain's `ai-reviewer` under `allowProjectPolicyLooseningGlobal: false`, it is treated as loosening if it changes `model`, `modelType`, `thinkingLevel`, or `auditFile`; changes `failureMode` from `"deny"` to `"fallback"`; lowers `minConfidence`, `maxContextTokens`, or `maxContextBytes`; disables `auditEnabled`; or (when either config uses `failureMode: "fallback"`) lowers `timeoutMs`, `maxTokens`, `retries`, or raises `retryDelayMs`.
+**Project loosening rules for `ai-reviewer` (`isLooseningGlobal`):** When comparing a project chain's `ai-reviewer` against a competing global chain's `ai-reviewer` without trusted project loosening, it is treated as loosening if it changes `model`, `modelType`, `thinkingLevel`, or `auditFile`; changes `failureMode` from `"deny"` to `"fallback"`; lowers `minConfidence`, `maxContextTokens`, or `maxContextBytes`; disables `auditEnabled`; or (when either config uses `failureMode: "fallback"`) lowers `timeoutMs`, `maxTokens`, `retries`, or raises `retryDelayMs`.
 
 ### Third-Party Reviewers
 
 - Registered via `registerReviewer` / `registerReviewers` in `@brglng/pi-permission-groups/api` or `"pi-permission-groups:register"`.
 - Accepts any configuration keys validated by the reviewer's `validateConfig`.
-- When a project chain competes against a global chain under `allowProjectPolicyLooseningGlobal: false`, reviewers omitting `isLooseningGlobal` fail closed as loosening (so the global chain wins).
+- When a project chain competes against a global chain without trusted project loosening, reviewers omitting `isLooseningGlobal` fail closed as loosening (so the global chain wins).
 
 ---
 
@@ -298,6 +297,6 @@ Unknown keys under `ai-reviewer` are rejected.
   1. Matching temporary session rules (`/permission-groups` or session grants) always take precedence.
   2. Policy evaluation starts at `"<defaultGroup>.<type>"` and explores all reachable same-type branches; the most specific matching rule wins.
   3. At equal specificity:
-     - **Action / route priority:** `deny` > `ask` > reviewer chain (e.g., `"review"`) > cross-type route (e.g., `"default.sandbox"`) > `allow` / `allowRead`.
-     - **Layer priority:** project > global > built-in / third-party (with `allowProjectPolicyLooseningGlobal: true`, a project terminal rule beats a tied non-project terminal rule regardless of action strictness).
+     - **Action / route priority:** `deny` > `ask` > reviewer chain (e.g., `"review"`) > cross-type route (e.g., `"default.sandbox"`) > `allow` / `allowRead` (`denyWrite` resolves to `allow` on reads and `deny` on writes).
+     - **Layer priority:** project > global > built-in / third-party (when the project's current config hashes are trusted in `trusted-projects.json`, a project terminal rule beats a tied non-project terminal rule regardless of action strictness).
      - **Traversal order:** stable traversal order breaks remaining ties.

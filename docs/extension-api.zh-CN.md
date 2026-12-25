@@ -80,7 +80,7 @@ registerReviewer({
     return config;
   },
   isLooseningGlobal(projectConfig, globalConfig, _ctx) {
-    // 当 allowProjectPolicyLooseningGlobal 为 false 且项目规则指向的审查器链与全局链打平时调用
+    // 当未信任项目放宽且项目规则指向的审查器链与全局链打平时调用
     return globalConfig === undefined;
   },
   async review(compiledConfig, request, ctx) {
@@ -92,8 +92,8 @@ registerReviewer({
 
 - **`ReviewRequest` 与 `ReviewContext`：** 请求对象包含 `requestId`、`cwd`、可选 `matchedPolicy` 以及各类型字段（`tool`、`sandbox.filesystem`、`sandbox.network`、`sandbox.unixSockets`、`sandbox.unauthenticatedSocksProxy`、`userShell`、`custom`），其中沙箱请求在可用时附带 `toolCallId`、`command` 与 `toolInput`。`ReviewContext` 提供 `cwd`、`signal`、`hasUI`、`mode`、`sessionId`、`sessionManager`、`model`、`modelRegistry` 以及 `ui`（`select`、`notify`、`setWidget`、`setStatus`）。
 - **项目放松校验（`isLooseningGlobal`）：**
-  - `PolicyTypeDefinition`：在加载项目配置时调用；如果未实现，项目配置**一律不能**配置或放松该策略类型——即使 `"allowProjectPolicyLooseningGlobal"` 为 `true`。
-  - `ReviewerDefinition`：当 `"allowProjectPolicyLooseningGlobal"` 为 `false` 且指向审查器链的项目规则与指向审查器链的全局规则在同等具体程度打平时调用；如果未实现，按故障关闭视为放宽（全局链胜出）。
+- `PolicyTypeDefinition`：在加载项目配置时调用；如果未实现，项目配置**一律不能**配置或放松该策略类型——即使项目放宽已在 `trusted-projects.json` 中获得信任。
+- `ReviewerDefinition`：当未信任项目放宽且指向审查器链的项目规则与指向审查器链的全局规则在同等具体程度打平时调用；如果未实现，按故障关闭视为放宽（全局链胜出）。
 - **主动调用审查器链：** 第三方策略类型可通过 `await review(request, { entry?, signal? })` 调用具名审查器链（`entry` 默认为 `"review"`），返回 `{ decision: "allow" | "deny" | "ask", reviewer?, reason?, ... }`。
 
 ## 评估策略与查询运行时状态

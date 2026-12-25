@@ -60,10 +60,10 @@
 2. **入口组选择：** `defaultGroup` 指定当前生效的入口组（省略时默认使用 `groups` 中声明的第一个组）：受信任项目的入口组覆盖全局配置的入口组，全局配置再覆盖 `"default"`。评估任意策略类型 `<type>` 时从 `"<defaultGroup>.<type>"` 开始（例如 `default.tool`、`default.userShell`、`default.sandbox`）。若项目定义的组省略了某个 `<type>`，则自动路由到全局的 `<type>`（并保留该项目组作为引用方组）。
 3. **同类型可达分支按具体程度裁决：** 在同一策略类型内，会沿同类型 `<group>.<type>` 引用递归遍历，并将所有可达且命中的候选结果按具体程度统一比较，最具体的规则胜出（哪怕另一条更宽泛的规则是 `deny`）。跨类型引用（例如 `tool` 规则指向一个 `<group>.sandbox` 策略）对发起类型来说就是终结结果——最先到达的跨类型目标胜出，而更具体的同类型规则仍优先于较宽泛的跨类型路由。如果没有任何规则命中（或非项目 `defaultGroup` 省略了该策略类型），未声明的 `tool` 与 `sandbox` 规则默认回退为 `review`；`userShell` 默认回退为 `sandbox`（即当前组的 `sandbox` 策略，若未定义则为空沙箱且未声明资源默认 `review`）；未配置 `defaultTarget` 的自定义类型省略时默认回退为 `ask`。全局组除非显式引用，否则绝不会隐式回退到 `default.<type>`。
 4. **具体程度相同时的决胜顺序：**
-   - **动作 / 路由优先级：** `deny` > `ask` > `review` > 跨类型策略路由（如 `"default.sandbox"`）> `allow` / `allowRead`（在 `sandbox` 的 `filesystem` 中，`allowRead` 读取时解析为 `allow`、写入时交由其余匹配规则中更具体者决定，若无其余规则匹配则回退为 `review`）
+   - **动作 / 路由优先级：** `deny` > `ask` > `review` > 跨类型策略路由（如 `"default.sandbox"`）> `allow` / `allowRead`（在 `sandbox` 的 `filesystem` 中，`allowRead` 与 `denyWrite` 读取时均解析为 `allow`；写入时 `allowRead` 交由其余匹配规则中更具体者决定，若无其余规则匹配则回退为 `review`，而 `denyWrite` 直接解析为 `deny`，不再检查其他策略）
    - **层级优先级：** 项目 > 全局 > 内置 / 第三方（按该条规则本身定义在哪个层级计算，而非它所属的目标在哪里被引用）
    - **遍历顺序：** 若以上仍完全相同（以及同等具体程度的跨类型路由竞争），则按稳定的遍历顺序决定。
-5. **允许项目规则在平局时放宽全局限制：** 在**全局**配置中设置 `"allowProjectPolicyLooseningGlobal": true`（默认 `false`），即可在具体程度打平时让项目级的终结规则优先于非项目级规则，即使项目规则更宽松（例如同等具体程度下，项目的 `allow` 可以盖过全局的 `ask` 或 `deny`）。该选项不会改变全局与内置之间的平局规则，也只影响规则排序，不影响独立的安全校验和沙箱限制。
+5. **允许项目规则放宽全局策略：** 当受信任的 Pi 项目配置放宽了全局策略时，Pi 会在启动会话时弹出确认（支持 TUI 与 `pi2.nvim` 的 `ask` 浮窗），并在批准后将解析后的项目绝对路径以及全局配置和项目配置各自的 SHA-256 哈希写入 `~/.local/state/pi/permission-groups/trusted-projects.json`（若设置了 `PI_CODING_AGENT_DIR`，则写入 `<agent-dir>/state/permission-groups/trusted-projects.json`）。在当前哈希受信任时，具体程度打平的项目级终结规则可优先于非项目级终结规则（例如同等具体程度下，项目的 `allow` 可以盖过全局的 `ask` 或 `deny`）。若后续任一配置发生变化，Pi 会重新检查：若新配置不再放宽全局策略，则自动更新存储的哈希；否则再次请求用户确认。该机制不会改变全局与内置之间的平局规则，也不影响独立的安全校验和沙箱限制。
 
 配置示例：
 
@@ -102,7 +102,7 @@
 
 ### 工具规则结果
 
-工具规则可以解析为终结动作（`allow`、`ask`、`deny`）、[审查器链](#审查器reviewers)（`<chain>` 或 `<group>.<chain>`，如 `review`、`default.review`）、同类型 `tool` 组（委托），或跨类型 `sandbox` 组（沙箱执行）。保留动作名（`allow`、`deny`、`ask`、`allowRead`）不能用作 `groups` 下的组名：
+工具规则可以解析为终结动作（`allow`、`ask`、`deny`）、[审查器链](#审查器reviewers)（`<chain>` 或 `<group>.<chain>`，如 `review`、`default.review`）、同类型 `tool` 组（委托），或跨类型 `sandbox` 组（沙箱执行）。保留动作名（`allow`、`deny`、`ask`、`allowRead`、`denyWrite`）不能用作 `groups` 下的组名：
 
 | 结果 | 含义 |
 | --- | --- |
@@ -184,7 +184,7 @@
 | --- | --- |
 | `tool` 策略（顶层工具映射） | 等同于 `"**"`（匹配任意工具名，包括含 `/` 的名称，具体程度同为 `[1, 1, 0, 0]`；值可以是同类型 `<group>.tool` 目标、终结动作或参数映射对象）。 |
 | `tool` 参数映射（路径工具、`bash` / `powershell`、`codemode`） | 通用回退。值可以是策略目标或终结动作（`allow`、`deny`、`ask`，或在受支持工具上指向 `<group>.sandbox` 目标；回退具体程度为 `[2]`，与字符串简写平级）。 |
-| `sandbox` 资源映射（`network`、`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`） | 通用回退。值可以是 `<group>.sandbox` 目标或终结动作（`allow`、`deny`、`ask`，`filesystem` 还支持 `allowRead`；回退具体程度为 `[2]`）。 |
+| `sandbox` 资源映射（`network`、`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`） | 通用回退。值可以是 `<group>.sandbox` 目标或终结动作（`allow`、`deny`、`ask`，`filesystem` 还支持 `allowRead` 和 `denyWrite`；回退具体程度为 `[2]`）。 |
 
 - **保留键与直接竞争：** `""`、`"**"` 和 `"*"` 都不能作为组名或策略类型名，纯空白键（如 `"   "`）在任何位置都会被拒绝。`""` 回退在所属作用域内始终可达，它带入的终结规则会与本地规则直接按具体程度竞争——并不是「本地没命中时才去试」。由于 `""` 与路径模式互不冲突，你可以在同一个映射里同时组合委托与根目录规则，比如 `"filesystem": { "": "default.sandbox", "/**": "allowRead" }` 就能在保留内置文件系统基线和凭据保护的同时，让其他未匹配路径变为只读。
 - **`*` 和 `**` 仅作模式语法：** 两者都不是特殊的命名回退键：
@@ -236,8 +236,9 @@
 
 - **内置文件系统基线（`default.sandbox`）：** 路由至 `default.sandbox` 只跳过工具审批，不跳过适用的沙箱检查。启用沙箱时，`default.sandbox` 的行为如下：
   - 对项目子树和 `/tmp` 放行读写（`"./**": "allow"`、`"/tmp": "allow"`），其余路径默认 `review`（明确拒绝的凭据路径如 `./.env`、`./.netrc`、`~/.ssh` 除外），除非用户或项目组显式配置了 `"/**": "allowRead"`，或手动批准了根目录读取授权。
-  - 仅在主目录 `~/.ssh` 的拒绝规则中开出少数精确的 `allowRead` 例外，包括 `authorized_keys`、`known_hosts` 和指定公钥文件。每个例外都要求配置路径上存在真实普通文件，且不能是符号链接或硬链接。项目内的 `.ssh` 仍保持拒绝，除非它本身就是主目录的 `.ssh`。
-- **凭据拒绝的适用范围：** 内置规则不是递归按文件名过滤凭据——嵌套目录里的凭据或变体文件名（例如 `./service/.env`、`./.env.staging`）需要另行配置规则。宽泛的自定义放行规则不会覆盖更具体的内置凭据拒绝；只有开启 `allowProjectPolicyLooseningGlobal` 时，同等具体程度的项目规则才能胜出，且独立的沙箱校验依然生效。
+  - 仅在主目录 `~/.ssh` 的拒绝规则中开出少数精确的 `denyWrite` 例外，包括 `authorized_keys`、`known_hosts` 和指定公钥文件。每个例外都要求配置路径上存在真实普通文件，且不能是符号链接或硬链接。项目内的 `.ssh` 仍保持拒绝，除非它本身就是主目录的 `.ssh`。
+  - 将本扩展自身的全局与项目配置文件路径（`~/.pi/agent/config/permission-groups.json`、`~/.pi/agent/extensions/pi-permission-groups/config.json`、`./.pi/config/permission-groups.json`、`./.pi/extensions/pi-permission-groups/config.json`）以及 `~/.local/state/pi/permission-groups/trusted-projects.json` 设为 `denyWrite`，允许读取同时直接禁止写入。
+- **凭据拒绝的适用范围：** 内置规则不是递归按文件名过滤凭据——嵌套目录里的凭据或变体文件名（例如 `./service/.env`、`./.env.staging`）需要另行配置规则。宽泛的自定义放行规则不会覆盖更具体的内置凭据拒绝；只有当前项目配置哈希已在 `trusted-projects.json` 中获得信任时，同等具体程度的项目规则才能胜出，且独立的沙箱校验依然生效。
 
 ## 斜杠命令
 
@@ -266,7 +267,7 @@
 
 ```text
 /permission-groups tool allow|deny|<sandbox-group> <tool-pattern> [<argument-pattern> ...]
-/permission-groups sandbox filesystem allow|allowRead|deny <path-pattern> ...
+/permission-groups sandbox filesystem allow|allowRead|denyWrite|deny <path-pattern> ...
 /permission-groups sandbox network allow|deny <domain-pattern> ...
 /permission-groups sandbox unixSockets allow|deny <path-pattern> ...
 /permission-groups sandbox unauthenticatedSocksProxy allow|deny <listener-endpoint-glob> ...
@@ -360,7 +361,7 @@ Pi 中手动执行的 `!` / `!!` 命令由独立的 `userShell` 策略类型控�
 | `<group>.userShell` | 委托给另一个可见的 `userShell` 策略。 |
 | `<group>.<customType>` 或 `<customType>` | 路由到通过 API 注册的自定义策略类型（裸 `<customType>` 路由回引用方组的 `<customType>`），并传入 `{ command, cwd }`。 |
 
-- **校验与优先级：** 将 `userShell` 配置为 `allowRead` 或直接/间接路由到 `tool` / `<group>.tool` 策略均属于配置错误。会话级的 `userShell` 开关保持最高优先权。
+- **校验与优先级：** 将 `userShell` 配置为 `allowRead` / `denyWrite` 或直接/间接路由到 `tool` / `<group>.tool` 策略均属于配置错误。会话级的 `userShell` 开关保持最高优先权。
 - **审批或沙箱不可用时：** 绝不会退回到无沙箱执行。需要额外审批的网络访问如果未被已有会话主机授权覆盖，会直接拒绝——不会弹第二次审批框。
 
 ### 沙箱资源规则
@@ -369,14 +370,14 @@ Pi 中手动执行的 `!` / `!!` 命令由独立的 `userShell` 策略类型控�
 
 | 写法 | 行为 |
 | --- | --- |
-| `sandbox: "<action>"`（`allow`、`deny`、`ask`） | 作为四项资源的最宽泛兜底规则生效（`network: "*"`、`filesystem: "/"`、`unauthenticatedSocksProxy: "127.0.0.1:*"` 以及全匹配 `unixSockets` 通配符）。此处不允许写 `allowRead`。 |
+| `sandbox: "<action>"`（`allow`、`deny`、`ask`） | 作为四项资源的最宽泛兜底规则生效（`network: "*"`、`filesystem: "/"`、`unauthenticatedSocksProxy: "127.0.0.1:*"` 以及全匹配 `unixSockets` 通配符）。此处不允许写 `allowRead` 或 `denyWrite`。 |
 | `sandbox: "<group>.sandbox"` | 通过 `""` 将全部四项沙箱资源委托给该可见的 `sandbox` 策略。 |
-| `sandbox.<resource>: "<action>"` | 作为该项资源的最宽泛兜底规则生效。`allowRead` 仅允许写在 `filesystem` 上；写在 `network`、`unixSockets`、`unauthenticatedSocksProxy` 上会在解析时报错。 |
+| `sandbox.<resource>: "<action>"` | 作为该项资源的最宽泛兜底规则生效。`allowRead` 与 `denyWrite` 仅允许写在 `filesystem` 上；写在 `network`、`unixSockets`、`unauthenticatedSocksProxy` 上会在解析时报错。 |
 | `sandbox.<resource>: "<group>.sandbox"` | 通过 `""` 将该项资源委托给指定可见的 `sandbox` 策略（例如 `"network": "default.sandbox"` 或 `"filesystem": "default.sandbox"`）。 |
-| `sandbox.<resource>: { ... }` | 模式到目标的映射，值可填 `allow`、`deny`、`ask`、其他可见 `sandbox` 策略目标（`filesystem` 还支持 `allowRead`）。 |
+| `sandbox.<resource>: { ... }` | 模式到目标的映射，值可填 `allow`、`deny`、`ask`、其他可见 `sandbox` 策略目标（`filesystem` 还支持 `allowRead` 和 `denyWrite`）。 |
 
 - **省略资源不会隐式回退：** 任何省略的资源键（`network`、`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`）都**不会**自动回退到 `"default.sandbox"` 或当前全局组。未命中的查询默认回退到 `review`，Unix 套接字和无认证 SOCKS 在未明确放行时一律拦截。如需复用，请用简写或 `""` 委托（例如 `"network": "default.sandbox"`、`"network": { "": "default.sandbox" }`、`"filesystem": { "": "default.sandbox", "/**": "allowRead" }` 或 `"sandbox": "default.sandbox"`）。
-- **动作语义：** 在 `sandbox` 策略内，`allow` 授予对应的资源权限（在 `filesystem` 中同时允许读和写），`ask` 弹窗审批，`deny` 拦截。`allowRead` 是仅限 `filesystem` 的保留动作，读取时解析为 `allow`，写入时交由其余匹配规则中最具体的规则决定（若无其余规则匹配则回退为 `review`）；在 `tool`、`userShell` 或非 `filesystem` 沙箱资源中使用 `allowRead` 会在加载配置时报错。
+- **动作语义：** 在 `sandbox` 策略内，`allow` 授予对应的资源权限（在 `filesystem` 中同时允许读和写），`ask` 弹窗审批，`deny` 拦截。`allowRead` 和 `denyWrite` 是仅限 `filesystem` 的保留动作：两者在读取时均解析为 `allow`；写入时 `allowRead` 交由其余匹配规则中最具体的规则决定（若无其余规则匹配则回退为 `review`），而 `denyWrite` 直接拒绝写访问，不再检查其他策略。在 `tool`、`userShell` 或非 `filesystem` 沙箱资源中使用 `allowRead` 或 `denyWrite` 会在加载配置时报错。
 - **生效的沙箱策略：** 当 `tool` 规则直接路由到某个 `sandbox` 策略时，本次调用评估该沙箱策略；否则使用当前 `defaultGroup` 的 `sandbox` 策略。资源引用本身只起门控作用，具体程度由最终命中的资源模式决定。工具审批与沙箱审批始终相互独立。
 
 #### 网络（`network`）
@@ -389,7 +390,7 @@ Pi 中手动执行的 `!` / `!!` 命令由独立的 `userShell` 策略类型控�
 
 #### 文件系统（`filesystem`）
 
-- **路径语法：** 支持字面路径（目录自动涵盖其子树）、以 `/**` 显式指明子树、glob 模式（`*`、`**`、`?`、`[...]`，包括带末尾 `/**` 的 glob 如 `src/*/**`），以及用于回退的 `""`（组名或终结动作，包括 `allowRead`）。路径可以是绝对路径、项目相对路径或 `~/` 开头。不支持变量替换和 `..`（此限制不影响 `tool` 参数 glob）。
+- **路径语法：** 支持字面路径（目录自动涵盖其子树）、以 `/**` 显式指明子树、glob 模式（`*`、`**`、`?`、`[...]`，包括带末尾 `/**` 的 glob 如 `src/*/**`），以及用于回退的 `""`（组名或终结动作，包括 `allowRead` 和 `denyWrite`）。路径可以是绝对路径、项目相对路径或 `~/` 开头。不支持变量替换和 `..`（此限制不影响 `tool` 参数 glob）。
 - **优先级：** 字面规则按最近匹配的祖先路径优先，内置根目录兜底排在最后。受支持的复杂 glob 优先于字面祖先，并在 glob 之间按具体程度排序。任意已解析路径拼写只要命中拒绝规则，访问就会被拦截。
 - **原生检查：** 原生工具还会校验别名路径的文件系统身份（包括新建路径的已有父目录）；当未解析的拼写可能是别名时，会保守执行限制。
 
@@ -403,7 +404,7 @@ Pi 中手动执行的 `!` / `!!` 命令由独立的 `userShell` 策略类型控�
 - **macOS：** 搭配支持的运行时，字面路径可放行单个套接字，锁定的运行时还支持显式 `/**` 子树。相对路径基于项目解析，`~/` 基于主目录解析。经过别名的路径，以及后端无法表达「子树放行内嵌拒绝」的规则会被拒绝。字面套接字优先于子树，更窄的子树优先于更宽的子树。
 - **Linux、Android 与 Windows：** 不支持按路径放行单个 Unix 套接字。
 - **全放行（`allowAllUnixSockets`）：** 当字符串形式的 `sandbox` 或 `sandbox.unixSockets` 将 Unix 套接字解析为 `allow` 时，运行时会在 macOS 和 Linux 上启用 `allowAllUnixSockets`（在 Linux 上还会同时解除 `AF_VSOCK` 限制）。由于后端白名单无法在全放行里抠出拒绝项，任何与之重叠的显式 `deny` 或 `ask` 规则都会被拒绝。
-- **规则校验：** `allowRead` 仅对文件系统有效——Unix 套接字规则若最终解析为 `allowRead` 属于配置错误（放行套接字并不能让它的协议变成只读）。用户自定义规则不支持环境变量模式，也不会被静默忽略。
+- **规则校验：** `allowRead` 和 `denyWrite` 仅对文件系统有效——Unix 套接字规则若最终解析为 `allowRead` 或 `denyWrite` 属于配置错误（放行套接字并不能让它的协议变成只读）。用户自定义规则不支持环境变量模式，也不会被静默忽略。
 - **内置 SSH Agent 例外：** 宿主 Pi 进程的 `SSH_AUTH_SOCK` 已显式列入内置组的 `allowedEnvironmentVariables`。它必须指向一个已存在的、绝对路径且无别名的套接字。如果该变量未设置、不可用、被策略限制或后端不支持精确套接字放行，只会忽略这一条内置例外，且该规则绝不会把环境变量注入隔离的工具环境中。
   - **安全提示：** 开放 Agent 套接字意味着沙箱内的命令可以请求使用 Agent 中已加载的密钥进行签名——请确保 Agent 里只加载了你打算委托的密钥。默认策略既不授予私钥文件读取权限，也不允许直接出网；通过 SSH 使用 Git 仍需要支持代理的传输方式和受信任的主机密钥（例如放在已放行的 `known_hosts` 中）。
 
@@ -438,7 +439,7 @@ Pi 中手动执行的 `!` / `!!` 命令由独立的 `userShell` 策略类型控�
 | `sandbox.network` 精确主机、`*.example.com`、裸 `*`（仅 `deny`）、字符串简写 | 基于代理的主机过滤（`*` 仅限 `deniedDomains`；拒绝 `**`） | 基于代理的主机过滤（`*` 仅限 `deniedDomains`；拒绝 `**`） | 基于代理的主机过滤（`*` 仅限 `deniedDomains`；拒绝 `**`） |
 | `unixSockets` 字面路径、`/dir/**`、字符串简写 | 字面路径（`allowUnixSocketPaths`）、子树（`allowUnixSockets`）或全放行（`allowAllUnixSockets`）；拒绝裸 `*` / `**` | 拒绝按路径授权（`seccomp` 无法按路径过滤）；字符串简写 `allow` 开启 `allowAllUnixSockets`（同时解除 `AF_VSOCK` 限制）；拒绝裸 `*` / `**` | 拒绝按路径授权；拒绝裸 `*` / `**` |
 | `unauthenticatedSocksProxy` `127.0.0.1:<port>`、`127.0.0.1:*`、字符串简写 | 匹配宿主机回环监听（支持 `*`、`?`、数字字符集）；拒绝裸 `*` / `**` | 匹配命名空间桥接背后的宿主机分配回环监听；拒绝裸 `*` / `**` | 未使用（无受限无认证 SOCKS 监听路径）；拒绝裸 `*` / `**` |
-| 任意沙箱资源映射中的 `""` | 通用回退（组名或终结动作；`filesystem` 支持 `allowRead`） | 通用回退（组名或终结动作；`filesystem` 支持 `allowRead`） | 通用回退（组名或终结动作；`filesystem` 支持 `allowRead`） |
+| 任意沙箱资源映射中的 `""` | 通用回退（组名或终结动作；`filesystem` 支持 `allowRead` 和 `denyWrite`） | 通用回退（组名或终结动作；`filesystem` 支持 `allowRead` 和 `denyWrite`） | 通用回退（组名或终结动作；`filesystem` 支持 `allowRead` 和 `denyWrite`） |
 
 - **各平台 Glob 语义：** 沙箱文件系统 glob 解析遵循当前运行平台的沙箱后端规则。在 POSIX 平台（macOS、Linux、Android）上，`*` 匹配单个路径段内字符，`**` 跨路径段（`**/` 匹配零个或多个目录），`?` 匹配单个非分隔符字符，`[...]` 匹配字符集（`[...]` 内的 `^`、`!`、`*`、`?` 均按字面字符处理，非法或未闭合的方括号也按普通文本处理）。在 macOS 上，`deny` / `ask` glob 覆盖其子树，且不会放大 `allow` / `allowRead` 的读取权限。在 Windows 上，`[` 和 `]` 是字面字符，只有 `*` 和 `?` 会触发 glob 展开。
 - **macOS Glob 约束：** 运行时会拒绝存在冲突的 glob 重叠、可能与拒绝规则相交的放行规则，以及与更窄写入授权冲突的只读规则。
@@ -617,9 +618,9 @@ Pi 可能会在一批工具调用实际开始前就先把它们全部批准。
 - **组内命名空间与解析规则：** 显式 `"<group>.<chain>"` 始终精确指向对应组的审查器链（例如 `"default.review"` 或 `"work.review"`）。裸名 `"<chain>"` 优先解析为当前引用方组下的 `<referencingGroup>.<chain>`，若未定义则回退到全局默认组的 `<globalDefaultGroup>.<chain>`，最终回退到 `"default.<chain>"`。当被引用组中引用裸名 `"<chain>"` 时，同样优先解析为引用方组下的同名链，未定义时回退到全局链。
 - **按声明顺序回退至 `"ask"`：** 链内审查器按配置顺序依次执行。任一审查器返回 `{ decision: "fallback", reason? }` 时继续执行下一个审查器；最后一个审查器仍未决（或空链 `{}`）时始终回退到 `"ask"`，并在弹窗中展示最后一条回退理由。
 - **链组合（`"^"` 与 `"$"`）：** 在任意审查器链中，`"^": "<chain>"` 可将另一条可见链前置拼接到当前链之前，`"$": "<chain>"` 可将其追加拼接到当前链之后（支持裸名 `"<chain>"` 与显式 `"<group>.<chain>"`；环引用与未知链名会报错）。
-- **命名空间与不可变性：** 审查器链归属于各组的命名空间（`<group>.<chain>`），链名不能与内置终结动作（`allow`、`deny`、`ask`、`allowRead`）、策略类型（`<type>`）或 `"allowedEnvironmentVariables"` / `"reviewerChains"` 冲突；审查器本身仍处于独立的全局命名空间。组及其审查器链跨层不可变；内置/注册审查器与全局审查器链对项目配置均可见。
+- **命名空间与不可变性：** 审查器链归属于各组的命名空间（`<group>.<chain>`），链名不能与内置终结动作（`allow`、`deny`、`ask`、`allowRead`、`denyWrite`）、策略类型（`<type>`）或 `"allowedEnvironmentVariables"` / `"reviewerChains"` 冲突；审查器本身仍处于独立的全局命名空间。组及其审查器链跨层不可变；内置/注册审查器与全局审查器链对项目配置均可见。
 - **单次授权与故障关闭：** 审查器只能单次放行、拒绝（可选附理由）或回退，绝不能授予会话级授权。未捕获的审查器异常一律故障关闭（`deny`）。
-- **项目规则与 `allowProjectPolicyLooseningGlobal`：** 受信任的项目配置可在项目组内声明 `reviewerChains` 并在项目规则中引用。当 `"allowProjectPolicyLooseningGlobal"` 为 `false` 时，指向审查器链的项目规则在具体程度打平时仅在满足以下条件时胜出：（1）不比竞争的全局规则更宽松（`deny` > `ask` > 审查器链 > 路由 > `allow`）；（2）若竞争的全局规则同样指向某条审查器链，项目链必须与全局链包含完全相同的审查器且顺序一致，且每个对应审查器通过 `isLooseningGlobal` 判定均未放宽全局配置（未实现 `isLooseningGlobal` 的审查器按故障关闭视为放宽）。
+- **项目规则与放宽信任：** 受信任的项目配置可在项目组内声明 `reviewerChains` 并在项目规则中引用。当项目当前配置哈希未在 `trusted-projects.json` 中获得信任时，指向审查器链的项目规则在具体程度打平时仅在满足以下条件时胜出：（1）不比竞争的全局规则更宽松（`deny` > `ask` > 审查器链 > 路由 > `allow`）；（2）若竞争的全局规则同样指向某条审查器链，项目链必须与全局链包含完全相同的审查器且顺序一致，且每个对应审查器通过 `isLooseningGlobal` 判定均未放宽全局配置（未实现 `isLooseningGlobal` 的审查器按故障关闭视为放宽）。
 
 ### 内置 `ai-reviewer`
 

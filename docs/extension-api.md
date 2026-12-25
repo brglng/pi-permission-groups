@@ -80,7 +80,7 @@ registerReviewer({
     return config;
   },
   isLooseningGlobal(projectConfig, globalConfig, _ctx) {
-    // Used when a project rule targeting a reviewer chain ties with a global chain under allowProjectPolicyLooseningGlobal: false
+    // Used when a project rule targeting a reviewer chain ties with a global chain without trusted project loosening
     return globalConfig === undefined;
   },
   async review(compiledConfig, request, ctx) {
@@ -92,8 +92,8 @@ registerReviewer({
 
 - **`ReviewRequest` & `ReviewContext`:** Requests carry `requestId`, `cwd`, optional `matchedPolicy`, and kind-specific fields (`tool`, `sandbox.filesystem`, `sandbox.network`, `sandbox.unixSockets`, `sandbox.unauthenticatedSocksProxy`, `userShell`, `custom`), including `toolCallId`, `command`, and `toolInput` on sandbox requests when available. `ReviewContext` provides `cwd`, `signal`, `hasUI`, `mode`, `sessionId`, `sessionManager`, `model`, `modelRegistry`, and `ui` (`select`, `notify`, `setWidget`, `setStatus`).
 - **Project loosening checks (`isLooseningGlobal`):**
-  - On `PolicyTypeDefinition`: checked during project policy loading; if omitted, project config **cannot** configure or loosen that type even when `"allowProjectPolicyLooseningGlobal"` is `true`.
-  - On `ReviewerDefinition`: checked when a project rule targeting a reviewer chain competes at equal specificity with a global rule targeting a reviewer chain while `"allowProjectPolicyLooseningGlobal"` is `false`. If omitted, the reviewer fails closed as loosening (so the global chain wins).
+- On `PolicyTypeDefinition`: checked during project policy loading; if omitted, project config **cannot** configure or loosen that type even when project loosening is trusted in `trusted-projects.json`.
+- On `ReviewerDefinition`: checked when a project rule targeting a reviewer chain competes at equal specificity with a global rule targeting a reviewer chain while project loosening is not trusted. If omitted, the reviewer fails closed as loosening (so the global chain wins).
 - **Invoking reviewer chains:** Third-party policy types can invoke a named reviewer chain via `await review(request, { entry?, signal? })` (`entry` defaults to `"review"`), which returns `{ decision: "allow" | "deny" | "ask", reviewer?, reason?, ... }`.
 
 ## Evaluating Policies and Querying Runtime State

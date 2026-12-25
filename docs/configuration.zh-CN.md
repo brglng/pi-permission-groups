@@ -8,9 +8,9 @@
 
 - [配置文件与层级](#配置文件与层级)
 - [顶层配置项](#顶层配置项)
-  - [`defaultGroup`](#defaultgroup)
-  - [`allowProjectPolicyLooseningGlobal`](#allowprojectpolicylooseningglobal)
-  - [`approvalTimeoutMs`](#approvaltimeoutms)
+- [`defaultGroup`](#defaultgroup)
+- [`approvalTimeoutMs`](#approvaltimeoutms)
+- [项目策略放宽信任（`trusted-projects.json`）](#项目策略放宽信任trusted-projectsjson)
   - [`groups`](#groups)
 - [组内配置项（`groups.<groupName>`）](#组内配置项groupsgroupname)
   - [`allowedEnvironmentVariables`](#allowedenvironmentvariables)
@@ -49,7 +49,6 @@
 | 配置项 | 作用域 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- | --- |
 | [`defaultGroup`](#defaultgroup) | 全局、项目 | `string` | 当前文件 `groups` 中声明的第一个组（或交由下层决定，最终为 `"default"`） | 策略评估的入口组。 |
-| [`allowProjectPolicyLooseningGlobal`](#allowprojectpolicylooseningglobal) | **仅全局** | `boolean` | `false` | 是否允许受信任的项目配置放宽全局平局规则、自定义策略类型和审查器。 |
 | [`approvalTimeoutMs`](#approvaltimeoutms) | **仅全局** | `integer`（`0`–`2147483647`） | `0` | 交互审批弹窗与子 Agent 转发审批的超时时间（毫秒，`0` 表示不超时）。 |
 | [`groups`](#groups) | 全局、项目 | `Record<string, GroupDefinition>` | `{}` | 具名权限组映射，每个组包含各类策略规则与组内 `reviewerChains`。 |
 
@@ -58,23 +57,23 @@
 ### `defaultGroup`
 
 - **作用域：** 全局、项目。
-- **类型：** 非空 `string`（不能为纯空白、不能包含 NUL，不能为 `"allowRead"`）。
+- **类型：** 非空 `string`（不能为纯空白、不能包含 NUL，不能为 `"allowRead"` 或 `"denyWrite"`）。
 - **默认值：** 省略时，默认使用该文件 `groups` 中**声明的第一个组**；若 `groups` 省略或为空，则将入口组选择权交给下一层（`项目` → `全局` → `"default"`）。
 - **行为：**
   - 必须指向可见组（内置 `"default"`、第三方注册组、继承的全局组或当前文件 `groups` 中声明的组）。
   - 评估任意策略类型 `<type>` 时，从 `"<defaultGroup>.<type>"` 开始。
   - 若项目定义的组省略了某个 `<type>`，评估会自动路由至全局的 `<type>`，同时保留该项目组作为引用方组。
   - 如果只想切换到已定义好的组，可以省略 `groups` 并仅设置 `defaultGroup`。
-  - 在项目配置中，切换 `defaultGroup` 不能丢弃或放宽全局已生效的自定义策略类型，除非 `allowProjectPolicyLooseningGlobal` 为 `true`（且该自定义类型实现了 `isLooseningGlobal`）。
+  - 在项目配置中，切换 `defaultGroup` 不能丢弃或放宽全局已生效的自定义策略类型，除非当前项目配置哈希已在 `trusted-projects.json` 中获得信任（且该自定义类型实现了 `isLooseningGlobal`）。
 
-### `allowProjectPolicyLooseningGlobal`
+### 项目策略放宽信任（`trusted-projects.json`）
 
-- **作用域：** **仅全局**（写在项目配置中会报错）。
-- **类型：** `boolean`。
-- **默认值：** `false`。
+- **状态文件：** `~/.local/state/pi/permission-groups/trusted-projects.json`（在 POSIX 下优先使用 `XDG_STATE_HOME`，在 Windows 下优先使用 `LOCALAPPDATA`；若设置了 `PI_CODING_AGENT_DIR`，则保存在 `<agent-dir>/state/permission-groups/trusted-projects.json`）。
+- **格式：** JSON 对象，键为解析后的项目绝对路径（不支持 `~` 展开），值为 `{ "globalHash": string | null, "projectHash": string }`，分别记录全局配置文件（不存在时为 `null`）与项目配置文件的 SHA-256 哈希。
 - **行为：**
-  - 设为 `true` 时，具体程度相同的规则打平时，项目级的终结规则优先于非项目级终结规则，即使项目规则更宽松（例如项目的 `allow` 可盖过同等具体程度的全局 `ask` 或 `deny`，或项目审查器链盖过同等具体程度的全局审查器链）。不会影响全局与内置之间的平局，也不影响独立的安全与沙箱校验。
-  - 允许项目配置放宽实现了 `isLooseningGlobal` 的第三方自定义策略类型。
+  - 在受信任的 Pi 项目启动会话时，若存在项目配置文件且放宽了全局策略，Pi 会在 TUI 或 `pi2.nvim` 的 `ask` 浮窗中询问用户是否允许。允许后会将项目绝对路径与当前 `{ globalHash, projectHash }` 写入状态文件；拒绝时则在不放宽全局策略的前提下生效（若项目自定义策略类型未通过严格校验，则回退至仅全局策略）。
+  - 后续启动会话时，若两个哈希均一致则直接放行且不再弹窗；若全局配置或项目配置任一发生变化，会重新检查新配置：若不再放宽全局策略，则自动静默更新哈希；否则再次向用户请求确认。
+  - 在当前哈希受信任时，具体程度相同的规则打平时项目级终结规则优先于非项目级终结规则（即使项目规则更宽松），并允许项目配置放宽实现了 `isLooseningGlobal` 的第三方自定义策略类型。不会影响全局与内置之间的平局，也不影响独立的安全与沙箱校验。
 
 ### `approvalTimeoutMs`
 
@@ -89,7 +88,7 @@
 - **类型：** `object`，键为组名，值为[组内配置对象](#组内配置项groupsgroupname)。
 - **校验规则：**
   - 组名不能为空、不能为纯空白、不能包含 NUL，且**不能包含 `.`**。
-  - 保留名不能作为组名：`"*"`、`"**"`、`"allow"`、`"deny"`、`"ask"`、`"allowRead"`。
+  - 保留名不能作为组名：`"*"`、`"**"`、`"allow"`、`"deny"`、`"ask"`、`"allowRead"`、`"denyWrite"`。
   - 组名与策略类型名分属不同命名空间（例如可以把组命名为 `"tool"` 或 `"sandbox"`）。
   - 组在各层之间不可变：全局配置不能重定义 `"default"` 或第三方注册组；项目配置不能重定义全局组、内置组或第三方注册组。
 
@@ -123,7 +122,7 @@
   - 显式 `"<group>.<chain>"` 始终精确指向该组的审查器链（如 `"default.review"`、`"work.review"`）。
   - 裸名 `"<chain>"` 优先解析为当前引用方组下的 `<referencingGroup>.<chain>`，未定义时回退到 `<globalDefaultGroup>.<chain>`，最终回退到 `"default.<chain>"`。当被引用组中引用裸名 `"<chain>"` 时，同样优先解析为引用方组下的同名链，未定义时回退到全局链。
 - **回退顺序：** 链内审查器按配置声明顺序依次回退，最后一个审查器（或空链 `{}`）始终回退到 `"ask"`。
-- **项目平局校验（`allowProjectPolicyLooseningGlobal: false`）：** 项目规则指向项目定义的审查器链时，仅在满足以下条件时可在平局中胜出：（1）不比竞争的全局规则更宽松（`deny` > `ask` > 审查器链 > 路由 > `allow`）；（2）若竞争的全局规则也指向审查器链，项目链包含的审查器数量必须不超过全局链、按相同相对顺序出现在全局链中，且每个对应审查器通过 `isLooseningGlobal` 判定均未放宽全局配置（未实现 `isLooseningGlobal` 的审查器按故障关闭视为放宽）。
+- **项目平局校验（未信任项目放宽时）：** 项目规则指向项目定义的审查器链时，仅在满足以下条件时可在平局中胜出：（1）不比竞争的全局规则更宽松（`deny` > `ask` > 审查器链 > 路由 > `allow`）；（2）若竞争的全局规则也指向审查器链，项目链包含的审查器数量必须不超过全局链、按相同相对顺序出现在全局链中，且每个对应审查器通过 `isLooseningGlobal` 判定均未放宽全局配置（未实现 `isLooseningGlobal` 的审查器按故障关闭视为放宽）。
 
 ### `tool`
 
@@ -137,7 +136,7 @@
     - `"deny"` — 执行前立即拦截。
   - 同类型委托：`"<group>.tool"` 或裸 `"tool"`。
   - 跨类型沙箱路由：`"<group>.sandbox"` 或裸 `"sandbox"`。**仅对支持沙箱路由的精确工具名有效**：`read`、`write`、`edit`、`bash`、`powershell`、`grep`、`find`、`ls`、`fffind`、`ffgrep`、`fff-multi-grep`。对 glob（`*`/`**`）、`codemode`、任意扩展工具或 `sandbox_*` 别名配置沙箱路由属于配置错误。
-  - 禁止的值：`"allowRead"`、裸审查器名称（除非声明为同名链），或指向 `userShell`。
+  - 禁止的值：`"allowRead"`、`"denyWrite"`、裸审查器名称（除非声明为同名链），或指向 `userShell`。
 - **对象值（参数映射 `Record<string, string>`）：**
   - 一律使用**原始工具名**配置（例如写 `grep`，不要写 `sandbox_grep`）。
   - `read`、`write`、`edit`：用路径 glob 匹配 `path`（支持白名单 `${VAR}`），或使用 `""` 回退。
@@ -160,14 +159,14 @@
   - `"deny"` — 拦截。
   - `"<group>.userShell"` — 委托给另一个 `userShell` 策略。
   - `"<customType>"` 或 `"<group>.<customType>"` — 路由至第三方注册的自定义策略类型（传入 `{ command, cwd }`）。
-- **禁止的值：** `"allowRead"`，以及直接或间接路由至 `tool` 或 `<group>.tool`。
+- **禁止的值：** `"allowRead"`、`"denyWrite"`，以及直接或间接路由至 `tool` 或 `<group>.tool`。
 
 ### `sandbox`
 
 - **类型：** `string`（简写）或包含 `network`、`filesystem`、`unixSockets`、`unauthenticatedSocksProxy` 任意子集的对象。
 - **未命中时的默认行为：** `network`、`filesystem`、`unixSockets` 默认 `"review"`；`unauthenticatedSocksProxy` 默认故障关闭（`"deny"`）。
 - **字符串简写（`sandbox: "<value>"`）：**
-  - 终结动作（`"allow"`、`"deny"`、`"ask"`；顶层 `sandbox` 不允许 `"allowRead"`）或审查器链（`"<chain>"` / `"<group>.<chain>"`，如 `"review"`）：同时作用于全部四类资源（`network: "*"`、`filesystem: "/"`、`unauthenticatedSocksProxy: "127.0.0.1:*"`、`unixSockets` 通配符）。
+  - 终结动作（`"allow"`、`"deny"`、`"ask"`；顶层 `sandbox` 不允许 `"allowRead"` 或 `"denyWrite"`）或审查器链（`"<chain>"` / `"<group>.<chain>"`，如 `"review"`）：同时作用于全部四类资源（`network: "*"`、`filesystem: "/"`、`unauthenticatedSocksProxy: "127.0.0.1:*"`、`unixSockets` 通配符）。
   - 策略目标（`"<group>.sandbox"` 或 `"sandbox"`）：四类资源统一通过 `""` 回退委托给该目标。
 - **禁止的跨类型目标：** `sandbox` 规则不能直接或间接路由至 `tool`、`userShell`、`<group>.tool` 或 `<group>.userShell`。
 
@@ -177,7 +176,7 @@
 - **字符串简写：**
   - `"allow"`、`"deny"`、`"ask"` 或审查器链（`"<chain>"` / `"<group>.<chain>"`，如 `"review"`）— 作用于所有主机（`*`）。
   - `"<group>.sandbox"` 或 `"sandbox"` — 通过 `""` 回退委托。
-  - 禁止 `"allowRead"`。
+  - 禁止 `"allowRead"` 与 `"denyWrite"`。
 - **模式键（对象形式）：**
   - 精确域名、IPv4 或 IPv6（如 `"example.com"`、`"127.0.0.1"`、`"[::1]"`）。
   - 通配子域名（`"*.example.com"` — 仅匹配子域，不匹配根域 `example.com` 或 IP）。
@@ -188,14 +187,14 @@
 
 - **类型：** `string` 简写或 `Record<string, string>` 模式映射。
 - **字符串简写：**
-  - `"allow"`、`"allowRead"`、`"deny"`、`"ask"`、`"review"` — 作用于根目录 `"/"`。
+  - `"allow"`、`"allowRead"`、`"denyWrite"`、`"deny"`、`"ask"`、`"review"` — 作用于根目录 `"/"`。
   - `"<group>.sandbox"` 或 `"sandbox"` — 通过 `""` 回退委托。
 - **模式键（对象形式）：**
   - 字面路径：项目相对路径（`"./"`、`"./.env"`）、主目录相对路径（`"~/.ssh"`）或绝对路径（`"/tmp"`、`"/"`）。
   - 子树路径：`<path>/**`（如 `"./**"`、`"/**"`）。
   - 平台 glob：POSIX 平台（macOS、Linux、Android）支持 `*`、`**`、`?`、`[...]`；Windows 仅 `*` 和 `?` 触发 glob。禁止包含 `..`、`\`、`{`、`}`、`(`、`)`、控制字符或 `${...}`。
-  - `""` — 通用回退（支持 `<group>.sandbox` 或 `"allow"`、`"allowRead"`、`"deny"`、`"ask"`、`"review"`）。
-- **动作：** 只有 `sandbox.filesystem` 支持 `"allowRead"`（读取解析为 `"allow"`；写入交由其余匹配规则中最具体的规则决定，若无匹配则回退为 `"review"`）。
+  - `""` — 通用回退（支持 `<group>.sandbox` 或 `"allow"`、`"allowRead"`、`"denyWrite"`、`"deny"`、`"ask"`、`"review"`）。
+- **动作：** 只有 `sandbox.filesystem` 支持 `"allowRead"`（读取解析为 `"allow"`；写入交由其余匹配规则中最具体的规则决定，若无匹配则回退为 `"review"`）与 `"denyWrite"`（读取解析为 `"allow"`；写入直接解析为 `"deny"`，不再检查其他策略）。
 
 #### `sandbox.unixSockets`
 
@@ -204,7 +203,7 @@
   - `"allow"` — 在 macOS 和 Linux 上启用 `allowAllUnixSockets`（Linux 下同时解除 `AF_VSOCK` 限制）。不能与显式 `deny` 或 `ask` Unix 套接字规则重叠。
   - `"deny"`、`"ask"`、`"review"` — 作为通配默认动作。
   - `"<group>.sandbox"` 或 `"sandbox"` — 通过 `""` 回退委托。
-  - 禁止 `"allowRead"`。
+  - 禁止 `"allowRead"` 与 `"denyWrite"`。
 - **模式键（对象形式）：**
   - 字面绝对/规范化套接字路径（不能为 `"/"`）或 `<path>/**` 子树。
   - `""` — 通用回退。
@@ -218,7 +217,7 @@
 - **字符串简写：**
   - `"allow"`、`"deny"`、`"ask"`、`"review"` — 作用于 `"127.0.0.1:*"`。
   - `"<group>.sandbox"` 或 `"sandbox"` — 通过 `""` 回退委托。
-  - 禁止 `"allowRead"`。
+  - 禁止 `"allowRead"` 与 `"denyWrite"`。
 - **模式键（对象形式）：**
   - 精确回环监听端点：`"127.0.0.1:<port>"`（端口 `1`–`65535`；`"localhost:<port>"` 会规范化为 `"127.0.0.1:<port>"`）。
   - 回环监听 glob：如 `"127.0.0.1:*"` 或 `"127.0.0.1:45[0-9]??"`（支持 `*`、`?` 和数字字符集）。
@@ -230,13 +229,13 @@
 
 - 由第三方 Pi 扩展通过 `@brglng/pi-permission-groups/api` 或 `pi.events` 注册。
 - 规则 Schema 与终结动作集合由注册方的 `PolicyTypeDefinition` 决定。
-- 项目配置中使用自定义策略类型时，要求该类型实现了 `isLooseningGlobal`；放宽全局规则需设置 `allowProjectPolicyLooseningGlobal: true`。
+- 项目配置中使用自定义策略类型时，要求该类型实现了 `isLooseningGlobal`；放宽全局规则需在 `trusted-projects.json` 中获得对应配置哈希的信任。
 
 ---
 
 ## 审查器链配置项（`groups.<groupName>.reviewerChains.<chainName>`）
 
-审查器链名不能为空、不能有首尾空白、NUL 或 `.`，不能使用保留名（`allow`、`deny`、`ask`、`allowRead`、`allowedEnvironmentVariables`、`reviewerChains`、`__proto__`、`constructor`、`prototype`、`*`、`**`、`^`、`$`），也不能与策略类型（`<type>`）重名。
+审查器链名不能为空、不能有首尾空白、NUL 或 `.`，不能使用保留名（`allow`、`deny`、`ask`、`allowRead`、`denyWrite`、`allowedEnvironmentVariables`、`reviewerChains`、`__proto__`、`constructor`、`prototype`、`*`、`**`、`^`、`$`），也不能与策略类型（`<type>`）重名。
 
 审查器链对象内的每个键要么是特殊组合键（`"^"` / `"$"`），要么是全局审查器名（内置 `"pi2.nvim"`、`"ai-reviewer"` 或第三方注册审查器）及其配置对象。链内审查器按声明顺序执行，最后一个审查器始终回退至 `"ask"`。
 
@@ -276,13 +275,13 @@
 
 `ai-reviewer` 下任何未知键都会报错。
 
-**`ai-reviewer` 的项目放宽判定（`isLooseningGlobal`）：** 在 `allowProjectPolicyLooseningGlobal: false` 下将项目链中的 `ai-reviewer` 与竞争全局链中的 `ai-reviewer` 对比时，若修改了 `model`、`modelType`、`thinkingLevel`、`auditFile`；将 `failureMode` 从 `"deny"` 改为 `"fallback"`；降低了 `minConfidence`、`maxContextTokens` 或 `maxContextBytes`；关闭了 `auditEnabled`；或在任一方使用 `failureMode: "fallback"` 时降低了 `timeoutMs`、`maxTokens`、`retries` 或增大了 `retryDelayMs`，均视为放宽全局配置。
+**`ai-reviewer` 的项目放宽判定（`isLooseningGlobal`）：** 在未信任项目放宽时，将项目链中的 `ai-reviewer` 与竞争全局链中的 `ai-reviewer` 对比，若修改了 `model`、`modelType`、`thinkingLevel`、`auditFile`；将 `failureMode` 从 `"deny"` 改为 `"fallback"`；降低了 `minConfidence`、`maxContextTokens` 或 `maxContextBytes`；关闭了 `auditEnabled`；或在任一方使用 `failureMode: "fallback"` 时降低了 `timeoutMs`、`maxTokens`、`retries` 或增大了 `retryDelayMs`，均视为放宽全局配置。
 
 ### 第三方审查器
 
 - 通过 `@brglng/pi-permission-groups/api` 的 `registerReviewer` / `registerReviewers` 或 `"pi-permission-groups:register"` 注册。
 - 接受由审查器的 `validateConfig` 校验的自定义配置键。
-- 在 `allowProjectPolicyLooseningGlobal: false` 下项目链与全局链打平时，未实现 `isLooseningGlobal` 的审查器按故障关闭视为放宽（全局链胜出）。
+- 在未信任项目放宽时项目链与全局链打平时，未实现 `isLooseningGlobal` 的审查器按故障关闭视为放宽（全局链胜出）。
 
 ---
 
@@ -298,6 +297,6 @@
   1. 命中临时会话规则（`/permission-groups` 或会话授权）时始终优先。
   2. 从 `"<defaultGroup>.<type>"` 开始沿同类型可达分支评估，最具体的匹配规则胜出。
   3. 具体程度相同时：
-     - **动作 / 路由优先级：** `deny` > `ask` > 审查器链（如 `"review"`）> 跨类型路由（如 `"default.sandbox"`）> `allow` / `allowRead`。
-     - **层级优先级：** 项目 > 全局 > 内置 / 第三方（开启 `allowProjectPolicyLooseningGlobal: true` 时，项目级终结规则在平局时优先于非项目级终结规则，不受动作严格程度限制）。
+     - **动作 / 路由优先级：** `deny` > `ask` > 审查器链（如 `"review"`）> 跨类型路由（如 `"default.sandbox"`）> `allow` / `allowRead`（`denyWrite` 读取时解析为 `allow`、写入时解析为 `deny`）。
+     - **层级优先级：** 项目 > 全局 > 内置 / 第三方（当当前项目配置哈希在 `trusted-projects.json` 中受信任时，项目级终结规则在平局时优先于非项目级终结规则，不受动作严格程度限制）。
      - **遍历顺序：** 以上仍相同时按稳定遍历顺序决出。
