@@ -908,7 +908,8 @@ test("buildSandboxFilesystem compiles a scoped read approval for a shipped exact
   assert.ok(linux.denyRead.includes(ssh));
   assert.ok(linux.denyWrite.includes(key));
   assert.ok(linux.allowRead.includes(key));
-  const ungranted = buildSandboxFilesystem(rules, cwd, [{ ...grant, kind: "write" }], "linux");
+  const ungranted = buildSandboxFilesystem(rules, cwd, [], "linux");
+  assert.ok(ungranted.denyRead.includes(key));
   assert.ok(ungranted.denyWrite.includes(key));
   assert.ok(!ungranted.allowWrite.includes(key));
   assert.ok(!ungranted.allowRead.includes(key));
