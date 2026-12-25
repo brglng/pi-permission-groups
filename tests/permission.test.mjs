@@ -18,7 +18,7 @@ import { requestApproval, requestCanonicalLease, requestScopedApproval, requestS
 import permission, { authorizeSocksListener, shellFilesystemRetryGuidance } from "../extensions/permission.ts";
 import { buildSandboxFilesystem, findSandboxPowerShell, SandboxExecutorError, sandboxedBash, sandboxPowerShellCommand } from "../extensions/sandbox-runtime.ts";
 import { filesystemPaths, isSandboxGlob, nativeFilesystemPaths, sandboxFilesystemPattern, sandboxGlobBase, sandboxGlobMatcher } from "../extensions/sandbox-policy.ts";
-import { emptySessionRules, isSessionRules, loadPolicy, updateSessionRules } from "../extensions/policy.ts";
+import { emptySessionRules, getProjectConfigHashes, getTrustedProjectHashes, inspectProjectPolicyLoosening, isSessionRules, loadPolicy, removeTrustedProjectHashes, saveTrustedProjectHashes, trustedProjectsStatePath, updateSessionRules } from "../extensions/policy.ts";
 import { filesystemGrantKey, isApprovalScope, isSessionState, permissionCommandCompletions, socksListenerGrantKey } from "../extensions/session-state.ts";
 import { hasLiveSandbox, hasSandboxDependencies } from "./live-sandbox.mjs";
 import * as sandboxRuntime from "@brglng/sandbox-runtime";
@@ -2095,7 +2095,7 @@ test("named group retries matching selectors when its best argument misses", () 
 test("unresolved named branches fall through without writing to stderr in headless mode", async (t) => {
   config("project", { defaultGroup: "projectEntry", groups: { projectEntry: { tool: { bash: "unresolved.tool", "ba*": "allow" } }, unresolved: { tool: {} } } });
   const stderr = t.mock.method(process.stderr, "write", () => true);
-  const { command, call, notifications } = setup();
+  const { command, call, notifications } = setup(undefined, "rpc", true, { hasUI: false });
   await command("sandbox yolo");
   notifications.length = 0;
   assert.equal(await call("bash", { command: "sensitive argument" }, {}, { hasUI: false, mode: "json" }), undefined);
@@ -2174,10 +2174,14 @@ test("the most specific matching glob wins in every rule map", async () => {
   assert.equal(await call("read", { path: "src/public/secret.txt" }, {}, noUI), undefined);
 });
 
-test("tool specificity outranks origin and only the global opt-in changes a project deny tie", async () => {
+test("tool specificity outranks origin and only trusted project loosening changes a project deny tie", async () => {
   const global = { defaultGroup: "globalEntry", groups: { globalEntry: { tool: { read: { "tie.txt": "deny", "blocked.txt": "deny", "**": "deny" }, "*": "allow" } } } };
   config("project", { defaultGroup: "projectEntry", groups: { projectEntry: { tool: { "*": "globalEntry.tool", read: { "tie.txt": "allow", "notes.txt": "allow", "block*.txt": "allow" }, write: "ask" } } } });
-  const { command, call, sessionStart } = setup(global);
+  const { command, call, dialogs, sessionStart } = setup(global);
+  await setImmediate();
+  assert.equal(dialogs.length, 1);
+  dialogs.shift().resolve("Deny");
+  await setImmediate();
   await command("sandbox yolo");
   const noUI = { hasUI: false, mode: "print" };
   const write = { path: "a", content: "b" };
@@ -2192,9 +2196,12 @@ test("tool specificity outranks origin and only the global opt-in changes a proj
   assert.match((await call("write", write, {}, noUI)).reason, /interactive UI/);
   assert.equal(await call("bash", {}, {}, noUI), undefined);
 
-  config("global", { ...global, allowProjectPolicyLooseningGlobal: true });
   assert.match((await read("tie.txt")).reason, /policy denied/);
   sessionStart();
+  await setImmediate();
+  assert.equal(dialogs.length, 1);
+  dialogs.shift().resolve("Allow");
+  await setImmediate();
   await command("sandbox yolo");
   assert.equal(await read("tie.txt"), undefined);
   await checkSpecificity();
@@ -2335,6 +2342,11 @@ test("shipped rules grant the project subtree but deny explicit credential paths
   for (const policy of [builtin, global, project]) {
     const sandbox = policy.sandbox("read", {});
     for (const [path, read, write] of [[".", "allow", "allow"], ["missing.txt", "allow", "allow"],
+      [".pi/config/permission-groups.json", "allow", "deny"],
+      [".pi/extensions/pi-permission-groups/config.json", "allow", "deny"],
+      [join(homedir(), ".pi/agent/config/permission-groups.json"), "allow", "deny"],
+      [join(homedir(), ".pi/agent/extensions/pi-permission-groups/config.json"), "allow", "deny"],
+      [join(homedir(), ".local/state/pi/permission-groups/trusted-projects.json"), "allow", "deny"],
       ["outside-link", "default.review", "default.review"], ["../outside.txt", "default.review", "default.review"], ["credential-link", "deny", "deny"],
       [".env", "deny", "deny"], [".ssh/id_rsa", "deny", "deny"], ["src/.ssh/credentials", "allow", "allow"],
       ["server.key", "allow", "allow"]]) {
@@ -2469,7 +2481,7 @@ test("defaultGroup selects one entry group without implicit global or built-in f
   assert.equal(policy.defaultSandbox().path([join(dirs.project, ".env")]), "default.review");
   assert.equal(loadPolicy(dirs.project, false)("write", {}), "default.review");
 
-  config("global", { ...global, allowProjectPolicyLooseningGlobal: true });
+  saveTrustedProjectHashes(dirs.project, getProjectConfigHashes(dirs.project).hashes);
   policy = loadPolicy(dirs.project, true);
   assert.equal(policy("read", {}), "allow");
   assert.equal(policy.defaultSandbox().domain("org.example"), "allow");
@@ -2624,12 +2636,10 @@ test("terminal tool selectors rank before argument conditions across named branc
 test("tools arrays and the old override option are not configuration keys", () => {
   config("global", { groups: { entry: { tool: [{ read: "allow" }] } } });
   assert.throws(() => loadPolicy(dirs.project, true), /groups\.entry\.tool: expected an object/);
-  for (const key of ["allowProjectOverrideGlobalDeny", "allowProjectPolicyOverGlobal", "allowProjectPolicyBypassGlobalAskOrDeny"]) {
+  for (const key of ["allowProjectOverrideGlobalDeny", "allowProjectPolicyOverGlobal", "allowProjectPolicyBypassGlobalAskOrDeny", "allowProjectPolicyLooseningGlobal"]) {
     config("global", { [key]: true });
     assert.throws(() => loadPolicy(dirs.project, true), { message: new RegExp(`unknown key "${key}"`) });
   }
-  config("global", { allowProjectPolicyLooseningGlobal: null });
-  assert.throws(() => loadPolicy(dirs.project, true), /allowProjectPolicyLooseningGlobal: expected a boolean/);
 });
 
 test("tool path rules retain symlink deny protection across scopes", () => {
@@ -2645,8 +2655,9 @@ test("tool path rules retain symlink deny protection across scopes", () => {
 test("tool symlink deny protection keeps strict ties with the global opt-in", () => {
   mkdirSync(join(dirs.project, "target"), { recursive: true });
   symlinkSync("target", join(dirs.project, "alias"), "dir");
-  config("global", { allowProjectPolicyLooseningGlobal: true, defaultGroup: "shared", groups: { shared: { tool: { read: { "target/fixture.txt": "deny" } } } } });
+  config("global", { defaultGroup: "shared", groups: { shared: { tool: { read: { "target/fixture.txt": "deny" } } } } });
   config("project", { defaultGroup: "local", groups: { local: { tool: { "*": "shared.tool", read: { "target/fixture.txt": "allow", "alias/fixture.txt": "allow" } } } } });
+  saveTrustedProjectHashes(dirs.project, getProjectConfigHashes(dirs.project).hashes);
   const policy = loadPolicy(dirs.project, true);
   assert.equal(policy("read", { path: "target/fixture.txt" }), "deny");
   assert.equal(policy("read", { path: "alias/fixture.txt" }), "deny");
@@ -2741,7 +2752,7 @@ test("invalid tool path traversal fails closed for reachable path restrictions",
   mkdirSync(project, { recursive: true });
   mkdirSync(outside);
   symlinkSync(outside, join(project, "linked"), "dir");
-  config("global", { allowProjectPolicyLooseningGlobal: true, defaultGroup: "entry", groups: { entry: { tool: {
+  config("global", { defaultGroup: "entry", groups: { entry: { tool: {
           read: { "protected/**": "restricted.tool" },
           write: { "review/**": "ask", "**": "allow" },
           edit: "default.sandbox",
@@ -2749,6 +2760,7 @@ test("invalid tool path traversal fails closed for reachable path restrictions",
           bash: "allow",
         } }, restricted: { tool: { read: "deny" } } } });
   config("project", { defaultGroup: "local", groups: { local: { tool: { "*": "entry.tool", read: "allow" } } } });
+  saveTrustedProjectHashes(project, getProjectConfigHashes(project).hashes);
   const policy = loadPolicy(project, true);
   assert.equal(policy("read", { path: "linked/leaf" }), "deny");
   assert.equal(policy("write", { path: "linked/leaf" }), "deny");
@@ -3022,7 +3034,7 @@ test("sandbox ranks resource terminals by specificity and opted-in project origi
   const globalPath = [join(dirs.project, "global", "file")];
   assert.equal(rules.path(globalPath), "deny");
   assert.equal(loadPolicy(dirs.project, false).sandbox("bash", {}).domain("outside.test"), "default.review");
-  config("global", { ...global, allowProjectPolicyLooseningGlobal: true });
+  saveTrustedProjectHashes(dirs.project, getProjectConfigHashes(dirs.project).hashes);
   const override = loadPolicy(dirs.project, true).sandbox("bash", {});
   assert.equal(override.domain("secret.example.com"), "ask");
   assert.equal(override.domain("blocked.example.com"), "deny");
@@ -3052,29 +3064,32 @@ test("sandbox ranks terminal rules across same-type sandbox branches and honors 
           unixSockets: "entry.sandbox",
           unauthenticatedSocksProxy: { "": "entry.sandbox", "127.0.0.1:40123": "allow" },
         } } } });
-  const check = (allowProjectPolicyLooseningGlobal) => {
-    config("global", { ...global, allowProjectPolicyLooseningGlobal });
+  const check = (allowLoosening) => {
+    config("global", global);
+    if (allowLoosening) saveTrustedProjectHashes(dirs.project, getProjectConfigHashes(dirs.project).hashes);
+    else removeTrustedProjectHashes(dirs.project);
     const policy = loadPolicy(dirs.project, true);
     const input = { command: "printf fixture" };
     assert.equal(policy("bash", input), "project.sandbox");
     const sandbox = policy.sandbox("bash", input);
     assert.equal(sandbox.domain("api.branch.test"), "allow", "terminal rank, not gate rank");
     assert.equal(sandbox.domain("api.leaf.test"), "allow");
-    assert.equal(sandbox.domain("global.test"), allowProjectPolicyLooseningGlobal ? "allow" : "ask");
+    assert.equal(sandbox.domain("global.test"), allowLoosening ? "allow" : "ask");
     assert.equal(sandbox.path([join(dirs.project, "fixtures/visible/file")]), "allow");
     assert.equal(sandbox.path([join(dirs.project, "fixtures/hidden/file")]), "deny");
     if (process.platform === "darwin") assert.deepEqual(sandbox.unixSocketPaths(), {
       literal: [join(dirs.project, "run/fixture.sock")], subtree: [join(dirs.project, "run/local")], allowAll: false,
     });
-    assert.equal(sandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:40123").action, allowProjectPolicyLooseningGlobal ? "allow" : "deny");
+    assert.equal(sandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:40123").action, allowLoosening ? "allow" : "deny");
   };
   check(false);
   check(true);
 });
 
-test("filesystem compiler compiles overlapping subtrees with the global opt-in", () => {
-  config("global", { allowProjectPolicyLooseningGlobal: true, defaultGroup: "shared", groups: { shared: { sandbox: { filesystem: { "/**": "allowRead", restricted: "deny" } } } } });
+test("filesystem compiler compiles overlapping subtrees with trusted project loosening", () => {
+  config("global", { defaultGroup: "shared", groups: { shared: { sandbox: { filesystem: { "/**": "allowRead", restricted: "deny" } } } } });
   config("project", { defaultGroup: "local", groups: { local: { sandbox: { filesystem: { "/**": "shared.sandbox", "restricted/fixture": "allow" } } } } });
+  saveTrustedProjectHashes(dirs.project, getProjectConfigHashes(dirs.project).hashes);
   const sandbox = loadPolicy(dirs.project, true).defaultSandbox();
   assert.equal(sandbox.path([join(dirs.project, "restricted", "fixture")]), "allow");
   const compiled = buildSandboxFilesystem(sandbox, dirs.project, [], "linux");
@@ -3083,12 +3098,14 @@ test("filesystem compiler compiles overlapping subtrees with the global opt-in",
   assert.ok(compiled.allowWrite.includes(join(dirs.project, "restricted", "fixture")));
 });
 
-test("built-in credential rules defeat broad grants and the opt-in leaves global versus built-in ties strict", () => {
+test("built-in credential rules defeat broad grants and trusted project loosening leaves global versus built-in ties strict", () => {
   const global = { defaultGroup: "root", groups: { root: { tool: { "*": "default.tool", write: "allow" }, sandbox: { filesystem: { "/**": "default.sandbox", ".env": "allow" } } } } };
   config("project", { defaultGroup: "projectEntry", groups: { projectEntry: { sandbox: { filesystem: { "/**": "default.sandbox", "./**": "allow" } } } } });
   const path = [join(dirs.project, ".env")];
-  for (const allowProjectPolicyLooseningGlobal of [false, true]) {
-    config("global", { ...global, allowProjectPolicyLooseningGlobal });
+  for (const allowLoosening of [false, true]) {
+    config("global", global);
+    if (allowLoosening) saveTrustedProjectHashes(dirs.project, getProjectConfigHashes(dirs.project).hashes);
+    else removeTrustedProjectHashes(dirs.project);
     assert.equal(loadPolicy(dirs.project, true).defaultSandbox().path(path), "deny");
     const nonProject = loadPolicy(dirs.project, false);
     assert.equal(nonProject.defaultSandbox().path(path), "deny");
@@ -3127,7 +3144,7 @@ test("allowRead is filesystem-only and resolves named filesystem groups with res
   assert.equal(policy.defaultSandbox().path(paths("alias/draft"), true, "read"), "allow");
   assert.equal(policy.defaultSandbox().path(paths("alias/draft"), true, "write"), "allow");
   assert.equal(policy.defaultSandbox().path(paths("alias/output"), true, "write"), "allow");
-  config("global", { defaultGroup: "globalEntry", groups, allowProjectPolicyLooseningGlobal: true });
+  saveTrustedProjectHashes(dirs.project, getProjectConfigHashes(dirs.project).hashes);
   policy = loadPolicy(dirs.project, true);
   assert.equal(policy.defaultSandbox().path(paths("alias/draft"), true, "write"), "allow");
   // allowRead defers on write, so the remaining matching rule (alias: "allow") wins.
@@ -3906,7 +3923,7 @@ test("user_bash confines both operator shell forms without agent tool prompts or
   assert.equal(await shell(false), undefined);
   await command("sandbox network enforce");
   assert.equal(typeof (await shell(false)).operations.exec, "function");
-  config("global", { allowProjectPolicyLooseningGlobal: true, defaultGroup: "globalEntry", groups: { globalEntry: { userShell: "allow" } } });
+  config("global", { defaultGroup: "globalEntry", groups: { globalEntry: { userShell: "allow" } } });
   sessionStart();
   assert.equal(await shell(false), undefined);
   await command("userShell enforce");
@@ -4126,11 +4143,12 @@ test("foreign canonical Bash and searches allow bypass on allow, deny on deny, a
 });
 
 test("unauthenticatedSocksProxy ranks listener selectors independently from destinations", () => {
-  config("global", { allowProjectPolicyLooseningGlobal: true, defaultGroup: "globalEntry", groups: { globalEntry: { sandbox: {
+  config("global", { defaultGroup: "globalEntry", groups: { globalEntry: { sandbox: {
           network: { "destination.example.com": "ask" },
           unauthenticatedSocksProxy: { "127.*:*": "follow.sandbox", "localhost:4501": "deny" },
         } }, follow: { sandbox: { unauthenticatedSocksProxy: { "127.0.0.1:*": "deny", "127.0.0.1:45[0-9]?": "allow", "127.0.0.1:4502": "ask" } } } } });
   config("project", { defaultGroup: "projectEntry", groups: { projectEntry: { sandbox: { unauthenticatedSocksProxy: { "": "globalEntry.sandbox", "127.0.0.1:4500": "deny", "127.0.0.1:4501": "allow" } } } } });
+  saveTrustedProjectHashes(dirs.project, getProjectConfigHashes(dirs.project).hashes);
   const untrusted = loadPolicy(dirs.project, false);
   const trusted = loadPolicy(dirs.project, true);
   const matches = untrusted.defaultSandbox().unauthenticatedSocksEndpointDecision(false);
@@ -4157,8 +4175,7 @@ test("unauthenticatedSocksProxy ranks one decision with session override and opt
   const endpoint = "127.0.0.1:4510";
   const variable = "${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}";
   const socks = (action, pattern = endpoint) => ({ unauthenticatedSocksProxy: { [pattern]: action } });
-  const global = (allowProjectPolicyLooseningGlobal, base, overlay) => ({
-    allowProjectPolicyLooseningGlobal,
+  const global = (base, overlay) => ({
     defaultGroup: "globalEntry",
     groups: {
       globalEntry: { sandbox: { unauthenticatedSocksProxy: { "": "overlay.sandbox", ...socks(base).unauthenticatedSocksProxy } } },
@@ -4176,13 +4193,14 @@ test("unauthenticatedSocksProxy ranks one decision with session override and opt
   });
   const action = (session) => loadPolicy(dirs.project, true).sandbox("bash", {}, session).unauthenticatedSocksEndpointDecision()(endpoint).action;
   config("project", project("allow"));
-  config("global", global(false, "ask", "allow"));
+  config("global", global("ask", "allow"));
   assert.equal(action(), "deny");
-  config("global", global(true, "ask", "allow"));
+  saveTrustedProjectHashes(dirs.project, getProjectConfigHashes(dirs.project).hashes);
   assert.equal(action(), "allow");
-  config("global", global(false, "ask", "deny"));
+  removeTrustedProjectHashes(dirs.project);
+  config("global", global("ask", "deny"));
   assert.equal(action(), "deny");
-  config("global", global(true, "ask", "deny"));
+  saveTrustedProjectHashes(dirs.project, getProjectConfigHashes(dirs.project).hashes);
   assert.equal(action(), "allow");
   assert.equal(action(updateSessionRules(emptySessionRules(dirs.project), ["sandbox", "unauthenticatedSocksProxy", "deny", "127.0.0.1:*"])), "deny");
   rmSync(configPath("global"));
@@ -7685,8 +7703,172 @@ test("pass and passRead are rejected while allowRead works across config, tie-br
   // Direct permissionCommandCompletions check.
   assert.deepEqual(
     permissionCommandCompletions("sandbox filesystem ")?.map(({ label }) => label),
-    ["allow", "allowRead", "deny", "yolo", "enforce"],
+    ["allow", "allowRead", "denyWrite", "deny", "yolo", "enforce"],
   );
+});
+
+test("denyWrite allows reads, directly denies writes without checking other policies, compiles to sandbox, and validates scopes", async () => {
+  const paths = (p) => nativeFilesystemPaths(dirs.project, p, false);
+
+  // 1. Core difference from allowRead: inside a writable tree, allowRead defers writes to broader allow,
+  //    whereas denyWrite directly denies writes without checking other policies.
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        sandbox: {
+          filesystem: {
+            "/**": "allowRead",
+            "./**": "allow",
+            "docs": "allowRead",
+            "locked": "denyWrite",
+            "vault": "deny",
+            "vault/public": "denyWrite",
+          },
+        },
+      },
+    },
+  });
+  const sb = loadPolicy(dirs.project, false).defaultSandbox();
+  assert.equal(sb.path(paths("docs/note.md"), true, "read"), "allow");
+  assert.equal(sb.path(paths("docs/note.md"), true, "write"), "allow");
+  assert.equal(sb.path(paths("locked/note.md"), true, "read"), "allow");
+  assert.equal(sb.path(paths("locked/note.md"), true, "write"), "deny");
+  assert.equal(sb.path(paths("vault/public/info.txt"), true, "read"), "allow");
+  assert.equal(sb.path(paths("vault/public/info.txt"), true, "write"), "deny");
+  assert.equal(sb.path(["/outside-fixture"], true, "read"), "allow");
+  assert.equal(sb.path(["/outside-fixture"], true, "write"), "default.review");
+
+  // 2. Sandbox filesystem compilation emits both allowRead and denyWrite (and not allowWrite) for literal and glob denyWrite rules.
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        sandbox: {
+          filesystem: {
+            "/**": "denyWrite",
+            "./**": "allow",
+            "./readonly": "denyWrite",
+            "./**/*.lock": "denyWrite",
+          },
+        },
+      },
+    },
+  });
+  const compiledPolicy = loadPolicy(dirs.project, false).defaultSandbox();
+  assert.equal(compiledPolicy.path(["/outside-root"], true, "read"), "allow");
+  assert.equal(compiledPolicy.path(["/outside-root"], true, "write"), "deny");
+  const compiled = buildSandboxFilesystem(compiledPolicy, dirs.project, [], "linux");
+  const readonlyPath = join(dirs.project, "readonly");
+  const lockGlob = join(dirs.project, "**/*.lock");
+  assert.ok(compiled.allowRead.includes(readonlyPath));
+  assert.ok(compiled.denyWrite.includes(readonlyPath));
+  assert.ok(!compiled.allowWrite.includes(readonlyPath));
+  assert.ok(compiled.allowRead.includes(lockGlob));
+  assert.ok(compiled.denyWrite.includes(lockGlob));
+  assert.ok(!compiled.allowWrite.includes(lockGlob));
+
+  // 3. Equal-specificity tie-breaking: denyWrite wins write ties over allow/ask, loses read ties to deny/ask.
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        sandbox: {
+          filesystem: {
+            "./tie-allow": "allow",
+            "./tie-deny": "deny",
+            "./tie-ask": "ask",
+          },
+        },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: {
+          filesystem: {
+            "": "g.sandbox",
+            "./tie-allow": "denyWrite",
+            "./tie-deny": "denyWrite",
+            "./tie-ask": "denyWrite",
+          },
+        },
+      },
+    },
+  });
+  const tied = loadPolicy(dirs.project, true).defaultSandbox();
+  assert.equal(tied.path(paths("tie-allow/a"), true, "read"), "allow");
+  assert.equal(tied.path(paths("tie-allow/a"), true, "write"), "deny");
+  assert.equal(tied.path(paths("tie-deny/a"), true, "read"), "deny");
+  assert.equal(tied.path(paths("tie-deny/a"), true, "write"), "deny");
+  assert.equal(tied.path(paths("tie-ask/a"), true, "read"), "ask");
+  assert.equal(tied.path(paths("tie-ask/a"), true, "write"), "deny");
+
+  // 4. Native tools: read succeeds without prompt while write and edit are denied without prompt.
+  mkdirSync(join(dirs.project, "locked"), { recursive: true });
+  writeFileSync(join(dirs.project, "locked", "file.txt"), "hello\n");
+  const { call, dialogs } = setup({
+    defaultGroup: "g",
+    groups: {
+      g: {
+        tool: { read: "sandbox", write: "sandbox", edit: "sandbox" },
+        sandbox: { filesystem: { "./**": "allow", "./locked": "denyWrite" } },
+      },
+    },
+  }, "rpc", false);
+  assert.equal(await call("read", { path: "locked/file.txt" }), undefined);
+  assert.match((await call("write", { path: "locked/file.txt", content: "new" })).reason, /denied/i);
+  assert.match((await call("edit", { path: "locked/file.txt", edits: [{ oldText: "hello", newText: "world" }] })).reason, /denied/i);
+  assert.equal(dialogs.length, 0);
+
+  // 5. Validation rejects denyWrite outside sandbox.filesystem and as reserved names.
+  for (const [cfg, expected] of [
+    [{ defaultGroup: "g", groups: { g: { tool: { read: "denyWrite" } } } }, /denyWrite is only valid in sandbox filesystem rules/],
+    [{ defaultGroup: "g", groups: { g: { tool: { read: { "a": "denyWrite" } } } } }, /denyWrite is only valid in sandbox filesystem rules/],
+    [{ defaultGroup: "g", groups: { g: { userShell: "denyWrite" } } }, /denyWrite is only valid in sandbox filesystem rules/],
+    [{ defaultGroup: "g", groups: { g: { sandbox: "denyWrite" } } }, /denyWrite is a reserved filesystem action/],
+    [{ defaultGroup: "g", groups: { g: { sandbox: { network: "denyWrite" } } } }, /denyWrite is a reserved filesystem action/],
+    [{ defaultGroup: "g", groups: { g: { sandbox: { network: { "example.com": "denyWrite" } } } } }, /denyWrite is only valid in sandbox filesystem rules/],
+    [{ defaultGroup: "g", groups: { g: { sandbox: { unixSockets: "denyWrite" } } } }, /denyWrite is a reserved filesystem action/],
+    [{ defaultGroup: "g", groups: { g: { sandbox: { unauthenticatedSocksProxy: "denyWrite" } } } }, /denyWrite is a reserved filesystem action/],
+    [{ defaultGroup: "denyWrite", groups: { g: { sandbox: {} } } }, /denyWrite is a reserved filesystem action/],
+    [{ defaultGroup: "g", groups: { denyWrite: { sandbox: {} } } }, /denyWrite is a reserved filesystem action/],
+    [{ defaultGroup: "g", groups: { g: { reviewerChains: { denyWrite: {} } } } }, /reserved name "denyWrite"/],
+  ]) {
+    config("global", cfg);
+    assert.throws(() => loadPolicy(dirs.project, false), expected);
+  }
+
+  // 6. Session rules support sandbox filesystem denyWrite and reject it elsewhere.
+  const empty = emptySessionRules(dirs.project);
+  const updated = updateSessionRules(empty, ["sandbox", "filesystem", "denyWrite", "docs", "notes/**"]);
+  assert.deepEqual(updated.filesystem, [["docs", "denyWrite"], ["notes", "denyWrite"]]);
+  assert.deepEqual(updated.filesystemSubtrees, ["notes"]);
+  assert.equal(isSessionRules(updated), true);
+  assert.equal(isSessionRules({ ...empty, network: [["example.com", "denyWrite"]] }), false);
+  assert.throws(() => updateSessionRules(empty, ["sandbox", "unixSockets", "denyWrite", "/tmp/a.sock"]), /denyWrite is only valid for sandbox filesystem rules/);
+  assert.throws(() => updateSessionRules(empty, ["sandbox", "network", "denyWrite", "example.com"]), /Session rule:/);
+  assert.throws(() => updateSessionRules(empty, ["tool", "denyWrite", "read"]), /Session rule:/);
+
+  config("global", { defaultGroup: "g", groups: { g: { sandbox: { filesystem: { "./**": "allow" } } } } });
+  const sessionSandbox = loadPolicy(dirs.project, false).defaultSandbox(updated);
+  assert.equal(sessionSandbox.path([join(dirs.project, "docs/a.md")], true, "read"), "allow");
+  assert.equal(sessionSandbox.path([join(dirs.project, "docs/a.md")], true, "write"), "deny");
+  assert.equal(sessionSandbox.path([join(dirs.project, "notes/a.md")], true, "read"), "allow");
+  assert.equal(sessionSandbox.path([join(dirs.project, "notes/a.md")], true, "write"), "deny");
+
+  // 7. Project loosening detection treats denyWrite as stricter than allow/allowRead and looser than deny/ask.
+  config("global", { defaultGroup: "g", groups: { g: { sandbox: { filesystem: { "./**": "allow", "./locked": "denyWrite", "./secret": "deny" } } } } });
+  config("project", { defaultGroup: "p", groups: { p: { sandbox: { filesystem: { "/": "g.sandbox", "./docs": "denyWrite" } } } } });
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "not_loosening");
+
+  config("project", { defaultGroup: "p", groups: { p: { sandbox: { filesystem: { "/": "g.sandbox", "./locked": "allowRead" } } } } });
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "prompt_required");
+
+  config("project", { defaultGroup: "p", groups: { p: { sandbox: { filesystem: { "/": "g.sandbox", "./secret": "denyWrite" } } } } });
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "prompt_required");
 });
 
 test("userShell defaults to same-group sandbox when omitted without falling back to default.sandbox", () => {
@@ -8296,4 +8478,199 @@ test("forwarded explicit ask in TUI parent still prompts without invoking review
   const result = await pending;
   assert.equal(result?.block, true);
   assert.equal(existsSync(join(child.workspace, input.path)), false);
+});
+
+test("project loosening prompts in TUI, stores separate global/project hashes, auto-updates non-loosening changes, and re-prompts on loosening changes", async () => {
+  const global = {
+    defaultGroup: "corp",
+    groups: {
+      corp: {
+        tool: { read: { "secret.txt": "deny", "**": "allow" }, "**": "review" },
+        sandbox: "default.sandbox",
+      },
+    },
+  };
+  const looseningProject = {
+    defaultGroup: "proj",
+    groups: {
+      proj: {
+        tool: { "**": "corp.tool", read: { "secret.txt": "allow" } },
+      },
+    },
+  };
+  config("project", looseningProject);
+  const { call, command, dialogs, sessionStart } = setup(global, "tui");
+  const noUI = { hasUI: false, mode: "print" };
+
+  // 1. First session start prompts for loosening project config.
+  await setImmediate();
+  assert.equal(dialogs.length, 1);
+  assert.equal(dialogs[0].kind, "select");
+  assert.match(dialogs[0].title, /loosens global permission policies/);
+  assert.deepEqual(dialogs[0].options, ["Allow", "Deny"]);
+
+  // Deny keeps global non-loosening enforcement and does not persist to trusted-projects.json.
+  dialogs.shift().resolve("Deny");
+  await setImmediate();
+  await command("sandbox yolo");
+  assert.equal(getTrustedProjectHashes(dirs.project), undefined);
+  assert.match((await call("read", { path: "secret.txt" }, {}, noUI)).reason, /policy denied/);
+
+  // 2. Next session start prompts again; Allow persists separate hashes under resolved absolute path.
+  sessionStart();
+  await setImmediate();
+  assert.equal(dialogs.length, 1);
+  dialogs.shift().resolve("Allow");
+  await setImmediate();
+  await command("sandbox yolo");
+  assert.equal(await call("read", { path: "secret.txt" }, {}, noUI), undefined);
+
+  const statePath = trustedProjectsStatePath();
+  assert.equal(existsSync(statePath), true);
+  const rawState = JSON.parse(readFileSync(statePath, "utf8"));
+  const expectedPath = realpathSync(dirs.project);
+  assert.ok(Object.prototype.hasOwnProperty.call(rawState, expectedPath));
+  assert.equal(typeof rawState[expectedPath].globalHash, "string");
+  assert.equal(typeof rawState[expectedPath].projectHash, "string");
+  assert.notEqual(rawState[expectedPath].globalHash, rawState[expectedPath].projectHash);
+
+  // 3. Re-opening with unchanged configs does not prompt.
+  sessionStart();
+  await setImmediate();
+  assert.equal(dialogs.length, 0);
+
+  // 4. Changing project config to non-loosening updates stored hashes silently without prompting.
+  const tightProject = {
+    defaultGroup: "proj",
+    groups: {
+      proj: {
+        tool: { "**": "corp.tool", read: { "extra-secret.txt": "deny" } },
+      },
+    },
+  };
+  config("project", tightProject);
+  const hashesBeforeUpdate = getTrustedProjectHashes(dirs.project);
+  sessionStart();
+  await setImmediate();
+  assert.equal(dialogs.length, 0);
+  const hashesAfterUpdate = getTrustedProjectHashes(dirs.project);
+  assert.equal(hashesAfterUpdate.globalHash, hashesBeforeUpdate.globalHash);
+  assert.notEqual(hashesAfterUpdate.projectHash, hashesBeforeUpdate.projectHash);
+  assert.equal(hashesAfterUpdate.projectHash, getProjectConfigHashes(dirs.project).hashes.projectHash);
+
+  // 5. Changing global config while project is still non-loosening updates globalHash silently without prompting.
+  config("global", {
+    defaultGroup: "corp",
+    groups: {
+      corp: {
+        tool: { read: { "secret.txt": "deny", "other.txt": "deny", "**": "allow" }, "**": "review" },
+        sandbox: "default.sandbox",
+      },
+    },
+  });
+  sessionStart();
+  await setImmediate();
+  assert.equal(dialogs.length, 0);
+  const hashesAfterGlobalTight = getTrustedProjectHashes(dirs.project);
+  assert.notEqual(hashesAfterGlobalTight.globalHash, hashesAfterUpdate.globalHash);
+  assert.equal(hashesAfterGlobalTight.globalHash, getProjectConfigHashes(dirs.project).hashes.globalHash);
+
+  // 6. Changing project config back to loosening prompts again with project_changed message.
+  config("project", looseningProject);
+  sessionStart();
+  await setImmediate();
+  assert.equal(dialogs.length, 1);
+  assert.match(dialogs[0].title, /Project configuration .* changed and loosens global permission policies/);
+  dialogs.shift().resolve("Allow");
+  await setImmediate();
+
+  // 7. Changing global config while project loosens prompts again with global_changed message.
+  config("global", {
+    defaultGroup: "corp",
+    groups: {
+      corp: {
+        tool: { read: { "secret.txt": "deny", "third.txt": "deny", "**": "allow" }, "**": "review" },
+        sandbox: "default.sandbox",
+      },
+    },
+  });
+  sessionStart();
+  await setImmediate();
+  assert.equal(dialogs.length, 1);
+  assert.match(dialogs[0].title, /Global configuration changed and project configuration .* loosens global permission policies/);
+  dialogs.shift().resolve("Deny");
+  await setImmediate();
+});
+
+test("project loosening prompt uses pi2.nvim ask float in Pi2 RPC mode and does not expand ~ in state keys", async (t) => {
+  const previousScope = process.env[scopeKey];
+  process.env[scopeKey] = join(dirs.agent, "scope.json");
+  t.after(() => {
+    if (previousScope === undefined) delete process.env[scopeKey];
+    else process.env[scopeKey] = previousScope;
+  });
+
+  const global = {
+    defaultGroup: "corp",
+    groups: {
+      corp: {
+        tool: { read: { "secret.txt": "deny", "**": "allow" }, "**": "review" },
+        sandbox: "default.sandbox",
+      },
+    },
+  };
+  config("global", global);
+  config("project", {
+    defaultGroup: "proj",
+    groups: {
+      proj: {
+        tool: { "**": "corp.tool", read: { "secret.txt": "allow" } },
+      },
+    },
+  });
+
+  // Writing a ~ key in trusted-projects.json must NOT match (no ~ expansion).
+  const statePath = trustedProjectsStatePath();
+  mkdirSync(dirname(statePath), { recursive: true });
+  const currentHashes = getProjectConfigHashes(dirs.project).hashes;
+  const tildePath = dirs.project.startsWith(homedir()) ? `~${dirs.project.slice(homedir().length)}` : "~/fake-project";
+  writeFileSync(statePath, JSON.stringify({ [tildePath]: currentHashes }, null, 2));
+  assert.equal(getTrustedProjectHashes(dirs.project), undefined);
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "prompt_required");
+
+  const { call, command, dialogs, sessionStart } = setup(global, "rpc");
+  const noUI = { hasUI: false, mode: "print" };
+
+  await setImmediate();
+  assert.equal(dialogs.length, 1);
+  const askDialog = dialogs.shift();
+  assert.equal(askDialog.kind, "select");
+  assert.equal(askDialog.title, "__pi_ask__");
+  const payload = JSON.parse(askDialog.options[0]);
+  assert.equal(payload.v, 1);
+  assert.equal(payload.questions.length, 1);
+  assert.equal(payload.questions[0].id, "project_policy_loosening");
+  assert.equal(payload.questions[0].header, "Project Policy");
+  assert.deepEqual(payload.questions[0].options.map((o) => o.label), ["Allow", "Deny"]);
+
+  // Cancelled reply fails closed (does not trust).
+  askDialog.resolve(JSON.stringify({ v: 1, cancelled: true, answers: [] }));
+  await setImmediate();
+  await command("sandbox yolo");
+  assert.equal(getTrustedProjectHashes(dirs.project), undefined);
+  assert.match((await call("read", { path: "secret.txt" }, {}, noUI)).reason, /policy denied/);
+
+  // Explicit Allow via pi2.nvim ask float trusts the project and enables loosening.
+  sessionStart();
+  await setImmediate();
+  assert.equal(dialogs.length, 1);
+  dialogs.shift().resolve(JSON.stringify({
+    v: 1,
+    cancelled: false,
+    answers: [{ id: "project_policy_loosening", answered: true, selected: [1], labels: ["Allow"] }],
+  }));
+  await setImmediate();
+  await command("sandbox yolo");
+  assert.equal(await call("read", { path: "secret.txt" }, {}, noUI), undefined);
+  assert.deepEqual(getTrustedProjectHashes(dirs.project), currentHashes);
 });

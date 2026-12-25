@@ -8,7 +8,7 @@ import { stripVTControlCharacters } from "node:util";
 import { Container, isKeyRepeat, matchesKey, Text, truncateToWidth, visibleWidth, type Component, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { Type, type TSchema } from "typebox";
 import { createBashToolDefinition, createPowerShellToolDefinition, SettingsManager, createEditToolDefinition, createWriteToolDefinition, createReadToolDefinition, createFindToolDefinition, createGrepToolDefinition, createLsToolDefinition, detectSupportedImageMimeTypeFromFile, formatReadLineRange, ToolExecutionComponent, type EditToolDetails, type ExtensionAPI, type ExtensionContext, type MessageUpdateEvent, type ToolCallEvent, type ToolCallEventResult, type ToolDefinition, type ToolInfo, type ToolRenderers } from "@earendil-works/pi-coding-agent";
-import { applySessionRuleUpdate, emptySessionRules, isRecord, loadPolicy, pathSubject, PolicyConfigurationError, supportsPathRules, type Policy, type SandboxPolicy } from "./policy.ts";
+import { applySessionRuleUpdate, emptySessionRules, inspectProjectPolicyLoosening, isRecord, loadPolicy, pathSubject, PolicyConfigurationError, ProjectPolicyLooseningError, saveTrustedProjectHashes, supportsPathRules, type Policy, type ProjectPolicyLooseningInspection, type SandboxPolicy } from "./policy.ts";
 import { _registerEventPayload, _resetRegistryForReload, _setActiveRuntimeState, _setEnforcementRefresher, _setReviewRunner, getEnforcement, listReviewers, listSlashCommands, listTypes, registrationAPI, type PermissionDecisionEvent, type PermissionDecisionSource, type ReviewChainResult, type ReviewContext, type ReviewerDefinition, type ReviewOptions, type ReviewOutcome, type ReviewRequest, type SlashCommandDefinition } from "./api.ts";
 import { createAiReviewer, createAiReviewerSlashCommand, extractAiReviewerRecords, AI_REVIEWER_DETAILS_KEY, AiReviewerWidgetController, notifyAiReviewerResult, renderAiReviewerToolResultComponent, resolveAiReviewerDisplayModel, type AiReviewerConfig, type AiReviewerResultRecord, type AiReviewerWidgetEvent } from "./ai-reviewer.ts";
 
@@ -731,6 +731,67 @@ function selectTuiPermission(ctx: ExtensionContext, event: PermissionCall, sessi
       },
     };
   }, { blocked: { kind: "permission", message: title } });
+}
+
+async function promptProjectPolicyLoosening(
+  ctx: ExtensionContext,
+  isPi2Rpc: boolean,
+  inspection: Extract<ProjectPolicyLooseningInspection, { status: "prompt_required" }>,
+  signal?: AbortSignal,
+  timeout?: number,
+): Promise<boolean> {
+  if (signal?.aborted) return false;
+  const changePrefix = inspection.changeKind === "initial"
+    ? `Project configuration (${inspection.projectConfigPath}) loosens global permission policies.`
+    : inspection.changeKind === "global_changed"
+      ? `Global configuration changed and project configuration (${inspection.projectConfigPath}) loosens global permission policies.`
+      : inspection.changeKind === "project_changed"
+        ? `Project configuration (${inspection.projectConfigPath}) changed and loosens global permission policies.`
+        : `Global and project configurations changed and project configuration (${inspection.projectConfigPath}) loosens global permission policies.`;
+  const uiOptions = signal || timeout ? { signal, timeout } : undefined;
+  if (isPi2Rpc) {
+    const maxPi2QuestionWidth = 480;
+    const reasonSummary = inspection.reasons.length
+      ? `${inspection.reasons.slice(0, 3).map((r) => singleLine(r, " ")).join("; ")}${inspection.reasons.length > 3 ? `; and ${inspection.reasons.length - 3} more` : ""}`
+      : "";
+    const rawQuestion = `${changePrefix}${reasonSummary ? ` (${reasonSummary})` : ""} Allow this project configuration to loosen global policies?`;
+    const question = stripVTControlCharacters(truncateToWidth(singleLine(rawQuestion, " "), maxPi2QuestionWidth, "..."));
+    const id = "project_policy_loosening";
+    const options = [
+      { label: "Allow", description: "Allow this project configuration to loosen global policies for the current configuration hashes" },
+      { label: "Deny", description: "Enforce global policies without loosening" },
+    ];
+    const raw = await ctx.ui.select("__pi_ask__", [JSON.stringify({
+      v: 1,
+      questions: [{
+        id,
+        header: "Project Policy",
+        question,
+        options,
+      }],
+    })], uiOptions);
+    if (typeof raw !== "string") return false;
+    let response: unknown;
+    try {
+      response = JSON.parse(raw);
+    } catch {
+      return false;
+    }
+    if (!isRecord(response) || response.v !== 1 || "error" in response || response.cancelled !== false ||
+      !Array.isArray(response.answers) || response.answers.length !== 1) return false;
+    const [answer] = response.answers as unknown[];
+    if (!isRecord(answer) || answer.id !== id || answer.answered !== true ||
+      !Array.isArray(answer.selected) || !Array.isArray(answer.labels)) return false;
+    if (answer.custom !== undefined && answer.custom !== null) return false;
+    if (answer.selected.length !== 1 || answer.labels.length !== 1) return false;
+    return answer.selected[0] === 1 && answer.labels[0] === "Allow";
+  }
+  const details = inspection.reasons.length
+    ? `\n\nDetected loosening:\n${inspection.reasons.slice(0, 5).map((r) => `- ${singleLine(r, " ")}`).join("\n")}${inspection.reasons.length > 5 ? `\n- ...and ${inspection.reasons.length - 5} more` : ""}`
+    : "";
+  const prompt = `${changePrefix}${details}\n\nAllow this project configuration to loosen global policies?`;
+  const choice = await ctx.ui.select(prompt, ["Allow", "Deny"], uiOptions);
+  return choice === "Allow";
 }
 
 async function selectPermission(ctx: ExtensionContext, event: PermissionCall,
@@ -1807,11 +1868,31 @@ export default function permission(pi: ExtensionAPI) {
     syncAiReviewerWidget(lastReviewContext, policy);
   }
 
-  function reloadPolicy(cwd: string, trusted: boolean, notify?: (msg: string) => void) {
+  function reloadPolicy(
+    cwd: string,
+    trusted: boolean,
+    notify?: (msg: string) => void,
+    options?: { allowProjectLoosening?: boolean; fallbackGlobalOnLooseningError?: boolean },
+  ) {
     try {
-      const loaded = loadPolicy(cwd, trusted);
+      const loaded = loadPolicy(
+        cwd,
+        trusted,
+        options?.allowProjectLoosening !== undefined ? { allowProjectLoosening: options.allowProjectLoosening } : undefined,
+      );
       activatePolicy(loaded);
     } catch (error) {
+      if (error instanceof ProjectPolicyLooseningError && options?.fallbackGlobalOnLooseningError) {
+        try {
+          activatePolicy(loadPolicy(cwd, false));
+          return;
+        } catch (fallbackError) {
+          const message = `Unable to load permission policy: ${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`;
+          activatePolicy(undefined, message);
+          notify?.(message);
+          return;
+        }
+      }
       const message = `Unable to load permission policy: ${error instanceof Error ? error.message : String(error)}`;
       activatePolicy(undefined, message);
       notify?.(message);
@@ -3242,7 +3323,32 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     }
     const trusted = ctx.isProjectTrusted?.() === true;
     lastPolicyContext = { cwd: ctx.cwd, trusted };
-    reloadPolicy(ctx.cwd, trusted, ctx.hasUI ? (msg) => ctx.ui.notify(msg, "error") : undefined);
+    let pendingProjectLoosening: Extract<ProjectPolicyLooseningInspection, { status: "prompt_required" }> | undefined;
+    if (trusted) {
+      try {
+        const inspection = inspectProjectPolicyLoosening(ctx.cwd, true);
+        if (inspection.status === "prompt_required") {
+          if (!isChild && ctx.hasUI) {
+            pendingProjectLoosening = inspection;
+          }
+          reloadPolicy(ctx.cwd, true, ctx.hasUI ? (msg) => ctx.ui.notify(msg, "error") : undefined, {
+            allowProjectLoosening: false,
+            fallbackGlobalOnLooseningError: true,
+          });
+        } else {
+          reloadPolicy(ctx.cwd, true, ctx.hasUI ? (msg) => ctx.ui.notify(msg, "error") : undefined, {
+            allowProjectLoosening: inspection.status === "trusted",
+            fallbackGlobalOnLooseningError: true,
+          });
+        }
+      } catch (error) {
+        const message = `Unable to load permission policy: ${error instanceof Error ? error.message : String(error)}`;
+        activatePolicy(undefined, message);
+        if (ctx.hasUI) ctx.ui.notify(message, "error");
+      }
+    } else {
+      reloadPolicy(ctx.cwd, false, ctx.hasUI ? (msg) => ctx.ui.notify(msg, "error") : undefined);
+    }
     syncAiReviewerWidget(ctx, policy);
     aliases = ctx.sessionManager ? [ctx.sessionManager.getSessionId(), ctx.sessionManager.getSessionFile()]
       .filter((id): id is string => Boolean(id)) : [];
@@ -3388,6 +3494,26 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     }
     if (isChild && parent) {
       return liveState(sandboxSession.signal).then(() => undefined, () => undefined);
+    }
+    if (pendingProjectLoosening) {
+      const sessionSignal = sandboxSession.signal;
+      const sessionEpoch = sessionState.epoch;
+      const inspection = pendingProjectLoosening;
+      return queue(async () => {
+        if (sessionSignal.aborted || transitionClosed || sessionState.epoch !== sessionEpoch) return;
+        const allowed = await promptProjectPolicyLoosening(ctx, pi2RpcSession, inspection, sessionSignal, approvalTimeoutMs || undefined);
+        if (sessionSignal.aborted || transitionClosed || sessionState.epoch !== sessionEpoch) return;
+        if (allowed) {
+          saveTrustedProjectHashes(ctx.cwd, inspection.hashes);
+          closeFffWorkers();
+          sessionState = { ...sessionState, version: randomUUID() };
+          syncCanonicalVersion();
+          reloadPolicy(ctx.cwd, true, ctx.hasUI ? (msg) => ctx.ui.notify(msg, "error") : undefined, {
+            allowProjectLoosening: true,
+          });
+          syncAiReviewerWidget(ctx, policy);
+        }
+      }).then(() => undefined, () => undefined);
     }
   });
 

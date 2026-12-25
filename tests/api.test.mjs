@@ -25,7 +25,7 @@ import {
 } from "../extensions/api.ts";
 import permission from "../extensions/permission.ts";
 import { requestScopedApproval, serveApprovals } from "../extensions/approval-relay.ts";
-import { emptySessionRules, loadPolicy, PolicyConfigurationError, updateSessionRules } from "../extensions/policy.ts";
+import { emptySessionRules, getProjectConfigHashes, loadPolicy, PolicyConfigurationError, removeTrustedProjectHashes, saveTrustedProjectHashes, updateSessionRules } from "../extensions/policy.ts";
 import { isApprovalScope, selectionKey } from "../extensions/session-state.ts";
 
 // Ensure unit tests never connect to a live parent session relay when run inside a subagent.
@@ -747,9 +747,8 @@ test("/permission-groups slash command supports extension-registered types for c
   assert.equal((await getLiveEnforcement()).sandbox, true);
 });
 
-test("allowProjectPolicyLooseningGlobal does not let project allow beat a tied global sandbox route", () => {
+test("trusted project loosening does not let project allow beat a tied global sandbox route", () => {
   config("global", {
-    allowProjectPolicyLooseningGlobal: true,
     defaultGroup: "corp",
     groups: {
       corp: { tool: { bash: "default.sandbox" } },
@@ -761,6 +760,7 @@ test("allowProjectPolicyLooseningGlobal does not let project allow beat a tied g
       proj: { tool: { bash: "allow", "": "corp.tool" } },
     },
   });
+  saveTrustedProjectHashes(dirs.project, getProjectConfigHashes(dirs.project).hashes);
   const policy = loadPolicy(dirs.project, true);
   assert.equal(policy("bash", { command: "echo hi" }), "default.sandbox");
 
@@ -770,7 +770,6 @@ test("allowProjectPolicyLooseningGlobal does not let project allow beat a tied g
     { denyFirst: { tool: { bash: "default.sandbox", "": "sbSecond.tool" } }, sbSecond: { tool: { bash: "deny" } } },
   ]) {
     config("global", {
-      allowProjectPolicyLooseningGlobal: true,
       defaultGroup: "denyFirst",
       groups: corpOrder,
     });
@@ -780,6 +779,7 @@ test("allowProjectPolicyLooseningGlobal does not let project allow beat a tied g
         proj3: { tool: { bash: "allow", "": "denyFirst.tool" } },
       },
     });
+    saveTrustedProjectHashes(dirs.project, getProjectConfigHashes(dirs.project).hashes);
     assert.equal(loadPolicy(dirs.project, true)("bash", { command: "echo hi" }), "default.sandbox");
     assert.equal(loadPolicy(dirs.project, false)("bash", { command: "echo hi" }), "deny");
   }
@@ -1272,9 +1272,8 @@ test("type and reviewer isLooseningGlobal APIs enforce strict fail-closed projec
     },
   ]);
 
-  // Type without isLooseningGlobal is ALWAYS rejected in project config, even with allowProjectPolicyLooseningGlobal: true.
+  // Type without isLooseningGlobal is ALWAYS rejected in project config, even when project loosening is trusted.
   config("global", {
-    allowProjectPolicyLooseningGlobal: true,
     defaultGroup: "g",
     groups: { g: { strictType: { level: 1 } } },
   });
@@ -1282,11 +1281,12 @@ test("type and reviewer isLooseningGlobal APIs enforce strict fail-closed projec
     defaultGroup: "p",
     groups: { p: { strictType: { level: 0 } } },
   });
+  saveTrustedProjectHashes(dirs.project, getProjectConfigHashes(dirs.project).hashes);
   assert.throws(() => loadPolicy(dirs.project, true), /does not implement isLooseningGlobal/);
+  removeTrustedProjectHashes(dirs.project);
 
-  // Type WITH isLooseningGlobal: tightening is allowed when allowProjectPolicyLooseningGlobal is false; loosening requires true.
+  // Type WITH isLooseningGlobal: tightening is allowed without loosening trust; loosening requires trusted hashes.
   config("global", {
-    allowProjectPolicyLooseningGlobal: false,
     defaultGroup: "g",
     groups: { g: { checkedType: { level: 2 } } },
   });
@@ -1307,19 +1307,15 @@ test("type and reviewer isLooseningGlobal APIs enforce strict fail-closed projec
   });
   assert.throws(() => loadPolicy(dirs.project, true), /loosens global policy for type "checkedType"/);
 
-  config("global", {
-    allowProjectPolicyLooseningGlobal: true,
-    defaultGroup: "g",
-    groups: { g: { checkedType: { level: 2 } } },
-  });
+  saveTrustedProjectHashes(dirs.project, getProjectConfigHashes(dirs.project).hashes);
   loadPolicy(dirs.project, true);
+  removeTrustedProjectHashes(dirs.project);
 
-  // Project chain tie-breaking under allowProjectPolicyLooseningGlobal: false:
+  // Project chain tie-breaking without loosening trust:
   // 1) Project chain CAN tighten global "allow", CANNOT loosen global "ask" or "deny".
   // 2) Against a competing global chain G, project chain P wins iff P has the exact same reviewers
   //    in the exact same order as G and every reviewer is not loosening G.
   config("global", {
-    allowProjectPolicyLooseningGlobal: false,
     defaultGroup: "g",
     groups: {
       g: {
@@ -1403,9 +1399,8 @@ test("type and reviewer isLooseningGlobal APIs enforce strict fail-closed projec
   assert.equal(strict("modelLoose", {}), "g.gModel");
   assert.ok(seenReviewerChecks.length >= 1);
 
-  // Under allowProjectPolicyLooseningGlobal: true, project chains win tied rules.
+  // With trusted project hashes, project chains win tied rules.
   config("global", {
-    allowProjectPolicyLooseningGlobal: true,
     defaultGroup: "g",
     groups: {
       g: {
@@ -1441,6 +1436,7 @@ test("type and reviewer isLooseningGlobal APIs enforce strict fail-closed projec
       },
     },
   });
+  saveTrustedProjectHashes(dirs.project, getProjectConfigHashes(dirs.project).hashes);
   const loose = loadPolicy(dirs.project, true);
   assert.equal(loose("askTool", {}), "p.pLoose");
   assert.equal(loose("checkedLoose", {}), "p.pLoose");
@@ -2550,7 +2546,6 @@ test("sandboxTarget preserves project referencingGroup when handing off inherite
     },
   });
   config("global", {
-    allowProjectPolicyLooseningGlobal: false,
     defaultGroup: "g",
     groups: {
       g: {
@@ -3004,4 +2999,35 @@ test("universal fallback key targeting same-type <group>.<type> behaves like inl
   assert.equal(sb.domain("exact.example.com"), "allow");
   assert.equal(sb.domain("sub.example.com"), "deny");
   assert.equal(sb.domain("other.test"), "allow");
+});
+
+test("sandbox non-filesystem custom type returning denyWrite fails closed with PolicyConfigurationError", () => {
+  registerType({
+    name: "netGate",
+    terminalActions: ["allow", "deny", "ask", "allowRead", "denyWrite"],
+    validateRules(raw) {
+      return { compiled: { action: raw.action }, references: [] };
+    },
+    evaluate(compiled) {
+      return [{ target: compiled.action, specificity: [0] }];
+    },
+    isLooseningGlobal: () => false,
+  });
+
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        netGate: { action: "denyWrite" },
+        sandbox: {
+          network: { "example.com": "netGate" },
+          unauthenticatedSocksProxy: { "127.0.0.1:45678": "netGate" },
+        },
+      },
+    },
+  });
+
+  const sb = loadPolicy(dirs.project, false).defaultSandbox();
+  assert.throws(() => sb.domain("example.com"), /denyWrite is only valid in sandbox filesystem rules/);
+  assert.throws(() => sb.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678"), /denyWrite is only valid in sandbox filesystem rules/);
 });

@@ -78,7 +78,7 @@ export function permissionCommandCompletions(
     : scope === "tool" ? ["allow", "deny", ...(sandboxGroups ? [...sandboxGroups] : []), "yolo", "enforce"]
     : scope === "userShell" ? ["yolo", "enforce"]
     : scope === "sandbox" ? ["filesystem", "network", "unixSockets", "unauthenticatedSocksProxy", "yolo", "enforce"]
-    : scope === "sandbox filesystem" ? ["allow", "allowRead", "deny", "yolo", "enforce"]
+    : scope === "sandbox filesystem" ? ["allow", "allowRead", "denyWrite", "deny", "yolo", "enforce"]
     : scope === "sandbox unixSockets" ? process.platform === "darwin" ? ["allow", "deny"] : ["deny"]
     : scope === "sandbox unauthenticatedSocksProxy" ? ["allow", "deny"]
     : scope === "sandbox network" ? ["allow", "deny", "yolo", "enforce"] : [];
