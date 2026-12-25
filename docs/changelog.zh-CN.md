@@ -2,6 +2,13 @@
 
 每一条记录都汇总了对应版本的需求与设计要点。新版本添加在最上方。
 
+## 0.29.0
+
+- 允许第三方扩展通过 `registerGroup` / `registerGroups` 以及 `"pi-permission-groups:register"` 中的 `groups` 注册多个不可变组，移除单组 `owner` / `createRegistrar` 限制。
+- 收紧项目审查器链放宽检查（`allowProjectPolicyLooseningGlobal: false`）：与全局链竞争的项目链必须包含完全相同的审查器且顺序一致，并且每个对应审查器的 `isLooseningGlobal` 均判定为未放宽。
+- 将内置 `model-reviewer`（审查器、`/permission-groups ai-reviewer` 子命令、Widget、详情键、审计日志路径、中继事件与模块/符号）重命名为 `ai-reviewer`。
+- 更新 `@brglng/sandbox-runtime` 至 `0.0.93`（集成上游 `carderne/sandbox-runtime` `v0.0.83` 的按用户隔离沙箱临时目录修复）。
+
 ## 0.28.0
 
 - 移除顶层 `reviewers` 链表配置，改为组内不可变的 `reviewerChains`（`groups.<groupName>.reviewerChains.<chainName>`），将内置 `review` 链（`{ "pi2.nvim": {} }`）移入 `groups.default.reviewerChains`，审查器本身仍保持全局命名空间。

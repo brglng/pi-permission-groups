@@ -3,6 +3,13 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.29.0
+
+- Allow third-party extensions to register multiple immutable groups via `registerGroup` / `registerGroups` and `groups` in `"pi-permission-groups:register"`, removing the single-group `owner` / `createRegistrar` restriction.
+- Tighten project reviewer chain loosening checks (`allowProjectPolicyLooseningGlobal: false`) to require competing project chains to have the exact same reviewers in the exact same order, with every reviewer passing `isLooseningGlobal` as non-loosening.
+- Rename the built-in `model-reviewer` (reviewer, `/permission-groups ai-reviewer` subcommand, widget, details key, audit log path, relay event, and module/symbols) to `ai-reviewer`.
+- Update `@brglng/sandbox-runtime` to `0.0.93` (integrating upstream `carderne/sandbox-runtime` `v0.0.83` per-user sandbox temporary directory).
+
 ## 0.28.0
 
 - Replace the top-level `reviewers` linked-list with group-scoped immutable `reviewerChains` (`groups.<groupName>.reviewerChains.<chainName>`), moving the built-in `review` chain (`{ "pi2.nvim": {} }`) into `groups.default.reviewerChains` while keeping reviewers global.
