@@ -3130,7 +3130,20 @@ test("allowRead is filesystem-only and resolves named filesystem groups with res
   config("global", { defaultGroup: "globalEntry", groups, allowProjectPolicyLooseningGlobal: true });
   policy = loadPolicy(dirs.project, true);
   assert.equal(policy.defaultSandbox().path(paths("alias/draft"), true, "write"), "allow");
-  assert.equal(loadPolicy(dirs.project, false).defaultSandbox().path(paths("alias/draft"), true, "write"), "deny");
+  // allowRead defers on write, so the remaining matching rule (alias: "allow") wins.
+  assert.equal(loadPolicy(dirs.project, false).defaultSandbox().path(paths("alias/draft"), true, "write"), "allow");
+
+  // allowRead defers writes to the most specific remaining rule, falling back to review.
+  config("global", { defaultGroup: "globalEntry", groups: {
+    globalEntry: { sandbox: { filesystem: { "/**": "allowRead", "./**": "allow", "docs": "allowRead", "vault": "deny", "vault/public": "allowRead" } } },
+  } });
+  const deferred = loadPolicy(dirs.project, false).defaultSandbox();
+  assert.equal(deferred.path(["/outside-fixture"], true, "read"), "allow");
+  assert.equal(deferred.path(["/outside-fixture"], true, "write"), "default.review");
+  assert.equal(deferred.path(paths("docs/note.md"), true, "read"), "allow");
+  assert.equal(deferred.path(paths("docs/note.md"), true, "write"), "allow");
+  assert.equal(deferred.path(paths("vault/public/info.txt"), true, "read"), "allow");
+  assert.equal(deferred.path(paths("vault/public/info.txt"), true, "write"), "deny");
 });
 
 test("guarded read, write and edit obey configured pass, allow, ask and deny", { timeout: 2000 }, async (t) => {
@@ -3601,7 +3614,7 @@ test("sandbox_bash in a child omits request guidance when the parent changes fil
 test("native and search sandbox denials identify the requested path without recommending a Bash grant", async () => {
   const { call, dialogs, workspace } = setup({ defaultGroup: "globalEntry", groups: { globalEntry: {
     tools: { read: "pass", write: "pass", grep: "pass" },
-    sandbox: { filesystem: { "secret": "deny", "read-only": "allowRead" } },
+    sandbox: { filesystem: { "secret": "deny", "secret/read-only": "allowRead" } },
   } } });
   const path = "secret/file\n\u202e.txt";
   for (const tool of ["read", "sandbox_grep"]) {
@@ -3610,15 +3623,15 @@ test("native and search sandbox denials identify the requested path without reco
     assert.ok(reason.includes(`read access to requested path "${join(workspace, "secret/file")}\\n\\u202e.txt"`), reason);
     assert.doesNotMatch(reason, /[\n\u202e]|filesystemAccess/);
   }
-  const { reason } = await call("write", { path: "read-only/file", content: "fixture" });
-  assert.ok(reason.includes(`write access to requested path ${JSON.stringify(join(workspace, "read-only/file"))}`), reason);
+  const { reason } = await call("write", { path: "secret/read-only/file", content: "fixture" });
+  assert.ok(reason.includes(`write access to requested path ${JSON.stringify(join(workspace, "secret/read-only/file"))}`), reason);
   assert.doesNotMatch(reason, /filesystemAccess/);
   assert.equal(dialogs.length, 0);
 });
 
-test("inline shell requests reject hard denies, read-only writes, and nonliteral paths without prompting or execution", async () => {
+test("inline shell requests reject hard denies, read-only writes under deny, and nonliteral paths without prompting or execution", async () => {
   const { executeApproved, call, dialogs, workspace, pi } = setup({ defaultGroup: "globalEntry", groups: { globalEntry: {
-    tools: { bash: "pass" }, sandbox: { filesystem: { "alias.txt": "deny", "read-only": "allowRead" } },
+    tools: { bash: "pass" }, sandbox: { filesystem: { "alias.txt": "deny", "secret": "deny", "secret/read-only": "allowRead" } },
   } } });
   mkdirSync(workspace);
   writeFileSync(join(workspace, "target.txt"), "fixture");
@@ -3627,7 +3640,7 @@ test("inline shell requests reject hard denies, read-only writes, and nonliteral
   await assert.rejects(executeApproved("sandbox_bash", input("./alias.txt", "read")), {
     message: `Sandbox denied read access to requested path ${JSON.stringify(join(workspace, "alias.txt"))}. This access cannot be approved.`,
   });
-  await assert.rejects(executeApproved("sandbox_bash", input("read-only", "write")), /Sandbox denied write access.*read-only.*cannot be approved/);
+  await assert.rejects(executeApproved("sandbox_bash", input("secret/read-only", "write")), /Sandbox denied write access.*secret\/read-only.*cannot be approved/);
   assert.match((await call("sandbox_bash", input("./**", "read"))).reason, /need an exact literal path/);
   assert.equal(existsSync(join(workspace, "started")), false);
   assert.equal(dialogs.length, 0);
@@ -4509,7 +4522,7 @@ for (const network of [true, false]) {
     } else if (!supported) return t.skip("runtime does not advertise invocation filesystem diagnostics");
     if (!hasLiveSandbox(t)) return;
     const { workspace, command, executeApproved, dialogs } = setup({ defaultGroup: "entry", groups: {
-      entry: { tools: { bash: "pass", powershell: "pass" }, sandbox: { filesystem: { "read-only": "allowRead" } } },
+      entry: { tools: { bash: "pass", powershell: "pass" }, sandbox: { filesystem: { "read-only": "deny" } } },
     } }, "rpc", true, { activeTools: ["bash", "powershell"] });
     mkdirSync(join(workspace, "read-only"), { recursive: true });
     const cases = [["sandbox_bash", "bash-blocked.txt", {
