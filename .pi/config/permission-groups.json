@@ -1,11 +1,6 @@
 {
   "groups": {
     "pi-permission-groups": {
-      "reviewerChains": {
-        "review": {
-          "pi2.nvim": {}
-        }
-      },
       "tool": {
         "grep": "sandbox",
         "find": "sandbox",
@@ -15,7 +10,7 @@
         "fff-multi-grep": "sandbox",
         "read": "sandbox",
         "codemode": "allow",
-        "": "review"
+        "": "default.review"
       },
       "userShell": "sandbox",
       "sandbox": {
@@ -29,7 +24,7 @@
           "/usr/local/Cellar/pi-coding-agent": "allowRead",
           "/opt/homebrew/Cellar/pi-coding-agent": "allowRead",
           "~/.local/share/nvim/lazy/pi2.nvim": "allowRead",
-          "": "review"
+          "": "default.review"
         }
       }
     }
