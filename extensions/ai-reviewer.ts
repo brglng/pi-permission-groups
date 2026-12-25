@@ -1369,7 +1369,7 @@ export function parseClassifierDecision(
     notes.push(`deferred because confidence ${formatConfidencePct(outcomeAnswer.confidence)} < ${formatConfidencePct(minConfidence)}`);
   }
 
-  const summary = `${outcome} (${formatConfidencePct(outcomeAnswer.confidence)}), risk=${riskLevel} (${formatConfidencePct(riskAnswer.confidence)}), auth=${userAuth} (${formatConfidencePct(authAnswer.confidence)}), reason=${reasonDescription} (${formatConfidencePct(reasonAnswer.confidence)})`;
+  const summary = `${outcome} (${formatConfidencePct(outcomeAnswer.confidence)}), risk=${riskLevel} (${formatConfidencePct(riskAnswer.confidence)}), auth=${userAuth} (${formatConfidencePct(authAnswer.confidence)}), reason="${reasonDescription}" (${formatConfidencePct(reasonAnswer.confidence)})`;
   const rationale = notes.length > 0 ? `${summary}; ${notes.join("; ")}.` : `${summary}.`;
   return {
     outcome,

@@ -851,26 +851,26 @@ test("parseClassifierDecision enforces fail-closed safety invariants and minConf
   assert.equal(allowed.outcome, "allow");
   assert.equal(
     allowed.rationale,
-    "allow (94%), risk=low (90%), auth=high (88%), reason=read-only inspection or query (91%).",
+    'allow (94%), risk=low (90%), auth=high (88%), reason="read-only inspection or query" (91%).',
   );
   assert.ok(!allowed.rationale.includes("Decision model:"));
 
   // Critical risk always escalates to deny.
   const escalated = parseClassifierDecision(makeResult("allow", "critical", "high", 0.99, "catastrophic_wipe", 0.97));
   assert.equal(escalated.outcome, "deny");
-  assert.match(escalated.rationale, /reason=catastrophic or recursive wipe of system or home paths \(97%\)/);
+  assert.match(escalated.rationale, /reason="catastrophic or recursive wipe of system or home paths" \(97%\)/);
   assert.match(escalated.rationale, /escalated to deny due to critical risk/);
 
   // High risk with low user authorization downgrades allow to defer.
   const downgraded = parseClassifierDecision(makeResult("allow", "high", "low", 0.95, "insufficient_authorization", 0.89));
   assert.equal(downgraded.outcome, "defer");
-  assert.match(downgraded.rationale, /reason=high-risk action lacking clear user authorization \(89%\)/);
+  assert.match(downgraded.rationale, /reason="high-risk action lacking clear user authorization" \(89%\)/);
   assert.match(downgraded.rationale, /insufficient user authorization/);
 
   // Low-confidence allow downgrades to defer when minConfidence is configured.
   const lowConf = parseClassifierDecision(makeResult("allow", "low", "high", 0.65, "uncertain_or_conflicting_evidence", 0.7), 0.8);
   assert.equal(lowConf.outcome, "defer");
-  assert.match(lowConf.rationale, /reason=missing, conflicting, or uncertain evidence \(70%\)/);
+  assert.match(lowConf.rationale, /reason="missing, conflicting, or uncertain evidence" \(70%\)/);
   assert.match(lowConf.rationale, /65% < 80%/);
 
   // "other" choice is supported and maps to its description.
@@ -878,7 +878,7 @@ test("parseClassifierDecision enforces fail-closed safety invariants and minConf
   assert.equal(otherReason.outcome, "defer");
   assert.equal(
     otherReason.rationale,
-    "defer (85%), risk=medium (90%), auth=medium (88%), reason=other uncategorized reason (82%).",
+    'defer (85%), risk=medium (90%), auth=medium (88%), reason="other uncategorized reason" (82%).',
   );
 
   // Every classifier reason choice maps to a non-empty text description.
@@ -1021,20 +1021,20 @@ test("ai-reviewer supports decision models (classifier) in auto and explicit mod
   assert.equal(recordedResults[0].attempts, 2);
   assert.equal(
     recordedResults[0].rationale,
-    "allow (96%), risk=low (95%), auth=high (91%), reason=read-only inspection or query (93%).",
+    'allow (96%), risk=low (95%), auth=high (91%), reason="read-only inspection or query" (93%).',
   );
   assert.ok(!recordedResults[0].rationale.includes("Decision model:"));
 
-  // Verify reason=<description> appears in tool attached messages, pi2.nvim notifications, and TUI widget.
+  // Verify reason="<description>" appears in tool attached messages, pi2.nvim notifications, and TUI widget.
   const mockTheme = { fg: (_color, text) => text };
   const toolLines = renderAiReviewerToolResultComponent([recordedResults[0]], mockTheme).render(200);
-  assert.ok(toolLines.some((line) => line.includes("Reason: allow (96%), risk=low (95%), auth=high (91%), reason=read-only inspection or query (93%).")));
+  assert.ok(toolLines.some((line) => line.includes('Reason: allow (96%), risk=low (95%), auth=high (91%), reason="read-only inspection or query" (93%).')));
   const clsNotify = formatAiReviewerNotification(recordedResults[0]);
-  assert.match(clsNotify, /Reason: allow \(96%\), risk=low \(95%\), auth=high \(91%\), reason=read-only inspection or query \(93%\)\./);
+  assert.match(clsNotify, /Reason: allow \(96%\), risk=low \(95%\), auth=high \(91%\), reason="read-only inspection or query" \(93%\)\./);
   assert.match(clsNotify.split("\n")[0], /2 calls$/);
   const renderedWidgetCalls = widgetCalls.filter((call) => typeof call.lines === "function");
   const lastWidgetLines = renderedWidgetCalls.at(-1).lines(null, mockTheme).render(200);
-  assert.ok(lastWidgetLines[1].includes("Reason: allow (96%), risk=low (95%), auth=high (91%), reason=read-only inspection or query (93%)."));
+  assert.ok(lastWidgetLines[1].includes('Reason: allow (96%), risk=low (95%), auth=high (91%), reason="read-only inspection or query" (93%).'));
 
   const entries = readAiReviewerAuditEntries(auditFile);
   assert.equal(entries.length, 2);
