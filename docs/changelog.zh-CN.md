@@ -2,6 +2,11 @@
 
 每一条记录都汇总了对应版本的需求与设计要点。新版本添加在最上方。
 
+## 0.30.0
+
+- 在 `buildSandboxFilesystem` 中，当根目录读取被拒绝或未获批时不再向 `denyWrite` 添加 `"/"`，避免 `@brglng/sandbox-runtime` 中 `denyWrite` 优先于 `allowWrite` 的规则覆盖获批的项目外 `filesystemAccess` 写入授权（及已允许的项目/临时目录写入）。
+- 将 `allowRead` 在写入时的解析语义调整为交由其余匹配规则中最具体的规则决定，若无其余规则匹配则回退为 `review`（不再直接硬拒绝写入），使配置了 `"/**": "allowRead"` 的策略可以通过 `filesystemAccess` 审批项目外写入，同时保留显式 `deny` 祖先规则（如 `~/.ssh`）的写拒绝保护。
+
 ## 0.29.0
 
 - 允许第三方扩展通过 `registerGroup` / `registerGroups` 以及 `"pi-permission-groups:register"` 中的 `groups` 注册多个不可变组，移除单组 `owner` / `createRegistrar` 限制。
