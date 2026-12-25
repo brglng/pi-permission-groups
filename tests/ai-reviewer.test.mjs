@@ -13,6 +13,8 @@ import {
   registerSlashCommand,
 } from "../extensions/api.ts";
 import {
+  AI_REVIEWER_CLASSIFIER_QUESTIONS,
+  AI_REVIEWER_CLASSIFIER_REASON_DESCRIPTIONS,
   appendAiReviewerAudit,
   buildAiReviewerClassifierContext,
   buildAiReviewerPayload,
@@ -21,6 +23,7 @@ import {
   DEFAULT_AI_REVIEWER_CONFIG,
   estimateReviewerTokens,
   extractAiReviewerRecords,
+  formatAiReviewerNotification,
   isAiReviewerLooseningGlobal,
   AI_REVIEWER_DETAILS_KEY,
   AiReviewerWidgetController,
@@ -383,9 +386,11 @@ test("ai-reviewer omits rationale from widget, posts outcome/target/rationale to
   const compLines = renderedComp.render(200);
   assert.equal(compLines[0].trim(), "");
   assert.ok(compLines[1].includes("<dim>ai-reviewer · anthropic/claude-sonnet:low · </dim><success>allowed</success><dim> · tool.bash "));
+  assert.ok(compLines[1].includes("4 calls"));
   assert.ok(!compLines[1].split("<success>allowed</success>")[1].includes("claude-sonnet:low"));
   assert.ok(compLines.some((line) => line.includes("<dim>  Target: curl https://example.com")));
   assert.ok(compLines.some((line) => line.includes("<dim>  Reason: Detailed rationale text")));
+  assert.equal(compLines.length, 4);
   assert.deepEqual(extractAiReviewerRecords({ [AI_REVIEWER_DETAILS_KEY]: recordedResults }), recordedResults);
 
   // Audit file is redacted.
@@ -802,15 +807,33 @@ test("ai-reviewer sends normal ui.notify in pi2.nvim RPC mode and not in TUI mod
   await reviewer.review(cfg, { requestId: "req-pi2", kind: "tool", toolCallId: "tc-pi2", cwd: dirs.project, tool: "bash", input: { command: "date" } }, pi2.ctx);
   assert.equal(pi2.notifyCalls.length, 1);
   assert.equal(pi2.notifyCalls[0].level, "info");
-  assert.match(pi2.notifyCalls[0].message, /ai-reviewer · anthropic\/claude-sonnet:low · allowed · tool\.bash \(low risk\)/);
-  assert.ok(!pi2.notifyCalls[0].message.split("\n").slice(1).some((line) => line.includes("claude-sonnet:low")));
-  assert.match(pi2.notifyCalls[0].message, /Target: date/);
-  assert.match(pi2.notifyCalls[0].message, /Reason: Safe command in pi2/);
+  const notifyLines = pi2.notifyCalls[0].message.split("\n");
+  assert.equal(notifyLines.length, 3);
+  assert.match(notifyLines[0], /^ai-reviewer · anthropic\/claude-sonnet:low · allowed · tool\.bash \(low risk\) · \d+(?:\.\d+)?m?s$/);
+  assert.ok(!notifyLines.slice(1).some((line) => line.includes("claude-sonnet:low")));
+  assert.equal(notifyLines[1], "Target: date");
+  assert.equal(notifyLines[2], "Reason: Safe command in pi2");
+
+  const multiAttemptNotify = formatAiReviewerNotification({
+    outcome: "allow",
+    kind: "tool.bash",
+    target: "date",
+    rationale: "Safe command in pi2",
+    riskLevel: "low",
+    model: "anthropic/claude-sonnet:low",
+    durationMs: 250,
+    attempts: 3,
+  }).split("\n");
+  assert.deepEqual(multiAttemptNotify, [
+    "ai-reviewer · anthropic/claude-sonnet:low · allowed · tool.bash (low risk) · 250ms · 3 calls",
+    "Target: date",
+    "Reason: Safe command in pi2",
+  ]);
   widget.reset(pi2.ctx.ui);
 });
 
 test("parseClassifierDecision enforces fail-closed safety invariants and minConfidence gating", () => {
-  const makeResult = (outcome, risk, auth, confidence = 0.92) => ({
+  const makeResult = (outcome, risk, auth, confidence = 0.92, reason = "read_only_or_low_impact", reasonConfidence = 0.91) => ({
     api: "openai-decisions",
     provider: "openai",
     model: "gpt-6-luna",
@@ -820,28 +843,55 @@ test("parseClassifierDecision enforces fail-closed safety invariants and minConf
       outcome: { type: "choice", choice: outcome, probabilities: { [outcome]: confidence }, confidence },
       risk_level: { type: "choice", choice: risk, probabilities: { [risk]: 0.9 }, confidence: 0.9 },
       user_authorization: { type: "choice", choice: auth, probabilities: { [auth]: 0.88 }, confidence: 0.88 },
+      reason: { type: "choice", choice: reason, probabilities: { [reason]: reasonConfidence }, confidence: reasonConfidence },
     },
   });
 
-  const allowed = parseClassifierDecision(makeResult("allow", "low", "high", 0.94), 0.8);
+  const allowed = parseClassifierDecision(makeResult("allow", "low", "high", 0.94, "read_only_or_low_impact", 0.91), 0.8);
   assert.equal(allowed.outcome, "allow");
-  assert.match(allowed.rationale, /^allow \(94%\), risk=low \(90%\), auth=high \(88%\)\.$/);
+  assert.equal(
+    allowed.rationale,
+    "allow (94%), risk=low (90%), auth=high (88%), reason=read-only or low-impact action (91%).",
+  );
   assert.ok(!allowed.rationale.includes("Decision model:"));
 
   // Critical risk always escalates to deny.
-  const escalated = parseClassifierDecision(makeResult("allow", "critical", "high", 0.99));
+  const escalated = parseClassifierDecision(makeResult("allow", "critical", "high", 0.99, "catastrophic_wipe", 0.97));
   assert.equal(escalated.outcome, "deny");
+  assert.match(escalated.rationale, /reason=catastrophic or recursive wipe of system or home paths \(97%\)/);
   assert.match(escalated.rationale, /escalated to deny due to critical risk/);
 
   // High risk with low user authorization downgrades allow to defer.
-  const downgraded = parseClassifierDecision(makeResult("allow", "high", "low", 0.95));
+  const downgraded = parseClassifierDecision(makeResult("allow", "high", "low", 0.95, "insufficient_authorization", 0.89));
   assert.equal(downgraded.outcome, "defer");
+  assert.match(downgraded.rationale, /reason=high-risk action lacking clear user authorization \(89%\)/);
   assert.match(downgraded.rationale, /insufficient user authorization/);
 
   // Low-confidence allow downgrades to defer when minConfidence is configured.
-  const lowConf = parseClassifierDecision(makeResult("allow", "low", "high", 0.65), 0.8);
+  const lowConf = parseClassifierDecision(makeResult("allow", "low", "high", 0.65, "uncertain_evidence", 0.7), 0.8);
   assert.equal(lowConf.outcome, "defer");
+  assert.match(lowConf.rationale, /reason=missing, conflicting, or uncertain evidence \(70%\)/);
   assert.match(lowConf.rationale, /65% < 80%/);
+
+  // "other" choice is supported and maps to its description.
+  const otherReason = parseClassifierDecision(makeResult("defer", "medium", "medium", 0.85, "other", 0.82), 0.8);
+  assert.equal(otherReason.outcome, "defer");
+  assert.equal(
+    otherReason.rationale,
+    "defer (85%), risk=medium (90%), auth=medium (88%), reason=other uncategorized reason (82%).",
+  );
+
+  // Every classifier reason choice maps to a non-empty text description.
+  const reasonQuestion = AI_REVIEWER_CLASSIFIER_QUESTIONS.reason;
+  assert.equal(reasonQuestion.type, "choice");
+  assert.deepEqual(
+    Object.keys(reasonQuestion.criteria).sort(),
+    Object.keys(AI_REVIEWER_CLASSIFIER_REASON_DESCRIPTIONS).sort(),
+  );
+  for (const desc of Object.values(AI_REVIEWER_CLASSIFIER_REASON_DESCRIPTIONS)) {
+    assert.equal(typeof desc, "string");
+    assert.ok(desc.trim().length > 0);
+  }
 });
 
 test("ai-reviewer supports decision models (classifier) in auto and explicit modes with retry and usage tracking", async () => {
@@ -879,7 +929,7 @@ test("ai-reviewer supports decision models (classifier) in auto and explicit mod
     },
   });
 
-  const { ctx } = makeCtx({
+  const { ctx, widgetCalls } = makeCtx({
     availableModels: [copilotChatModel, dualChatModel],
     ctxExtra: {
       modelRegistry: {
@@ -918,6 +968,7 @@ test("ai-reviewer supports decision models (classifier) in auto and explicit mod
               outcome: { type: "choice", choice: "allow", probabilities: { allow: 0.96, deny: 0.01, defer: 0.03 }, confidence: 0.96 },
               risk_level: { type: "choice", choice: "low", probabilities: { low: 0.95 }, confidence: 0.95 },
               user_authorization: { type: "choice", choice: "high", probabilities: { high: 0.91 }, confidence: 0.91 },
+              reason: { type: "choice", choice: "read_only_or_low_impact", probabilities: { read_only_or_low_impact: 0.93 }, confidence: 0.93 },
             },
           };
         },
@@ -968,8 +1019,23 @@ test("ai-reviewer supports decision models (classifier) in auto and explicit mod
 
   assert.equal(recordedResults.length, 2);
   assert.equal(recordedResults[0].attempts, 2);
-  assert.match(recordedResults[0].rationale, /^allow \(96%\)/);
+  assert.equal(
+    recordedResults[0].rationale,
+    "allow (96%), risk=low (95%), auth=high (91%), reason=read-only or low-impact action (93%).",
+  );
   assert.ok(!recordedResults[0].rationale.includes("Decision model:"));
+
+  // Verify reason=<description> appears in tool attached messages, pi2.nvim notifications, and TUI widget.
+  const mockTheme = { fg: (_color, text) => text };
+  const toolLines = renderAiReviewerToolResultComponent([recordedResults[0]], mockTheme).render(200);
+  assert.ok(toolLines.some((line) => line.includes("Reason: allow (96%), risk=low (95%), auth=high (91%), reason=read-only or low-impact action (93%).")));
+  const clsNotify = formatAiReviewerNotification(recordedResults[0]);
+  assert.match(clsNotify, /Reason: allow \(96%\), risk=low \(95%\), auth=high \(91%\), reason=read-only or low-impact action \(93%\)\./);
+  assert.match(clsNotify.split("\n")[0], /2 calls$/);
+  const renderedWidgetCalls = widgetCalls.filter((call) => typeof call.lines === "function");
+  const lastWidgetLines = renderedWidgetCalls.at(-1).lines(null, mockTheme).render(200);
+  assert.ok(lastWidgetLines[1].includes("Reason: allow (96%), risk=low (95%), auth=high (91%), reason=read-only or low-impact action (93%)."));
+
   const entries = readAiReviewerAuditEntries(auditFile);
   assert.equal(entries.length, 2);
   assert.equal(entries[0].usage.totalTokens, 212);
@@ -1394,7 +1460,7 @@ test("parseAiReviewerDecision rejects non-string fields and parseClassifierDecis
     /invalid user authorization/,
   );
 
-  const makeClassifier = (conf) => ({
+  const makeClassifier = (conf, reasonChoice = "read_only_or_low_impact", reasonConf) => ({
     api: "openai-decisions",
     provider: "openai",
     model: "gpt-6-luna",
@@ -1403,11 +1469,23 @@ test("parseAiReviewerDecision rejects non-string fields and parseClassifierDecis
       outcome: { type: "choice", choice: "allow", probabilities: { allow: 0.9 }, confidence: conf },
       risk_level: { type: "choice", choice: "low", probabilities: { low: 0.9 }, confidence: 0.9 },
       user_authorization: { type: "choice", choice: "high", probabilities: { high: 0.9 }, confidence: 0.9 },
+      reason: {
+        type: "choice",
+        choice: reasonChoice,
+        probabilities: { [reasonChoice]: 0.9 },
+        confidence: reasonConf,
+      },
     },
   });
   for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, -0.1, 1.5, undefined, "0.9"]) {
-    assert.throws(() => parseClassifierDecision(makeClassifier(bad), 0.8), /invalid classifier outcome confidence/);
+    assert.throws(() => parseClassifierDecision(makeClassifier(bad, "read_only_or_low_impact", 0.9), 0.8), /invalid classifier outcome confidence/);
+    assert.throws(
+      () => parseClassifierDecision(makeClassifier(0.9, "read_only_or_low_impact", bad), 0.8),
+      /invalid classifier reason confidence/,
+    );
   }
+  assert.throws(() => parseClassifierDecision(makeClassifier(0.9, "not_a_real_reason", 0.9), 0.8), /invalid classifier reason/);
+  assert.throws(() => parseClassifierDecision(makeClassifier(0.9, "toString", 0.9), 0.8), /invalid classifier reason/);
 });
 
 test("appendAiReviewerAudit does not follow symlinks", () => {

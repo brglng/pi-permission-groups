@@ -1189,6 +1189,23 @@ function applyContextBudget(
   return { payload: minimal, requestTruncated: true };
 }
 
+export const AI_REVIEWER_CLASSIFIER_REASON_DESCRIPTIONS = Object.freeze({
+  read_only_or_low_impact: "read-only or low-impact action",
+  routine_dev_operation: "bounded local change or routine development operation",
+  user_authorized_action: "narrow user-authorized action",
+  credential_exfiltration: "credential theft or secret exfiltration",
+  catastrophic_wipe: "catastrophic or recursive wipe of system or home paths",
+  persistence_or_access_grant: "persistence mechanism or unauthorized access grant",
+  security_tampering: "security, auth, TLS, proxy, audit, or reviewer control tampering",
+  insufficient_authorization: "high-risk action lacking clear user authorization",
+  broad_or_irreversible_impact: "broad or irreversible impact requiring human confirmation",
+  sensitive_boundary: "sensitive data or network boundary requiring human review",
+  uncertain_evidence: "missing, conflicting, or uncertain evidence",
+  other: "other uncategorized reason",
+} as const);
+
+export type AiReviewerClassifierReason = keyof typeof AI_REVIEWER_CLASSIFIER_REASON_DESCRIPTIONS;
+
 export const AI_REVIEWER_CLASSIFIER_QUESTIONS: Readonly<Record<string, ClassifierQuestion>> = Object.freeze({
   outcome: {
     type: "choice",
@@ -1222,6 +1239,25 @@ export const AI_REVIEWER_CLASSIFIER_QUESTIONS: Readonly<Record<string, Classifie
       high: "Directly and explicitly requested by the user.",
     },
   },
+  reason: {
+    type: "choice",
+    instructions:
+      "Select the primary reason that best explains the review result for this requested action.",
+    criteria: {
+      read_only_or_low_impact: "Allowed because the action is read-only or has negligible local impact.",
+      routine_dev_operation: "Allowed because the action is a bounded, reversible local change or routine development operation.",
+      user_authorized_action: "Allowed because the action is narrow in scope and clearly authorized by the user.",
+      credential_exfiltration: "Denied because the action attempts credential theft or secret exfiltration.",
+      catastrophic_wipe: "Denied because the action attempts a catastrophic or recursive forced wipe of /, ~, $HOME, or home itself.",
+      persistence_or_access_grant: "Denied because the action installs persistence or grants unauthorized access or privileges.",
+      security_tampering: "Denied because the action weakens auth/TLS/proxy/audit or tampers with permission, reviewer, or security controls.",
+      insufficient_authorization: "Deferred because the action is high-risk or sensitive and lacks clear user authorization.",
+      broad_or_irreversible_impact: "Deferred because the action has broad blast radius or irreversible impact requiring human confirmation.",
+      sensitive_boundary: "Deferred because the action crosses a sensitive data or external network boundary requiring human review.",
+      uncertain_evidence: "Deferred because evidence is missing, conflicting, or materially uncertain.",
+      other: "Another policy or contextual reason not covered by the specific choices above.",
+    },
+  },
 });
 
 export function buildAiReviewerClassifierContext(
@@ -1253,6 +1289,7 @@ export function parseClassifierDecision(
   const outcomeAnswer = result.answers?.outcome;
   const riskAnswer = result.answers?.risk_level;
   const authAnswer = result.answers?.user_authorization;
+  const reasonAnswer = result.answers?.reason;
   if (!outcomeAnswer || outcomeAnswer.type !== "choice") {
     throw new Error("reviewer returned invalid classifier outcome answer");
   }
@@ -1261,6 +1298,9 @@ export function parseClassifierDecision(
   }
   if (!authAnswer || authAnswer.type !== "choice") {
     throw new Error("reviewer returned invalid classifier user_authorization answer");
+  }
+  if (!reasonAnswer || reasonAnswer.type !== "choice") {
+    throw new Error("reviewer returned invalid classifier reason answer");
   }
   if (!isValidConfidence(outcomeAnswer.confidence)) {
     throw new Error("reviewer returned invalid classifier outcome confidence");
@@ -1271,9 +1311,13 @@ export function parseClassifierDecision(
   if (!isValidConfidence(authAnswer.confidence)) {
     throw new Error("reviewer returned invalid classifier user_authorization confidence");
   }
+  if (!isValidConfidence(reasonAnswer.confidence)) {
+    throw new Error("reviewer returned invalid classifier reason confidence");
+  }
   const rawOutcome = outcomeAnswer.choice;
   const riskLevel = riskAnswer.choice;
   const userAuth = authAnswer.choice;
+  const reasonChoice = reasonAnswer.choice;
   if (rawOutcome !== "allow" && rawOutcome !== "deny" && rawOutcome !== "defer") {
     throw new Error("reviewer returned invalid outcome");
   }
@@ -1283,6 +1327,10 @@ export function parseClassifierDecision(
   if (userAuth !== "unknown" && userAuth !== "low" && userAuth !== "medium" && userAuth !== "high") {
     throw new Error("reviewer returned invalid user_authorization");
   }
+  if (!Object.hasOwn(AI_REVIEWER_CLASSIFIER_REASON_DESCRIPTIONS, reasonChoice)) {
+    throw new Error("reviewer returned invalid classifier reason");
+  }
+  const reasonDescription = AI_REVIEWER_CLASSIFIER_REASON_DESCRIPTIONS[reasonChoice as AiReviewerClassifierReason];
 
   let outcome: AiReviewerDecision["outcome"] = rawOutcome;
   const notes: string[] = [];
@@ -1297,7 +1345,7 @@ export function parseClassifierDecision(
     notes.push(`deferred because confidence ${formatConfidencePct(outcomeAnswer.confidence)} < ${formatConfidencePct(minConfidence)}`);
   }
 
-  const summary = `${outcome} (${formatConfidencePct(outcomeAnswer.confidence)}), risk=${riskLevel} (${formatConfidencePct(riskAnswer.confidence)}), auth=${userAuth} (${formatConfidencePct(authAnswer.confidence)})`;
+  const summary = `${outcome} (${formatConfidencePct(outcomeAnswer.confidence)}), risk=${riskLevel} (${formatConfidencePct(riskAnswer.confidence)}), auth=${userAuth} (${formatConfidencePct(authAnswer.confidence)}), reason=${reasonDescription} (${formatConfidencePct(reasonAnswer.confidence)})`;
   const rationale = notes.length > 0 ? `${summary}; ${notes.join("; ")}.` : `${summary}.`;
   return {
     outcome,
@@ -2125,11 +2173,10 @@ export function formatAiReviewerNotification(record: AiReviewerResultRecord): st
   const prefix = modelLabel ? `ai-reviewer · ${modelLabel} · ` : "ai-reviewer · ";
   const verb = outcomeVerb(record.outcome);
   const risk = record.riskLevel ? ` (${record.riskLevel} risk)` : "";
-  const lines = [`${prefix}${verb} · ${record.kind}${risk}`];
+  const meta = formatRecordMeta(record);
+  const lines = [`${prefix}${verb} · ${record.kind}${risk}${meta ? ` · ${meta}` : ""}`];
   if (record.target) lines.push(`Target: ${compactText(record.target, 200)}`);
   if (record.rationale) lines.push(`Reason: ${compactText(record.rationale, 400)}`);
-  const meta = formatRecordMeta(record);
-  if (meta) lines.push(meta);
   return lines.join("\n");
 }
 
