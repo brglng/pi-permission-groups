@@ -4524,6 +4524,7 @@ for (const network of [true, false]) {
     const { workspace, command, executeApproved, dialogs } = setup({ defaultGroup: "entry", groups: {
       entry: { tools: { bash: "pass", powershell: "pass" }, sandbox: { filesystem: {} } },
     } }, "rpc", true, { activeTools: ["bash", "powershell"] });
+    mkdirSync(workspace, { recursive: true });
     const readOnly = join(dirname(workspace), "read-only");
     mkdirSync(readOnly, { recursive: true });
     const cases = [["sandbox_bash", "bash-blocked.txt", {
