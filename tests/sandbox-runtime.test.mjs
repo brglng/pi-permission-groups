@@ -577,18 +577,21 @@ test("buildSandboxFilesystem preserves explicit allowRead and compiles custom ro
     const compiled = buildSandboxFilesystem(rules, cwd, [shellGrantTarget(cwd, outside, "write")], platform);
     assert.ok(compiled.allowWrite.includes(cwd));
     assert.ok(compiled.allowRead.includes(docs));
-    assert.ok(compiled.denyWrite.includes(docs));
+    assert.ok(compiled.allowWrite.includes(docs));
     assert.ok(!compiled.denyRead.includes(docs));
-    assert.ok(!compiled.allowWrite.includes(docs));
-    assert.ok(!compiled.allowWrite.includes(outside));
-    const childWrite = fixture(t, { custom: { sandbox: { filesystem: { "docs": "allowRead", "docs/output": "allow" } } } });
-    const compiledChild = buildSandboxFilesystem(childWrite.rules, childWrite.cwd, [], platform);
-    assert.ok(compiledChild.denyWrite.includes(join(childWrite.cwd, "docs")));
-    assert.ok(compiledChild.allowWrite.includes(join(childWrite.cwd, "docs", "output")));
+    assert.ok(!compiled.denyWrite.includes(docs));
+    assert.ok(compiled.allowRead.includes(outside));
+    assert.ok(compiled.allowWrite.includes(outside));
+    const readonly = fixture(t, { custom: { sandbox: { filesystem: { "docs": "allowRead", "docs/output": "allow" } } } }, false);
+    const compiledReadonly = buildSandboxFilesystem(readonly.rules, readonly.cwd, [], platform);
+    assert.ok(compiledReadonly.allowRead.includes(join(readonly.cwd, "docs")));
+    assert.ok(compiledReadonly.denyWrite.includes(join(readonly.cwd, "docs")));
+    assert.ok(!compiledReadonly.allowWrite.includes(join(readonly.cwd, "docs")));
+    assert.ok(compiledReadonly.allowWrite.includes(join(readonly.cwd, "docs", "output")));
     const readonlyRoot = fixture(t, { custom: { sandbox: { filesystem: { "/**": "allowRead" } } } });
     const baseline = buildSandboxFilesystem(readonlyRoot.rules, readonlyRoot.cwd, [], platform);
     assert.ok(baseline.allowWrite.includes(readonlyRoot.cwd));
-    assert.ok(buildSandboxFilesystem(rules, cwd, [], platform, false, [docs]).denyWrite.includes(docs));
+    assert.ok(buildSandboxFilesystem(readonly.rules, readonly.cwd, [], platform, false, [join(readonly.cwd, "docs")]).denyWrite.includes(join(readonly.cwd, "docs")));
   }
 });
 
@@ -827,22 +830,35 @@ test("buildSandboxFilesystem only restores verified public SSH files under the h
   }
 });
 
-test("buildSandboxFilesystem compiles root miss as root denyRead/denyWrite until granted", (t) => {
-  const { cwd, rules } = fixture(t, { custom: { sandbox: { filesystem: { ".": "allow" } } } }, false);
+test("buildSandboxFilesystem compiles root miss as root denyRead without root denyWrite until granted", (t) => {
+  const { root, cwd, rules } = fixture(t, { custom: { sandbox: { filesystem: { ".": "allow" } } } }, false);
+  const outside = join(root, "outside-write.txt");
+  writeFileSync(outside, "fixture");
   assert.equal(rules.path(["/outside-fixture"], true), "default.review");
   assert.equal(rules.hasExactLiteralReadAsk(join(cwd, "missing")), false);
   for (const platform of ["darwin", "linux"]) {
     const ungranted = buildSandboxFilesystem(rules, cwd, [], platform);
     assert.ok(ungranted.denyRead.includes("/"));
-    assert.ok(ungranted.denyWrite.includes("/"));
+    assert.ok(!ungranted.denyWrite.includes("/"));
     assert.ok(ungranted.allowRead.includes(cwd));
     assert.ok(ungranted.allowWrite.includes(cwd));
+    const outsideWrite = buildSandboxFilesystem(rules, cwd, [shellGrantTarget(cwd, outside, "write")], platform);
+    assert.ok(outsideWrite.denyRead.includes("/"));
+    assert.ok(!outsideWrite.denyWrite.includes("/"));
+    assert.ok(outsideWrite.allowRead.includes(outside));
+    assert.ok(outsideWrite.allowWrite.includes(outside));
+    assert.ok(outsideWrite.allowWrite.includes(cwd));
     const approved = buildSandboxFilesystem(rules, cwd, [{ kind: "read", path: "/", directory: true }], platform);
     assert.ok(approved.allowWrite.includes(cwd));
     assert.ok(!approved.denyWrite.includes("/"));
     assert.ok(!approved.allowRead.includes("/"));
     assert.ok(!approved.denyRead.includes("/"));
     assert.ok(!approved.allowWrite.includes("/"));
+    const rootDenied = fixture(t, { custom: { sandbox: { filesystem: { "/**": "deny", ".": "allow" } } } }, false);
+    const compiledDenied = buildSandboxFilesystem(rootDenied.rules, rootDenied.cwd, [], platform);
+    assert.ok(compiledDenied.denyRead.includes("/"));
+    assert.ok(!compiledDenied.denyWrite.includes("/"));
+    assert.ok(compiledDenied.allowWrite.includes(rootDenied.cwd));
   }
   const explicit = fixture(t, { custom: { sandbox: { filesystem: { "": "default.sandbox", ".": "allow", "/**": "allowRead" } } } }, false);
   for (const platform of ["darwin", "linux"]) {
@@ -892,7 +908,8 @@ test("buildSandboxFilesystem compiles a scoped read approval for a shipped exact
   assert.ok(linux.denyRead.includes(ssh));
   assert.ok(linux.denyWrite.includes(key));
   assert.ok(linux.allowRead.includes(key));
-  const ungranted = buildSandboxFilesystem(rules, cwd, [{ ...grant, kind: "write" }], "linux");
+  const ungranted = buildSandboxFilesystem(rules, cwd, [], "linux");
+  assert.ok(ungranted.denyRead.includes(key));
   assert.ok(ungranted.denyWrite.includes(key));
   assert.ok(!ungranted.allowWrite.includes(key));
   assert.ok(!ungranted.allowRead.includes(key));

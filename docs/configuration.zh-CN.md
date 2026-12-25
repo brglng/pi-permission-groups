@@ -195,7 +195,7 @@
   - 子树路径：`<path>/**`（如 `"./**"`、`"/**"`）。
   - 平台 glob：POSIX 平台（macOS、Linux、Android）支持 `*`、`**`、`?`、`[...]`；Windows 仅 `*` 和 `?` 触发 glob。禁止包含 `..`、`\`、`{`、`}`、`(`、`)`、控制字符或 `${...}`。
   - `""` — 通用回退（支持 `<group>.sandbox` 或 `"allow"`、`"allowRead"`、`"deny"`、`"ask"`、`"review"`）。
-- **动作：** 只有 `sandbox.filesystem` 支持 `"allowRead"`（读取解析为 `"allow"`，写入解析为 `"deny"`）。
+- **动作：** 只有 `sandbox.filesystem` 支持 `"allowRead"`（读取解析为 `"allow"`；写入交由其余匹配规则中最具体的规则决定，若无匹配则回退为 `"review"`）。
 
 #### `sandbox.unixSockets`
 

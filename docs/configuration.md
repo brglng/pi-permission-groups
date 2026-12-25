@@ -195,7 +195,7 @@ Policy type names cannot contain `.`. Unknown policy types are rejected.
   - Subtree paths: `<path>/**` (e.g., `"./**"`, `"/**"`).
   - Platform globs: on POSIX (macOS, Linux, Android), `*`, `**`, `?`, and `[...]` are supported; on Windows, only `*` and `?` trigger globbing. Paths containing `..`, `\`, `{`, `}`, `(`, `)`, control characters, or `${...}` are rejected.
   - `""` — Universal fallback (accepts `<group>.sandbox` or `"allow"`, `"allowRead"`, `"deny"`, `"ask"`, `"review"`).
-- **Actions:** Only `sandbox.filesystem` supports `"allowRead"` (resolves to `"allow"` for reads and `"deny"` for writes).
+- **Actions:** Only `sandbox.filesystem` supports `"allowRead"` (resolves to `"allow"` for reads; for writes, defers to the most specific matching remaining rule and falls back to `"review"` if none matches).
 
 #### `sandbox.unixSockets`
 

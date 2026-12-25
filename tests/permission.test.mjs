@@ -3130,7 +3130,20 @@ test("allowRead is filesystem-only and resolves named filesystem groups with res
   config("global", { defaultGroup: "globalEntry", groups, allowProjectPolicyLooseningGlobal: true });
   policy = loadPolicy(dirs.project, true);
   assert.equal(policy.defaultSandbox().path(paths("alias/draft"), true, "write"), "allow");
-  assert.equal(loadPolicy(dirs.project, false).defaultSandbox().path(paths("alias/draft"), true, "write"), "deny");
+  // allowRead defers on write, so the remaining matching rule (alias: "allow") wins.
+  assert.equal(loadPolicy(dirs.project, false).defaultSandbox().path(paths("alias/draft"), true, "write"), "allow");
+
+  // allowRead defers writes to the most specific remaining rule, falling back to review.
+  config("global", { defaultGroup: "globalEntry", groups: {
+    globalEntry: { sandbox: { filesystem: { "/**": "allowRead", "./**": "allow", "docs": "allowRead", "vault": "deny", "vault/public": "allowRead" } } },
+  } });
+  const deferred = loadPolicy(dirs.project, false).defaultSandbox();
+  assert.equal(deferred.path(["/outside-fixture"], true, "read"), "allow");
+  assert.equal(deferred.path(["/outside-fixture"], true, "write"), "default.review");
+  assert.equal(deferred.path(paths("docs/note.md"), true, "read"), "allow");
+  assert.equal(deferred.path(paths("docs/note.md"), true, "write"), "allow");
+  assert.equal(deferred.path(paths("vault/public/info.txt"), true, "read"), "allow");
+  assert.equal(deferred.path(paths("vault/public/info.txt"), true, "write"), "deny");
 });
 
 test("guarded read, write and edit obey configured pass, allow, ask and deny", { timeout: 2000 }, async (t) => {
@@ -3601,7 +3614,7 @@ test("sandbox_bash in a child omits request guidance when the parent changes fil
 test("native and search sandbox denials identify the requested path without recommending a Bash grant", async () => {
   const { call, dialogs, workspace } = setup({ defaultGroup: "globalEntry", groups: { globalEntry: {
     tools: { read: "pass", write: "pass", grep: "pass" },
-    sandbox: { filesystem: { "secret": "deny", "read-only": "allowRead" } },
+    sandbox: { filesystem: { "secret": "deny", "secret/read-only": "allowRead" } },
   } } });
   const path = "secret/file\n\u202e.txt";
   for (const tool of ["read", "sandbox_grep"]) {
@@ -3610,15 +3623,15 @@ test("native and search sandbox denials identify the requested path without reco
     assert.ok(reason.includes(`read access to requested path "${join(workspace, "secret/file")}\\n\\u202e.txt"`), reason);
     assert.doesNotMatch(reason, /[\n\u202e]|filesystemAccess/);
   }
-  const { reason } = await call("write", { path: "read-only/file", content: "fixture" });
-  assert.ok(reason.includes(`write access to requested path ${JSON.stringify(join(workspace, "read-only/file"))}`), reason);
+  const { reason } = await call("write", { path: "secret/read-only/file", content: "fixture" });
+  assert.ok(reason.includes(`write access to requested path ${JSON.stringify(join(workspace, "secret/read-only/file"))}`), reason);
   assert.doesNotMatch(reason, /filesystemAccess/);
   assert.equal(dialogs.length, 0);
 });
 
-test("inline shell requests reject hard denies, read-only writes, and nonliteral paths without prompting or execution", async () => {
+test("inline shell requests reject hard denies, read-only writes under deny, and nonliteral paths without prompting or execution", async () => {
   const { executeApproved, call, dialogs, workspace, pi } = setup({ defaultGroup: "globalEntry", groups: { globalEntry: {
-    tools: { bash: "pass" }, sandbox: { filesystem: { "alias.txt": "deny", "read-only": "allowRead" } },
+    tools: { bash: "pass" }, sandbox: { filesystem: { "alias.txt": "deny", "secret": "deny", "secret/read-only": "allowRead" } },
   } } });
   mkdirSync(workspace);
   writeFileSync(join(workspace, "target.txt"), "fixture");
@@ -3627,7 +3640,7 @@ test("inline shell requests reject hard denies, read-only writes, and nonliteral
   await assert.rejects(executeApproved("sandbox_bash", input("./alias.txt", "read")), {
     message: `Sandbox denied read access to requested path ${JSON.stringify(join(workspace, "alias.txt"))}. This access cannot be approved.`,
   });
-  await assert.rejects(executeApproved("sandbox_bash", input("read-only", "write")), /Sandbox denied write access.*read-only.*cannot be approved/);
+  await assert.rejects(executeApproved("sandbox_bash", input("secret/read-only", "write")), /Sandbox denied write access.*secret\/read-only.*cannot be approved/);
   assert.match((await call("sandbox_bash", input("./**", "read"))).reason, /need an exact literal path/);
   assert.equal(existsSync(join(workspace, "started")), false);
   assert.equal(dialogs.length, 0);
@@ -4509,11 +4522,13 @@ for (const network of [true, false]) {
     } else if (!supported) return t.skip("runtime does not advertise invocation filesystem diagnostics");
     if (!hasLiveSandbox(t)) return;
     const { workspace, command, executeApproved, dialogs } = setup({ defaultGroup: "entry", groups: {
-      entry: { tools: { bash: "pass", powershell: "pass" }, sandbox: { filesystem: { "read-only": "allowRead" } } },
+      entry: { tools: { bash: "pass", powershell: "pass" }, sandbox: { filesystem: {} } },
     } }, "rpc", true, { activeTools: ["bash", "powershell"] });
-    mkdirSync(join(workspace, "read-only"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    const readOnly = join(dirname(workspace), "read-only");
+    mkdirSync(readOnly, { recursive: true });
     const cases = [["sandbox_bash", "bash-blocked.txt", {
-      command: "( : > read-only/bash-blocked.txt ) 2>/dev/null && exit 47; printf fixture; exit 9",
+      command: `( : > ${JSON.stringify(join(readOnly, "bash-blocked.txt"))} ) 2>/dev/null && exit 47; printf fixture; exit 9`,
     }, 9]];
     if (pwsh) {
       configurePowerShellScratch(t, workspace);
@@ -4525,14 +4540,14 @@ for (const network of [true, false]) {
         else process.env.DOTNET_EnableDiagnostics = diagnostics;
       });
       cases.push(["sandbox_powershell", "pwsh-blocked.txt", { command: `
-        $target = [IO.Path]::Combine((Get-Location).Path, 'read-only', 'pwsh-blocked.txt')
+        $target = ${JSON.stringify(join(readOnly, "pwsh-blocked.txt"))}
         try { [IO.File]::WriteAllText($target, 'fixture') } catch { Write-Output 'fixture'; exit 0 }
         exit 47
       ` }, 0]);
     } else t.diagnostic("pwsh not installed; only Bash is tested");
     if (!network) await command("sandbox network yolo");
     for (const [tool, name, input, exitCode] of cases) {
-      const path = join(workspace, "read-only", name);
+      const path = join(readOnly, name);
       const result = await executeApproved(tool, input);
       assert.equal(result.structuredContent.exit_code, exitCode, JSON.stringify(result));
       assert.equal(Boolean(result.isError), exitCode !== 0);
@@ -5968,7 +5983,7 @@ test("sandbox globbing matches backend rules per platform and macOS denySubtree 
     assert.equal(sandbox.path([join(dirs.project, "a/secrets/key")], true, "read"), "deny");
     assert.equal(sandbox.path([join(dirs.project, "a/pub")], true, "read"), "allow");
     assert.equal(sandbox.path([join(dirs.project, "a/pub/child")], true, "read"), "ask");
-    assert.equal(sandbox.path([join(dirs.project, "a/pub/child")], true, "write"), "deny");
+    assert.equal(sandbox.path([join(dirs.project, "a/pub/child")], true, "write"), "ask");
   }
 });
 
@@ -6336,7 +6351,7 @@ test("string-valued sandbox resource entries apply terminal actions per resource
   const readOnlyPolicy = loadPolicy(dirs.project, false);
   const readOnly = readOnlyPolicy.defaultSandbox();
   assert.equal(readOnly.path([join(dirs.project, ".env")], false, "read"), "allow");
-  assert.equal(readOnly.path([join(dirs.project, ".env")], false, "write"), "deny");
+  assert.equal(readOnly.path([join(dirs.project, ".env")], false, "write"), "default.review");
   assert.deepEqual(readOnly.filesystemRoots(), []);
   assert.equal(readOnly.domain("example.com"), "default.review");
   assert.equal(readOnlyPolicy.userShell(), "entry.sandbox");
@@ -6543,9 +6558,9 @@ test("sandbox.filesystem uses / or /** for whole-filesystem delegation while ** 
   let sandbox = loadPolicy(dirs.project, false).defaultSandbox();
   assert.equal(sandbox.path([join(dirs.project, ".env")], true, "read"), "deny");
   assert.equal(sandbox.path([join(dirs.project, "notes.txt")], true, "write"), "allow");
-  // Outside cwd, "**" does not match, so only "/**": "allowRead" applies.
+  // Outside cwd, "**" does not match, so only "/**": "allowRead" applies (defers write to review).
   assert.equal(sandbox.path([join(homedir(), ".ssh", "id_rsa")], true, "read"), "allow");
-  assert.equal(sandbox.path([join(homedir(), ".ssh", "id_rsa")], true, "write"), "deny");
+  assert.equal(sandbox.path([join(homedir(), ".ssh", "id_rsa")], true, "write"), "default.review");
 
   // "/" and "/**" delegate the entire filesystem to the named group.
   for (const sandboxDefault of ["rootSlash", "rootSubtree"]) {
@@ -6826,7 +6841,7 @@ test("sandbox filesystem prompts filter impossible and policy-denied choices and
     sandbox: { filesystem: {
       "/": "ask",
       "work": "ask",
-      "ro-dir": "allowRead",
+      "ro-dir": "deny",
       "ro-dir/a.txt": "ask",
       "denied-dir": "deny",
       "denied-dir/a.txt": "ask",
@@ -7192,7 +7207,7 @@ test('"" universal group fallback works across sandbox resources, tool argument 
   assert.equal(sandbox.path([join(dirs.project, "notes.txt")], true, "write"), "allow");
   assert.equal(sandbox.path([join(dirs.project, ".env")], true, "read"), "deny");
   assert.equal(sandbox.path(["/outside/file.txt"], true, "read"), "allow");
-  assert.equal(sandbox.path(["/outside/file.txt"], true, "write"), "deny");
+  assert.equal(sandbox.path(["/outside/file.txt"], true, "write"), "default.review");
   assert.equal(sandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, "allow");
   assert.equal(sandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:4601").action, "deny");
   assert.equal(sandbox.unauthenticatedSocksEndpointDecision(false)("127.0.0.1:4601").action, "deny");
@@ -7355,11 +7370,11 @@ test('"" fallback accepts terminal actions across tool argument and sandbox maps
   sandbox = loadPolicy(dirs.project, false).defaultSandbox();
   assert.equal(sandbox.path(["/nonexistent-root-check"], false, "read"), "deny");
 
-  // "" as allowRead allows read and denies write, and compiles without denyRead:["/"] or allowWrite:["/"].
+  // "" as allowRead allows read and defers write to review, and compiles without denyRead:["/"] or allowWrite:["/"].
   config("global", { defaultGroup: "g", groups: { g: { sandbox: { filesystem: { "": "allowRead" } } } } });
   sandbox = loadPolicy(dirs.project, false).defaultSandbox();
   assert.equal(sandbox.path(["/nonexistent-root-check"], false, "read"), "allow");
-  assert.equal(sandbox.path(["/nonexistent-root-check"], false, "write"), "deny");
+  assert.equal(sandbox.path(["/nonexistent-root-check"], false, "write"), "default.review");
   let compiled = buildSandboxFilesystem(sandbox, dirs.project, [], "linux");
   assert.ok(!compiled.denyRead.includes("/"));
   assert.ok(!compiled.allowWrite.includes("/"));
@@ -7608,18 +7623,18 @@ test("pass and passRead are rejected while allowRead works across config, tie-br
 
   let sandbox;
 
-  // 4. sandbox.filesystem semantics: allowRead -> read: "allow", write: "deny", and tie-breaking.
+  // 4. sandbox.filesystem semantics: allowRead -> read: "allow", write: defers to remaining rules / review fallback.
   config("global", { defaultGroup: "entry", groups: { a: { sandbox: { filesystem: { "./tie-allow": "allow", "./tie-ask": "ask", "./tie-deny": "deny" } } }, b: { sandbox: { filesystem: { "./tie-allow": "allowRead", "./tie-ask": "allowRead", "./tie-deny": "allowRead" } } }, entry: { sandbox: { filesystem: { "": "a.sandbox", "/": "b.sandbox", "./docs": "allowRead", "./globs/*.md": "allowRead" } } } } });
   sandbox = loadPolicy(dirs.project, false).defaultSandbox();
   assert.equal(sandbox.path([join(dirs.project, "docs/guide.md")], true, "read"), "allow");
-  assert.equal(sandbox.path([join(dirs.project, "docs/guide.md")], true, "write"), "deny");
+  assert.equal(sandbox.path([join(dirs.project, "docs/guide.md")], true, "write"), "default.review");
   assert.equal(sandbox.path([join(dirs.project, "globs/readme.md")], true, "read"), "allow");
-  assert.equal(sandbox.path([join(dirs.project, "globs/readme.md")], true, "write"), "deny");
+  assert.equal(sandbox.path([join(dirs.project, "globs/readme.md")], true, "write"), "default.review");
   assert.equal(sandbox.path([join(dirs.project, "tie-allow")], true, "read"), "allow");
   assert.equal(sandbox.path([join(dirs.project, "tie-ask")], true, "read"), "ask");
   assert.equal(sandbox.path([join(dirs.project, "tie-deny")], true, "read"), "deny");
-  assert.equal(sandbox.path([join(dirs.project, "tie-allow")], true, "write"), "deny");
-  assert.equal(sandbox.path([join(dirs.project, "tie-ask")], true, "write"), "deny");
+  assert.equal(sandbox.path([join(dirs.project, "tie-allow")], true, "write"), "allow");
+  assert.equal(sandbox.path([join(dirs.project, "tie-ask")], true, "write"), "ask");
   assert.equal(sandbox.path([join(dirs.project, "tie-deny")], true, "write"), "deny");
 
   // 5. Shorthand, "" fallback, and buildSandboxFilesystem compilation.
@@ -7627,7 +7642,7 @@ test("pass and passRead are rejected while allowRead works across config, tie-br
     config("global", { defaultGroup: "g", groups: { g: { sandbox: { filesystem: fsRule } } } });
     const rootSandbox = loadPolicy(dirs.project, false).defaultSandbox();
     assert.equal(rootSandbox.path(["/outside/file.txt"], true, "read"), "allow");
-    assert.equal(rootSandbox.path(["/outside/file.txt"], true, "write"), "deny");
+    assert.equal(rootSandbox.path(["/outside/file.txt"], true, "write"), "default.review");
     const compiled = buildSandboxFilesystem(rootSandbox, dirs.project, [], "linux");
     assert.ok(!compiled.denyRead.includes("/"));
     assert.ok(!compiled.allowWrite.includes("/"));
@@ -7659,11 +7674,13 @@ test("pass and passRead are rejected while allowRead works across config, tie-br
   assert.throws(() => updateSessionRules(empty, ["sandbox", "network", "allowRead", "example.com"]), /Session rule:/);
   assert.throws(() => updateSessionRules(empty, ["tool", "allowRead", "read"]), /Session rule:/);
 
-  // Session allowRead override applies at runtime.
+  // Session allowRead override applies at runtime (defers write to remaining rules / review fallback).
   config("global", { defaultGroup: "g", groups: { g: { sandbox: { filesystem: { "./docs": "allow" } } } } });
   const sessionSandbox = loadPolicy(dirs.project, false).defaultSandbox(updated);
   assert.equal(sessionSandbox.path([join(dirs.project, "docs/a.md")], true, "read"), "allow");
-  assert.equal(sessionSandbox.path([join(dirs.project, "docs/a.md")], true, "write"), "deny");
+  assert.equal(sessionSandbox.path([join(dirs.project, "docs/a.md")], true, "write"), "allow");
+  assert.equal(sessionSandbox.path([join(dirs.project, "notes/a.md")], true, "read"), "allow");
+  assert.equal(sessionSandbox.path([join(dirs.project, "notes/a.md")], true, "write"), "default.review");
 
   // Direct permissionCommandCompletions check.
   assert.deepEqual(

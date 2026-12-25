@@ -3,6 +3,11 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.30.0
+
+- Stop emitting `"/"` in `denyWrite` inside `buildSandboxFilesystem` when root read is denied or ungranted, so approved out-of-project `filesystemAccess` write grants (and allowed project/temp writes) are not overridden by `denyWrite` precedence in `@brglng/sandbox-runtime`.
+- Change `allowRead` write resolution to defer to the most specific matching remaining rule and fall back to `review` when no rule matches (instead of hard-denying writes), so configurations with `"/**": "allowRead"` allow requesting out-of-project writes via `filesystemAccess` while preserving explicit `deny` ancestors (such as `~/.ssh`).
+
 ## 0.29.0
 
 - Allow third-party extensions to register multiple immutable groups via `registerGroup` / `registerGroups` and `groups` in `"pi-permission-groups:register"`, removing the single-group `owner` / `createRegistrar` restriction.

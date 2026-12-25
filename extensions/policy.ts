@@ -2206,7 +2206,7 @@ function sandboxPolicy(
       uncertain ||= next.uncertain === true;
       const origin = group === sessionGroup ? sessionOrigin : origins.get(group)!;
       const toAction = (raw: string, actionOrigin: Origin = origin): ResourceAction | undefined => {
-        if (kind === "filesystem" && isReadOnlyAction(raw)) return access === "read" ? "allow" : "deny";
+        if (kind === "filesystem" && isReadOnlyAction(raw)) return access === "read" ? "allow" : undefined;
         if (isTerminalAction(raw)) return raw;
         if (isReviewerChainRef(raw, reviewerChains, bareChainNames)) return resolveChain(raw, actionOrigin);
         return undefined;
@@ -2240,6 +2240,7 @@ function sandboxPolicy(
           const evaluated = evaluatePolicyTarget(groups, origins, registryTypes, reviewerChains, registryReviewers, currentTarget, resourceInput ?? { resource: kind }, cwd, preferProject, session, resolveGroupType, resolveGroupChain, refGroup);
           if (!evaluated) break;
           if (evaluated.isTerminal) {
+            if (kind === "filesystem" && isReadOnlyAction(evaluated.target) && access === "write") break;
             const decidingGroup = (evaluated.policy ? groups.get(evaluated.policy) : undefined) ?? groups.get(currentTarget);
             const decidingOrigin = (decidingGroup ? origins.get(decidingGroup) : undefined) ?? origin;
             const customAction = toAction(evaluated.target, decidingOrigin) ?? "deny";

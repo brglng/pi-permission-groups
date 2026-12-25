@@ -408,7 +408,7 @@ test('compileCompanionFilesystem and compileFffFilesystem accept an approved roo
   for (const platform of ['darwin', 'linux']) {
     const ungranted = compileFffFilesystem(rules, cwd, [], [], platform);
     assert.ok(ungranted.denyRead.includes('/'));
-    assert.ok(ungranted.denyWrite.includes('/'));
+    assert.ok(!ungranted.denyWrite.includes('/'));
     assert.ok(ungranted.denyRead.includes(join(cwd, 'restricted')));
     const compiled = compileFffFilesystem(rules, cwd, [rootGrant], [], platform);
     assert.ok(compiled.denyRead.includes(join(cwd, 'restricted')));
@@ -441,7 +441,7 @@ test('compileFffFilesystem accepts an exact regular-file read grant on macOS whe
   const fileGrant = { kind: 'read', path: reviewFile, directory: false };
   const compiled = compileFffFilesystem(rules, cwd, [fileGrant], [], 'darwin');
   assert.ok(compiled.denyRead.includes('/'));
-  assert.ok(compiled.denyWrite.includes('/'));
+  assert.ok(!compiled.denyWrite.includes('/'));
   assert.ok(!compiled.denyRead.includes(reviewFile));
   assert.ok(!compiled.denyWrite.includes(reviewFile));
   assert.deepEqual(compiled.macOSExactFilesystem.regularFileReadGrants, [reviewFile]);
