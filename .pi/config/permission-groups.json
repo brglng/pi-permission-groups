@@ -10,6 +10,8 @@
         "fff-multi-grep": "sandbox",
         "read": "sandbox",
         "codemode": "allow",
+        "write": "default.review",
+        "edit": "default.review",
         "": "default.review"
       },
       "userShell": "sandbox",
@@ -19,11 +21,11 @@
         "unauthenticatedSocksProxy": "default.sandbox",
         "filesystem": {
           "~/github/brglng/sandbox-runtime": "allow",
-          "./**": "allow",
-          "~/.pi/agent/npm": "allowRead",
-          "/usr/local/Cellar/pi-coding-agent": "allowRead",
-          "/opt/homebrew/Cellar/pi-coding-agent": "allowRead",
-          "~/.local/share/nvim/lazy/pi2.nvim": "allowRead",
+          "~/github/brglng/pi2.nvim": "ask",
+          "~/.pi/agent/npm": "denyWrite",
+          "/usr/local/Cellar/pi-coding-agent": "denyWrite",
+          "/opt/homebrew/Cellar/pi-coding-agent": "denyWrite",
+          "~/.local/share/nvim/lazy/pi2.nvim": "denyWrite",
           "": "default.review"
         }
       }
