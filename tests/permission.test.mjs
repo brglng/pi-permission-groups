@@ -12307,3 +12307,70 @@ test("shadowed sandbox routes do not cause false prompt_required while unshadowe
   });
   assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "prompt_required");
 });
+
+test("loosening reasons display fully qualified <group>.<chain> names for reviewer chains", () => {
+  config("global", {
+    defaultGroup: "global",
+    groups: {
+      global: {
+        reviewerChains: {
+          review: {
+            "ai-reviewer": {},
+            $: "default.review",
+          },
+        },
+        tool: {
+          write: "review",
+          "**": "default.tool",
+        },
+        userShell: "review",
+        sandbox: {
+          network: {
+            "api.example.com": "review",
+            "": "default.sandbox",
+          },
+          filesystem: {
+            "./secret": "review",
+            "": "default.sandbox",
+          },
+        },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "proj",
+    groups: {
+      proj: {
+        reviewerChains: {
+          review: {
+            "pi2.nvim": {},
+          },
+        },
+        tool: {
+          write: "review",
+          "": "global.tool",
+        },
+        userShell: "review",
+        sandbox: {
+          network: {
+            "api.example.com": "review",
+            "": "global.sandbox",
+          },
+          filesystem: {
+            "./secret": "review",
+            "": "global.sandbox",
+          },
+        },
+      },
+    },
+  });
+  const res = inspectProjectPolicyLoosening(dirs.project, true);
+  assert.equal(res.status, "prompt_required");
+  assert.ok(res.reasons.some((r) => r.includes('tool "write"') && r.includes('("global.review" -> "proj.review")')));
+  assert.ok(res.reasons.some((r) => r.includes("userShell loosens global policy") && r.includes('("global.review" -> "proj.review")')));
+  assert.ok(res.reasons.some((r) => r.includes('sandbox.network "api.example.com"') && r.includes('("global.review" -> "proj.review")')));
+  assert.ok(res.reasons.some((r) => r.includes('sandbox.filesystem "secret"') && r.includes('("global.review" -> "proj.review")')));
+  for (const reason of res.reasons) {
+    assert.doesNotMatch(reason, /\("review" ->|-> "review"\)/);
+  }
+});

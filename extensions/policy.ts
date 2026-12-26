@@ -3679,6 +3679,24 @@ function detectProjectPolicyLoosening(
     if (reviewerChains.has(d)) return d;
     return resolveGlobalChain(dest);
   };
+  const formatGlobalTarget = (dest: string): string =>
+    isReviewerChainRef(dest, reviewerChains, bareChainNames)
+      ? (resolveGlobalChain(dest) ?? dest)
+      : dest;
+  const formatProjTarget = (dest: string, refGroup = projectDefaultGroup): string =>
+    isReviewerChainRef(dest, reviewerChains, bareChainNames)
+      ? (resolveProjChain(dest, refGroup) ?? dest)
+      : dest;
+  const formatGlobalPair = (pair: { read: string; write: string }): string => {
+    const read = formatGlobalTarget(pair.read);
+    const write = formatGlobalTarget(pair.write);
+    return read === write ? read : `${read}/${write}`;
+  };
+  const formatProjPair = (pair: { read: string; write: string }, refGroup = projectDefaultGroup): string => {
+    const read = formatProjTarget(pair.read, refGroup);
+    const write = formatProjTarget(pair.write, refGroup);
+    return read === write ? read : `${read}/${write}`;
+  };
 
   // 1. Custom policy types in project groups and defaultGroup
   const projectCompiledTargets = new Set<string>();
@@ -3854,7 +3872,7 @@ function detectProjectPolicyLoosening(
   const globalUserShellSandbox = resolveGlobalSandboxTarget(gUserShell) ?? globalSandboxEntry;
   const pUserShell = projectPolicy.userShell();
   if (isTargetLooserThan(pUserShell, gUserShell, reviewerChains, bareChainNames, registryReviewers, resolveProjChain, resolveGlobalChain, sandboxTargetNames)) {
-    reasons.push(`userShell loosens global policy ("${gUserShell}" -> "${pUserShell}")`);
+    reasons.push(`userShell loosens global policy ("${formatGlobalTarget(gUserShell)}" -> "${formatProjTarget(pUserShell)}")`);
   }
   if (pUserShell === "sandbox" || sandboxTargetNames.has(pUserShell)) {
     const pShellSb = resolveProjectSandboxTarget(pUserShell, projectDefaultGroup);
@@ -3870,7 +3888,7 @@ function detectProjectPolicyLoosening(
     const evalRes = projectPolicy.evaluateTarget(shellTargetId, {}, { referencingGroup: groupName });
     const declaredShell = evalRes?.target ?? (groups.has(`${groupName}.sandbox`) ? `${groupName}.sandbox` : (globalSandboxEntry ?? "sandbox"));
     if (isTargetLooserThan(declaredShell, gUserShell, reviewerChains, bareChainNames, registryReviewers, (t) => resolveProjChain(t, groupName), resolveGlobalChain, sandboxTargetNames)) {
-      reasons.push(`userShell "${shellTargetId}" loosens global policy ("${gUserShell}" -> "${declaredShell}")`);
+      reasons.push(`userShell "${shellTargetId}" loosens global policy ("${formatGlobalTarget(gUserShell)}" -> "${formatProjTarget(declaredShell, groupName)}")`);
     }
     if (declaredShell === "sandbox" || sandboxTargetNames.has(declaredShell)) {
       const pShellSb = resolveProjectSandboxTarget(declaredShell, groupName);
@@ -4746,7 +4764,7 @@ function detectProjectPolicyLoosening(
 
   if (projectToolEntry === undefined) {
     if (isTargetLooserThan(projectDefaultReview, defaultReviewTarget, reviewerChains, bareChainNames, registryReviewers, (dest) => resolveProjChain(dest, projectDefaultGroup), resolveGlobalChain, sandboxTargetNames)) {
-      reasons.push(`defaultGroup "${projectDefaultGroup}" omits global tool policy and loosens default review ("${defaultReviewTarget}" -> "${projectDefaultReview}")`);
+      reasons.push(`defaultGroup "${projectDefaultGroup}" omits global tool policy and loosens default review ("${formatGlobalTarget(defaultReviewTarget)}" -> "${formatProjTarget(projectDefaultReview, projectDefaultGroup)}")`);
     }
     for (const gName of globalToolTargets) {
       const g = globalInherited.groups.get(gName) as ToolGroup | undefined;
@@ -4759,7 +4777,7 @@ function detectProjectPolicyLoosening(
           if (isSameTypeDelegation(t, "tool", globalInherited.groups)) continue;
           if (isTargetLooserThan(projectDefaultReview, t, reviewerChains, bareChainNames, registryReviewers, (dest) => resolveProjChain(dest, projectDefaultGroup), resolveGlobalChain, sandboxTargetNames)) {
             const label = gArg !== undefined ? `"${gPattern || "**"}" rule "${gArg}"` : `"${gPattern || "**"}"`;
-            reasons.push(`defaultGroup "${projectDefaultGroup}" omits global tool policy and loosens tool ${label} ("${t}" -> "${projectDefaultReview}")`);
+            reasons.push(`defaultGroup "${projectDefaultGroup}" omits global tool policy and loosens tool ${label} ("${formatGlobalTarget(t)}" -> "${formatProjTarget(projectDefaultReview, projectDefaultGroup)}")`);
           }
         }
       }
@@ -5254,7 +5272,7 @@ function detectProjectPolicyLoosening(
                 (sample, sampleGlobal) => projectCoversExactToolSample(pattern, sample, sampleGlobal),
               );
           if (isTargetLooserThan(effectiveRule, globalTarget, reviewerChains, bareChainNames, registryReviewers, (t) => resolveProjChain(t, rootRefGroup), resolveGlobalChain, sandboxTargetNames)) {
-            reasons.push(`tool "${pattern}" loosens global policy ("${globalTarget}" -> "${effectiveRule}")`);
+            reasons.push(`tool "${pattern}" loosens global policy ("${formatGlobalTarget(globalTarget)}" -> "${formatProjTarget(effectiveRule, rootRefGroup)}")`);
           }
         } else {
           const pPaths = rule.paths;
@@ -5287,7 +5305,7 @@ function detectProjectPolicyLoosening(
                   (sample, sampleGlobal) => projectCoversExactToolSample(pattern, sample, sampleGlobal),
                 );
             if (isTargetLooserThan(effectiveTarget, globalTarget, reviewerChains, bareChainNames, registryReviewers, (t) => resolveProjChain(t, rootRefGroup), resolveGlobalChain, sandboxTargetNames)) {
-              reasons.push(`tool "${pattern}" rule "${argPattern}" loosens global policy ("${globalTarget}" -> "${effectiveTarget}")`);
+              reasons.push(`tool "${pattern}" rule "${argPattern}" loosens global policy ("${formatGlobalTarget(globalTarget)}" -> "${formatProjTarget(effectiveTarget, rootRefGroup)}")`);
             }
           }
         }
@@ -5304,7 +5322,7 @@ function detectProjectPolicyLoosening(
       const globalEff = fallbackGlobalTarget ?? globalPolicy(sampleTool, sampleInput);
       const projEff = projectPolicy.evaluateTarget(rootTool, { tool: sampleTool, input: sampleInput }, { referencingGroup: rootRefGroup })?.target ?? rootDefaultReview;
       if (isTargetLooserThan(projEff, globalEff, reviewerChains, bareChainNames, registryReviewers, (dest) => resolveProjChain(dest, rootRefGroup), resolveGlobalChain, sandboxTargetNames)) {
-        reasons.push(`tool ${label} in "${rootTool}" loosens global policy ("${globalEff}" -> "${projEff}")`);
+        reasons.push(`tool ${label} in "${rootTool}" loosens global policy ("${formatGlobalTarget(globalEff)}" -> "${formatProjTarget(projEff, rootRefGroup)}")`);
         return true;
       }
       if ((globalEff === "sandbox" || globalInherited.groups.get(globalEff)?.type === "sandbox") &&
@@ -5500,13 +5518,13 @@ function detectProjectPolicyLoosening(
               continue;
             }
           }
-          reasons.push(`tool ${label} in "${rootTool}" loosens global policy ("${t}" -> "${p.target}")`);
+          reasons.push(`tool ${label} in "${rootTool}" loosens global policy ("${formatGlobalTarget(t)}" -> "${formatProjTarget(p.target, rootRefGroup)}")`);
           flagged = true;
           break;
         }
         if (!flagged && bestSubSpec === undefined && !hasAnySubsumer &&
             isTargetLooserThan(rootDefaultReview, t, reviewerChains, bareChainNames, registryReviewers, (dest) => resolveProjChain(dest, rootRefGroup), resolveGlobalChain, sandboxTargetNames)) {
-          reasons.push(`tool ${label} in "${rootTool}" loosens global policy ("${t}" -> "${rootDefaultReview}")`);
+          reasons.push(`tool ${label} in "${rootTool}" loosens global policy ("${formatGlobalTarget(t)}" -> "${formatProjTarget(rootDefaultReview, rootRefGroup)}")`);
           flagged = true;
         }
       }
@@ -6036,7 +6054,7 @@ function detectProjectPolicyLoosening(
         }
       }
       if (isTargetLooserThan(projDec, globDec, reviewerChains, bareChainNames, registryReviewers, (t) => resolveProjChain(t, projectRefGroup), resolveGlobalChain, sandboxTargetNames)) {
-        reasons.push(`sandbox.network "${pattern || "*"}" loosens global "${globalBaselineLabel}" ("${globDec}" -> "${projDec}")`);
+        reasons.push(`sandbox.network "${pattern || "*"}" loosens global "${globalBaselineLabel}" ("${formatGlobalTarget(globDec)}" -> "${formatProjTarget(projDec, projectRefGroup)}")`);
       }
     }
 
@@ -6068,7 +6086,7 @@ function detectProjectPolicyLoosening(
         globDec = stricterGlobalDecision(globDec, evalSocks(customSb, endpoint));
       }
       if (isTargetLooserThan(projDec, globDec, reviewerChains, bareChainNames, registryReviewers, (t) => resolveProjChain(t, projectRefGroup), resolveGlobalChain, sandboxTargetNames)) {
-        reasons.push(`sandbox.unauthenticatedSocksProxy "${endpoint}" loosens global "${globalBaselineLabel}" ("${globDec}" -> "${projDec}")`);
+        reasons.push(`sandbox.unauthenticatedSocksProxy "${endpoint}" loosens global "${globalBaselineLabel}" ("${formatGlobalTarget(globDec)}" -> "${formatProjTarget(projDec, projectRefGroup)}")`);
       }
     }
 
@@ -6091,7 +6109,7 @@ function detectProjectPolicyLoosening(
       const projDec = projectSandbox.unixSocket(sampleSock, defaultReviewTarget);
       const globDec = globalSandbox ? globalSandbox.unixSocket(sampleSock, defaultReviewTarget) : defaultReviewTarget;
       if (isTargetLooserThan(projDec, globDec, reviewerChains, bareChainNames, registryReviewers, (t) => resolveProjChain(t, projectRefGroup), resolveGlobalChain, sandboxTargetNames)) {
-        reasons.push(`sandbox.unixSockets "${sampleSock}" loosens global "${globalBaselineLabel}" ("${globDec}" -> "${projDec}")`);
+        reasons.push(`sandbox.unixSockets "${sampleSock}" loosens global "${globalBaselineLabel}" ("${formatGlobalTarget(globDec)}" -> "${formatProjTarget(projDec, projectRefGroup)}")`);
       }
     }
 
@@ -6567,9 +6585,7 @@ function detectProjectPolicyLoosening(
       if (pPair.read === "deny" && pPair.write === "deny") continue;
       const gPair = strictestGlobalFilesystemDecisions(pattern, pPair, fromGlobalBaseline);
       if (isPairLooser(pPair, gPair)) {
-        const globalSummary = gPair.read === gPair.write ? gPair.read : `${gPair.read}/${gPair.write}`;
-        const projSummary = pPair.read === pPair.write ? pPair.read : `${pPair.read}/${pPair.write}`;
-        reasons.push(`sandbox.filesystem "${pattern || "*"}" loosens global "${globalBaselineLabel}" ("${globalSummary}" -> "${projSummary}")`);
+        reasons.push(`sandbox.filesystem "${pattern || "*"}" loosens global "${globalBaselineLabel}" ("${formatGlobalPair(gPair)}" -> "${formatProjPair(pPair, projectRefGroup)}")`);
       }
     }
 
@@ -6582,9 +6598,7 @@ function detectProjectPolicyLoosening(
       write: projectSandbox.path(["/"], false, "write"),
     };
     if (isPairLooser(rootProjPair, rootGlobalPair)) {
-      const globalSummary = rootGlobalPair.read === rootGlobalPair.write ? rootGlobalPair.read : `${rootGlobalPair.read}/${rootGlobalPair.write}`;
-      const projSummary = rootProjPair.read === rootProjPair.write ? rootProjPair.read : `${rootProjPair.read}/${rootProjPair.write}`;
-      reasons.push(`sandbox.filesystem "/" loosens global "${globalBaselineLabel}" ("${globalSummary}" -> "${projSummary}")`);
+      reasons.push(`sandbox.filesystem "/" loosens global "${globalBaselineLabel}" ("${formatGlobalPair(rootGlobalPair)}" -> "${formatProjPair(rootProjPair, projectRefGroup)}")`);
     }
 
     for (const gName of globalSandboxTargets) {
@@ -6618,9 +6632,7 @@ function detectProjectPolicyLoosening(
               write: projectSandbox.path([sample], false, "write"),
             };
             if (isPairLooser(pSamplePair, gPair)) {
-              const globalSummary = gPair.read === gPair.write ? gPair.read : `${gPair.read}/${gPair.write}`;
-              const projSummary = pSamplePair.read === pSamplePair.write ? pSamplePair.read : `${pSamplePair.read}/${pSamplePair.write}`;
-              reasons.push(`sandbox.filesystem "${gPattern}" loosens global "${globalBaselineLabel}" ("${globalSummary}" -> "${projSummary}")`);
+              reasons.push(`sandbox.filesystem "${gPattern}" loosens global "${globalBaselineLabel}" ("${formatGlobalPair(gPair)}" -> "${formatProjPair(pSamplePair, projectRefGroup)}")`);
               loosened = true;
               break;
             }
@@ -6634,15 +6646,11 @@ function detectProjectPolicyLoosening(
                 write: projectSandbox.literalPath([gBase], false, "write"),
               };
               if (isPairLooser(basePair, gPair)) {
-                const globalSummary = gPair.read === gPair.write ? gPair.read : `${gPair.read}/${gPair.write}`;
-                const projSummary = basePair.read === basePair.write ? basePair.read : `${basePair.read}/${basePair.write}`;
-                reasons.push(`sandbox.filesystem "${gPattern}" loosens global "${globalBaselineLabel}" ("${globalSummary}" -> "${projSummary}")`);
+                reasons.push(`sandbox.filesystem "${gPattern}" loosens global "${globalBaselineLabel}" ("${formatGlobalPair(gPair)}" -> "${formatProjPair(basePair, projectRefGroup)}")`);
                 loosened = true;
               }
             } else if (isPairLooser(fallbackPair, gPair)) {
-              const globalSummary = gPair.read === gPair.write ? gPair.read : `${gPair.read}/${gPair.write}`;
-              const projSummary = fallbackPair.read === fallbackPair.write ? fallbackPair.read : `${fallbackPair.read}/${fallbackPair.write}`;
-              reasons.push(`sandbox.filesystem "${gPattern}" loosens global "${globalBaselineLabel}" ("${globalSummary}" -> "${projSummary}")`);
+              reasons.push(`sandbox.filesystem "${gPattern}" loosens global "${globalBaselineLabel}" ("${formatGlobalPair(gPair)}" -> "${formatProjPair(fallbackPair, projectRefGroup)}")`);
               loosened = true;
             }
           }
@@ -6652,9 +6660,7 @@ function detectProjectPolicyLoosening(
               if (isStrictLiteralAncestorOf(pRule.info, gBase)) continue;
               if (!filesystemPatternsMayOverlap(cwd, pRule.info, gInfo)) continue;
               if (isPairLooser(pRule.pair, gPair)) {
-                const globalSummary = gPair.read === gPair.write ? gPair.read : `${gPair.read}/${gPair.write}`;
-                const projSummary = pRule.pair.read === pRule.pair.write ? pRule.pair.read : `${pRule.pair.read}/${pRule.pair.write}`;
-                reasons.push(`sandbox.filesystem "${gPattern}" loosens global "${globalBaselineLabel}" ("${globalSummary}" -> "${projSummary}")`);
+                reasons.push(`sandbox.filesystem "${gPattern}" loosens global "${globalBaselineLabel}" ("${formatGlobalPair(gPair)}" -> "${formatProjPair(pRule.pair, projectRefGroup)}")`);
                 break;
               }
             }
@@ -6669,9 +6675,7 @@ function detectProjectPolicyLoosening(
             write: projectSandbox.path([abs], false, "write"),
           };
           if (isPairLooser(pPair, gPair)) {
-            const globalSummary = gPair.read === gPair.write ? gPair.read : `${gPair.read}/${gPair.write}`;
-            const projSummary = pPair.read === pPair.write ? pPair.read : `${pPair.read}/${pPair.write}`;
-            reasons.push(`sandbox.filesystem "${gPattern}" loosens global "${globalBaselineLabel}" ("${globalSummary}" -> "${projSummary}")`);
+            reasons.push(`sandbox.filesystem "${gPattern}" loosens global "${globalBaselineLabel}" ("${formatGlobalPair(gPair)}" -> "${formatProjPair(pPair, projectRefGroup)}")`);
           }
         }
       }
