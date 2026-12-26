@@ -10,9 +10,7 @@
         "fff-multi-grep": "sandbox",
         "read": "sandbox",
         "codemode": "allow",
-        "write": "default.review",
-        "edit": "default.review",
-        "": "default.review"
+        "": "review"
       },
       "userShell": "sandbox",
       "sandbox": {
@@ -26,7 +24,7 @@
           "/usr/local/Cellar/pi-coding-agent": "denyWrite",
           "/opt/homebrew/Cellar/pi-coding-agent": "denyWrite",
           "~/.local/share/nvim/lazy/pi2.nvim": "denyWrite",
-          "": "default.review"
+          "": "review"
         }
       }
     }
