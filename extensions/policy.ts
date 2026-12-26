@@ -3652,6 +3652,7 @@ function detectProjectPolicyLoosening(
   cwd: string,
   globalDefaultGroup: string,
   globalInherited: { defaultGroup?: string; groups: ReadonlyMap<string, Group>; reviewerChains: ReadonlyMap<string, CompiledReviewerChain> },
+  globalOrigins: ReadonlyMap<Group, Origin>,
   project: Config,
   globalPolicy: Policy,
   projectPolicy: Policy,
@@ -3886,6 +3887,54 @@ function detectProjectPolicyLoosening(
     dest === expectedType || map.get(dest)?.type === expectedType;
 
   const globalBareChainNames = bareChainNamesOf(globalInherited.reviewerChains);
+  const globalOriginOf = (g: Group): Origin => globalOrigins.get(g) ?? builtinOrigin;
+  const projectOriginOf = (g: Group): Origin => globalOrigins.get(g) ?? projectOrigin;
+  const isGlobalTerminalTarget = (target: string): boolean =>
+    isAction(target) || isReviewerChainRef(target, globalInherited.reviewerChains, globalBareChainNames);
+  const isProjectTerminalTarget = (target: string): boolean =>
+    isAction(target) || isReviewerChainRef(target, reviewerChains, bareChainNames);
+  const globalDecisionPriority = (target: string): number =>
+    targetStrictnessPriority(target, globalInherited.reviewerChains, globalBareChainNames);
+  const globalRuleShadows = (
+    winner: { specificity: Specificity; target: string; origin: Origin },
+    candidate: { specificity: Specificity; target: string; origin: Origin },
+  ): boolean => {
+    const specCmp = compareSpecificity(winner.specificity, candidate.specificity);
+    if (specCmp < 0) return true;
+    if (specCmp > 0) return false;
+    const winnerTerminal = isGlobalTerminalTarget(winner.target);
+    const candidateTerminal = isGlobalTerminalTarget(candidate.target);
+    if (!winnerTerminal && !candidateTerminal) return false;
+    const winnerPrio = globalDecisionPriority(winner.target);
+    const candidatePrio = globalDecisionPriority(candidate.target);
+    if (winnerPrio < candidatePrio) return true;
+    if (winnerTerminal && candidateTerminal && winnerPrio === candidatePrio && winner.origin > candidate.origin) return true;
+    return false;
+  };
+  const projectRuleShadows = (
+    winner: { specificity: Specificity; target: string; origin: Origin },
+    candidate: { specificity: Specificity; target: string; origin: Origin },
+  ): boolean => {
+    const specCmp = compareSpecificity(winner.specificity, candidate.specificity);
+    if (specCmp < 0) return true;
+    if (specCmp > 0) return false;
+    const winnerTerminal = isProjectTerminalTarget(winner.target);
+    const candidateTerminal = isProjectTerminalTarget(candidate.target);
+    if (!winnerTerminal && !candidateTerminal) return false;
+    if (winnerTerminal && candidateTerminal) {
+      const winnerIsProject = winner.origin === projectOrigin;
+      const candidateIsProject = candidate.origin === projectOrigin;
+      if (winnerIsProject !== candidateIsProject) return winnerIsProject;
+      const winnerPrio = targetStrictnessPriority(winner.target, reviewerChains, bareChainNames);
+      const candidatePrio = targetStrictnessPriority(candidate.target, reviewerChains, bareChainNames);
+      if (winnerPrio < candidatePrio) return true;
+      if (winnerPrio === candidatePrio && winner.origin > candidate.origin) return true;
+      return false;
+    }
+    const winnerPrio = targetStrictnessPriority(winner.target, reviewerChains, bareChainNames);
+    const candidatePrio = targetStrictnessPriority(candidate.target, reviewerChains, bareChainNames);
+    return winnerPrio < candidatePrio;
+  };
   const resolveTypeRef = (
     dest: string,
     refGroup: string,
@@ -4325,6 +4374,28 @@ function detectProjectPolicyLoosening(
     const combinedToolSpecificity = (toolSpec: Specificity, argSpec: Specificity): Specificity => [
       toolSpec[0], toolSpec[1] ?? 0, toolSpec[2] ?? 0, toolSpec[3] ?? 0, ...argSpec,
     ];
+    type SubsumingGlobalRule = { specificity: Specificity; target: string; origin: Origin };
+    const recordSubsumingRule = (
+      state: { bestSpec: Specificity | undefined; rules: SubsumingGlobalRule[] },
+      rule: SubsumingGlobalRule,
+    ) => {
+      if (state.bestSpec === undefined) {
+        state.bestSpec = rule.specificity;
+        state.rules = [rule];
+        return;
+      }
+      const cmp = compareSpecificity(rule.specificity, state.bestSpec);
+      if (cmp < 0) {
+        state.bestSpec = rule.specificity;
+        state.rules = [rule];
+      } else if (cmp === 0) {
+        state.rules.push(rule);
+      }
+    };
+    const isShadowedBySubsuming = (
+      state: { rules: readonly SubsumingGlobalRule[] },
+      candidate: SubsumingGlobalRule,
+    ): boolean => state.rules.some((winner) => globalRuleShadows(winner, candidate));
     const isExactTool = !/[*?[\]{}!]/.test(toolPattern) && toolPattern !== "";
     if (isExactTool) {
       const isExactArg = argPattern !== undefined && (toolPattern === "codemode" || !/[*?[\]{}!]/.test(argPattern)) && argPattern !== "";
@@ -4379,8 +4450,11 @@ function detectProjectPolicyLoosening(
       };
 
       // Walk subsuming global tool delegations to compute the most specific combined (toolSpec, argSpec)
-      // that unconditionally covers every call matching (toolPattern, argPattern).
-      let bestSubsumingCombinedSpec: Specificity | undefined;
+      // and winning equal-specificity rules that unconditionally cover every call matching (toolPattern, argPattern).
+      const bestSubsuming: { bestSpec: Specificity | undefined; rules: SubsumingGlobalRule[] } = {
+        bestSpec: undefined,
+        rules: [],
+      };
       {
         const visited = new Set<string>();
         const queue = globalToolEntry ? [globalToolEntry] : [];
@@ -4390,6 +4464,7 @@ function detectProjectPolicyLoosening(
           const g = globalInherited.groups.get(gName) as ToolGroup | undefined;
           if (!g || g.type !== "tool") continue;
           visited.add(gName);
+          const gOrigin = globalOriginOf(g);
 
           for (const [gPattern, gRule] of g.tools) {
             const normalizedGPattern = gPattern === "" ? "**" : gPattern;
@@ -4406,9 +4481,7 @@ function detectProjectPolicyLoosening(
                 if (nextName !== undefined) queue.push(nextName);
               } else {
                 const combined = combinedToolSpecificity(gSpec, unconditionalSpecificity);
-                if (bestSubsumingCombinedSpec === undefined || compareSpecificity(combined, bestSubsumingCombinedSpec) < 0) {
-                  bestSubsumingCombinedSpec = combined;
-                }
+                recordSubsumingRule(bestSubsuming, { specificity: combined, target: gRule, origin: gOrigin });
               }
             } else if (toolHasSubject) {
               for (const [gArg, gTarget] of gRule.raw) {
@@ -4418,9 +4491,7 @@ function detectProjectPolicyLoosening(
                   if (nextName !== undefined) queue.push(nextName);
                 } else {
                   const combined = combinedToolSpecificity(gSpec, argSpecificityOf(gArg));
-                  if (bestSubsumingCombinedSpec === undefined || compareSpecificity(combined, bestSubsumingCombinedSpec) < 0) {
-                    bestSubsumingCombinedSpec = combined;
-                  }
+                  recordSubsumingRule(bestSubsuming, { specificity: combined, target: gTarget, origin: gOrigin });
                 }
               }
             }
@@ -4436,6 +4507,7 @@ function detectProjectPolicyLoosening(
         const g = globalInherited.groups.get(gName) as ToolGroup | undefined;
         if (!g || g.type !== "tool") continue;
         visited.add(gName);
+        const gOrigin = globalOriginOf(g);
 
         for (const [gPattern, gRule] of g.tools) {
           const normalizedGPattern = gPattern === "" ? "**" : gPattern;
@@ -4453,7 +4525,7 @@ function detectProjectPolicyLoosening(
               if (nextName !== undefined) queue.push(nextName);
             } else {
               const combined = combinedToolSpecificity(gSpec, unconditionalSpecificity);
-              if (bestSubsumingCombinedSpec !== undefined && compareSpecificity(combined, bestSubsumingCombinedSpec) > 0) {
+              if (isShadowedBySubsuming(bestSubsuming, { specificity: combined, target: gRule, origin: gOrigin })) {
                 continue;
               }
               onCandidate(gRule);
@@ -4473,7 +4545,7 @@ function detectProjectPolicyLoosening(
                 if (nextName !== undefined) queue.push(nextName);
               } else {
                 const combined = combinedToolSpecificity(gSpec, gArgSpec);
-                if (bestSubsumingCombinedSpec !== undefined && compareSpecificity(combined, bestSubsumingCombinedSpec) > 0) {
+                if (isShadowedBySubsuming(bestSubsuming, { specificity: combined, target: gTarget, origin: gOrigin })) {
                   continue;
                 }
                 if (!argSubsumesExactToolArg(g, gArg, argPattern) &&
@@ -4524,8 +4596,11 @@ function detectProjectPolicyLoosening(
     };
 
     // Walk subsuming global tool delegations to compute the most specific combined (toolSpec, argSpec)
-    // that unconditionally covers every call matching (normalizedPPattern, argPattern).
-    let bestSubsumingCombinedSpec: Specificity | undefined;
+    // and winning equal-specificity rules that unconditionally cover every call matching (normalizedPPattern, argPattern).
+    const bestSubsuming: { bestSpec: Specificity | undefined; rules: SubsumingGlobalRule[] } = {
+      bestSpec: undefined,
+      rules: [],
+    };
     {
       const visited = new Set<string>();
       const queue = globalToolEntry ? [globalToolEntry] : [];
@@ -4535,6 +4610,7 @@ function detectProjectPolicyLoosening(
         const g = globalInherited.groups.get(gName) as ToolGroup | undefined;
         if (!g || g.type !== "tool") continue;
         visited.add(gName);
+        const gOrigin = globalOriginOf(g);
 
         for (const [gPattern, gRule] of g.tools) {
           const normalizedGPattern = gPattern === "" ? "**" : gPattern;
@@ -4548,9 +4624,7 @@ function detectProjectPolicyLoosening(
               if (nextName !== undefined) queue.push(nextName);
             } else {
               const combined = combinedToolSpecificity(gSpec, unconditionalSpecificity);
-              if (bestSubsumingCombinedSpec === undefined || compareSpecificity(combined, bestSubsumingCombinedSpec) < 0) {
-                bestSubsumingCombinedSpec = combined;
-              }
+              recordSubsumingRule(bestSubsuming, { specificity: combined, target: gRule, origin: gOrigin });
             }
           } else if (argPattern !== undefined) {
             for (const [gArg, gTarget] of gRule.raw) {
@@ -4560,9 +4634,7 @@ function detectProjectPolicyLoosening(
                 if (nextName !== undefined) queue.push(nextName);
               } else {
                 const combined = combinedToolSpecificity(gSpec, globArgSpecificityOf(gArg));
-                if (bestSubsumingCombinedSpec === undefined || compareSpecificity(combined, bestSubsumingCombinedSpec) < 0) {
-                  bestSubsumingCombinedSpec = combined;
-                }
+                recordSubsumingRule(bestSubsuming, { specificity: combined, target: gTarget, origin: gOrigin });
               }
             }
           }
@@ -4574,6 +4646,7 @@ function detectProjectPolicyLoosening(
     for (const gName of globalToolTargets) {
       const g = globalInherited.groups.get(gName) as ToolGroup | undefined;
       if (!g) continue;
+      const gOrigin = globalOriginOf(g);
       for (const [gPattern, gRule] of g.tools) {
         const normalizedGPattern = gPattern === "" ? "**" : gPattern;
         const gIsGlob = /[*?[\]{}!]/.test(normalizedGPattern);
@@ -4588,8 +4661,9 @@ function detectProjectPolicyLoosening(
           : (/[*?[\]{}!]/.test(normalizedGPattern) ? globSpecificity(normalizedGPattern) : exactSpecificity);
 
         if (typeof gRule === "string") {
+          if (isSameTypeDelegation(gRule, "tool", globalInherited.groups)) continue;
           const combined = combinedToolSpecificity(gSpec, unconditionalSpecificity);
-          if (bestSubsumingCombinedSpec !== undefined && compareSpecificity(combined, bestSubsumingCombinedSpec) > 0) {
+          if (isShadowedBySubsuming(bestSubsuming, { specificity: combined, target: gRule, origin: gOrigin })) {
             continue;
           }
           const pSpec = normalizedPPattern === "**" ? globSpecificity("**") : globSpecificity(normalizedPPattern);
@@ -4607,11 +4681,12 @@ function detectProjectPolicyLoosening(
           for (const [gArg, gTarget] of gRule.raw) {
             const gExpandedPath = pathEntries?.[argIdx]?.[0];
             argIdx++;
+            if (isSameTypeDelegation(gTarget, "tool", globalInherited.groups)) continue;
             if (!argCouldOverlapGlobToolArg(gArg, argPattern)) continue;
             const gArgSpec = globArgSpecificityOf(gArg);
             if (pArgSpec !== undefined && compareSpecificity(pArgSpec, gArgSpec) > 0) continue;
             const combined = combinedToolSpecificity(gSpec, gArgSpec);
-            if (bestSubsumingCombinedSpec !== undefined && compareSpecificity(combined, bestSubsumingCombinedSpec) > 0) {
+            if (isShadowedBySubsuming(bestSubsuming, { specificity: combined, target: gTarget, origin: gOrigin })) {
               continue;
             }
             if ((!subsumesToolPattern(normalizedGPattern, normalizedPPattern) || !argSubsumesGlobToolArg(g, gArg, argPattern)) &&
@@ -4757,6 +4832,8 @@ function detectProjectPolicyLoosening(
     argPattern: string | undefined;
     expandedPath: string | undefined;
     target: string;
+    origin: Origin;
+    isBuiltinToolEntry: boolean;
     gates: readonly ToolDelegationGate[];
   };
   const isUniversalToolGate = (toolPat: string, argPat: string | undefined) =>
@@ -4779,6 +4856,8 @@ function detectProjectPolicyLoosening(
       const g = globalInherited.groups.get(curr);
       if (!g || g.type !== "tool" || !("tools" in g)) continue;
       seen.add(stateKey);
+      const gOrigin = globalOriginOf(g);
+      const isBuiltinTool = g === builtinToolEntry;
 
       for (const [gTool, gRule] of g.tools) {
         if (typeof gRule === "string") {
@@ -4798,6 +4877,8 @@ function detectProjectPolicyLoosening(
               argPattern: undefined,
               expandedPath: undefined,
               target: gRule,
+              origin: gOrigin,
+              isBuiltinToolEntry: isBuiltinTool,
               gates,
             });
           }
@@ -4823,6 +4904,8 @@ function detectProjectPolicyLoosening(
                 argPattern: gArg,
                 expandedPath: gExpanded,
                 target: gTarget,
+                origin: gOrigin,
+                isBuiltinToolEntry: isBuiltinTool,
                 gates,
               });
             }
@@ -4867,6 +4950,8 @@ function detectProjectPolicyLoosening(
       argPattern: string | undefined;
       expandedPath: string | undefined;
       target: string;
+      origin: Origin;
+      isBuiltinToolEntry: boolean;
       fromGlobalBaseline: boolean;
       gates: readonly ToolDelegationGate[];
     };
@@ -4887,16 +4972,19 @@ function detectProjectPolicyLoosening(
         if (!g || g.type !== "tool" || !("tools" in g)) continue;
         seen.add(stateKey);
         const fromGlobalBaseline = globalToolTargets.has(curr);
+        const pOrigin = projectOriginOf(g);
+        const isBuiltinTool = g === builtinToolEntry;
         for (const [pTool, pRule] of g.tools) {
           if (typeof pRule === "string") {
-            if (groups.get(pRule)?.type === "tool") {
-              if (!path.has(pRule)) {
+            if (isSameTypeDelegation(pRule, "tool", groups)) {
+              const nextName = resolveTypeRef(pRule, groupNameOf(curr), groups, true);
+              if (nextName !== undefined && !path.has(nextName)) {
                 const nextGates = isUniversalToolGate(pTool, undefined)
                   ? gates
                   : [...gates, { toolPattern: pTool, argPattern: undefined, expandedPath: undefined }];
                 const nextPath = new Set(path);
-                nextPath.add(pRule);
-                queue.push({ groupName: pRule, gates: nextGates, path: nextPath });
+                nextPath.add(nextName);
+                queue.push({ groupName: nextName, gates: nextGates, path: nextPath });
               }
             } else {
               projectReachableToolRules.push({
@@ -4904,6 +4992,8 @@ function detectProjectPolicyLoosening(
                 argPattern: undefined,
                 expandedPath: undefined,
                 target: pRule,
+                origin: pOrigin,
+                isBuiltinToolEntry: isBuiltinTool,
                 fromGlobalBaseline,
                 gates,
               });
@@ -4914,14 +5004,15 @@ function detectProjectPolicyLoosening(
             for (const [pArg, pTarget] of pRule.raw) {
               const pExpanded = pPaths?.[idx]?.[0];
               idx++;
-              if (groups.get(pTarget)?.type === "tool") {
-                if (!path.has(pTarget)) {
+              if (isSameTypeDelegation(pTarget, "tool", groups)) {
+                const nextName = resolveTypeRef(pTarget, groupNameOf(curr), groups, true);
+                if (nextName !== undefined && !path.has(nextName)) {
                   const nextGates = isUniversalToolGate(pTool, pArg)
                     ? gates
                     : [...gates, { toolPattern: pTool, argPattern: pArg, expandedPath: pExpanded }];
                   const nextPath = new Set(path);
-                  nextPath.add(pTarget);
-                  queue.push({ groupName: pTarget, gates: nextGates, path: nextPath });
+                  nextPath.add(nextName);
+                  queue.push({ groupName: nextName, gates: nextGates, path: nextPath });
                 }
               } else {
                 projectReachableToolRules.push({
@@ -4929,6 +5020,8 @@ function detectProjectPolicyLoosening(
                   argPattern: pArg,
                   expandedPath: pExpanded,
                   target: pTarget,
+                  origin: pOrigin,
+                  isBuiltinToolEntry: isBuiltinTool,
                   fromGlobalBaseline,
                   gates,
                 });
@@ -5082,7 +5175,7 @@ function detectProjectPolicyLoosening(
       gSpec: Specificity,
       pTarget: string,
       pSpec: Specificity,
-      pFromGlobalBaseline: boolean,
+      pOrigin: Origin,
     ): boolean => {
       if (compareSpecificity(gSpec, pSpec) > 0) return false;
       for (const sub of projectReachableToolRules) {
@@ -5092,17 +5185,37 @@ function detectProjectPolicyLoosening(
         }
         const subSpec = ruleSpecificity(sub.toolPattern, sub.argPattern);
         if (compareSpecificity(subSpec, gSpec) > 0) continue;
-        const specCmp = compareSpecificity(subSpec, pSpec);
-        if (specCmp < 0) return true;
-        if (specCmp === 0) {
-          if (sub.fromGlobalBaseline && !pFromGlobalBaseline) continue;
-          const subPrio = targetStrictnessPriority(sub.target, reviewerChains, bareChainNames);
-          const pPrio = targetStrictnessPriority(pTarget, reviewerChains, bareChainNames);
-          if (subPrio < pPrio) return true;
+        if (projectRuleShadows(
+          { specificity: subSpec, target: sub.target, origin: sub.origin },
+          { specificity: pSpec, target: pTarget, origin: pOrigin },
+        )) {
+          return true;
         }
       }
       return false;
     };
+
+    const isProjectRuleShadowed = (
+      pattern: string,
+      argPattern: string | undefined,
+      expandedPath: string | undefined,
+      pTarget: string,
+      pSpec: Specificity,
+      pOrigin: Origin,
+      pIsBuiltinToolEntry: boolean,
+    ): boolean =>
+      projectReachableToolRules.some((sub) => {
+        if (!ruleAndGatesSubsume(sub, pattern, argPattern, expandedPath)) return false;
+        if (sub.argPattern !== undefined && sub.argPattern !== "" &&
+            supportsPathRules(pattern) &&
+            sub.isBuiltinToolEntry !== pIsBuiltinToolEntry) {
+          return false;
+        }
+        return projectRuleShadows(
+          { specificity: ruleSpecificity(sub.toolPattern, sub.argPattern), target: sub.target, origin: sub.origin },
+          { specificity: pSpec, target: pTarget, origin: pOrigin },
+        );
+      });
 
     while (toolQueue.length) {
       const curr = toolQueue.pop()!;
@@ -5111,14 +5224,20 @@ function detectProjectPolicyLoosening(
       if (!g || g.type !== "tool" || !("tools" in g)) continue;
       visitedToolGroups.add(curr);
       const isInheritedGlobalRoot = rootTool === globalToolEntry && globalToolTargets.has(curr);
-      const currFromGlobalBaseline = globalToolTargets.has(curr);
+      const currOrigin = projectOriginOf(g);
+      const currIsBuiltinToolEntry = g === builtinToolEntry;
 
       for (const [pattern, rule] of g.tools) {
         const isExactPattern = pattern !== "" && !/[*?[\]{}!]/.test(pattern);
         if (typeof rule === "string") {
           if (globalToolEntry && rule === globalToolEntry) continue;
-          if (groups.get(rule)?.type === "tool") {
-            toolQueue.push(rule);
+          if (isSameTypeDelegation(rule, "tool", groups)) {
+            const nextName = resolveTypeRef(rule, groupNameOf(curr), groups, true);
+            if (nextName !== undefined && nextName !== globalToolEntry) toolQueue.push(nextName);
+            continue;
+          }
+          const pSpec = ruleSpecificity(pattern, undefined);
+          if (isProjectRuleShadowed(pattern, undefined, undefined, rule, pSpec, currOrigin, currIsBuiltinToolEntry)) {
             continue;
           }
           const effectiveRule = curr !== rootTool && isExactPattern
@@ -5126,23 +5245,31 @@ function detectProjectPolicyLoosening(
             : rule;
           enqueueToolSandboxComparisons(effectiveRule, rootRefGroup, pattern);
           if (effectiveRule === "deny") continue;
-          const pSpec = ruleSpecificity(pattern, undefined);
           const globalTarget = isInheritedGlobalRoot
             ? (curr !== rootTool && isExactPattern ? globalPolicy(pattern, toolSampleInput(pattern)) : rule)
             : strictestGlobalToolDecision(
                 pattern,
                 undefined,
-                (gp, ga, ge, gt, gs) => projectPreservesGlobalToolRuleOver(gp, ga, ge, gt, gs, effectiveRule, pSpec, currFromGlobalBaseline),
+                (gp, ga, ge, gt, gs) => projectPreservesGlobalToolRuleOver(gp, ga, ge, gt, gs, effectiveRule, pSpec, currOrigin),
                 (sample, sampleGlobal) => projectCoversExactToolSample(pattern, sample, sampleGlobal),
               );
           if (isTargetLooserThan(effectiveRule, globalTarget, reviewerChains, bareChainNames, registryReviewers, (t) => resolveProjChain(t, rootRefGroup), resolveGlobalChain, sandboxTargetNames)) {
             reasons.push(`tool "${pattern}" loosens global policy ("${globalTarget}" -> "${effectiveRule}")`);
           }
         } else {
+          const pPaths = rule.paths;
+          let argIdx = 0;
           for (const [argPattern, target] of rule.raw) {
+            const pExpanded = pPaths?.[argIdx]?.[0];
+            argIdx++;
             if (globalToolEntry && target === globalToolEntry) continue;
-            if (groups.get(target)?.type === "tool") {
-              toolQueue.push(target);
+            if (isSameTypeDelegation(target, "tool", groups)) {
+              const nextName = resolveTypeRef(target, groupNameOf(curr), groups, true);
+              if (nextName !== undefined && nextName !== globalToolEntry) toolQueue.push(nextName);
+              continue;
+            }
+            const pSpec = ruleSpecificity(pattern, argPattern);
+            if (isProjectRuleShadowed(pattern, argPattern, pExpanded, target, pSpec, currOrigin, currIsBuiltinToolEntry)) {
               continue;
             }
             const isExactArg = argPattern !== "" && !/[*?[\]{}!]/.test(argPattern);
@@ -5151,13 +5278,12 @@ function detectProjectPolicyLoosening(
               : target;
             enqueueToolSandboxComparisons(effectiveTarget, rootRefGroup, pattern, argPattern);
             if (effectiveTarget === "deny") continue;
-            const pSpec = ruleSpecificity(pattern, argPattern);
             const globalTarget = isInheritedGlobalRoot
               ? (curr !== rootTool && isExactPattern && isExactArg ? globalPolicy(pattern, toolSampleInput(pattern, argPattern)) : target)
               : strictestGlobalToolDecision(
                   pattern,
                   argPattern,
-                  (gp, ga, ge, gt, gs) => projectPreservesGlobalToolRuleOver(gp, ga, ge, gt, gs, effectiveTarget, pSpec, currFromGlobalBaseline),
+                  (gp, ga, ge, gt, gs) => projectPreservesGlobalToolRuleOver(gp, ga, ge, gt, gs, effectiveTarget, pSpec, currOrigin),
                   (sample, sampleGlobal) => projectCoversExactToolSample(pattern, sample, sampleGlobal),
                 );
             if (isTargetLooserThan(effectiveTarget, globalTarget, reviewerChains, bareChainNames, registryReviewers, (t) => resolveProjChain(t, rootRefGroup), resolveGlobalChain, sandboxTargetNames)) {
@@ -5226,7 +5352,7 @@ function detectProjectPolicyLoosening(
       return true;
     };
     const ruleAndGatesSubsumeConstraints = (
-      p: ProjectToolRuleEntry,
+      p: Pick<ProjectToolRuleEntry, "toolPattern" | "argPattern" | "expandedPath" | "gates">,
       gConstraints: readonly ToolDelegationGate[],
       effTool: string,
     ): boolean => {
@@ -5250,7 +5376,8 @@ function detectProjectPolicyLoosening(
       return true;
     };
 
-    for (const { toolPattern: gPattern, argPattern: gArg, expandedPath, target: t, gates: gGates } of globalReachableToolRules) {
+    for (const gEntry of globalReachableToolRules) {
+      const { toolPattern: gPattern, argPattern: gArg, expandedPath, target: t, gates: gGates } = gEntry;
       const gConstraints: readonly ToolDelegationGate[] = [
         { toolPattern: gPattern, argPattern: gArg, expandedPath },
         ...gGates,
@@ -5290,6 +5417,22 @@ function detectProjectPolicyLoosening(
       }
       if (!constraintsSatisfiable) continue;
 
+      const gSpec = ruleSpecificity(gPattern, gArg);
+      const isShadowedInGlobal = globalReachableToolRules.some((other) => {
+        if (other === gEntry) return false;
+        if (!ruleAndGatesSubsumeConstraints(other, gConstraints, narrowestToolPattern)) return false;
+        if (other.argPattern !== undefined && other.argPattern !== "" &&
+            supportsPathRules(narrowestToolPattern) &&
+            other.isBuiltinToolEntry !== gEntry.isBuiltinToolEntry) {
+          return false;
+        }
+        return globalRuleShadows(
+          { specificity: ruleSpecificity(other.toolPattern, other.argPattern), target: other.target, origin: other.origin },
+          { specificity: gSpec, target: t, origin: gEntry.origin },
+        );
+      });
+      if (isShadowedInGlobal) continue;
+
       const label = gArg !== undefined ? `"${gPattern || "**"}" rule "${gArg}"` : `"${gPattern || "**"}"`;
 
       // Structural subsumption check: verify whether the project's reachable tool rules provably
@@ -5297,7 +5440,6 @@ function detectProjectPolicyLoosening(
       // or unmatched fallback loosening it.
       let flagged = false;
       if (t !== "allow") {
-        const gSpec = ruleSpecificity(gPattern, gArg);
         let bestSubSpec: Specificity | undefined;
         const matchingStrictSubsumers: { rule: ProjectToolRuleEntry; spec: Specificity }[] = [];
         let hasAnySubsumer = false;
@@ -5329,16 +5471,19 @@ function detectProjectPolicyLoosening(
             continue;
           }
           const pSpec = ruleSpecificity(p.toolPattern, p.argPattern);
+          if (isProjectRuleShadowed(p.toolPattern, p.argPattern, p.expandedPath, p.target, pSpec, p.origin, p.isBuiltinToolEntry)) {
+            continue;
+          }
           if (bestSubSpec !== undefined) {
             if (compareSpecificity(pSpec, bestSubSpec) > 0) continue;
             if (p.fromGlobalBaseline) continue;
             if (compareSpecificity(pSpec, gSpec) === 0 &&
                 matchingStrictSubsumers.some(({ rule: sub, spec: subSpec }) =>
                   compareSpecificity(subSpec, gSpec) <= 0 &&
-                  compareSpecificity(subSpec, pSpec) === 0 &&
-                  !(sub.fromGlobalBaseline && !p.fromGlobalBaseline) &&
-                  targetStrictnessPriority(sub.target, reviewerChains, bareChainNames) <
-                    targetStrictnessPriority(p.target, reviewerChains, bareChainNames)
+                  projectRuleShadows(
+                    { specificity: subSpec, target: sub.target, origin: sub.origin },
+                    { specificity: pSpec, target: p.target, origin: p.origin },
+                  )
                 )) {
               continue;
             }
@@ -5348,7 +5493,7 @@ function detectProjectPolicyLoosening(
             const globalForP = strictestGlobalToolDecision(
               p.toolPattern,
               p.argPattern,
-              (gp, ga, ge, gt, gs) => projectPreservesGlobalToolRuleOver(gp, ga, ge, gt, gs, p.target, pSpec, p.fromGlobalBaseline),
+              (gp, ga, ge, gt, gs) => projectPreservesGlobalToolRuleOver(gp, ga, ge, gt, gs, p.target, pSpec, p.origin),
               (sample, sampleGlobal) => projectCoversExactToolSample(p.toolPattern, sample, sampleGlobal),
             );
             if (!isTargetLooserThan(p.target, globalForP, reviewerChains, bareChainNames, registryReviewers, (dest) => resolveProjChain(dest, rootRefGroup), resolveGlobalChain, sandboxTargetNames)) {
@@ -5818,29 +5963,43 @@ function detectProjectPolicyLoosening(
       const suffix = pattern.startsWith("*.") ? pattern.slice(2) : pattern;
       let bestRank = -1;
       let bestTarget: string | undefined;
-      const consider = (rank: number, dest: string) => {
+      let bestOrigin: Origin = builtinOrigin;
+      const consider = (rank: number, dest: string, origin: Origin) => {
         if (isSameTypeDelegation(dest, "sandbox", groupMap)) return;
         if (rank > bestRank) {
           bestRank = rank;
           bestTarget = dest;
+          bestOrigin = origin;
         } else if (rank === bestRank && bestTarget !== undefined) {
+          if (groupMap === globalInherited.groups) {
+            const candidateRule = { specificity: exactSpecificity, target: dest, origin };
+            const currentRule = { specificity: exactSpecificity, target: bestTarget, origin: bestOrigin };
+            if (globalRuleShadows(candidateRule, currentRule)) {
+              bestTarget = dest;
+              bestOrigin = origin;
+              return;
+            }
+            if (globalRuleShadows(currentRule, candidateRule)) return;
+          }
           if (isTargetLooserThan(bestTarget, dest, reviewerChains, bareChainNames, registryReviewers, resolveChainFn, resolveChainFn, sandboxTargetNames)) {
             bestTarget = dest;
+            bestOrigin = origin;
           }
         }
       };
       for (const name of targetSet) {
         const g = groupMap.get(name) as SandboxGroup | undefined;
         if (!g) continue;
+        const gOrigin = globalOriginOf(g);
         for (const [rulePat, dest] of g.sandbox.network) {
           if (rulePat === "" || rulePat === "*") {
-            consider(0, dest);
+            consider(0, dest, gOrigin);
           } else if (rulePat === pattern) {
-            consider(suffix.length + 1, dest);
+            consider(suffix.length + 1, dest, gOrigin);
           } else if (rulePat.startsWith("*.")) {
             const ruleSuffix = rulePat.slice(2);
             if (suffix.endsWith(`.${ruleSuffix}`)) {
-              consider(ruleSuffix.length + 1, dest);
+              consider(ruleSuffix.length + 1, dest, gOrigin);
             }
           }
         }
@@ -7111,10 +7270,14 @@ export function inspectProjectPolicyLoosening(cwd: string, trusted: boolean): Pr
   const globalDefaultGroup = global?.defaultGroup ?? builtinConfig.defaultGroup!;
   const globalPolicy = buildPolicy(cwd, baseGroupNames, baseGroups, baseReviewerChains, thirdPartyDigestEntries, registryTypes, registryReviewers, global, undefined, false);
   const projectPolicy = buildPolicy(cwd, baseGroupNames, baseGroups, baseReviewerChains, thirdPartyDigestEntries, registryTypes, registryReviewers, global, project, true);
+  const globalOrigins = new Map<Group, Origin>();
+  for (const group of baseGroups.values()) globalOrigins.set(group, builtinOrigin);
+  for (const group of global?.groups.values() ?? []) if (!globalOrigins.has(group)) globalOrigins.set(group, globalOrigin);
   const { loosens, reasons } = detectProjectPolicyLoosening(
     cwd,
     globalDefaultGroup,
     projectInherited,
+    globalOrigins,
     project,
     globalPolicy,
     projectPolicy,

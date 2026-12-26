@@ -11998,3 +11998,312 @@ test("trusted-projects.json rejects relative keys and accepts only absolute keys
   assert.equal(isAbsolute(Object.keys(persisted)[0]), true);
   assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "trusted");
 });
+
+test("equal-specificity globalOrigin tool rule shadowing builtinOrigin does not cause false prompt_required", () => {
+  config("global", {
+    defaultGroup: "global",
+    groups: {
+      global: {
+        reviewerChains: {
+          review: {
+            "ai-reviewer": {},
+            $: "default.review",
+          },
+        },
+        tool: {
+          write: "default.review",
+          edit: "default.review",
+          "**": "default.tool",
+        },
+      },
+    },
+  });
+
+  // Project matching the global baseline (explicit write/edit + delegating rest to global.tool) is not loosening.
+  config("project", {
+    defaultGroup: "proj",
+    groups: {
+      proj: {
+        tool: {
+          write: "default.review",
+          edit: "default.review",
+          "": "global.tool",
+        },
+      },
+    },
+  });
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "not_loosening");
+
+  // Exact reproduction when project also sets write/edit/"" to default.review while global also overrides "" to default.review.
+  config("global", {
+    defaultGroup: "global",
+    groups: {
+      global: {
+        reviewerChains: {
+          review: {
+            "ai-reviewer": {},
+            $: "default.review",
+          },
+        },
+        tool: {
+          write: "default.review",
+          edit: "default.review",
+          "": "default.review",
+          "**": "default.tool",
+        },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "proj",
+    groups: {
+      proj: {
+        tool: {
+          write: "default.review",
+          edit: "default.review",
+          "": "default.review",
+        },
+      },
+    },
+  });
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "not_loosening");
+});
+
+test("equal-specificity globalOrigin shadowing preserves soundness when builtin rule wins by priority, absence, or specificity", () => {
+  // Soundness 1: global write: allow (priority 6) does NOT shadow default.tool.write: review (priority 2).
+  config("global", {
+    defaultGroup: "global",
+    groups: {
+      global: {
+        reviewerChains: {
+          review: {
+            "ai-reviewer": {},
+            $: "default.review",
+          },
+        },
+        tool: {
+          write: "allow",
+          "**": "default.tool",
+        },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "proj",
+    groups: {
+      proj: {
+        tool: {
+          write: "allow",
+          "": "global.tool",
+        },
+      },
+    },
+  });
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "prompt_required");
+
+  // Soundness 2: no global.tool.write override -> default.tool.write (resolving to 2-step global.review) remains active.
+  config("global", {
+    defaultGroup: "global",
+    groups: {
+      global: {
+        reviewerChains: {
+          review: {
+            "ai-reviewer": {},
+            $: "default.review",
+          },
+        },
+        tool: {
+          "**": "default.tool",
+        },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "proj",
+    groups: {
+      proj: {
+        tool: {
+          write: "default.review",
+          "": "global.tool",
+        },
+      },
+    },
+  });
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "prompt_required");
+
+  // Soundness 3: global glob "wr*" is less specific than exact default.tool.write -> does NOT shadow it.
+  config("global", {
+    defaultGroup: "global",
+    groups: {
+      global: {
+        reviewerChains: {
+          review: {
+            "ai-reviewer": {},
+            $: "default.review",
+          },
+        },
+        tool: {
+          "wr*": "default.review",
+          "**": "default.tool",
+        },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "proj",
+    groups: {
+      proj: {
+        tool: {
+          write: "default.review",
+          "": "global.tool",
+        },
+      },
+    },
+  });
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "prompt_required");
+});
+
+test("loosening comparison follows same-type tool delegations to terminal rules instead of stopping at delegation specificity", () => {
+  // Global delegates write -> sub.tool, which only has glob "**": default.review.
+  // Terminal specificity of sub.tool["**"] is glob, so default.tool["write"] (exact) wins at runtime -> prompt_required.
+  config("global", {
+    defaultGroup: "global",
+    groups: {
+      sub: {
+        tool: {
+          "**": "default.review",
+        },
+      },
+      global: {
+        reviewerChains: {
+          review: {
+            "ai-reviewer": {},
+            $: "default.review",
+          },
+        },
+        tool: {
+          write: "sub.tool",
+          "**": "default.tool",
+        },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "proj",
+    groups: {
+      proj: {
+        tool: {
+          write: "default.review",
+          "": "global.tool",
+        },
+      },
+    },
+  });
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "prompt_required");
+
+  // When sub.tool has exact write: default.review (globalOrigin exact), it strictly shadows default.tool["write"] -> not_loosening.
+  config("global", {
+    defaultGroup: "global",
+    groups: {
+      sub: {
+        tool: {
+          write: "default.review",
+        },
+      },
+      global: {
+        reviewerChains: {
+          review: {
+            "ai-reviewer": {},
+            $: "default.review",
+          },
+        },
+        tool: {
+          write: "sub.tool",
+          "**": "default.tool",
+        },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "proj",
+    groups: {
+      proj: {
+        tool: {
+          write: "default.review",
+          "": "global.tool",
+        },
+      },
+    },
+  });
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "not_loosening");
+});
+
+test("shadowed sandbox routes do not cause false prompt_required while unshadowed routes still require approval", () => {
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        tool: {
+          write: "default.sandbox",
+          "**": "default.tool",
+        },
+      },
+    },
+  });
+
+  // Positive: both global and project resolve write to default.review (terminal prio 2 beats route prio 3).
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        tool: {
+          write: "default.sandbox",
+          "": "g.tool",
+        },
+      },
+    },
+  });
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "not_loosening");
+
+  // Soundness: dropping delegation to g.tool/default.tool leaves project write at default.sandbox -> prompt_required.
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        tool: {
+          write: "default.sandbox",
+        },
+      },
+    },
+  });
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "prompt_required");
+
+  // Soundness: an arg-specific deny on a path does not mask an unconditional project write: allow.
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        tool: {
+          write: "review",
+        },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      sub: {
+        tool: {
+          write: { "./foo": "deny" },
+        },
+      },
+      p: {
+        tool: {
+          write: "allow",
+          "": "sub.tool",
+        },
+      },
+    },
+  });
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "prompt_required");
+});
