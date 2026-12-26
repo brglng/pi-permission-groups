@@ -27,6 +27,7 @@ For future versions in `docs/changelog.md` and `docs/changelog.zh-CN.md`:
 
 - Format each version section title as `## [<version_number>] - <YYYY-MM-DD>`.
 - Categorize entries under `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, and `Security` (omitting empty categories).
+- Write unreleased changes under a top `## [Unreleased]` section, and change it to the actual version number and date during the releasing procedure.
 
 ## Release readiness
 
