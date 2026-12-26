@@ -36,11 +36,11 @@
 
 策略文件在会话启动和 `/reload` 时读取。文件不存在不会报错；JSON 语法错误或 Schema 校验失败会故障关闭（拦截工具调用并报告配置错误）。
 
-| 层级 | 主路径 | 旧路径回退 | 说明 |
-| --- | --- | --- | --- |
-| 内置 | [`extensions/default-config.json`](../extensions/default-config.json) | — | 不可修改的基线配置，定义了 `"default"` 组与默认的 `"pi2.nvim"` 审查器。 |
-| 全局 | `~/.pi/agent/config/permission-groups.json` | `~/.pi/agent/extensions/pi-permission-groups/config.json` | 若设置了 `--agent-dir` 或 `PI_CODING_AGENT_DIR`，以其代替 `~/.pi/agent`。仅当主路径文件不存在时才回退读取旧路径。 |
-| 项目 | `.pi/config/permission-groups.json` | `.pi/extensions/pi-permission-groups/config.json` | 相对于 Pi 当前工作目录；仅在 Pi 信任该项目时加载。仅当主路径文件不存在时才回退读取旧路径。 |
+| 层级 | 路径 | 说明 |
+| --- | --- | --- |
+| 内置 | [`extensions/default-config.json`](../extensions/default-config.json) | 不可修改的基线配置，定义了 `"default"` 组与默认的 `"pi2.nvim"` 审查器。 |
+| 全局 | `~/.pi/agent/config/permission-groups.json` | 若设置了 `--agent-dir` 或 `PI_CODING_AGENT_DIR`，以其代替 `~/.pi/agent`。 |
+| 项目 | `.pi/config/permission-groups.json` | 相对于 Pi 当前工作目录；仅在 Pi 信任该项目时加载。 |
 
 ---
 
@@ -68,7 +68,7 @@
 
 ### 项目策略放宽信任（`trusted-projects.json`）
 
-- **状态文件：** `~/.local/state/pi/permission-groups/trusted-projects.json`（在 POSIX 下优先使用 `XDG_STATE_HOME`，在 Windows 下优先使用 `LOCALAPPDATA`；若设置了 `PI_CODING_AGENT_DIR`，则保存在 `<agent-dir>/state/permission-groups/trusted-projects.json`）。
+- **状态文件：** `~/.pi/agent/state/permission-groups/trusted-projects.json`（若设置了 `PI_CODING_AGENT_DIR`，则保存在 `<PI_CODING_AGENT_DIR>/state/permission-groups/trusted-projects.json`）。
 - **格式：** JSON 对象，键为解析后的项目绝对路径（不支持 `~` 展开），值为 `{ "globalHash": string | null, "projectHash": string }`，分别记录全局配置文件（不存在时为 `null`）与项目配置文件的 SHA-256 哈希。
 - **行为：**
   - 在受信任的 Pi 项目启动会话时，若存在项目配置文件且放宽了全局策略，Pi 会在 TUI 或 `pi2.nvim` 的 `ask` 浮窗中询问用户是否允许。允许后会将项目绝对路径与当前 `{ globalHash, projectHash }` 写入状态文件；拒绝时则在不放宽全局策略的前提下生效（若项目自定义策略类型未通过严格校验，则回退至仅全局策略）。
@@ -111,7 +111,7 @@
 
 - **类型：** 符合 `/^[A-Za-z_][A-Za-z0-9_]*$/` 的字符串数组。
 - **默认值：** `[]`（默认不允许任何环境变量）。
-- **行为：** 扩展绝不会隐式放行任何环境变量。组内规则使用的每一个 `${VAR}`（如 `tool` 路径 glob、内置 `default.sandbox.unixSockets` 的 `${SSH_AUTH_SOCK}`，或 `sandbox.unauthenticatedSocksProxy` 的 `${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}`）都必须在此显式列出。
+- **行为：** 扩展绝不会隐式放行任何环境变量。组内规则使用的每一个 `${VAR}`（如 `tool` 路径 glob、`sandbox.filesystem` 中的 `${VAR}` / `${VAR}/...` 前缀、内置 `default.sandbox.unixSockets` 的 `${SSH_AUTH_SOCK}`，或 `sandbox.unauthenticatedSocksProxy` 的 `${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}`）都必须在此显式列出。
 
 ### `reviewerChains`
 
@@ -122,7 +122,7 @@
   - 显式 `"<group>.<chain>"` 始终精确指向该组的审查器链（如 `"default.review"`、`"work.review"`）。
   - 裸名 `"<chain>"` 优先解析为当前引用方组下的 `<referencingGroup>.<chain>`，未定义时回退到 `<globalDefaultGroup>.<chain>`，最终回退到 `"default.<chain>"`。当被引用组中引用裸名 `"<chain>"` 时，同样优先解析为引用方组下的同名链，未定义时回退到全局链。
 - **回退顺序：** 链内审查器按配置声明顺序依次回退，最后一个审查器（或空链 `{}`）始终回退到 `"ask"`。
-- **项目平局校验（未信任项目放宽时）：** 项目规则指向项目定义的审查器链时，仅在满足以下条件时可在平局中胜出：（1）不比竞争的全局规则更宽松（`deny` > `ask` > 审查器链 > 路由 > `allow`）；（2）若竞争的全局规则也指向审查器链，项目链包含的审查器数量必须不超过全局链、按相同相对顺序出现在全局链中，且每个对应审查器通过 `isLooseningGlobal` 判定均未放宽全局配置（未实现 `isLooseningGlobal` 的审查器按故障关闭视为放宽）。
+- **项目平局校验（未信任项目放宽时）：** 项目规则指向项目定义的审查器链时，仅在满足以下条件时可在平局中胜出：（1）不比竞争的全局规则更宽松（`deny` > `ask` > 审查器链 > 路由 > `allow`）；（2）若竞争的全局规则也指向审查器链，项目链必须按完全相同的顺序包含完全相同的审查器（数量、名称与顺序均一致），且每个对应审查器通过 `isLooseningGlobal` 判定均未放宽全局配置（未实现 `isLooseningGlobal` 的审查器按故障关闭视为放宽）。
 
 ### `tool`
 
@@ -192,7 +192,8 @@
 - **模式键（对象形式）：**
   - 字面路径：项目相对路径（`"./"`、`"./.env"`）、主目录相对路径（`"~/.ssh"`）或绝对路径（`"/tmp"`、`"/"`）。
   - 子树路径：`<path>/**`（如 `"./**"`、`"/**"`）。
-  - 平台 glob：POSIX 平台（macOS、Linux、Android）支持 `*`、`**`、`?`、`[...]`；Windows 仅 `*` 和 `?` 触发 glob。禁止包含 `..`、`\`、`{`、`}`、`(`、`)`、控制字符或 `${...}`。
+  - 环境变量前缀：当 `VAR` 已显式列入声明组的 `allowedEnvironmentVariables` 时，支持 `${VAR}` 或 `${VAR}/...`（含 `${VAR}/**` 或 glob 后缀）。变量值开头的 `~` / `~/` 会按主目录展开，包含控制字符、glob 元字符、`..` 路径段或不受支持反斜杠的变量值会被拒绝；用户与项目配置中未设置、为空或无效的变量均属于配置错误，内置 `default.sandbox` 中未设置或为空的可选变量会被安全忽略，而已设置但包含无效值（如控制字符、glob 元字符、`..` 路径段或不受支持的反斜杠）的变量会导致策略加载失败并报配置错误。
+  - 平台 glob：POSIX 平台（macOS、Linux、Android）支持 `*`、`**`、`?`、`[...]`；Windows 仅 `*` 和 `?` 触发 glob。禁止包含 `..`、`\`、`{`、`}`、`(`、`)`、控制字符或非前缀形式的 `${...}`。
   - `""` — 通用回退（支持 `<group>.sandbox` 或 `"allow"`、`"allowRead"`、`"denyWrite"`、`"deny"`、`"ask"`、`"review"`）。
 - **动作：** 只有 `sandbox.filesystem` 支持 `"allowRead"`（读取解析为 `"allow"`；写入交由其余匹配规则中最具体的规则决定，若无匹配则回退为 `"review"`）与 `"denyWrite"`（读取解析为 `"allow"`；写入直接解析为 `"deny"`，不再检查其他策略）。
 

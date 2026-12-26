@@ -49,8 +49,8 @@
 
 | 层级 | 路径 | 说明 |
 | --- | --- | --- |
-| 全局 | `~/.pi/agent/config/permission-groups.json` | 若设置了 `--agent-dir` 或 `PI_CODING_AGENT_DIR`，则以其代替 `~/.pi/agent`。若该文件不存在，仍会兼容回退读取旧路径 `~/.pi/agent/extensions/pi-permission-groups/config.json`。 |
-| 项目 | `.pi/config/permission-groups.json` | 相对于 Pi 当前工作目录；仅在 Pi 信任该项目时加载。若该文件不存在，仍会兼容回退读取旧路径 `.pi/extensions/pi-permission-groups/config.json`。 |
+| 全局 | `~/.pi/agent/config/permission-groups.json` | 若设置了 `--agent-dir` 或 `PI_CODING_AGENT_DIR`，则以其代替 `~/.pi/agent`。 |
+| 项目 | `.pi/config/permission-groups.json` | 相对于 Pi 当前工作目录；仅在 Pi 信任该项目时加载。 |
 
 这两个文件会在会话启动和 `/reload` 时读取。文件不存在不会报错，但如果策略文件格式无效或无法读取，扩展会拦截工具调用并报告配置错误。
 
@@ -63,7 +63,7 @@
    - **动作 / 路由优先级：** `deny` > `ask` > `review` > 跨类型策略路由（如 `"default.sandbox"`）> `allow` / `allowRead`（在 `sandbox` 的 `filesystem` 中，`allowRead` 与 `denyWrite` 读取时均解析为 `allow`；写入时 `allowRead` 交由其余匹配规则中更具体者决定，若无其余规则匹配则回退为 `review`，而 `denyWrite` 直接解析为 `deny`，不再检查其他策略）
    - **层级优先级：** 项目 > 全局 > 内置 / 第三方（按该条规则本身定义在哪个层级计算，而非它所属的目标在哪里被引用）
    - **遍历顺序：** 若以上仍完全相同（以及同等具体程度的跨类型路由竞争），则按稳定的遍历顺序决定。
-5. **允许项目规则放宽全局策略：** 当受信任的 Pi 项目配置放宽了全局策略时，Pi 会在启动会话时弹出确认（支持 TUI 与 `pi2.nvim` 的 `ask` 浮窗），并在批准后将解析后的项目绝对路径以及全局配置和项目配置各自的 SHA-256 哈希写入 `~/.local/state/pi/permission-groups/trusted-projects.json`（若设置了 `PI_CODING_AGENT_DIR`，则写入 `<agent-dir>/state/permission-groups/trusted-projects.json`）。在当前哈希受信任时，具体程度打平的项目级终结规则可优先于非项目级终结规则（例如同等具体程度下，项目的 `allow` 可以盖过全局的 `ask` 或 `deny`）。若后续任一配置发生变化，Pi 会重新检查：若新配置不再放宽全局策略，则自动更新存储的哈希；否则再次请求用户确认。该机制不会改变全局与内置之间的平局规则，也不影响独立的安全校验和沙箱限制。
+5. **允许项目规则放宽全局策略：** 当受信任的 Pi 项目配置放宽了全局策略时，Pi 会在启动会话时弹出确认（支持 TUI 与 `pi2.nvim` 的 `ask` 浮窗），并在批准后将解析后的项目绝对路径以及全局配置和项目配置各自的 SHA-256 哈希写入 `~/.pi/agent/state/permission-groups/trusted-projects.json`（若设置了 `PI_CODING_AGENT_DIR`，则写入 `<PI_CODING_AGENT_DIR>/state/permission-groups/trusted-projects.json`）。在当前哈希受信任时，具体程度打平的项目级终结规则可优先于非项目级终结规则（例如同等具体程度下，项目的 `allow` 可以盖过全局的 `ask` 或 `deny`）。若后续任一配置发生变化，Pi 会重新检查：若新配置不再放宽全局策略，则自动更新存储的哈希；否则再次请求用户确认。该机制不会改变全局与内置之间的平局规则，也不影响独立的安全校验和沙箱限制。
 
 配置示例：
 
@@ -237,7 +237,7 @@
 - **内置文件系统基线（`default.sandbox`）：** 路由至 `default.sandbox` 只跳过工具审批，不跳过适用的沙箱检查。启用沙箱时，`default.sandbox` 的行为如下：
   - 对项目子树和 `/tmp` 放行读写（`"./**": "allow"`、`"/tmp": "allow"`），其余路径默认 `review`（明确拒绝的凭据路径如 `./.env`、`./.netrc`、`~/.ssh` 除外），除非用户或项目组显式配置了 `"/**": "allowRead"`，或手动批准了根目录读取授权。
   - 仅在主目录 `~/.ssh` 的拒绝规则中开出少数精确的 `denyWrite` 例外，包括 `authorized_keys`、`known_hosts` 和指定公钥文件。每个例外都要求配置路径上存在真实普通文件，且不能是符号链接或硬链接。项目内的 `.ssh` 仍保持拒绝，除非它本身就是主目录的 `.ssh`。
-  - 将本扩展自身的全局与项目配置文件路径（`~/.pi/agent/config/permission-groups.json`、`~/.pi/agent/extensions/pi-permission-groups/config.json`、`./.pi/config/permission-groups.json`、`./.pi/extensions/pi-permission-groups/config.json`）以及 `~/.local/state/pi/permission-groups/trusted-projects.json` 设为 `denyWrite`，允许读取同时直接禁止写入。
+  - 将本扩展自身的全局与项目配置文件路径（`~/.pi/agent/config/permission-groups.json`、`./.pi/config/permission-groups.json`）以及 `~/.pi/agent/state/permission-groups/trusted-projects.json` 设为 `denyWrite`，允许读取同时直接禁止写入。
 - **凭据拒绝的适用范围：** 内置规则不是递归按文件名过滤凭据——嵌套目录里的凭据或变体文件名（例如 `./service/.env`、`./.env.staging`）需要另行配置规则。宽泛的自定义放行规则不会覆盖更具体的内置凭据拒绝；只有当前项目配置哈希已在 `trusted-projects.json` 中获得信任时，同等具体程度的项目规则才能胜出，且独立的沙箱校验依然生效。
 
 ## 斜杠命令
@@ -390,7 +390,7 @@ Pi 中手动执行的 `!` / `!!` 命令由独立的 `userShell` 策略类型控�
 
 #### 文件系统（`filesystem`）
 
-- **路径语法：** 支持字面路径（目录自动涵盖其子树）、以 `/**` 显式指明子树、glob 模式（`*`、`**`、`?`、`[...]`，包括带末尾 `/**` 的 glob 如 `src/*/**`），以及用于回退的 `""`（组名或终结动作，包括 `allowRead` 和 `denyWrite`）。路径可以是绝对路径、项目相对路径或 `~/` 开头。不支持变量替换和 `..`（此限制不影响 `tool` 参数 glob）。
+- **路径语法：** 支持字面路径（目录自动涵盖其子树）、以 `/**` 显式指明子树、glob 模式（`*`、`**`、`?`、`[...]`，包括带末尾 `/**` 的 glob 如 `src/*/**`），以及用于回退的 `""`（组名或终结动作，包括 `allowRead` 和 `denyWrite`）。路径可以是绝对路径、项目相对路径、以 `~/` 开头，或当 `VAR` 已显式列入声明组的 `allowedEnvironmentVariables` 时以 `${VAR}` / `${VAR}/...` 前缀开头。不支持未列入白名单的任意或非前缀变量替换以及 `..`（此限制不影响 `tool` 参数 glob）。
 - **优先级：** 字面规则按最近匹配的祖先路径优先，内置根目录兜底排在最后。受支持的复杂 glob 优先于字面祖先，并在 glob 之间按具体程度排序。任意已解析路径拼写只要命中拒绝规则，访问就会被拦截。
 - **原生检查：** 原生工具还会校验别名路径的文件系统身份（包括新建路径的已有父目录）；当未解析的拼写可能是别名时，会保守执行限制。
 

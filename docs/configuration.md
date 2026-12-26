@@ -36,11 +36,11 @@ This document describes every configuration item accepted in `permission-groups.
 
 Policy files are read on session start and `/reload`. Missing files are allowed; invalid JSON or schema errors fail closed (blocking tool calls and reporting the configuration error).
 
-| Layer | Primary Path | Legacy Fallback Path | Notes |
-| --- | --- | --- | --- |
-| Built-in | [`extensions/default-config.json`](../extensions/default-config.json) | — | Immutable baseline defining the `"default"` group and default `"pi2.nvim"` reviewer. |
-| Global | `~/.pi/agent/config/permission-groups.json` | `~/.pi/agent/extensions/pi-permission-groups/config.json` | Uses `--agent-dir` or `PI_CODING_AGENT_DIR` instead of `~/.pi/agent` when set. Legacy path is read only if the primary file does not exist. |
-| Project | `.pi/config/permission-groups.json` | `.pi/extensions/pi-permission-groups/config.json` | Relative to Pi's current working directory; loaded only when Pi trusts the project. Legacy path is read only if the primary file does not exist. |
+| Layer | Path | Notes |
+| --- | --- | --- |
+| Built-in | [`extensions/default-config.json`](../extensions/default-config.json) | Immutable baseline defining the `"default"` group and default `"pi2.nvim"` reviewer. |
+| Global | `~/.pi/agent/config/permission-groups.json` | Uses `--agent-dir` or `PI_CODING_AGENT_DIR` instead of `~/.pi/agent` when set. |
+| Project | `.pi/config/permission-groups.json` | Relative to Pi's current working directory; loaded only when Pi trusts the project. |
 
 ---
 
@@ -68,7 +68,7 @@ Unknown top-level keys are rejected.
 
 ### Project Policy Loosening Trust (`trusted-projects.json`)
 
-- **State file:** `~/.local/state/pi/permission-groups/trusted-projects.json` (respecting `XDG_STATE_HOME` on POSIX or `LOCALAPPDATA` on Windows; when `PI_CODING_AGENT_DIR` is set, stored at `<agent-dir>/state/permission-groups/trusted-projects.json`).
+- **State file:** `~/.pi/agent/state/permission-groups/trusted-projects.json` (or `<PI_CODING_AGENT_DIR>/state/permission-groups/trusted-projects.json` when `PI_CODING_AGENT_DIR` is set).
 - **Format:** A JSON object mapping resolved absolute project paths (no `~` expansion) to `{ "globalHash": string | null, "projectHash": string }`, storing the SHA-256 digests of the global configuration file (or `null` when none exists) and project configuration file separately.
 - **Behavior:**
   - On session start in a trusted Pi project, if a project configuration file exists and loosens global policies, Pi prompts the user (in TUI or via the `pi2.nvim` ask floating window) to allow or deny loosening. Approving records the project's resolved path and current `{ globalHash, projectHash }`; denying enforces global policies without loosening (falling back to global-only if project custom types fail strict checks).
@@ -111,7 +111,7 @@ Policy type names cannot contain `.`. Unknown policy types are rejected.
 
 - **Type:** Array of `string` matching `/^[A-Za-z_][A-Za-z0-9_]*$/`.
 - **Default:** `[]` (no environment variables allowed).
-- **Behavior:** Environment variables are never implicitly allowed. Any `${VAR}` reference used in this group (such as path globs in `tool` rules, `${SSH_AUTH_SOCK}` in shipped `default.sandbox.unixSockets`, or `${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}` in `sandbox.unauthenticatedSocksProxy`) must be explicitly listed here.
+- **Behavior:** Environment variables are never implicitly allowed. Any `${VAR}` reference used in this group (such as path globs in `tool` rules, `${VAR}` / `${VAR}/...` prefixes in `sandbox.filesystem`, `${SSH_AUTH_SOCK}` in shipped `default.sandbox.unixSockets`, or `${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}` in `sandbox.unauthenticatedSocksProxy`) must be explicitly listed here.
 
 ### `reviewerChains`
 
@@ -122,7 +122,7 @@ Policy type names cannot contain `.`. Unknown policy types are rejected.
   - Explicit `"<group>.<chain>"` always references that exact group's chain (e.g., `"default.review"`, `"work.review"`).
   - Bare `"<chain>"` resolves in the referencing group first (`<referencingGroup>.<chain>`), then falls back to `<globalDefaultGroup>.<chain>`, and finally to `"default.<chain>"`. When a referenced group uses bare `"<chain>"`, it resolves against the referencing group first, falling back to the global chain if the referencing group does not define it.
 - **Fallback order:** Reviewers inside a chain fall back in declaration order; the final reviewer (or an empty chain `{}`) always falls back to `"ask"`.
-- **Project tie-breaking (when project loosening is not trusted):** Project rules can target project-defined chains as long as: (1) the rule is not looser than the competing global rule (`deny` > `ask` > reviewer chain > route > `allow`), and (2) when the competing global rule targets a reviewer chain, the project chain has the same or fewer reviewers in the same relative order and each matched reviewer is not loosening the corresponding global reviewer via `isLooseningGlobal` (reviewers omitting `isLooseningGlobal` fail closed as loosening).
+- **Project tie-breaking (when project loosening is not trusted):** Project rules can target project-defined chains as long as: (1) the rule is not looser than the competing global rule (`deny` > `ask` > reviewer chain > route > `allow`), and (2) when the competing global rule targets a reviewer chain, the project chain contains the exact same reviewers in the exact same order (same count, names, and order) and each reviewer is not loosening the corresponding global reviewer via `isLooseningGlobal` (reviewers omitting `isLooseningGlobal` fail closed as loosening).
 
 ### `tool`
 
@@ -192,7 +192,8 @@ Policy type names cannot contain `.`. Unknown policy types are rejected.
 - **Pattern keys (object form):**
   - Literal paths: project-relative (`"./"`, `"./.env"`), home-relative (`"~/.ssh"`), or absolute (`"/tmp"`, `"/"`).
   - Subtree paths: `<path>/**` (e.g., `"./**"`, `"/**"`).
-  - Platform globs: on POSIX (macOS, Linux, Android), `*`, `**`, `?`, and `[...]` are supported; on Windows, only `*` and `?` trigger globbing. Paths containing `..`, `\`, `{`, `}`, `(`, `)`, control characters, or `${...}` are rejected.
+  - Environment variable prefix: `${VAR}` or `${VAR}/...` (including `${VAR}/**` or glob suffixes) when `VAR` is explicitly listed in the declaring group's `allowedEnvironmentVariables`. Leading `~` / `~/` in the variable value is expanded; control characters, glob metacharacters, `..` segments, and unsupported backslashes in the variable value are rejected. In user and project configs, an unset, empty, or invalid variable is a configuration error; in the shipped `default.sandbox`, unset or empty optional variables are omitted cleanly, while active variables containing invalid values (such as control characters, glob metacharacters, `..` segments, or unsupported backslashes) fail policy loading with a configuration error.
+  - Platform globs: on POSIX (macOS, Linux, Android), `*`, `**`, `?`, and `[...]` are supported; on Windows, only `*` and `?` trigger globbing. Paths containing `..`, `\`, `{`, `}`, `(`, `)`, control characters, or non-prefix `${...}` are rejected.
   - `""` — Universal fallback (accepts `<group>.sandbox` or `"allow"`, `"allowRead"`, `"denyWrite"`, `"deny"`, `"ask"`, `"review"`).
 - **Actions:** Only `sandbox.filesystem` supports `"allowRead"` (resolves to `"allow"` for reads; for writes, defers to the most specific matching remaining rule and falls back to `"review"` if none matches) and `"denyWrite"` (resolves to `"allow"` for reads; for writes, directly resolves to `"deny"` without checking other policies).
 
