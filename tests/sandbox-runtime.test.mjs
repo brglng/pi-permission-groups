@@ -442,7 +442,10 @@ test("buildSandboxFilesystem protects present and absent credential paths inside
     const filesystem = buildSandboxFilesystem(rules, cwd, [], platform);
     assert.ok(filesystem.allowRead.includes(cwd));
     for (const path of filesystemPaths(cwd, "/tmp")) assert.ok(filesystem.allowRead.includes(path));
-    assert.deepEqual(filesystem.allowWrite, [...new Set([cwd, ...filesystemPaths(cwd, "/tmp"), "/private/tmp"])]);
+    assert.deepEqual(
+      [...filesystem.allowWrite].sort(),
+      [...new Set([cwd, ...filesystemPaths(cwd, "/tmp"), "/private/tmp"])].sort(),
+    );
     for (const paths of Object.values(filesystem)) assert.ok(!paths.includes("/"));
     for (const path of [".npm/_logs", ".claude/debug"]) {
       assert.ok(filesystem.denyWrite.includes(join(homedir(), path)));
@@ -1033,7 +1036,7 @@ test("shipped optional socket configuration requires its declaring group's envir
   symlinkSync(new URL("../node_modules", import.meta.url), join(root, "node_modules"));
   const shipped = JSON.parse(readFileSync(new URL("../extensions/default-config.json", import.meta.url), "utf8"));
   assert.ok(shipped.groups.default.allowedEnvironmentVariables.includes("SSH_AUTH_SOCK"));
-  delete shipped.groups.default.allowedEnvironmentVariables;
+  shipped.groups.default.allowedEnvironmentVariables = shipped.groups.default.allowedEnvironmentVariables.filter((name) => name !== "SSH_AUTH_SOCK");
   writeFileSync(join(root, "default-config.json"), JSON.stringify(shipped));
   const env = { ...process.env };
   delete env.SSH_AUTH_SOCK;

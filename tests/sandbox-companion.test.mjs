@@ -249,7 +249,7 @@ test('compileFffFilesystem requires literal ask provenance across config layers 
   });
   const global = (filesystem, detail) => writeFileSync(globalFile, JSON.stringify(config(filesystem, detail)));
   const compile = (trusted = false, session) => {
-    const policy = loadPolicy(cwd, trusted).sandbox('ffgrep', {}, session);
+    const policy = loadPolicy(cwd, trusted, trusted ? { allowProjectLoosening: true } : undefined).sandbox('ffgrep', {}, session);
     if (!session) assert.equal(policy.path([candidate], true, 'read'), 'ask');
     return compileFffFilesystem(policy, cwd, [grant], runtimePaths, 'darwin');
   };
