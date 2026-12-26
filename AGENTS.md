@@ -21,6 +21,13 @@ When the local machine's name is `zpan-mba2022`:
 - Don't run any command with `sandbox-exec` locally. When you need a temporary probe, use a temporary branch and temporary CI job. Delete that branch after the probe.
 - Don't trust any probing/testing result from a local run of `sandbox-exec` or the sandbox runtime.
 
+## Changelog
+
+For future versions in `docs/changelog.md` and `docs/changelog.zh-CN.md`:
+
+- Format each version section title as `## [<version_number>] - <YYYY-MM-DD>`.
+- Categorize entries under `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, and `Security` (omitting empty categories).
+
 ## Release readiness
 
 When preparing a release of either this extension or the sandbox runtime:
@@ -32,4 +39,4 @@ When preparing a release of either this extension or the sandbox runtime:
   - Check whether the sandbox runtime's upstream has a new release or version tag since our last sandbox runtime release. If it has, integrate the upstream changes while preserving our additions and intentional behavior changes. Verify that the upstream functionality and our customizations still work together.
   - Run CI on the release branch. Keep fixing issues and rerunning CI until all checks pass, unless user requests ignoring CI result.
   - After fixing all CI issues, merge the release branch into `main` without asking for further approval.
-  - Publish only after finishing merging the release branch into `main`.
+  - After finishing merging the release branch into `main`, automatically run the publish workflow (create and publish the release) without asking for further approval.
