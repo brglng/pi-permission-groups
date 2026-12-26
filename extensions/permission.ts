@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { closeSync, constants, createReadStream, fstatSync, mkdirSync, mkdtempSync, openSync, readSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants, createReadStream, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { access, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
@@ -8,7 +8,7 @@ import { stripVTControlCharacters } from "node:util";
 import { Container, isKeyRepeat, matchesKey, Text, truncateToWidth, visibleWidth, type Component, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { Type, type TSchema } from "typebox";
 import { createBashToolDefinition, createPowerShellToolDefinition, SettingsManager, createEditToolDefinition, createWriteToolDefinition, createReadToolDefinition, createFindToolDefinition, createGrepToolDefinition, createLsToolDefinition, detectSupportedImageMimeTypeFromFile, formatReadLineRange, ToolExecutionComponent, type EditToolDetails, type ExtensionAPI, type ExtensionContext, type MessageUpdateEvent, type ToolCallEvent, type ToolCallEventResult, type ToolDefinition, type ToolInfo, type ToolRenderers } from "@earendil-works/pi-coding-agent";
-import { applySessionRuleUpdate, emptySessionRules, inspectProjectPolicyLoosening, isRecord, loadPolicy, pathSubject, PolicyConfigurationError, ProjectPolicyLooseningError, saveTrustedProjectHashes, supportsPathRules, type Policy, type ProjectPolicyLooseningInspection, type SandboxPolicy } from "./policy.ts";
+import { applySessionRuleUpdate, emptySessionRules, inspectProjectPolicyLoosening, isRecord, loadPolicy, normalizeProjectPath, pathSubject, PolicyConfigurationError, ProjectPolicyLooseningError, saveVerifiedTrustedProjectHashes, supportsPathRules, type Policy, type ProjectLooseningOption, type ProjectPolicyLooseningInspection, type SandboxPolicy } from "./policy.ts";
 import { _registerEventPayload, _resetRegistryForReload, _setActiveRuntimeState, _setEnforcementRefresher, _setReviewRunner, getEnforcement, listReviewers, listSlashCommands, listTypes, registrationAPI, type PermissionDecisionEvent, type PermissionDecisionSource, type ReviewChainResult, type ReviewContext, type ReviewerDefinition, type ReviewOptions, type ReviewOutcome, type ReviewRequest, type SlashCommandDefinition } from "./api.ts";
 import { createAiReviewer, createAiReviewerSlashCommand, extractAiReviewerRecords, AI_REVIEWER_DETAILS_KEY, AiReviewerWidgetController, notifyAiReviewerResult, renderAiReviewerToolResultComponent, resolveAiReviewerDisplayModel, type AiReviewerConfig, type AiReviewerResultRecord, type AiReviewerWidgetEvent } from "./ai-reviewer.ts";
 
@@ -733,6 +733,25 @@ function selectTuiPermission(ctx: ExtensionContext, event: PermissionCall, sessi
   }, { blocked: { kind: "permission", message: title } });
 }
 
+async function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T | undefined> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return undefined;
+  }
+  return new Promise<T | undefined>((resolve, reject) => {
+    const onAbort = () => {
+      promise.catch(() => {});
+      resolve(undefined);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => { signal.removeEventListener("abort", onAbort); resolve(value); },
+      (error) => { signal.removeEventListener("abort", onAbort); reject(error); },
+    );
+  });
+}
+
 async function promptProjectPolicyLoosening(
   ctx: ExtensionContext,
   isPi2Rpc: boolean,
@@ -750,7 +769,7 @@ async function promptProjectPolicyLoosening(
         : `Global and project configurations changed and project configuration (${inspection.projectConfigPath}) loosens global permission policies.`;
   const uiOptions = signal || timeout ? { signal, timeout } : undefined;
   if (isPi2Rpc) {
-    const maxPi2QuestionWidth = 480;
+    const maxPi2QuestionWidth = 960;
     const reasonSummary = inspection.reasons.length
       ? `${inspection.reasons.slice(0, 3).map((r) => singleLine(r, " ")).join("; ")}${inspection.reasons.length > 3 ? `; and ${inspection.reasons.length - 3} more` : ""}`
       : "";
@@ -761,7 +780,7 @@ async function promptProjectPolicyLoosening(
       { label: "Allow", description: "Allow this project configuration to loosen global policies for the current configuration hashes" },
       { label: "Deny", description: "Enforce global policies without loosening" },
     ];
-    const raw = await ctx.ui.select("__pi_ask__", [JSON.stringify({
+    const raw = await raceAbort(ctx.ui.select("__pi_ask__", [JSON.stringify({
       v: 1,
       questions: [{
         id,
@@ -769,7 +788,7 @@ async function promptProjectPolicyLoosening(
         question,
         options,
       }],
-    })], uiOptions);
+    })], uiOptions), signal);
     if (typeof raw !== "string") return false;
     let response: unknown;
     try {
@@ -790,7 +809,7 @@ async function promptProjectPolicyLoosening(
     ? `\n\nDetected loosening:\n${inspection.reasons.slice(0, 5).map((r) => `- ${singleLine(r, " ")}`).join("\n")}${inspection.reasons.length > 5 ? `\n- ...and ${inspection.reasons.length - 5} more` : ""}`
     : "";
   const prompt = `${changePrefix}${details}\n\nAllow this project configuration to loosen global policies?`;
-  const choice = await ctx.ui.select(prompt, ["Allow", "Deny"], uiOptions);
+  const choice = await raceAbort(ctx.ui.select(prompt, ["Allow", "Deny"], uiOptions), signal);
   return choice === "Allow";
 }
 
@@ -812,8 +831,8 @@ async function selectPermission(ctx: ExtensionContext, event: PermissionCall,
   const noteText = formatReviewNote(forwarded?.reviewNote);
   const optionsForUI = forwarded && { signal: forwarded.signal, timeout: forwarded.timeout };
   if (isPi2Rpc) {
-    const maxPi2DetailWidth = 400;
-    const maxPi2NoteWidth = 200;
+    const maxPi2DetailWidth = 800;
+    const maxPi2NoteWidth = 400;
     const options = promptChoices.filter(({ action }) => action.kind !== "denyWithReason")
       .map(({ label, description }) => ({ label, description }));
     const id = "permission";
@@ -1605,9 +1624,90 @@ export async function authorizeSocksListener(endpoint: string, tool: string, cwd
   };
 }
 
+const pi2SubsessionsManifestFile = ".pi2-subsessions.json";
+
+function discoverPi2SubsessionParents(sessionId: string | undefined, sessionFile: string | undefined): string[] {
+  if (!sessionId && !sessionFile) return [];
+  const manifestPaths: string[] = [];
+  const seenPaths = new Set<string>();
+  const addManifestPath = (candidate: string) => {
+    if (seenPaths.has(candidate)) return;
+    seenPaths.add(candidate);
+    manifestPaths.push(candidate);
+  };
+  let canonicalSessionFile: string | undefined;
+  if (sessionFile) {
+    try { canonicalSessionFile = realpathSync(sessionFile); } catch { canonicalSessionFile = sessionFile; }
+    const sessionDir = dirname(sessionFile);
+    addManifestPath(join(sessionDir, pi2SubsessionsManifestFile));
+    const sessionsRoot = dirname(sessionDir);
+    if (sessionsRoot && sessionsRoot !== sessionDir) {
+      try {
+        for (const entry of readdirSync(sessionsRoot, { withFileTypes: true })) {
+          if (entry.isDirectory()) addManifestPath(join(sessionsRoot, entry.name, pi2SubsessionsManifestFile));
+        }
+      } catch {}
+    }
+  }
+  const matchesSessionFile = (rawFile: unknown): boolean => {
+    if (!sessionFile || typeof rawFile !== "string" || !rawFile) return false;
+    if (rawFile === sessionFile) return true;
+    try { return realpathSync(rawFile) === canonicalSessionFile; } catch { return false; }
+  };
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const addCandidate = (candidate: string) => {
+    if (!candidate || candidate.startsWith("tmp-") || candidate === sessionId || seen.has(candidate)) return;
+    seen.add(candidate);
+    candidates.push(candidate);
+  };
+  for (const manifestPath of manifestPaths) {
+    let manifest: unknown;
+    try {
+      const stat = lstatSync(manifestPath, { throwIfNoEntry: false });
+      if (!stat || stat.isSymbolicLink() || !stat.isFile()) continue;
+      manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    } catch {
+      continue;
+    }
+    if (!isRecord(manifest)) continue;
+    let row: Record<string, unknown> | undefined;
+    if (sessionId && !sessionId.startsWith("__") && isRecord(manifest[sessionId])) {
+      row = manifest[sessionId] as Record<string, unknown>;
+    } else if (sessionFile) {
+      for (const [key, value] of Object.entries(manifest)) {
+        if (key.startsWith("__") || !isRecord(value)) continue;
+        if (matchesSessionFile(value.session_file)) {
+          row = value;
+          break;
+        }
+      }
+    }
+    if (!row || typeof row.parent_id !== "string" || !row.parent_id || row.parent_id === sessionId) continue;
+    const parentId = row.parent_id;
+    addCandidate(parentId);
+    if (isRecord(manifest.__lineage__)) {
+      const rootLineage = typeof manifest.__lineage__[parentId] === "string" && manifest.__lineage__[parentId]
+        ? manifest.__lineage__[parentId] as string
+        : parentId;
+      addCandidate(rootLineage);
+      for (const [key, lineage] of Object.entries(manifest.__lineage__)) {
+        if (lineage !== parentId && lineage !== rootLineage) continue;
+        addCandidate(key);
+      }
+    }
+  }
+  return candidates;
+}
+
 export default function permission(pi: ExtensionAPI) {
   let readyEmitted = false;
-  let lastPolicyContext: { cwd: string; trusted: boolean } | undefined;
+  let lastPolicyContext: {
+    cwd: string;
+    trusted: boolean;
+    allowProjectLoosening?: ProjectLooseningOption;
+    fallbackGlobalOnLooseningError?: boolean;
+  } | undefined;
   const aiReviewerResults = new Map<string, AiReviewerResultRecord[]>();
   activeAiReviewerResultRecorder = (record) => {
     if (!record.toolCallId) return;
@@ -1868,34 +1968,46 @@ export default function permission(pi: ExtensionAPI) {
     syncAiReviewerWidget(lastReviewContext, policy);
   }
 
-  function reloadPolicy(
+  function loadPolicyWithFallback(
     cwd: string,
     trusted: boolean,
-    notify?: (msg: string) => void,
-    options?: { allowProjectLoosening?: boolean; fallbackGlobalOnLooseningError?: boolean },
-  ) {
+    options?: { allowProjectLoosening?: ProjectLooseningOption; fallbackGlobalOnLooseningError?: boolean },
+  ): Policy & { approvalTimeoutMs: number } {
     try {
-      const loaded = loadPolicy(
+      return loadPolicy(
         cwd,
         trusted,
         options?.allowProjectLoosening !== undefined ? { allowProjectLoosening: options.allowProjectLoosening } : undefined,
       );
-      activatePolicy(loaded);
     } catch (error) {
       if (error instanceof ProjectPolicyLooseningError && options?.fallbackGlobalOnLooseningError) {
-        try {
-          activatePolicy(loadPolicy(cwd, false));
-          return;
-        } catch (fallbackError) {
-          const message = `Unable to load permission policy: ${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`;
-          activatePolicy(undefined, message);
-          notify?.(message);
-          return;
-        }
+        return loadPolicy(cwd, false);
       }
+      throw error;
+    }
+  }
+
+  function reloadPolicy(
+    cwd: string,
+    trusted: boolean,
+    notify?: (msg: string) => void,
+    options?: { allowProjectLoosening?: ProjectLooseningOption; fallbackGlobalOnLooseningError?: boolean },
+  ): (Policy & { approvalTimeoutMs: number }) | undefined {
+    lastPolicyContext = {
+      cwd,
+      trusted,
+      allowProjectLoosening: trusted ? (options?.allowProjectLoosening ?? false) : false,
+      fallbackGlobalOnLooseningError: trusted && options?.fallbackGlobalOnLooseningError === true,
+    };
+    try {
+      const loaded = loadPolicyWithFallback(cwd, trusted, options);
+      activatePolicy(loaded);
+      return loaded;
+    } catch (error) {
       const message = `Unable to load permission policy: ${error instanceof Error ? error.message : String(error)}`;
       activatePolicy(undefined, message);
       notify?.(message);
+      return undefined;
     }
   }
 
@@ -1905,7 +2017,11 @@ export default function permission(pi: ExtensionAPI) {
     }
     let reloaded: (Policy & { approvalTimeoutMs: number }) | undefined;
     _registerEventPayload(payload, lastPolicyContext ? () => {
-      reloaded = loadPolicy(lastPolicyContext!.cwd, lastPolicyContext!.trusted);
+      const context = lastPolicyContext!;
+      reloaded = loadPolicyWithFallback(context.cwd, context.trusted, {
+        allowProjectLoosening: context.allowProjectLoosening,
+        fallbackGlobalOnLooseningError: context.fallbackGlobalOnLooseningError,
+      });
     } : undefined);
     if (reloaded) {
       closeFffWorkers();
@@ -1935,8 +2051,22 @@ export default function permission(pi: ExtensionAPI) {
   let policyError: string | undefined;
   let approvalTimeoutMs = 0;
   const approvedDiffs = new Set<string>();
-  const isChild = process.env.PI_SUBAGENT_CHILD === "1";
-  const parent = isChild ? process.env.PI_SUBAGENT_PARENT_SESSION : undefined;
+  const isEnvChild = process.env.PI_SUBAGENT_CHILD === "1";
+  const envParent = isEnvChild ? process.env.PI_SUBAGENT_PARENT_SESSION : undefined;
+  let isChild = isEnvChild;
+  let parent: string | undefined = envParent;
+  let pi2Subsession = false;
+  let currentSessionId: string | undefined;
+  let currentSessionFile: string | undefined;
+  const isPi2Subsession = (isPi2: boolean) =>
+    isPi2 && process.argv.some((arg) => /(?:^|[/\\])subagent-child\.ts$/.test(arg));
+  function syncWidgetRelay() {
+    const activeParent = parent;
+    activeAiReviewerWidgetRelay = isChild && activeParent
+      ? (widgetEvent) => { void notifyAiReviewerWidget(activeParent, route(), widgetEvent); }
+      : undefined;
+  }
+  let pendingProjectLooseningTask: Promise<void> | undefined;
   const canRequestApproval = (ctx: ExtensionContext, state: SessionState) => isChild
     ? Boolean(parent) && !state.approvalUnavailable : ctx.hasUI;
   let aliases: string[] = [];
@@ -1991,21 +2121,48 @@ export default function permission(pi: ExtensionAPI) {
 
   async function liveState(signal?: AbortSignal, previous?: string[]) {
     if (signal?.aborted || sandboxSession.signal.aborted) return;
-    if (!isChild) {
-      if (deferredCanonicalReset && canonicalAuthority.leases.size) return;
-      deferredCanonicalReset = false;
-      syncCanonicalVersion();
-      return sessionState;
-    }
-    if (parent) {
-      const sessionSignal = sandboxSession.signal;
-      const activeSignal = signal ? AbortSignal.any([sessionSignal, signal]) : sessionSignal;
+    const sessionSignal = sandboxSession.signal;
+    const activeSignal = signal ? AbortSignal.any([sessionSignal, signal]) : sessionSignal;
+    if (isEnvChild) {
+      if (!parent) return;
       const parentState = await requestSessionState(parent, route(previous), activeSignal);
       if (!sessionSignal.aborted) {
         _setActiveRuntimeState(policy, parentState ? parentState.enforcement : null);
       }
       return sessionSignal.aborted ? undefined : parentState;
     }
+    if (pi2Subsession) {
+      if (parent) {
+        const parentState = await requestSessionState(parent, route(previous), activeSignal);
+        if (parentState) {
+          isChild = true;
+          syncWidgetRelay();
+          if (!sessionSignal.aborted) _setActiveRuntimeState(policy, parentState.enforcement);
+          return sessionSignal.aborted ? undefined : parentState;
+        }
+      }
+      const candidates = discoverPi2SubsessionParents(currentSessionId, currentSessionFile);
+      for (const candidate of candidates) {
+        if (candidate === parent) continue;
+        if (activeSignal.aborted) return;
+        const parentState = await requestSessionState(candidate, route(previous), activeSignal);
+        if (parentState) {
+          parent = candidate;
+          isChild = true;
+          syncWidgetRelay();
+          if (!sessionSignal.aborted) _setActiveRuntimeState(policy, parentState.enforcement);
+          return sessionSignal.aborted ? undefined : parentState;
+        }
+      }
+      if (isChild) {
+        if (!sessionSignal.aborted) _setActiveRuntimeState(policy, null);
+        return;
+      }
+    }
+    if (deferredCanonicalReset && canonicalAuthority.leases.size) return;
+    deferredCanonicalReset = false;
+    syncCanonicalVersion();
+    return sessionState;
   }
 
   function syncCanonicalVersion() {
@@ -2434,27 +2591,31 @@ export default function permission(pi: ExtensionAPI) {
 
   let installCanonicalWrappersOnNextRun = false;
   pi.on("before_agent_start", (event, ctx) => {
-    // After awaited bind/reload, discovery registrations have settled and Pi
-    // has not yet chosen the executable loadout for this request.
-    if (installCanonicalWrappersOnNextRun) {
-      for (const install of installCheckedTools) install();
-      installCanonicalWrappersOnNextRun = false;
-    }
-    // Pi uses the live loadout when the prompt snapshot was not edited. Do not
-    // replace that snapshot: another handler may have intentionally edited it.
-    omittedRunAliases.clear();
-    syncAliases();
-    offeredRunAliases = pi.getActiveTools().filter((name) => confinedTools.some((tool) => sandboxAlias(tool) === name));
-    if (!event?.systemPromptOptions) return;
-    if (isChild) {
-      const active = AbortSignal.any([sandboxSession.signal, ...(ctx?.signal ? [ctx.signal] : [])]);
-      return liveState(active).then((state) => {
-        setSandboxPromptSection(event.systemPromptOptions, state ? buildSandboxOverridePromptSection(state) : undefined);
-      }, () => {
-        setSandboxPromptSection(event.systemPromptOptions, undefined);
-      });
-    }
-    setSandboxPromptSection(event.systemPromptOptions, buildSandboxOverridePromptSection(sessionState));
+    const apply = () => {
+      // After awaited bind/reload, discovery registrations have settled and Pi
+      // has not yet chosen the executable loadout for this request.
+      if (installCanonicalWrappersOnNextRun) {
+        for (const install of installCheckedTools) install();
+        installCanonicalWrappersOnNextRun = false;
+      }
+      // Pi uses the live loadout when the prompt snapshot was not edited. Do not
+      // replace that snapshot: another handler may have intentionally edited it.
+      omittedRunAliases.clear();
+      syncAliases();
+      offeredRunAliases = pi.getActiveTools().filter((name) => confinedTools.some((tool) => sandboxAlias(tool) === name));
+      if (!event?.systemPromptOptions) return;
+      if (isChild || pi2Subsession) {
+        const active = AbortSignal.any([sandboxSession.signal, ...(ctx?.signal ? [ctx.signal] : [])]);
+        return liveState(active).then((state) => {
+          setSandboxPromptSection(event.systemPromptOptions, state ? buildSandboxOverridePromptSection(state) : undefined);
+        }, () => {
+          setSandboxPromptSection(event.systemPromptOptions, undefined);
+        });
+      }
+      setSandboxPromptSection(event.systemPromptOptions, buildSandboxOverridePromptSection(sessionState));
+    };
+    const pending = pendingProjectLooseningTask;
+    return pending && event?.systemPromptOptions ? pending.then(apply, apply) : apply();
   });
   pi.on("agent_start", () => {
     // Pi has now applied the final selection, including edits made by later
@@ -2530,6 +2691,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
   }
 
   pi.on("user_bash", async (event, ctx) => {
+    if (pendingProjectLooseningTask) await pendingProjectLooseningTask;
     const state = await requireState();
     const current = policy;
     const { filesystem, network, userShell } = state.enforcement;
@@ -2679,9 +2841,10 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
         command: event.command, matchedPolicy: { target: shellTarget },
       });
     }
-    const select = (latest: SessionState) => shellTarget === "ask" || shellTarget === "sandbox"
-      ? current.defaultSandbox(latest.rules)
-      : current.sandboxTarget(shellTarget, latest.rules);
+    const shellSandboxTarget = shellTarget === "ask" || shellTarget === "sandbox" || shellTarget === initialShellTarget
+      ? undefined
+      : shellTarget;
+    const select = (latest: SessionState) => current.userShellSandbox(latest.rules, shellSandboxTarget);
     const rules = select(state);
     const signal = shellSignal;
     let launchCwd: string | undefined;
@@ -2719,7 +2882,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
         const resolved = await resolveReviewTarget(current, decision, {
           requestId: netRequestId, kind: "sandbox.network", cwd, tool: "operator shell", host: canonical, command: event.command, selection,
           matchedPolicy: { target: decision, group: selection },
-        }, ctx, active, (sb) => current.sandboxTarget(sb, latest.rules).domain(canonical));
+        }, ctx, active, (sb) => current.userShellSandbox(latest.rules, sb).domain(canonical));
         if (active.aborted || policy !== current || !launchCwdUnchanged()) return false;
         const rechecked = await liveState(active);
         if (!rechecked || rechecked.version !== latest.version || policy !== current || active.aborted || !launchCwdUnchanged()) return false;
@@ -3283,9 +3446,12 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
   pi.on("session_start", (event, ctx) => {
     lastReviewContext = ctx;
     pi2RpcSession = ctx.mode === "rpc" && Boolean(process.env.PI_NVIM_SCOPE_FILE);
-    activeAiReviewerWidgetRelay = isChild && parent
-      ? (widgetEvent) => { void notifyAiReviewerWidget(parent, route(), widgetEvent); }
-      : undefined;
+    pi2Subsession = !isEnvChild && isPi2Subsession(pi2RpcSession);
+    isChild = isEnvChild;
+    parent = envParent;
+    currentSessionId = ctx.sessionManager?.getSessionId?.();
+    currentSessionFile = ctx.sessionManager?.getSessionFile?.();
+    syncWidgetRelay();
     installCanonicalWrappersOnNextRun = true;
     const manager = ctx.sessionManager;
     if (manager) {
@@ -3312,6 +3478,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     previews.reset(ctx);
     approvedDiffs.clear();
     sandboxSession.abort();
+    pendingProjectLooseningTask = undefined;
     closeFffWorkers();
     sandboxSession = new AbortController();
     nativeCalls.clear();
@@ -3322,22 +3489,43 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
       pi.events?.emit("pi-permission-groups:ready", registrationAPI);
     }
     const trusted = ctx.isProjectTrusted?.() === true;
-    lastPolicyContext = { cwd: ctx.cwd, trusted };
+    lastPolicyContext = {
+      cwd: ctx.cwd,
+      trusted,
+      allowProjectLoosening: false,
+      fallbackGlobalOnLooseningError: trusted,
+    };
     let pendingProjectLoosening: Extract<ProjectPolicyLooseningInspection, { status: "prompt_required" }> | undefined;
+    let pendingProjectLooseningCwd: string | undefined;
     if (trusted) {
       try {
+        const canonicalStartCwd = normalizeProjectPath(ctx.cwd);
         const inspection = inspectProjectPolicyLoosening(ctx.cwd, true);
         if (inspection.status === "prompt_required") {
-          if (!isChild && ctx.hasUI) {
+          if (!isChild && !isPi2Subsession(pi2RpcSession) && ctx.hasUI) {
             pendingProjectLoosening = inspection;
+            pendingProjectLooseningCwd = canonicalStartCwd;
           }
           reloadPolicy(ctx.cwd, true, ctx.hasUI ? (msg) => ctx.ui.notify(msg, "error") : undefined, {
             allowProjectLoosening: false,
             fallbackGlobalOnLooseningError: true,
           });
+        } else if (inspection.status === "trusted") {
+          const loaded = reloadPolicy(ctx.cwd, true, ctx.hasUI ? (msg) => ctx.ui.notify(msg, "error") : undefined, {
+            allowProjectLoosening: { expectedCwd: canonicalStartCwd, expectedHashes: inspection.hashes },
+            fallbackGlobalOnLooseningError: true,
+          });
+          if (loaded && !loaded.projectLooseningAllowed) {
+            const retryCanonicalCwd = normalizeProjectPath(ctx.cwd);
+            const reinspected = inspectProjectPolicyLoosening(ctx.cwd, true);
+            if (reinspected.status === "prompt_required" && !isChild && !isPi2Subsession(pi2RpcSession) && ctx.hasUI) {
+              pendingProjectLoosening = reinspected;
+              pendingProjectLooseningCwd = retryCanonicalCwd;
+            }
+          }
         } else {
           reloadPolicy(ctx.cwd, true, ctx.hasUI ? (msg) => ctx.ui.notify(msg, "error") : undefined, {
-            allowProjectLoosening: inspection.status === "trusted",
+            allowProjectLoosening: false,
             fallbackGlobalOnLooseningError: true,
           });
         }
@@ -3354,11 +3542,12 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
       .filter((id): id is string => Boolean(id)) : [];
     transitionClosed = false;
     const sessionId = aliases[0];
-    if (sessionId && isChild) {
+    if (sessionId && (isChild || pi2Subsession)) {
       const previous = canonicalProcess.calls.get(sessionId);
       if (previous) canonicalCalls = previous;
       else canonicalProcess.calls.set(sessionId, canonicalCalls);
-    } else if (sessionId) {
+    }
+    if (sessionId && !isChild) {
       canonicalVersion(canonicalAuthority);
       const previous = canonicalProcess.authorities.get(sessionId);
       if (previous) canonicalAuthority = previous;
@@ -3492,32 +3681,93 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
         }
       });
     }
-    if (isChild && parent) {
+    if ((isChild && parent) || pi2Subsession) {
       return liveState(sandboxSession.signal).then(() => undefined, () => undefined);
     }
     if (pendingProjectLoosening) {
       const sessionSignal = sandboxSession.signal;
       const sessionEpoch = sessionState.epoch;
-      const inspection = pendingProjectLoosening;
-      return queue(async () => {
-        if (sessionSignal.aborted || transitionClosed || sessionState.epoch !== sessionEpoch) return;
-        const allowed = await promptProjectPolicyLoosening(ctx, pi2RpcSession, inspection, sessionSignal, approvalTimeoutMs || undefined);
-        if (sessionSignal.aborted || transitionClosed || sessionState.epoch !== sessionEpoch) return;
-        if (allowed) {
-          saveTrustedProjectHashes(ctx.cwd, inspection.hashes);
-          closeFffWorkers();
-          sessionState = { ...sessionState, version: randomUUID() };
-          syncCanonicalVersion();
-          reloadPolicy(ctx.cwd, true, ctx.hasUI ? (msg) => ctx.ui.notify(msg, "error") : undefined, {
-            allowProjectLoosening: true,
-          });
-          syncAiReviewerWidget(ctx, policy);
-        }
-      }).then(() => undefined, () => undefined);
+      const initialInspection = pendingProjectLoosening;
+      let expectedCanonicalCwd = pendingProjectLooseningCwd ?? normalizeProjectPath(ctx.cwd);
+      // Do not block session_start: Pi's RPC mode attaches stdin for
+      // extension_ui_response only after session_start returns.
+      const task = new Promise<void>((resolve) => {
+        setImmediate(() => {
+          if (sessionSignal.aborted || transitionClosed || sessionState.epoch !== sessionEpoch) {
+            if (pendingProjectLooseningTask === task) pendingProjectLooseningTask = undefined;
+            resolve();
+            return;
+          }
+          void queue(async () => {
+            let currentInspection: Extract<ProjectPolicyLooseningInspection, { status: "prompt_required" }> | undefined = initialInspection;
+            while (currentInspection) {
+              if (sessionSignal.aborted || transitionClosed || sessionState.epoch !== sessionEpoch) return;
+              const expectedHashes = currentInspection.hashes;
+              const allowed = await promptProjectPolicyLoosening(ctx, pi2RpcSession, currentInspection, sessionSignal, approvalTimeoutMs || undefined);
+              if (sessionSignal.aborted || transitionClosed || sessionState.epoch !== sessionEpoch) return;
+              if (!allowed) return;
+
+              if (saveVerifiedTrustedProjectHashes(ctx.cwd, expectedCanonicalCwd, expectedHashes)) {
+                closeFffWorkers();
+                sessionState = { ...sessionState, version: randomUUID() };
+                syncCanonicalVersion();
+                const loaded = reloadPolicy(ctx.cwd, true, ctx.hasUI ? (msg) => ctx.ui.notify(msg, "error") : undefined, {
+                  allowProjectLoosening: { expectedCwd: expectedCanonicalCwd, expectedHashes },
+                  fallbackGlobalOnLooseningError: true,
+                });
+                syncAiReviewerWidget(ctx, policy);
+                if (!loaded || loaded.projectLooseningAllowed) return;
+              }
+
+              const currentCanonicalCwd = normalizeProjectPath(ctx.cwd);
+              const reinspected = inspectProjectPolicyLoosening(ctx.cwd, true);
+              if (sessionSignal.aborted || transitionClosed || sessionState.epoch !== sessionEpoch) return;
+              if (reinspected.status === "prompt_required") {
+                expectedCanonicalCwd = currentCanonicalCwd;
+                currentInspection = reinspected;
+                continue;
+              }
+              closeFffWorkers();
+              sessionState = { ...sessionState, version: randomUUID() };
+              syncCanonicalVersion();
+              const reloaded = reloadPolicy(ctx.cwd, true, ctx.hasUI ? (msg) => ctx.ui.notify(msg, "error") : undefined, {
+                allowProjectLoosening: reinspected.status === "trusted"
+                  ? { expectedCwd: currentCanonicalCwd, expectedHashes: reinspected.hashes }
+                  : false,
+                fallbackGlobalOnLooseningError: true,
+              });
+              syncAiReviewerWidget(ctx, policy);
+              if (reinspected.status === "trusted" && reloaded && !reloaded.projectLooseningAllowed) {
+                const retry = inspectProjectPolicyLoosening(ctx.cwd, true);
+                if (retry.status === "prompt_required") {
+                  expectedCanonicalCwd = normalizeProjectPath(ctx.cwd);
+                  currentInspection = retry;
+                  continue;
+                }
+              }
+              return;
+            }
+          })
+            .catch((error) => {
+              if (!sessionSignal.aborted && !transitionClosed && sessionState.epoch === sessionEpoch && ctx.hasUI) {
+                ctx.ui.notify(
+                  `Project permission policy check failed; keeping restrictive policy: ${error instanceof Error ? error.message : String(error)}`,
+                  "error",
+                );
+              }
+            })
+            .finally(() => {
+              if (pendingProjectLooseningTask === task) pendingProjectLooseningTask = undefined;
+              resolve();
+            });
+        });
+      });
+      pendingProjectLooseningTask = task;
     }
   });
 
   pi.on("session_shutdown", (event, ctx) => {
+    pendingProjectLooseningTask = undefined;
     if (event?.reason === "reload") {
       const aliases = pi.getActiveTools().filter((name) => autoSelectedAliases.has(name));
       if (aliases.length) automaticAliasesOnReload.set(ctx.sessionManager, { sessionId: ctx.sessionManager.getSessionId(), aliases });
@@ -4170,10 +4420,12 @@ Registered parameter schema for ${alias}: ${schema}`;
 
   pi.on("tool_call", (event, ctx) => {
     // Hold the turn through diff review or the optional follow-up input, not just select.
-    return queue(() => {
+    const pending = pendingProjectLooseningTask;
+    const run = () => queue(() => {
       syncAliases();
       return previews.decide(event, ctx, () => decide(event, ctx));
     });
+    return pending ? pending.then(run, run) : run();
   });
 
   // Pi 1.7 skips tool_result for blocked calls; fix the finalized message instead.

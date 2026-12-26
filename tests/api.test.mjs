@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { registerHooks } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
@@ -25,7 +27,7 @@ import {
 } from "../extensions/api.ts";
 import permission from "../extensions/permission.ts";
 import { requestScopedApproval, serveApprovals } from "../extensions/approval-relay.ts";
-import { emptySessionRules, getProjectConfigHashes, loadPolicy, PolicyConfigurationError, removeTrustedProjectHashes, saveTrustedProjectHashes, updateSessionRules } from "../extensions/policy.ts";
+import { emptySessionRules, getProjectConfigHashes, getTrustedProjectHashes, inspectProjectPolicyLoosening, loadPolicy, PolicyConfigurationError, ProjectPolicyLooseningError, removeTrustedProjectHashes, saveTrustedProjectHashes, updateSessionRules } from "../extensions/policy.ts";
 import { isApprovalScope, selectionKey } from "../extensions/session-state.ts";
 
 // Ensure unit tests never connect to a live parent session relay when run inside a subagent.
@@ -1172,7 +1174,7 @@ test("reviewerChains config schema, defaults, immutability, ^/$ composition, cyc
       },
     },
   });
-  const scoped = loadPolicy(dirs.project, true);
+  const scoped = loadPolicy(dirs.project, true, { allowProjectLoosening: true });
   assert.equal(scoped("bareShared", {}), "p.shared");
   assert.equal(scoped("bareGlobal", {}), "g.globalOnly");
   assert.equal(scoped("explicitLib", {}), "lib.localOnly");
@@ -2301,7 +2303,7 @@ test("bare <type> routes back to referencing group while <group>.<type> routes t
     },
   });
 
-  const policy = loadPolicy(dirs.project, true);
+  const policy = loadPolicy(dirs.project, true, { allowProjectLoosening: true });
   // Bare "sandbox" in global.tool routes back to proj.sandbox.
   assert.equal(policy("read", { path: "a.txt" }), "proj.sandbox");
   // Bare "sandbox" in default.tool (reached via proj -> global.tool -> default.tool) routes back to proj.sandbox.
@@ -2669,7 +2671,8 @@ test("userShell can route to bare and explicit custom policy types while rejecti
     },
   });
   const projFallbackShell = loadPolicy(dirs.project, true);
-  assert.equal(projFallbackShell.userShell(), "proj2.shellFilter");
+  assert.equal(projFallbackShell.userShell(), "base.shellFilter");
+  assert.equal(loadPolicy(dirs.project, true, { allowProjectLoosening: true }).userShell(), "proj2.shellFilter");
 
   // 2. Transitive rejection: userShell -> custom -> tool (explicit and bare).
   config("project", { groups: {} });
@@ -2889,7 +2892,7 @@ test("omitted defaultGroup selects the first declared group and still enforces p
   policy = loadPolicy(dirs.project, true);
   assert.equal(policy.defaultGroup, "firstGlobal");
 
-  // 4. Project with omitted defaultGroup selects its first declared group.
+  // 4. Project with omitted defaultGroup selects its first declared group (clamped when untrusted, allowed when loosening is trusted).
   config("project", {
     groups: {
       firstProject: { tool: { write: "allow" } },
@@ -2898,7 +2901,8 @@ test("omitted defaultGroup selects the first declared group and still enforces p
   });
   policy = loadPolicy(dirs.project, true);
   assert.equal(policy.defaultGroup, "firstProject");
-  assert.equal(policy("write", {}), "allow");
+  assert.equal(policy("write", {}), "default.review");
+  assert.equal(loadPolicy(dirs.project, true, { allowProjectLoosening: true })("write", {}), "allow");
 
   // 5. Explicit defaultGroup still takes precedence over first declared group.
   config("project", {
@@ -3030,4 +3034,1928 @@ test("sandbox non-filesystem custom type returning denyWrite fails closed with P
   const sb = loadPolicy(dirs.project, false).defaultSandbox();
   assert.throws(() => sb.domain("example.com"), /denyWrite is only valid in sandbox filesystem rules/);
   assert.throws(() => sb.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678"), /denyWrite is only valid in sandbox filesystem rules/);
+});
+
+test("different custom routes on userShell and sandbox.network fail closed in loosening inspection and runtime clamping", async () => {
+  registerType({
+    name: "r2Filter",
+    validateRules(raw) {
+      return { compiled: { action: raw.action }, references: [] };
+    },
+    evaluate(compiled) {
+      return [{ target: compiled.action, specificity: [0] }];
+    },
+    isLooseningGlobal: () => false,
+  });
+
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        r2Filter: { action: "deny" },
+        userShell: "g.r2Filter",
+        sandbox: { network: { "target.example": "g.r2Filter" } },
+      },
+      relaxed: {
+        r2Filter: { action: "allow" },
+        userShell: "relaxed.r2Filter",
+        sandbox: { network: { "target.example": "relaxed.r2Filter" } },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "proj",
+    groups: {
+      proj: {
+        userShell: "relaxed.r2Filter",
+        sandbox: { network: { "target.example": "relaxed.r2Filter" } },
+      },
+    },
+  });
+
+  // Inspection must flag switching from g.r2Filter to relaxed.r2Filter as loosening.
+  const inspection = inspectProjectPolicyLoosening(dirs.project, true);
+  assert.equal(inspection.status, "prompt_required");
+
+  // Unapproved runtime policy clamps userShell and sandbox.network back to global's deny.
+  const clamped = loadPolicy(dirs.project, true);
+  assert.equal(clamped.userShell(), "g.r2Filter");
+  assert.equal(clamped.defaultSandbox().domain("target.example"), "deny");
+
+  // When loosening is explicitly approved, project's relaxed.r2Filter takes effect.
+  const approved = loadPolicy(dirs.project, true, { allowProjectLoosening: true });
+  assert.equal(approved.userShell(), "relaxed.r2Filter");
+  assert.equal(approved.defaultSandbox().domain("target.example"), "allow");
+
+  // Full extension user_bash execution enforces global's deny (not relaxed's allow).
+  const handlers = new Map();
+  const pi = {
+    events: { on() {}, emit() {} },
+    on(event, handler) { handlers.set(event, handler); },
+    registerTool() {},
+    registerCommand() {},
+    getAllTools: () => [],
+    getActiveTools: () => [],
+    setActiveTools() {},
+  };
+  permission(pi);
+  const ctx = {
+    cwd: dirs.project,
+    hasUI: false,
+    mode: "rpc",
+    isProjectTrusted: () => true,
+    ui: { notify() {}, select: async () => undefined, input: async () => undefined },
+  };
+  await handlers.get("session_start")?.({ reason: "startup" }, ctx);
+  await assert.rejects(
+    () => handlers.get("user_bash")?.({ command: "echo hi", cwd: dirs.project, excludeFromContext: false }, ctx),
+    /denied/i,
+  );
+  await handlers.get("session_shutdown")?.({ reason: "quit" }, ctx);
+});
+
+test("evaluateTarget on explicit sandbox preserves referencingGroup namespace even when project config is present", () => {
+  registerReviewer({
+    name: "alt-rev",
+    validateConfig() { return {}; },
+    async review() { return { decision: "allow" }; },
+  });
+  config("global", {
+    defaultGroup: "default",
+    groups: {
+      alt: {
+        reviewerChains: {
+          review: { "alt-rev": {} },
+        },
+        sandbox: {
+          network: { "example.com": "review" },
+          filesystem: { "./target.txt": "review" },
+          unixSockets: { "/tmp/alt.sock": "review" },
+          unauthenticatedSocksProxy: { "127.0.0.1:45678": "review" },
+        },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: {
+          filesystem: { "": "default.sandbox", "./extra": "deny" },
+        },
+      },
+    },
+  });
+
+  for (const trusted of [false, true]) {
+    const policy = loadPolicy(dirs.project, trusted);
+    assert.equal(
+      policy.evaluateTarget("alt.sandbox", { resource: "network", value: "example.com" }, { referencingGroup: "alt" })?.target,
+      "alt.review",
+    );
+    assert.equal(
+      policy.evaluateTarget("alt.sandbox", { resource: "filesystem", value: "./target.txt", access: "read" }, { referencingGroup: "alt" })?.target,
+      "alt.review",
+    );
+    assert.equal(
+      policy.evaluateTarget("alt.sandbox", { resource: "unixSockets", value: "/tmp/alt.sock" }, { referencingGroup: "alt" })?.target,
+      "alt.review",
+    );
+    assert.equal(
+      policy.evaluateTarget("alt.sandbox", { resource: "unauthenticatedSocksProxy", value: "127.0.0.1:45678" }, { referencingGroup: "alt" })?.target,
+      "alt.review",
+    );
+  }
+
+  // Also verify when global defaultGroup sandbox itself resolves bare "review" to default.review.
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        sandbox: { network: "review" },
+      },
+      alt: {
+        reviewerChains: {
+          review: { "alt-rev": {} },
+        },
+        sandbox: {
+          network: { "example.com": "review" },
+        },
+      },
+    },
+  });
+  const clamped = loadPolicy(dirs.project, true);
+  assert.equal(
+    clamped.evaluateTarget("alt.sandbox", { resource: "network", value: "example.com" }, { referencingGroup: "alt" })?.target,
+    "alt.review",
+  );
+});
+
+test("detectProjectPolicyLoosening traverses declared custom-type references to sandboxes", () => {
+  registerType({
+    name: "r6Gate",
+    validateRules(raw) {
+      return { compiled: { onlyHost: raw?.onlyHost }, references: ["restricted.sandbox"] };
+    },
+    evaluate(compiled, input) {
+      if (compiled.onlyHost && input?.value !== compiled.onlyHost) return [];
+      return [{ target: "restricted.sandbox", specificity: [0] }];
+    },
+    isLooseningGlobal: () => false,
+  });
+
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        r6Gate: {},
+        sandbox: { network: { "": "r6Gate" } },
+      },
+      restricted: {
+        sandbox: { network: { "*.example.com": "deny" } },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { network: { "": "r6Gate" } },
+      },
+    },
+  });
+  const initial = getProjectConfigHashes(dirs.project);
+  assert.ok(initial);
+  saveTrustedProjectHashes(dirs.project, initial.hashes);
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "trusted");
+
+  // Dropping the custom-type route in project.sandbox.network loosens *.example.com (deny -> default.review).
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { network: {} },
+      },
+    },
+  });
+  const dropped = inspectProjectPolicyLoosening(dirs.project, true);
+  assert.equal(dropped.status, "prompt_required");
+  assert.deepEqual(getTrustedProjectHashes(dirs.project), initial.hashes);
+
+  // Even when the custom gate is dynamic/opaque and only routes a specific host at runtime,
+  // preserving the gate stays not_loosening while dropping it fails closed (prompt_required).
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        r6Gate: { onlyHost: "secret.example.com" },
+        sandbox: { network: { "": "r6Gate" } },
+      },
+      restricted: {
+        sandbox: { network: { "*.example.com": "deny" } },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { network: { "": "r6Gate", "extra.invalid": "deny" } },
+      },
+    },
+  });
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "not_loosening");
+  const savedAfterTighter = getTrustedProjectHashes(dirs.project);
+  assert.ok(savedAfterTighter);
+
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { network: {} },
+      },
+    },
+  });
+  const droppedDynamic = inspectProjectPolicyLoosening(dirs.project, true);
+  assert.equal(droppedDynamic.status, "prompt_required");
+  assert.deepEqual(getTrustedProjectHashes(dirs.project), savedAfterTighter);
+});
+
+test("detectProjectPolicyLoosening requires preserving the guarded custom route rather than target membership alone", () => {
+  registerType({
+    name: "r7CustomGate",
+    validateRules(raw) {
+      return {
+        compiled: { onlyHost: raw.onlyHost, target: "restricted.sandbox" },
+        references: ["restricted.sandbox"],
+      };
+    },
+    evaluate(compiled, input) {
+      if (input?.value !== compiled.onlyHost) return [];
+      return [{ target: compiled.target, specificity: [0] }];
+    },
+    isLooseningGlobal: () => false,
+  });
+
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        r7CustomGate: { onlyHost: "special.example.com" },
+        sandbox: { network: { "": "r7CustomGate" } },
+      },
+      restricted: {
+        sandbox: { network: { "*.example.com": "deny" } },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { network: { "": "r7CustomGate" } },
+      },
+    },
+  });
+  const initial = getProjectConfigHashes(dirs.project);
+  assert.ok(initial);
+  saveTrustedProjectHashes(dirs.project, initial.hashes);
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "trusted");
+
+  // Preserving the exact fallback custom route with extra tightening stays not_loosening.
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { network: { "": "r7CustomGate", "extra.invalid": "deny" } },
+      },
+    },
+  });
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "not_loosening");
+  const trustedAfterPreserved = getTrustedProjectHashes(dirs.project);
+  assert.ok(trustedAfterPreserved);
+
+  // Routing only an unrelated host to restricted.sandbox still includes restricted.sandbox in the project
+  // graph, but drops the fallback custom route for special.example.com (deny -> default.review).
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { network: { "other.example.com": "restricted.sandbox" } },
+      },
+    },
+  });
+  const narrowed = inspectProjectPolicyLoosening(dirs.project, true);
+  assert.equal(narrowed.status, "prompt_required");
+  assert.notEqual(narrowed.hashUpdated, true);
+  assert.deepEqual(getTrustedProjectHashes(dirs.project), trustedAfterPreserved);
+});
+
+test("detectProjectPolicyLoosening resolves bare custom types in the baseline global referencingGroup", () => {
+  registerType({
+    name: "Gate",
+    validateRules(raw) {
+      return {
+        compiled: { onlyHost: raw.onlyHost, target: raw.target },
+        references: [raw.target],
+      };
+    },
+    evaluate(compiled, input) {
+      if (compiled.onlyHost && input?.value !== compiled.onlyHost) return [];
+      return [{ target: compiled.target, specificity: [0] }];
+    },
+    isLooseningGlobal: () => false,
+  });
+
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        tool: { bash: "outer.sandbox" },
+        Gate: { onlyHost: "special.example.com", target: "restricted.sandbox" },
+      },
+      outer: {
+        Gate: { target: "empty.sandbox" },
+        sandbox: { network: { "": "Gate" } },
+      },
+      restricted: {
+        sandbox: { network: { "*.example.com": "deny" } },
+      },
+      empty: {
+        sandbox: { network: {} },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        tool: { bash: "outer.sandbox" },
+      },
+    },
+  });
+  const initial = getProjectConfigHashes(dirs.project);
+  assert.ok(initial);
+  saveTrustedProjectHashes(dirs.project, initial.hashes);
+
+  // Project switches bash to empty p.sandbox; global baseline resolves bare "Gate" in g (g.Gate -> restricted.sandbox).
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        tool: { bash: "p.sandbox" },
+        sandbox: { network: {} },
+      },
+    },
+  });
+  const inspection = inspectProjectPolicyLoosening(dirs.project, true);
+  assert.equal(inspection.status, "prompt_required");
+  assert.notEqual(inspection.hashUpdated, true);
+  assert.deepEqual(getTrustedProjectHashes(dirs.project), initial.hashes);
+
+  // Runtime policy without project loosening clamps special.example.com to deny.
+  const runtimePolicy = loadPolicy(dirs.project, false);
+  assert.equal(runtimePolicy.sandbox("bash", { command: "true" }).domain("special.example.com"), "deny");
+});
+
+test("detectProjectPolicyLoosening catches superseding project rule alongside preserved custom route", () => {
+  registerType({
+    name: "Gate",
+    validateRules(raw) {
+      return {
+        compiled: { onlyHost: raw.onlyHost, target: "restricted.sandbox" },
+        references: ["restricted.sandbox"],
+      };
+    },
+    evaluate(compiled, input) {
+      if (input?.resource === "network" && input?.value === compiled.onlyHost) {
+        return [{ target: compiled.target, specificity: [0] }];
+      }
+      return [];
+    },
+    isLooseningGlobal: () => false,
+  });
+
+  // Case 1: global has { "": "Gate", "*.example.com": "allow" }, restricted denies *.example.com.
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        Gate: { onlyHost: "special.example.com" },
+        sandbox: { network: { "": "Gate", "*.example.com": "allow" } },
+      },
+      restricted: {
+        sandbox: { network: { "*.example.com": "deny" } },
+      },
+    },
+  });
+
+  // Delegating directly to g.sandbox preserves global origin and stays not_loosening.
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { network: { "": "g.sandbox" } },
+      },
+    },
+  });
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "not_loosening");
+
+  // Preserving { "": "Gate" } without any superseding project rule stays not_loosening.
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { network: { "": "Gate" } },
+      },
+    },
+  });
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "not_loosening");
+  const initialCase1 = getProjectConfigHashes(dirs.project);
+  assert.ok(initialCase1);
+  saveTrustedProjectHashes(dirs.project, initialCase1.hashes);
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "trusted");
+
+  // Adding a project-origin "*.example.com": "allow" alongside "": "Gate" loosens special.example.com (deny -> allow).
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { network: { "": "Gate", "*.example.com": "allow" } },
+      },
+    },
+  });
+  assert.equal(loadPolicy(dirs.project, false).defaultSandbox().domain("special.example.com"), "deny");
+  assert.equal(loadPolicy(dirs.project, true, { allowProjectLoosening: true }).defaultSandbox().domain("special.example.com"), "allow");
+  const loosenedCase1 = inspectProjectPolicyLoosening(dirs.project, true);
+  assert.equal(loosenedCase1.status, "prompt_required");
+  assert.notEqual(loosenedCase1.hashUpdated, true);
+  assert.deepEqual(getTrustedProjectHashes(dirs.project), initialCase1.hashes);
+
+  // Case 2: global has { "": "Gate" } only.
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        Gate: { onlyHost: "special.example.com" },
+        sandbox: { network: { "": "Gate" } },
+      },
+      restricted: {
+        sandbox: { network: { "*.example.com": "deny" } },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { network: { "": "Gate" } },
+      },
+    },
+  });
+  const initialCase2 = getProjectConfigHashes(dirs.project);
+  assert.ok(initialCase2);
+  saveTrustedProjectHashes(dirs.project, initialCase2.hashes);
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "trusted");
+
+  // Tightening with an extra deny stays not_loosening.
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { network: { "": "Gate", "extra.invalid": "deny" } },
+      },
+    },
+  });
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "not_loosening");
+  const trustedCase2 = getTrustedProjectHashes(dirs.project);
+  assert.ok(trustedCase2);
+
+  // Adding "*.example.com": "allow" supersedes the custom route and requires prompting without updating trust.
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { network: { "": "Gate", "*.example.com": "allow" } },
+      },
+    },
+  });
+  const loosenedCase2 = inspectProjectPolicyLoosening(dirs.project, true);
+  assert.equal(loosenedCase2.status, "prompt_required");
+  assert.notEqual(loosenedCase2.hashUpdated, true);
+  assert.deepEqual(getTrustedProjectHashes(dirs.project), trustedCase2);
+});
+
+test("clamped explicit sandbox evaluation resolves global baseline in global namespace", () => {
+  registerType({
+    name: "Gate",
+    validateRules(raw) {
+      return { compiled: raw ?? {}, references: [] };
+    },
+    evaluate() {
+      return [{ target: "deny", specificity: [0] }];
+    },
+    isLooseningGlobal: () => false,
+  });
+
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        Gate: {},
+        sandbox: { network: { "": "Gate" } },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { network: { "example.com": "allow" } },
+      },
+    },
+  });
+
+  const policy = loadPolicy(dirs.project, true);
+  assert.equal(policy.defaultSandbox().domain("example.com"), "deny");
+  assert.equal(policy.defaultSandbox(undefined, { referencingGroup: "p" }).domain("example.com"), "deny");
+  assert.equal(policy.evaluateTarget("p.sandbox", { resource: "network", value: "example.com" })?.target, "deny");
+  assert.equal(policy.sandboxTarget("p.sandbox").domain("example.com"), "deny");
+  assert.equal(policy.sandboxTarget("p.sandbox", undefined, { referencingGroup: "p" }).domain("example.com"), "deny");
+  assert.equal(
+    policy.evaluateTarget("g.sandbox", { resource: "network", value: "example.com" }, { referencingGroup: "p" })?.target,
+    "deny",
+  );
+});
+
+test("detectProjectPolicyLoosening catches superseding rules over custom terminal decisions on network and socks", () => {
+  registerType({
+    name: "Gate",
+    validateRules(raw) {
+      return { compiled: { denyHost: raw.denyHost }, references: [] };
+    },
+    evaluate(compiled, input) {
+      if (input?.resource === "network" && input?.value === compiled.denyHost) {
+        return [{ target: "deny", specificity: [0] }];
+      }
+      return [{ target: "allow", specificity: [0] }];
+    },
+    isLooseningGlobal: () => false,
+  });
+  registerType({
+    name: "SocksGate",
+    validateRules(raw) {
+      return { compiled: { denyEndpoint: raw.denyEndpoint }, references: [] };
+    },
+    evaluate(compiled, input) {
+      if (input?.resource === "unauthenticatedSocksProxy" && input?.value === compiled.denyEndpoint) {
+        return [{ target: "deny", specificity: [0] }];
+      }
+      return [{ target: "allow", specificity: [0] }];
+    },
+    isLooseningGlobal: () => false,
+  });
+
+  // Exact R9 P1-1 reproduction on network: Gate has no references and returns terminal deny for special.example.com.
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        Gate: { denyHost: "special.example.com" },
+        sandbox: { network: { "": "Gate" } },
+      },
+    },
+  });
+
+  // Clean non-loosening cases: preserving Gate, adding deny-only rule, or replacing with unconditional deny.
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { network: { "": "Gate" } },
+      },
+    },
+  });
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "not_loosening");
+
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { network: { "": "Gate", "blocked.example.com": "deny" } },
+      },
+    },
+  });
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "not_loosening");
+
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { network: { "": "deny" } },
+      },
+    },
+  });
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "not_loosening");
+
+  // Approve an earlier tool-only loosening while preserving { "": "Gate" }.
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        tool: { bash: "allow" },
+        sandbox: { network: { "": "Gate" } },
+      },
+    },
+  });
+  const approvedInitial = getProjectConfigHashes(dirs.project);
+  assert.ok(approvedInitial);
+  saveTrustedProjectHashes(dirs.project, approvedInitial.hashes);
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "trusted");
+
+  // Remove the tool loosening and add "*.example.com": "allow" alongside "": "Gate".
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { network: { "": "Gate", "*.example.com": "allow" } },
+      },
+    },
+  });
+  assert.equal(loadPolicy(dirs.project, false).defaultSandbox().domain("special.example.com"), "deny");
+  assert.equal(loadPolicy(dirs.project, true, { allowProjectLoosening: true }).defaultSandbox().domain("special.example.com"), "allow");
+  const loosenedNet = inspectProjectPolicyLoosening(dirs.project, true);
+  assert.equal(loosenedNet.status, "prompt_required");
+  assert.notEqual(loosenedNet.hashUpdated, true);
+  assert.deepEqual(getTrustedProjectHashes(dirs.project), approvedInitial.hashes);
+
+  // Dropping Gate without unconditional deny also requires prompting.
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { network: {} },
+      },
+    },
+  });
+  const droppedNet = inspectProjectPolicyLoosening(dirs.project, true);
+  assert.equal(droppedNet.status, "prompt_required");
+  assert.notEqual(droppedNet.hashUpdated, true);
+  assert.deepEqual(getTrustedProjectHashes(dirs.project), approvedInitial.hashes);
+
+  // Counterpart for unauthenticatedSocksProxy.
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        SocksGate: { denyEndpoint: "127.0.0.1:45678" },
+        sandbox: { unauthenticatedSocksProxy: { "": "SocksGate" } },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { unauthenticatedSocksProxy: { "": "SocksGate" } },
+      },
+    },
+  });
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "not_loosening");
+  const socksInitial = getProjectConfigHashes(dirs.project);
+  assert.ok(socksInitial);
+  saveTrustedProjectHashes(dirs.project, socksInitial.hashes);
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "trusted");
+
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { unauthenticatedSocksProxy: { "": "SocksGate", "127.0.0.1:9999": "deny" } },
+      },
+    },
+  });
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "not_loosening");
+
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { unauthenticatedSocksProxy: { "": "deny" } },
+      },
+    },
+  });
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "not_loosening");
+  const socksTighter = getProjectConfigHashes(dirs.project);
+  assert.ok(socksTighter);
+
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { unauthenticatedSocksProxy: { "": "SocksGate", "127.0.0.1:*": "allow" } },
+      },
+    },
+  });
+  const loosenedSocks = inspectProjectPolicyLoosening(dirs.project, true);
+  assert.equal(loosenedSocks.status, "prompt_required");
+  assert.notEqual(loosenedSocks.hashUpdated, true);
+  assert.deepEqual(getTrustedProjectHashes(dirs.project), socksTighter.hashes);
+
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { unauthenticatedSocksProxy: {} },
+      },
+    },
+  });
+  const droppedSocks = inspectProjectPolicyLoosening(dirs.project, true);
+  assert.equal(droppedSocks.status, "prompt_required");
+  assert.notEqual(droppedSocks.hashUpdated, true);
+  assert.deepEqual(getTrustedProjectHashes(dirs.project), socksTighter.hashes);
+});
+
+test("defaultSandbox and sandboxTarget preserve valid global referencingGroup when clamped", () => {
+  registerReviewer({
+    name: "rejector",
+    validateConfig() { return {}; },
+    async review() { return { decision: "deny", reason: "rejected" }; },
+  });
+
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        reviewerChains: { review: {} },
+        sandbox: { network: "review" },
+      },
+      alt: {
+        reviewerChains: { review: { rejector: {} } },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {},
+    },
+  });
+
+  for (const trusted of [false, true]) {
+    const policy = loadPolicy(dirs.project, trusted);
+    assert.equal(
+      policy.defaultSandbox(undefined, { referencingGroup: "alt" }).domain("example.com"),
+      "alt.review",
+    );
+    assert.equal(
+      policy.sandboxTarget("g.sandbox", undefined, { referencingGroup: "alt" }).domain("example.com"),
+      "alt.review",
+    );
+    assert.equal(
+      policy.evaluateTarget("g.sandbox", { resource: "network", value: "example.com" }, { referencingGroup: "alt" })?.target,
+      "alt.review",
+    );
+  }
+});
+
+test("reviewer-chain-only registered group stays in global namespace without global config", () => {
+  registerReviewer({
+    name: "chainsOnlyRejector",
+    validateConfig() { return {}; },
+    async review() { return { decision: "deny", reason: "rejected" }; },
+  });
+  registerGroup("chainsOnly", {
+    reviewerChains: {
+      review: { chainsOnlyRejector: {} },
+    },
+  });
+
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {},
+    },
+  });
+
+  for (const trusted of [false, true]) {
+    const policy = loadPolicy(dirs.project, trusted);
+    assert.equal(
+      policy.evaluateTarget(
+        "default.sandbox",
+        { resource: "filesystem", value: "/opt/pg-round9-target", access: "write" },
+        { referencingGroup: "chainsOnly" },
+      )?.target,
+      "chainsOnly.review",
+    );
+    assert.equal(
+      policy.defaultSandbox(undefined, { referencingGroup: "chainsOnly" }).path(["/opt/pg-round9-target"], false, "write"),
+      "chainsOnly.review",
+    );
+    assert.equal(
+      policy.sandboxTarget("default.sandbox", undefined, { referencingGroup: "chainsOnly" }).path(["/opt/pg-round9-target"], false, "write"),
+      "chainsOnly.review",
+    );
+  }
+});
+
+test("custom-route preservation catches specificity loss against inherited sandbox groups on network and socks", () => {
+  registerType({
+    name: "Gate",
+    validateRules(raw) {
+      return { compiled: { denyHost: raw.denyHost }, references: [] };
+    },
+    evaluate(compiled, input) {
+      if (input?.resource === "network" && input?.value === compiled.denyHost) {
+        return [{ target: "deny", specificity: [0] }];
+      }
+      return [{ target: "allow", specificity: [0] }];
+    },
+    isLooseningGlobal: () => false,
+  });
+  registerType({
+    name: "SocksGate",
+    validateRules(raw) {
+      return { compiled: { denyEndpoint: raw.denyEndpoint }, references: [] };
+    },
+    evaluate(compiled, input) {
+      if (input?.resource === "unauthenticatedSocksProxy" && input?.value === compiled.denyEndpoint) {
+        return [{ target: "deny", specificity: [0] }];
+      }
+      return [{ target: "allow", specificity: [0] }];
+    },
+    isLooseningGlobal: () => false,
+  });
+
+  // Network reproduction: g routes *.example.com -> Gate and "" -> h.sandbox; h allows *.example.com.
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        Gate: { denyHost: "special.example.com" },
+        sandbox: { network: { "*.example.com": "Gate", "": "h.sandbox" } },
+      },
+      h: {
+        sandbox: { network: { "": "allow", "*.example.com": "allow" } },
+      },
+    },
+  });
+
+  // Clean preserved routes stay not_loosening.
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { network: { "": "g.sandbox" } },
+      },
+    },
+  });
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "not_loosening");
+  const initialNet = getProjectConfigHashes(dirs.project);
+  assert.ok(initialNet);
+  saveTrustedProjectHashes(dirs.project, initialNet.hashes);
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "trusted");
+
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { network: { "*.example.com": "Gate", "": "h.sandbox" } },
+      },
+    },
+  });
+  assert.equal(loadPolicy(dirs.project, true, { allowProjectLoosening: true }).defaultSandbox().domain("special.example.com"), "deny");
+  const cleanPreservedNet = inspectProjectPolicyLoosening(dirs.project, true);
+  assert.equal(cleanPreservedNet.status, "not_loosening");
+
+  // Re-trust { "": "g.sandbox" }, then lower Gate route specificity to "" while routing *.example.com -> h.sandbox.
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { network: { "": "g.sandbox" } },
+      },
+    },
+  });
+  saveTrustedProjectHashes(dirs.project, initialNet.hashes);
+
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { network: { "": "Gate", "*.example.com": "h.sandbox" } },
+      },
+    },
+  });
+  assert.equal(loadPolicy(dirs.project, false).defaultSandbox().domain("special.example.com"), "deny");
+  assert.equal(loadPolicy(dirs.project, true, { allowProjectLoosening: true }).defaultSandbox().domain("special.example.com"), "allow");
+  const loosenedNet = inspectProjectPolicyLoosening(dirs.project, true);
+  assert.equal(loosenedNet.status, "prompt_required");
+  assert.notEqual(loosenedNet.hashUpdated, true);
+  assert.deepEqual(getTrustedProjectHashes(dirs.project), initialNet.hashes);
+
+  // SOCKS reproduction: g routes 127.0.0.1:45* -> SocksGate and "" -> h.sandbox; h allows 127.0.0.1:45*.
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        SocksGate: { denyEndpoint: "127.0.0.1:45678" },
+        sandbox: { unauthenticatedSocksProxy: { "127.0.0.1:45*": "SocksGate", "": "h.sandbox" } },
+      },
+      h: {
+        sandbox: { unauthenticatedSocksProxy: { "": "allow", "127.0.0.1:45*": "allow" } },
+      },
+    },
+  });
+
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { unauthenticatedSocksProxy: { "": "g.sandbox" } },
+      },
+    },
+  });
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "not_loosening");
+  const initialSocks = getProjectConfigHashes(dirs.project);
+  assert.ok(initialSocks);
+  saveTrustedProjectHashes(dirs.project, initialSocks.hashes);
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "trusted");
+
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { unauthenticatedSocksProxy: { "127.0.0.1:45*": "SocksGate", "": "h.sandbox" } },
+      },
+    },
+  });
+  assert.equal(
+    loadPolicy(dirs.project, true, { allowProjectLoosening: true }).defaultSandbox().unauthenticatedSocksEndpointDecision()?.("127.0.0.1:45678").action,
+    "deny",
+  );
+  const cleanPreservedSocks = inspectProjectPolicyLoosening(dirs.project, true);
+  assert.equal(cleanPreservedSocks.status, "not_loosening");
+
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { unauthenticatedSocksProxy: { "": "g.sandbox" } },
+      },
+    },
+  });
+  saveTrustedProjectHashes(dirs.project, initialSocks.hashes);
+
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { unauthenticatedSocksProxy: { "": "SocksGate", "127.0.0.1:45*": "h.sandbox" } },
+      },
+    },
+  });
+  assert.equal(
+    loadPolicy(dirs.project, false).defaultSandbox().unauthenticatedSocksEndpointDecision()?.("127.0.0.1:45678").action,
+    "deny",
+  );
+  assert.equal(
+    loadPolicy(dirs.project, true, { allowProjectLoosening: true }).defaultSandbox().unauthenticatedSocksEndpointDecision()?.("127.0.0.1:45678").action,
+    "allow",
+  );
+  const loosenedSocks = inspectProjectPolicyLoosening(dirs.project, true);
+  assert.equal(loosenedSocks.status, "prompt_required");
+  assert.notEqual(loosenedSocks.hashUpdated, true);
+  assert.deepEqual(getTrustedProjectHashes(dirs.project), initialSocks.hashes);
+});
+
+test("evaluateTarget clamps inherited tool, userShell, and custom targets against global targetName while project-only targets clamp against global default", () => {
+  registerType({
+    name: "CustomType",
+    validateRules(raw) {
+      return { compiled: { action: raw.action }, references: [] };
+    },
+    evaluate(compiled) {
+      return [{ target: compiled.action, specificity: [0] }];
+    },
+    isLooseningGlobal: () => false,
+  });
+
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        tool: { bash: "deny", "**": "ask" },
+        userShell: "deny",
+        CustomType: { action: "deny" },
+      },
+      alt: {
+        tool: { bash: "allow", "**": "ask" },
+        userShell: "allow",
+        CustomType: { action: "allow" },
+      },
+    },
+  });
+
+  // Empty project group p: inherited alt.* targets must evaluate to "allow" (not clamped to g.* "deny").
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {},
+    },
+  });
+  for (const trusted of [false, true]) {
+    const policy = loadPolicy(dirs.project, trusted);
+    assert.equal(policy.evaluateTarget("alt.tool", { tool: "bash", input: {} })?.target, "allow");
+    assert.equal(policy.evaluateTarget("alt.userShell", {})?.target, "allow");
+    assert.equal(policy.evaluateTarget("alt.CustomType", {})?.target, "allow");
+  }
+
+  // Project-only p.* targets not present in global must still clamp against global default g.* ("deny").
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        tool: { bash: "allow", "**": "ask" },
+        userShell: "allow",
+        CustomType: { action: "allow" },
+      },
+    },
+  });
+  const clamped = loadPolicy(dirs.project, true, { allowProjectLoosening: false });
+  assert.equal(clamped.evaluateTarget("alt.tool", { tool: "bash", input: {} })?.target, "allow");
+  assert.equal(clamped.evaluateTarget("alt.userShell", {})?.target, "allow");
+  assert.equal(clamped.evaluateTarget("alt.CustomType", {})?.target, "allow");
+  assert.equal(clamped.evaluateTarget("p.tool", { tool: "bash", input: {} })?.target, "deny");
+  assert.equal(clamped.evaluateTarget("p.userShell", {})?.target, "deny");
+  assert.equal(clamped.evaluateTarget("p.CustomType", {})?.target, "deny");
+});
+
+test("evaluate clamps default custom-type results against globalPolicy including looser reviewer chains and absent project entry", () => {
+  registerReviewer({
+    name: "gateRev",
+    validateConfig(cfg) {
+      return { level: cfg.level ?? 1 };
+    },
+    isLooseningGlobal(projectCfg, globalCfg) {
+      if (!globalCfg) return true;
+      return projectCfg.level > globalCfg.level;
+    },
+    review: () => ({ decision: "fallback" }),
+  });
+
+  registerType({
+    name: "Gate",
+    terminalActions: ["allow", "deny", "ask"],
+    validateRules(raw) {
+      return { compiled: { target: raw.target }, references: [] };
+    },
+    evaluate(compiled) {
+      return [{ target: compiled.target, specificity: [0] }];
+    },
+    isLooseningGlobal(projectCompiled, globalCompiled) {
+      return projectCompiled?.target !== globalCompiled?.target;
+    },
+  });
+
+  // Case 1: Both g.Gate and p.Gate return bare "review", but p.review is looser than g.review.
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        reviewerChains: {
+          review: { gateRev: { level: 1 } },
+        },
+        Gate: { target: "review" },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        reviewerChains: {
+          review: { gateRev: { level: 2 } },
+        },
+        Gate: { target: "review" },
+      },
+    },
+  });
+
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "prompt_required");
+  const clamped = loadPolicy(dirs.project, true, { allowProjectLoosening: false });
+  assert.equal(clamped.evaluateTarget("p.Gate", {})?.target, "g.review");
+  assert.equal(clamped.evaluate("Gate", {})?.target, "g.review");
+
+  const allowed = loadPolicy(dirs.project, true, { allowProjectLoosening: true });
+  assert.equal(allowed.evaluate("Gate", {})?.target, "p.review");
+
+  // Case 2: Project custom target returns no matching candidates (raw fallback "ask")
+  // while global default returns "deny" -> clamping must clamp "ask" to "deny".
+  registerType({
+    name: "FallbackGate",
+    terminalActions: ["allow", "deny", "ask"],
+    validateRules(raw) {
+      return { compiled: { action: raw.action }, references: [] };
+    },
+    evaluate(compiled) {
+      return compiled.action ? [{ target: compiled.action, specificity: [0] }] : [];
+    },
+    isLooseningGlobal: () => false,
+  });
+
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        FallbackGate: { action: "deny" },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        FallbackGate: {},
+      },
+    },
+  });
+
+  assert.equal(loadPolicy(dirs.project, true, { allowProjectLoosening: true }).evaluate("FallbackGate", {})?.target, "ask");
+  assert.equal(loadPolicy(dirs.project, true, { allowProjectLoosening: false }).evaluate("FallbackGate", {})?.target, "deny");
+
+  // Case 3: Project switches defaultGroup to an inherited global group omitting Gate while global Gate returns "deny".
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        Gate: { target: "deny" },
+      },
+      alt: {},
+    },
+  });
+  config("project", {
+    defaultGroup: "alt",
+  });
+
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "prompt_required");
+  assert.throws(
+    () => loadPolicy(dirs.project, true, { allowProjectLoosening: false }),
+    /drops global policy for type "Gate"/,
+  );
+  assert.equal(loadPolicy(dirs.project, true, { allowProjectLoosening: true }).evaluate("Gate", {})?.target, "ask");
+});
+
+test("trust refresh fails closed when switching defaultGroup for custom policy types without isLooseningGlobal", () => {
+  registerType({
+    name: "OpaqueGate",
+    terminalActions: ["allow", "deny", "ask"],
+    validateRules(raw) {
+      return { compiled: { action: raw.action }, references: [] };
+    },
+    evaluate(compiled) {
+      return [{ target: compiled.action, specificity: [0] }];
+    },
+    // Intentionally omits isLooseningGlobal.
+  });
+
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        OpaqueGate: { action: "deny" },
+        tool: { bash: "allow" },
+      },
+      alt: {
+        OpaqueGate: { action: "allow" },
+        tool: { bash: "allow" },
+      },
+      emptyAlt: {
+        tool: { bash: "allow" },
+      },
+    },
+  });
+
+  // Keeping defaultGroup "g" without modifying OpaqueGate is not loosening and trusts cleanly.
+  config("project", { defaultGroup: "g" });
+  const initial = inspectProjectPolicyLoosening(dirs.project, true);
+  assert.equal(initial.status, "not_loosening");
+  saveTrustedProjectHashes(dirs.project, initial.hashes);
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "trusted");
+  assert.equal(loadPolicy(dirs.project, true, { allowProjectLoosening: false }).evaluate("OpaqueGate", {})?.target, "deny");
+
+  // Updating project config while keeping defaultGroup "g" and not defining OpaqueGate stays not_loosening.
+  config("project", {
+    defaultGroup: "g",
+    groups: {
+      p: { tool: { bash: "deny" } },
+    },
+  });
+  const kept = inspectProjectPolicyLoosening(dirs.project, true);
+  assert.equal(kept.status, "not_loosening");
+  assert.equal(kept.hashUpdated, true);
+  const trustedAfterKeep = getTrustedProjectHashes(dirs.project);
+
+  // Switching defaultGroup to "alt" changes OpaqueGate from deny to allow without isLooseningGlobal -> fail closed.
+  config("project", { defaultGroup: "alt" });
+  const switched = inspectProjectPolicyLoosening(dirs.project, true);
+  assert.equal(switched.status, "prompt_required");
+  assert.notEqual(switched.hashUpdated, true);
+  assert.ok(switched.reasons.some((r) => r.includes("OpaqueGate") && r.includes("isLooseningGlobal")));
+  assert.deepEqual(getTrustedProjectHashes(dirs.project), trustedAfterKeep);
+  assert.throws(
+    () => loadPolicy(dirs.project, true, { allowProjectLoosening: false }),
+    (err) => err instanceof ProjectPolicyLooseningError && /does not implement isLooseningGlobal/.test(err.message),
+  );
+  // Explicit approval still allows loading the switched defaultGroup.
+  assert.equal(loadPolicy(dirs.project, true, { allowProjectLoosening: true }).evaluate("OpaqueGate", {})?.target, "allow");
+
+  // Dropping global OpaqueGate via an inherited group omitting it also fails closed.
+  config("project", { defaultGroup: "emptyAlt" });
+  const dropped = inspectProjectPolicyLoosening(dirs.project, true);
+  assert.equal(dropped.status, "prompt_required");
+  assert.notEqual(dropped.hashUpdated, true);
+  assert.deepEqual(getTrustedProjectHashes(dirs.project), trustedAfterKeep);
+  assert.throws(
+    () => loadPolicy(dirs.project, true, { allowProjectLoosening: false }),
+    (err) => err instanceof ProjectPolicyLooseningError && /does not implement isLooseningGlobal/.test(err.message),
+  );
+
+  // Switching defaultGroup to a project-owned group while global defines OpaqueGate fails closed (bare refs could differ).
+  config("project", {
+    defaultGroup: "p",
+    groups: { p: { tool: { bash: "deny" } } },
+  });
+  const projectDefault = inspectProjectPolicyLoosening(dirs.project, true);
+  assert.equal(projectDefault.status, "prompt_required");
+  assert.notEqual(projectDefault.hashUpdated, true);
+  assert.deepEqual(getTrustedProjectHashes(dirs.project), trustedAfterKeep);
+  assert.throws(
+    () => loadPolicy(dirs.project, true, { allowProjectLoosening: false }),
+    (err) => err instanceof ProjectPolicyLooseningError && /does not implement isLooseningGlobal/.test(err.message),
+  );
+
+  // When neither global nor project configures OpaqueGate, unrelated project changes are NOT flagged.
+  config("global", {
+    defaultGroup: "g",
+    groups: { g: { tool: { bash: "allow" } } },
+  });
+  config("project", {
+    defaultGroup: "p",
+    groups: { p: { tool: { bash: "deny" } } },
+  });
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "not_loosening");
+  assert.equal(loadPolicy(dirs.project, true, { allowProjectLoosening: false })("bash", { command: "echo hi" }), "deny");
+});
+
+test("custom-routed operator shells preserve project sandbox tightening in userShellSandbox and user_bash", async (t) => {
+  registerType({
+    name: "ShellGate",
+    terminalActions: ["allow", "deny", "ask"],
+    validateRules(raw) {
+      return { compiled: { target: raw.target }, references: [raw.target] };
+    },
+    evaluate(compiled) {
+      return [{ target: compiled.target, specificity: [0] }];
+    },
+    isLooseningGlobal: () => false,
+  });
+
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        ShellGate: { target: "g.sandbox" },
+        userShell: "g.ShellGate",
+        sandbox: {
+          filesystem: { "./**": "allow" },
+          network: { "allowed.example": "allow", "": "deny" },
+        },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        userShell: "allow",
+        sandbox: {
+          filesystem: { "": "g.sandbox", "./secret.txt": "deny" },
+          network: { "": "g.sandbox", "allowed.example": "deny" },
+        },
+      },
+    },
+  });
+
+  const secretPath = join(dirs.project, "secret.txt");
+  const okPath = join(dirs.project, "ok.txt");
+  const clamped = loadPolicy(dirs.project, true, { allowProjectLoosening: false });
+  assert.equal(clamped.userShell(), "g.ShellGate");
+  assert.equal(clamped.userShellSandbox().path([secretPath], false, "read"), "deny");
+  assert.equal(clamped.userShellSandbox(undefined, "g.sandbox").path([secretPath], false, "read"), "deny");
+  assert.equal(clamped.userShellSandbox(undefined, "g.sandbox").path([okPath], false, "read"), "allow");
+  assert.equal(clamped.userShellSandbox(undefined, "g.sandbox").domain("allowed.example"), "deny");
+
+  // Stub sandboxedBash so user_bash is verified without running sandbox-exec.
+  const permissionURL = new URL(`../extensions/permission.ts?fixture=${randomUUID()}`, import.meta.url).href;
+  const runtimeURL = new URL("../extensions/sandbox-runtime.ts", import.meta.url).href;
+  const captured = [];
+  const source = `export * from ${JSON.stringify(runtimeURL)};
+    let sink;
+    export function setSink(fn) { sink = fn; }
+    export function sandboxedBash(rules, grants, ask, session, shell, platform, options) {
+      sink({ rules, grants, ask, session, shell, platform, options });
+      return { async exec(_command, cwd) { await options.beforeLaunch(cwd); return { exitCode: 0 }; } };
+    }`;
+  const fixtureURL = `data:text/javascript,${encodeURIComponent(source + `\n// ${permissionURL}`)}`;
+  const { setSink } = await import(fixtureURL);
+  setSink((entry) => captured.push(entry));
+  const hook = registerHooks({
+    resolve(specifier, context, next) {
+      if (context.parentURL === permissionURL && specifier === "./sandbox-runtime.ts") {
+        return { url: fixtureURL, shortCircuit: true };
+      }
+      return next(specifier, context);
+    },
+  });
+  let stubbedPermission;
+  try {
+    stubbedPermission = (await import(permissionURL)).default;
+  } finally {
+    hook.deregister();
+  }
+
+  const handlers = new Map();
+  stubbedPermission({
+    events: { on() {}, emit() {} },
+    on(event, handler) { handlers.set(event, handler); },
+    registerTool() {},
+    registerCommand() {},
+    registerToolRenderer() {},
+    getAllTools: () => [],
+    getActiveTools: () => [],
+    setActiveTools() {},
+  });
+  const ctx = {
+    cwd: dirs.project,
+    hasUI: false,
+    mode: "rpc",
+    isProjectTrusted: () => true,
+    ui: { notify() {}, select: async () => undefined, input: async () => undefined },
+  };
+  await handlers.get("session_start")?.({ reason: "startup" }, ctx);
+  t.after(async () => {
+    await handlers.get("session_shutdown")?.({ reason: "quit" }, ctx);
+  });
+
+  const shellResult = await handlers.get("user_bash")?.({ command: "cat secret.txt", cwd: dirs.project, excludeFromContext: false }, ctx);
+  assert.ok(shellResult && typeof shellResult.operations?.exec === "function");
+  assert.equal(captured.length, 1);
+  assert.equal(captured[0].rules.path([secretPath], false, "read"), "deny");
+  assert.equal(captured[0].rules.path([okPath], false, "read"), "allow");
+  await captured[0].options.beforeLaunch(dirs.project);
+  assert.equal(await captured[0].ask("allowed.example", new AbortController().signal), false);
+});
+
+test("custom-route descendants directly reachable in project are not exempted from competing-route checks on network and socks", () => {
+  registerType({
+    name: "Gate",
+    validateRules(raw) {
+      return { compiled: { denyHost: raw.denyHost, target: raw.target }, references: [raw.target] };
+    },
+    evaluate(compiled, input) {
+      if (input?.resource === "network" && input?.value === compiled.denyHost) {
+        return [{ target: "deny", specificity: [0] }];
+      }
+      return [{ target: compiled.target, specificity: [0] }];
+    },
+    isLooseningGlobal: () => false,
+  });
+  registerType({
+    name: "SocksGate",
+    validateRules(raw) {
+      return { compiled: { denyEndpoint: raw.denyEndpoint, target: raw.target }, references: [raw.target] };
+    },
+    evaluate(compiled, input) {
+      if (input?.resource === "unauthenticatedSocksProxy" && input?.value === compiled.denyEndpoint) {
+        return [{ target: "deny", specificity: [0] }];
+      }
+      return [{ target: compiled.target, specificity: [0] }];
+    },
+    isLooseningGlobal: () => false,
+  });
+
+  // Network: Gate returns deny for special.example.com and h.sandbox otherwise; h.sandbox allows *.example.com.
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        Gate: { denyHost: "special.example.com", target: "h.sandbox" },
+        sandbox: { network: { "": "Gate" } },
+      },
+      h: {
+        sandbox: { network: { "*.example.com": "allow" } },
+      },
+    },
+  });
+
+  // Project delegating solely to g.sandbox keeps h.sandbox unreachable directly -> not_loosening.
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { network: { "": "g.sandbox" } },
+      },
+    },
+  });
+  assert.equal(loadPolicy(dirs.project, true, { allowProjectLoosening: true }).defaultSandbox().domain("special.example.com"), "deny");
+  const initialNet = inspectProjectPolicyLoosening(dirs.project, true);
+  assert.equal(initialNet.status, "not_loosening");
+  saveTrustedProjectHashes(dirs.project, initialNet.hashes);
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "trusted");
+
+  // Adding a direct "*.example.com": "h.sandbox" bypasses Gate for special.example.com (deny -> allow).
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { network: { "": "g.sandbox", "*.example.com": "h.sandbox" } },
+      },
+    },
+  });
+  assert.equal(loadPolicy(dirs.project, false).defaultSandbox().domain("special.example.com"), "deny");
+  assert.equal(loadPolicy(dirs.project, true, { allowProjectLoosening: true }).defaultSandbox().domain("special.example.com"), "allow");
+  const loosenedNet = inspectProjectPolicyLoosening(dirs.project, true);
+  assert.equal(loosenedNet.status, "prompt_required");
+  assert.notEqual(loosenedNet.hashUpdated, true);
+  assert.deepEqual(getTrustedProjectHashes(dirs.project), initialNet.hashes);
+
+  // SOCKS: SocksGate returns deny for 127.0.0.1:45678 and h.sandbox otherwise; h.sandbox allows 127.0.0.1:45*.
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        SocksGate: { denyEndpoint: "127.0.0.1:45678", target: "h.sandbox" },
+        sandbox: { unauthenticatedSocksProxy: { "": "SocksGate" } },
+      },
+      h: {
+        sandbox: { unauthenticatedSocksProxy: { "127.0.0.1:45*": "allow" } },
+      },
+    },
+  });
+
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { unauthenticatedSocksProxy: { "": "g.sandbox" } },
+      },
+    },
+  });
+  assert.equal(
+    loadPolicy(dirs.project, true, { allowProjectLoosening: true }).defaultSandbox().unauthenticatedSocksEndpointDecision()?.("127.0.0.1:45678").action,
+    "deny",
+  );
+  const initialSocks = inspectProjectPolicyLoosening(dirs.project, true);
+  assert.equal(initialSocks.status, "not_loosening");
+  saveTrustedProjectHashes(dirs.project, initialSocks.hashes);
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "trusted");
+
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: { unauthenticatedSocksProxy: { "": "g.sandbox", "127.0.0.1:45*": "h.sandbox" } },
+      },
+    },
+  });
+  assert.equal(
+    loadPolicy(dirs.project, false).defaultSandbox().unauthenticatedSocksEndpointDecision()?.("127.0.0.1:45678").action,
+    "deny",
+  );
+  assert.equal(
+    loadPolicy(dirs.project, true, { allowProjectLoosening: true }).defaultSandbox().unauthenticatedSocksEndpointDecision()?.("127.0.0.1:45678").action,
+    "allow",
+  );
+  const loosenedSocks = inspectProjectPolicyLoosening(dirs.project, true);
+  assert.equal(loosenedSocks.status, "prompt_required");
+  assert.notEqual(loosenedSocks.hashUpdated, true);
+  assert.deepEqual(getTrustedProjectHashes(dirs.project), initialSocks.hashes);
+});
+
+test("registerType rejects custom terminal actions and supports built-in allowRead and denyWrite with evaluation and clamping", () => {
+  for (const badTerminalActions of [["full", "redacted"], ["custom"], [""], [123], "allow"]) {
+    assert.throws(
+      () => registerType({
+        name: "BadTerminal",
+        terminalActions: badTerminalActions,
+        validateRules(raw) {
+          return { compiled: raw, references: [] };
+        },
+        evaluate() {
+          return [];
+        },
+      }),
+      /terminalActions/,
+    );
+  }
+  assert.equal(listTypes().has("BadTerminal"), false);
+
+  const defaultChecks = {};
+  registerType({
+    name: "DefaultTerminals",
+    validateRules(raw, ctx) {
+      defaultChecks.allow = ctx.isTerminalAction("allow");
+      defaultChecks.deny = ctx.isTerminalAction("deny");
+      defaultChecks.ask = ctx.isTerminalAction("ask");
+      defaultChecks.allowRead = ctx.isTerminalAction("allowRead");
+      defaultChecks.denyWrite = ctx.isTerminalAction("denyWrite");
+      return { compiled: raw, references: [] };
+    },
+    evaluate(compiled) {
+      return [{ target: compiled.action, specificity: [0] }];
+    },
+  });
+
+  const readOnlyChecks = {};
+  const rank = (action) => ({ deny: 0, ask: 1, denyWrite: 2, allowRead: 3, allow: 4 }[action] ?? 5);
+  registerType({
+    name: "AccessMode",
+    terminalActions: ["allow", "deny", "ask", "allowRead", "denyWrite"],
+    validateRules(raw, ctx) {
+      readOnlyChecks.allow = ctx.isTerminalAction("allow");
+      readOnlyChecks.deny = ctx.isTerminalAction("deny");
+      readOnlyChecks.ask = ctx.isTerminalAction("ask");
+      readOnlyChecks.allowRead = ctx.isTerminalAction("allowRead");
+      readOnlyChecks.denyWrite = ctx.isTerminalAction("denyWrite");
+      const actions = Array.isArray(raw.actions) ? raw.actions : [raw.action];
+      for (const action of actions) {
+        if (!ctx.isTerminalAction(action)) {
+          throw new Error(`unexpected non-terminal action ${action}`);
+        }
+      }
+      return { compiled: { actions }, references: [] };
+    },
+    evaluate(compiled) {
+      return compiled.actions.map((action) => ({ target: action, specificity: [0] }));
+    },
+    isLooseningGlobal(projectCompiled, globalCompiled) {
+      if (!globalCompiled) return true;
+      const projRank = Math.min(...projectCompiled.actions.map(rank));
+      const globRank = Math.min(...globalCompiled.actions.map(rank));
+      return projRank > globRank;
+    },
+  });
+
+  // Verify default vs explicit allowRead/denyWrite recognition and equal-specificity tie-breaking.
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        DefaultTerminals: { action: "allow" },
+        AccessMode: { actions: ["allow", "allowRead"] },
+      },
+      tieDenyWrite: {
+        AccessMode: { actions: ["allow", "allowRead", "denyWrite"] },
+      },
+      tieDeny: {
+        AccessMode: { actions: ["denyWrite", "allowRead", "deny"] },
+      },
+    },
+  });
+  const basePolicy = loadPolicy(dirs.project, false);
+  assert.deepEqual(defaultChecks, {
+    allow: true,
+    deny: true,
+    ask: true,
+    allowRead: false,
+    denyWrite: false,
+  });
+  assert.deepEqual(readOnlyChecks, {
+    allow: true,
+    deny: true,
+    ask: true,
+    allowRead: true,
+    denyWrite: true,
+  });
+  assert.deepEqual(
+    { target: basePolicy.evaluate("AccessMode", {})?.target, isTerminal: basePolicy.evaluate("AccessMode", {})?.isTerminal },
+    { target: "allowRead", isTerminal: true },
+  );
+  assert.deepEqual(
+    { target: basePolicy.evaluateTarget("tieDenyWrite.AccessMode", {})?.target, isTerminal: basePolicy.evaluateTarget("tieDenyWrite.AccessMode", {})?.isTerminal },
+    { target: "denyWrite", isTerminal: true },
+  );
+  assert.deepEqual(
+    { target: basePolicy.evaluateTarget("tieDeny.AccessMode", {})?.target, isTerminal: basePolicy.evaluateTarget("tieDeny.AccessMode", {})?.isTerminal },
+    { target: "deny", isTerminal: true },
+  );
+
+  // Tightening: global allow -> project denyWrite / allowRead is preserved under unapproved clamping.
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: { AccessMode: { action: "allow" } },
+    },
+  });
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: { AccessMode: { action: "denyWrite" } },
+      pRead: { AccessMode: { action: "allowRead" } },
+    },
+  });
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "not_loosening");
+  const clampedTight = loadPolicy(dirs.project, true, { allowProjectLoosening: false });
+  assert.equal(clampedTight.evaluate("AccessMode", {})?.target, "denyWrite");
+  assert.equal(clampedTight.evaluateTarget("p.AccessMode", {})?.target, "denyWrite");
+  assert.equal(clampedTight.evaluateTarget("pRead.AccessMode", {})?.target, "allowRead");
+
+  // Loosening: global denyWrite -> project allowRead or allow is rejected unless approved; global deny beats denyWrite/allowRead.
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: { AccessMode: { action: "denyWrite" } },
+    },
+  });
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: { AccessMode: { action: "allowRead" } },
+    },
+  });
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "prompt_required");
+  assert.throws(
+    () => loadPolicy(dirs.project, true, { allowProjectLoosening: false }),
+    (err) => err instanceof ProjectPolicyLooseningError && /loosens global policy for type "AccessMode"/.test(err.message),
+  );
+  assert.equal(loadPolicy(dirs.project, false).evaluate("AccessMode", {})?.target, "denyWrite");
+  assert.equal(loadPolicy(dirs.project, true, { allowProjectLoosening: true }).evaluate("AccessMode", {})?.target, "allowRead");
+
+  // Runtime clamping also clamps denyWrite/allowRead against a stricter global deny even if isLooseningGlobal returns false.
+  registerType({
+    name: "ClampedAccess",
+    terminalActions: ["allow", "deny", "ask", "allowRead", "denyWrite"],
+    validateRules(raw) {
+      return { compiled: { action: raw.action }, references: [] };
+    },
+    evaluate(compiled) {
+      return [{ target: compiled.action, specificity: [0] }];
+    },
+    isLooseningGlobal: () => false,
+  });
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: { ClampedAccess: { action: "deny" } },
+    },
+  });
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: { ClampedAccess: { action: "denyWrite" } },
+      pRead: { ClampedAccess: { action: "allowRead" } },
+    },
+  });
+  const clampedRuntime = loadPolicy(dirs.project, true, { allowProjectLoosening: false });
+  assert.equal(clampedRuntime.evaluate("ClampedAccess", {})?.target, "deny");
+  assert.equal(clampedRuntime.evaluateTarget("p.ClampedAccess", {})?.target, "deny");
+  assert.equal(clampedRuntime.evaluateTarget("pRead.ClampedAccess", {})?.target, "deny");
+});
+
+test("valid late registrations succeed after startup global-only fallback on unapproved project loosening", (t) => {
+  const rank = (mode) => (mode === "deny" ? 0 : 1);
+  registerType({
+    name: "CheckMode",
+    terminalActions: ["allow", "deny"],
+    validateRules(raw) {
+      return { compiled: { mode: raw.mode }, references: [] };
+    },
+    evaluate(compiled) {
+      return [{ target: compiled.mode, specificity: [0] }];
+    },
+    isLooseningGlobal(projectCompiled, globalCompiled) {
+      if (!globalCompiled) return true;
+      return rank(projectCompiled.mode) > rank(globalCompiled.mode);
+    },
+  });
+
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        CheckMode: { mode: "deny" },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        CheckMode: { mode: "allow" },
+      },
+    },
+  });
+
+  const hooks = new Map();
+  const eventListeners = new Map();
+  const events = {
+    on(name, fn) {
+      if (!eventListeners.has(name)) eventListeners.set(name, []);
+      eventListeners.get(name).push(fn);
+    },
+    emit(name, payload) {
+      for (const fn of eventListeners.get(name) ?? []) fn(payload);
+    },
+  };
+  permission({
+    events,
+    on(name, fn) {
+      if (!hooks.has(name)) hooks.set(name, []);
+      hooks.get(name).push(fn);
+    },
+    registerCommand() {},
+    registerToolRenderer() {},
+    registerTool() {},
+    getAllTools: () => [],
+    getActiveTools: () => [],
+    setActiveTools() {},
+  });
+
+  const ctx = {
+    cwd: dirs.project,
+    hasUI: false,
+    ui: { notify() {} },
+    isProjectTrusted: () => true,
+  };
+  for (const fn of hooks.get("session_start") ?? []) fn({ reason: "startup" }, ctx);
+  t.after(() => {
+    for (const fn of hooks.get("session_shutdown") ?? []) fn({ reason: "exit" }, ctx);
+  });
+
+  // Startup without approving loosening falls back to global-only group "g".
+  assert.equal(getActivePolicy()?.defaultGroup, "g");
+  assert.equal(getActivePolicy()?.evaluate("CheckMode", {})?.target, "deny");
+
+  // An unrelated valid late registration must succeed, keep "late" registered, and stay global-only without loosening.
+  events.emit("pi-permission-groups:register", {
+    groups: {
+      late: {
+        tool: { status: "deny" },
+      },
+    },
+  });
+  assert.equal(listGroups().has("late"), true);
+  assert.equal(getActivePolicy()?.defaultGroup, "g");
+  assert.equal(getActivePolicy()?.evaluate("CheckMode", {})?.target, "deny");
+  assert.equal(getActivePolicy()?.evaluateTarget("late.tool", { tool: "status", input: {} })?.target, "deny");
+
+  // Invalid late registration still throws and rolls back cleanly.
+  assert.throws(
+    () => events.emit("pi-permission-groups:register", {
+      groups: {
+        badLate: {
+          tool: { status: "missing.target" },
+        },
+      },
+    }),
+    /unknown policy target "missing\.target"/,
+  );
+  assert.equal(listGroups().has("badLate"), false);
+  assert.equal(listGroups().has("late"), true);
+  assert.equal(getActivePolicy()?.defaultGroup, "g");
+  assert.equal(getActivePolicy()?.evaluate("CheckMode", {})?.target, "deny");
+});
+
+test("empty project config preserves inherited custom-routed userShell sandbox confinement", () => {
+  registerType({
+    name: "ShellRoute",
+    terminalActions: ["allow", "deny", "ask"],
+    validateRules(raw) {
+      return { compiled: { target: raw.target }, references: [raw.target] };
+    },
+    evaluate(compiled) {
+      return [{ target: compiled.target, specificity: [0] }];
+    },
+    isLooseningGlobal: () => false,
+  });
+
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        ShellRoute: { target: "alt.sandbox" },
+        userShell: "g.ShellRoute",
+        sandbox: {
+          network: { "": "deny" },
+        },
+      },
+      alt: {
+        sandbox: {
+          network: { "example.com": "allow", "": "deny" },
+        },
+      },
+    },
+  });
+  config("project", {});
+
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "not_loosening");
+  const clamped = loadPolicy(dirs.project, true, { allowProjectLoosening: false });
+  assert.equal(clamped.userShell(), "g.ShellRoute");
+  assert.equal(clamped.userShellSandbox(undefined, "alt.sandbox").domain("example.com"), "allow");
+});
+
+test("registerGroup, registerGroups, and registerType reject reserved denyWrite name without poisoning loadPolicy", () => {
+  assert.throws(
+    () => registerGroup("denyWrite", {}),
+    /groups\.denyWrite: "denyWrite" is reserved and cannot be declared as a group/,
+  );
+  assert.throws(
+    () => registerGroups({ validGroup: {}, denyWrite: {} }),
+    /groups\.denyWrite: "denyWrite" is reserved and cannot be declared as a group/,
+  );
+  assert.throws(
+    () => registerGroup("customGroup", { denyWrite: {} }),
+    /groups\.customGroup\.denyWrite: reserved key cannot be a policy type name/,
+  );
+  assert.throws(
+    () => registerType(createPrefixType("denyWrite")),
+    /policy type "denyWrite": reserved key cannot be a policy type name/,
+  );
+
+  assert.equal(listGroups().has("denyWrite"), false);
+  assert.equal(listGroups().has("validGroup"), false);
+  assert.equal(listGroups().has("customGroup"), false);
+  assert.equal(listTypes().has("denyWrite"), false);
+
+  const policy = loadPolicy(dirs.project, false);
+  assert.equal(policy.defaultGroup, "default");
+});
+
+test("non-boolean isLooseningGlobal return value fails closed during inspection without refreshing trust", () => {
+  registerType({
+    name: "probe",
+    terminalActions: ["allow", "deny", "ask"],
+    validateRules(raw) {
+      return { compiled: { action: raw.action }, references: [] };
+    },
+    evaluate(compiled) {
+      return [{ target: compiled.action, specificity: [0] }];
+    },
+    isLooseningGlobal() {
+      return undefined;
+    },
+  });
+
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        probe: { action: "deny" },
+        tool: { bash: "allow" },
+      },
+      alt: {
+        probe: { action: "allow" },
+        tool: { bash: "allow" },
+      },
+    },
+  });
+
+  config("project", { defaultGroup: "g" });
+  const initial = inspectProjectPolicyLoosening(dirs.project, true);
+  assert.equal(initial.status, "not_loosening");
+  saveTrustedProjectHashes(dirs.project, initial.hashes);
+  const trustedBefore = getTrustedProjectHashes(dirs.project);
+  assert.ok(trustedBefore);
+
+  // Switching defaultGroup to "alt" invokes probe.isLooseningGlobal -> undefined must NOT refresh trust or allow loading.
+  config("project", { defaultGroup: "alt" });
+  assert.throws(
+    () => inspectProjectPolicyLoosening(dirs.project, true),
+    /policy type "probe"\.isLooseningGlobal must return a boolean/,
+  );
+  assert.deepEqual(getTrustedProjectHashes(dirs.project), trustedBefore);
+  assert.throws(
+    () => loadPolicy(dirs.project, true, { allowProjectLoosening: false }),
+    /policy type "probe"\.isLooseningGlobal must return a boolean/,
+  );
+  assert.throws(
+    () => loadPolicy(dirs.project, true, { allowProjectLoosening: true }),
+    /policy type "probe"\.isLooseningGlobal must return a boolean/,
+  );
+
+  // Defining probe in a project group also fails closed on non-boolean isLooseningGlobal.
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        probe: { action: "allow" },
+      },
+    },
+  });
+  assert.throws(
+    () => inspectProjectPolicyLoosening(dirs.project, true),
+    /policy type "probe"\.isLooseningGlobal must return a boolean/,
+  );
+  assert.deepEqual(getTrustedProjectHashes(dirs.project), trustedBefore);
 });

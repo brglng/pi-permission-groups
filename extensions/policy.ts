@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import fs, { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, posix, resolve as resolvePath, sep } from "node:path";
 import defaultConfig from "./default-config.json" with { type: "json" };
@@ -24,17 +24,22 @@ import {
   expandHome,
   filesystemPaths,
   filesystemPattern,
+  globMayMatchPathOrDescendant,
   isSandboxGlob,
   isWithin,
+  literalFilesystemPath,
   matchesDomain,
   nativePathMatcher,
   nativePathSpelling,
   nativePathVariants,
+  networkProbeHosts,
+  samplesFromGlob,
   sandboxFilesystemPattern,
   sandboxGlobBase,
   sandboxGlobMatcher,
   unaliasedPath,
   unaliasedRegularFile,
+  unixSocketSamples,
 } from "./sandbox-policy.ts";
 
 const actions = ["allow", "deny", "ask"] as const;
@@ -174,13 +179,13 @@ const commandTools = new Set(["bash", "powershell"]);
 const sandboxTools = new Set([...fileTools, ...searchTools, ...commandTools]);
 const environmentName = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const configPath = ["config", "permission-groups.json"];
-const legacyConfigPath = ["extensions", "pi-permission-groups", "config.json"];
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 const environmentVariablePattern = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/;
+const filesystemEnvPrefixPattern = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}(\/.*)?$/;
 const socksEndpointVariable = "PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT";
 const socksEndpointVariablePattern = "${" + socksEndpointVariable + "}";
 const socksLoopback = "127.0.0.1";
@@ -207,6 +212,68 @@ function socksEndpointPattern(pattern: string): string | undefined {
     }
     if (sandboxGlobMatcher(host, { platform: "linux" }).test(socksLoopback)) return normalized;
   } catch { return; }
+}
+
+function expandSandboxFilesystemEnvPattern(
+  pattern: string,
+  location: string,
+  allowedEnvironmentVariables: ReadonlySet<string>,
+): string {
+  const match = filesystemEnvPrefixPattern.exec(pattern);
+  if (!match) invalid(location, resourcePatternError("filesystem", pattern));
+  const [, varName, suffix = ""] = match;
+  if (!allowedEnvironmentVariables.has(varName)) {
+    invalid(location, `environment variable ${varName} is not allowed in sandbox.filesystem rules`);
+  }
+  if (suffix && /[\x00-\x1f\x7f\\{}()]|\$\{|(?:^|\/)\.\.(?:\/|$)/.test(suffix)) {
+    invalid(location, resourcePatternError("filesystem", pattern));
+  }
+  const rawValue = process.env[varName] ?? "";
+  if (!rawValue) invalid(location, `environment variable ${varName} is unset or empty`);
+  if (/[\x00-\x1f\x7f]/.test(rawValue)) invalid(location, `environment variable ${varName} contains control characters`);
+  const expandedBase = expandHome(rawValue).split(sep).join("/");
+  if (/[\\*?\[\]{}()]|\$\{|(?:^|\/)\.\.(?:\/|$)/.test(expandedBase)) {
+    invalid(location, `environment variable ${varName} contains invalid filesystem path characters`);
+  }
+  const combined = expandedBase.endsWith("/") && suffix.startsWith("/")
+    ? expandedBase + suffix.slice(1)
+    : expandedBase + suffix;
+  const normalized = sandboxFilesystemPattern(combined);
+  if (normalized === undefined) invalid(location, resourcePatternError("filesystem", pattern));
+  return normalized;
+}
+
+function resolveRelocationEnvDir(varName: string): string | undefined {
+  if (varName !== "PI_CODING_AGENT_DIR") return undefined;
+  const rawValue = process.env[varName];
+  if (!rawValue) return undefined;
+  return expandHome(rawValue);
+}
+
+function resolveOptionalBuiltinFilesystemPattern(pattern: string): string | undefined {
+  const match = filesystemEnvPrefixPattern.exec(pattern);
+  if (!match) return undefined;
+  const [, varName, suffix = ""] = match;
+  const baseInput = resolveRelocationEnvDir(varName);
+  if (baseInput === undefined) return undefined;
+  if (/[\x00-\x1f\x7f]/.test(baseInput) || (process.platform !== "win32" && baseInput.includes("\\"))) {
+    throw new PolicyConfigurationError(
+      `Cannot safely protect relocated policy path from environment variable ${varName}: contains unsupported control or backslash characters`,
+    );
+  }
+  // Match userAgentDir() / trustedProjectsStatePath(): expand leading ~ for PI_CODING_AGENT_DIR,
+  // preserve meaningful path whitespace, and resolve relative relocation paths against process.cwd().
+  const absBase = resolvePath(process.cwd(), baseInput).split(sep).join("/");
+  const combined = absBase.endsWith("/") && suffix.startsWith("/")
+    ? absBase + suffix.slice(1)
+    : absBase + suffix;
+  const normalized = literalFilesystemPath(combined);
+  if (normalized === undefined) {
+    throw new PolicyConfigurationError(
+      `Cannot safely protect relocated policy path from environment variable ${varName}: unsupported path ${JSON.stringify(combined)}`,
+    );
+  }
+  return normalized;
 }
 
 function resourcePattern(kind: Resource, pattern: string) {
@@ -568,6 +635,7 @@ function parseTypedPolicy(
             const variable = environmentVariablePattern.exec(pattern)?.[1];
             const socketVariable = shipped && targetId === `${defaultConfig.defaultGroup}.sandbox` && kind === "unixSockets" ? variable : undefined;
             const socksVariable = kind === "unauthenticatedSocksProxy" ? variable : undefined;
+            const fsEnvMatch = kind === "filesystem" ? filesystemEnvPrefixPattern.exec(pattern) : null;
             if (socketVariable && !allowedEnvironmentVariables.has(socketVariable)) {
               invalid(at, `environment variable ${socketVariable} is not allowed for optional socket rules`);
             }
@@ -575,7 +643,23 @@ function parseTypedPolicy(
               invalid(at, `runtime endpoint variable ${socksVariable} is not allowed for unauthenticatedSocksProxy rules`);
             }
             const optionalSocket = socketVariable !== undefined;
-            const normalized = optionalSocket || socksVariable ? pattern : resourcePattern(kind, pattern);
+            let normalized: string | undefined;
+            if (fsEnvMatch) {
+              const [, fsVarName, fsSuffix = ""] = fsEnvMatch;
+              if (!allowedEnvironmentVariables.has(fsVarName)) {
+                invalid(at, `environment variable ${fsVarName} is not allowed in sandbox.filesystem rules`);
+              }
+              if (fsSuffix && /[\x00-\x1f\x7f\\{}()]|\$\{|(?:^|\/)\.\.(?:\/|$)/.test(fsSuffix)) {
+                invalid(at, resourcePatternError(kind, pattern));
+              }
+              if (shipped && targetId === `${defaultConfig.defaultGroup}.sandbox`) {
+                normalized = pattern;
+              } else {
+                normalized = expandSandboxFilesystemEnvPattern(pattern, at, allowedEnvironmentVariables);
+              }
+            } else {
+              normalized = optionalSocket || socksVariable ? pattern : resourcePattern(kind, pattern);
+            }
             if (normalized === undefined) invalid(at, resourcePatternError(kind, pattern));
             const error = optionalSocket ? undefined : resourceActionError(kind, normalized, destination);
             if (error) invalid(at, error);
@@ -1170,7 +1254,6 @@ function assertProjectDefaultGroupCustomTypesAllowed(
   registryTypes: ReadonlyMap<string, PolicyTypeDefinition<any, any>>,
   allowLoosening: boolean,
 ): void {
-  if (allowLoosening) return;
   const location = "config.defaultGroup";
   for (const [typeName, typeDef] of registryTypes) {
     const globalCandidate = inherited.defaultGroup ? `${inherited.defaultGroup}.${typeName}` : undefined;
@@ -1187,18 +1270,23 @@ function assertProjectDefaultGroupCustomTypesAllowed(
           : (typeDef.defaultTarget && groups.get(typeDef.defaultTarget)?.type === typeName
               ? typeDef.defaultTarget
               : undefined));
+    if (typeof typeDef.isLooseningGlobal !== "function") {
+      if (!allowLoosening && (projectTarget !== globalTarget || (projectTarget !== undefined && defaultGroup !== inherited.defaultGroup))) {
+        throw new ProjectPolicyLooseningError(
+          `${location}: policy type ${JSON.stringify(typeName)} does not implement isLooseningGlobal; project defaultGroup cannot change its effective target`,
+        );
+      }
+      continue;
+    }
     if (projectTarget === globalTarget) continue;
     if (projectTarget && projectCompiledTargets.has(projectTarget)) continue;
     if (projectTarget === undefined) {
-      throw new ProjectPolicyLooseningError(
-        `${location}: project defaultGroup ${JSON.stringify(defaultGroup)} drops global policy for type ${JSON.stringify(typeName)}`,
-      );
-    }
-    if (typeof typeDef.isLooseningGlobal !== "function") {
-      invalid(
-        location,
-        `policy type ${JSON.stringify(typeName)} does not implement isLooseningGlobal; project defaultGroup cannot change its effective target`,
-      );
+      if (!allowLoosening) {
+        throw new ProjectPolicyLooseningError(
+          `${location}: project defaultGroup ${JSON.stringify(defaultGroup)} drops global policy for type ${JSON.stringify(typeName)}`,
+        );
+      }
+      continue;
     }
     const projectCompiled = (groups.get(projectTarget) as CustomGroup).compiled;
     const globalCompiled = globalTarget ? (inherited.groups.get(globalTarget) as CustomGroup).compiled : undefined;
@@ -1216,7 +1304,7 @@ function assertProjectDefaultGroupCustomTypesAllowed(
     if (typeof loosens !== "boolean") {
       invalid(location, `policy type ${JSON.stringify(typeName)}.isLooseningGlobal must return a boolean`);
     }
-    if (loosens) {
+    if (loosens && !allowLoosening) {
       throw new ProjectPolicyLooseningError(
         `${location}: project defaultGroup ${JSON.stringify(defaultGroup)} loosens global policy for type ${JSON.stringify(typeName)}`,
       );
@@ -1369,7 +1457,9 @@ function decisionPriority(
   if (decision.target === "deny") return 0;
   if (decision.target === "ask") return 1;
   if (reviewerChains?.has(decision.target)) return 2;
-  return 4;
+  if (decision.target === "denyWrite") return 4;
+  if (decision.target === "allowRead") return 5;
+  return 6;
 }
 
 function compareSpecificity(a: Specificity, b: Specificity): number {
@@ -2324,25 +2414,35 @@ function sandboxPolicy(
     });
   }
 
+  const builtinRoots = builtinSandboxEntry.sandbox.filesystem;
+  const optionalBuiltinFilesystem = (pattern: string, rules: Rules<string>) =>
+    rules === builtinRoots && filesystemEnvPrefixPattern.test(pattern);
+  const isRuleGlob = (pattern: string, rules: Rules<string>) =>
+    !optionalBuiltinFilesystem(pattern, rules) && isSandboxGlob(pattern);
+
   let paths: Map<string, string[]> | undefined;
   function rulePaths(pattern: string, rules: Rules<string>): string[] {
     const base = rules === sessionFilesystem ? session!.cwd : cwd;
     paths ??= new Map();
     const key = JSON.stringify([base, pattern]);
     if (!paths.has(key)) {
-      const absolute = resolvePath(base, expandHome(pattern));
-      if (isSandboxGlob(pattern)) {
-        const prefix = sandboxGlobBase(absolute);
-        if (!filesystemPattern(prefix) || !unaliasedPath(prefix)) {
-          invalid("Sandbox filesystem", `glob requires an unaliased static directory: ${JSON.stringify(pattern)}`);
-        }
-        paths.set(key, [absolute]);
-      } else paths.set(key, filesystemPaths(base, pattern));
+      if (optionalBuiltinFilesystem(pattern, rules)) {
+        const resolvedPattern = resolveOptionalBuiltinFilesystemPattern(pattern);
+        paths.set(key, resolvedPattern === undefined ? [] : filesystemPaths(base, resolvedPattern));
+      } else {
+        const absolute = resolvePath(base, expandHome(pattern));
+        if (isSandboxGlob(pattern)) {
+          const prefix = sandboxGlobBase(absolute);
+          if (!filesystemPattern(prefix) || !unaliasedPath(prefix)) {
+            invalid("Sandbox filesystem", `glob requires an unaliased static directory: ${JSON.stringify(pattern)}`);
+          }
+          paths.set(key, [absolute]);
+        } else paths.set(key, filesystemPaths(base, pattern));
+      }
     }
     return paths.get(key)!;
   }
 
-  const builtinRoots = builtinSandboxEntry.sandbox.filesystem;
   // Only shipped, literal read-only children of a shipped home denial can
   // be re-exposed as exact files by the sandbox compiler.
   const credentialReadExceptions = new Map([...(builtinRoots ?? [])]
@@ -2351,7 +2451,8 @@ function sandboxPolicy(
     .map(([pattern]) => [expandHome(pattern), pattern]));
   const readException = (pattern: string) => credentialReadExceptions.get(expandHome(pattern)) === pattern;
   const builtinHomeDeny = (pattern: string, rules: Rules<string>) =>
-    rules === builtinRoots && pattern.startsWith("~/") && (rules.get(pattern) === "deny" || rules.get(pattern) === "denyWrite");
+    rules === builtinRoots && (pattern.startsWith("~/") || filesystemEnvPrefixPattern.test(pattern)) &&
+    (rules.get(pattern) === "deny" || rules.get(pattern) === "denyWrite");
   const builtinDarwinTmp = (pattern: string, rules: Rules<string>) =>
     rules === builtinRoots && pattern === "/tmp" && process.platform === "darwin" &&
     filesystemPaths(cwd, "/tmp").includes("/private/tmp") && unaliasedPath("/private/tmp");
@@ -2359,7 +2460,7 @@ function sandboxPolicy(
     const rules = group.sandbox.filesystem;
     const destination = rules.get(pattern)!;
     if (pattern === "") return (isTerminalAction(destination) || isReviewerChainRef(destination, reviewerChains, bareChainNames)) && !isReadOnlyAction(destination) ? ["/"] : [];
-    if (isSandboxGlob(pattern) ||
+    if (isRuleGlob(pattern, rules) ||
         (pattern === "/" && (isReadOnlyAction(destination) || (!isTerminalAction(destination) && !isReviewerChainRef(destination, reviewerChains, bareChainNames)))) ||
         (rules === builtinRoots && readException(pattern) && !unaliasedRegularFile(expandHome(pattern)))) return [];
     const resolved = rulePaths(pattern, rules);
@@ -2382,7 +2483,7 @@ function sandboxPolicy(
       if (rules === builtinRoots && readException(pattern) &&
           (symbolic || path !== expandHome(pattern) || !unaliasedRegularFile(path))) return [];
       return rulePaths(pattern, rules).flatMap((root) => {
-        if (isSandboxGlob(pattern)) {
+        if (isRuleGlob(pattern, rules)) {
           if (literalOnly) return [];
           const exactMatch = symbolic ? root === path : sandboxGlobMatcher(root).test(path);
           const denySubtreeMatch = !exactMatch && !symbolic && process.platform === "darwin" &&
@@ -2407,7 +2508,7 @@ function sandboxPolicy(
   function compiledGlobPatterns(): Set<string> {
     type Scope = { path: string; glob: boolean; base: string };
     const patterns = new Set<string>();
-    if (!resourcePatterns("filesystem").some(([pattern]) => isSandboxGlob(pattern))) return patterns;
+    if (!resourcePatterns("filesystem").some(([pattern, group]) => isRuleGlob(pattern, group.sandbox.filesystem))) return patterns;
     function relation(a: Scope, b: Scope): "a" | "b" | "disjoint" | "unknown" {
       if (a.path === b.path) return "a";
       if (!b.glob && isWithin(a.base, b.path)) return "a";
@@ -2436,7 +2537,7 @@ function sandboxPolicy(
           else record(scopes);
           continue;
         }
-        const glob = isSandboxGlob(pattern);
+        const glob = isRuleGlob(pattern, rules);
         for (const path of rulePaths(pattern, rules)) {
           const scope = { path, glob, base: glob ? sandboxGlobBase(path) : path };
           if (scopes.some((parent) => relation(scope, parent) === "disjoint")) continue;
@@ -2648,7 +2749,7 @@ function sandboxPolicy(
       const candidates = filesystemCandidates(path, true, false, true);
       const matches = nativePathMatcher(path);
       const mayReach = (pattern: string, rules: Rules<string>) => {
-        if (pattern === "" || isSandboxGlob(pattern)) return true;
+        if (pattern === "" || isRuleGlob(pattern, rules)) return true;
         // The compiled restriction covers descendants too. Only prune a named
         // edge if every spelling is disjoint in both directions.
         return rulePaths(pattern, rules).some((root) => {
@@ -2674,6 +2775,15 @@ function sandboxPolicy(
         const rules = group.sandbox.filesystem;
         if (rules === builtinRoots && readException(pattern) && !unaliasedRegularFile(expandHome(pattern))) continue;
         if (builtinHomeDeny(pattern, rules) || builtinDarwinTmp(pattern, rules)) continue;
+        if (optionalBuiltinFilesystem(pattern, rules)) {
+          const resolvedPattern = resolveOptionalBuiltinFilesystemPattern(pattern);
+          if (resolvedPattern === undefined) continue;
+          const absolute = resolvePath(cwd, resolvedPattern);
+          if (!unaliasedPath(absolute)) {
+            invalid("Confined search", `cannot enforce mutable filesystem rule ${JSON.stringify(pattern)}; use an unaliased path`);
+          }
+          continue;
+        }
         const base = rules === sessionFilesystem ? session!.cwd : cwd;
         const absolute = resolvePath(base, expandHome(pattern));
         const root = isSandboxGlob(pattern) ? sandboxGlobBase(absolute) : absolute;
@@ -2702,37 +2812,38 @@ function sandboxPolicy(
   };
 }
 
+export type ProjectLooseningOption =
+  | boolean
+  | { expectedCwd?: string; expectedHashes: ProjectConfigHashes };
+
 export type Policy = ((tool: string, input: Record<string, unknown>, session?: SessionRules) => string) & {
   approvalTimeoutMs: number;
   grantPolicy: string;
   defaultGroup: string;
+  projectLooseningAllowed: boolean;
   reviewerChains: ReadonlyMap<string, CompiledReviewerChain>;
   resolveReviewerChain(target: string): string | undefined;
   targetType(target: string): string | undefined;
   sandboxTargets(): ReadonlySet<string>;
   userShell(): string;
+  userShellSandbox(session?: SessionRules, targetName?: string): SandboxPolicy;
   sandbox(tool: string, input: Record<string, unknown>, session?: SessionRules): SandboxPolicy;
-  sandboxTarget(target: string, session?: SessionRules): SandboxPolicy;
-  defaultSandbox(session?: SessionRules): SandboxPolicy;
+  sandboxTarget(target: string, session?: SessionRules, options?: { referencingGroup?: string }): SandboxPolicy;
+  defaultSandbox(session?: SessionRules, options?: { referencingGroup?: string }): SandboxPolicy;
   evaluate(typeName: string, input: unknown, options?: { session?: SessionRules }): EvaluationResult | undefined;
   evaluateTarget(target: string, input: unknown, options?: { session?: SessionRules; referencingGroup?: string }): EvaluationResult | undefined;
 };
 
 function userAgentDir(): string {
-  const envDir = process.env.PI_CODING_AGENT_DIR;
-  let agentDir = envDir || join(homedir(), ".pi", "agent");
-  if (envDir === "~") agentDir = homedir();
-  else if (envDir?.startsWith("~/")) agentDir = join(homedir(), envDir.slice(2));
-  return agentDir;
+  return resolveRelocationEnvDir("PI_CODING_AGENT_DIR") ?? join(homedir(), ".pi", "agent");
 }
 
-function userConfigPaths(): string[] {
-  const agentDir = userAgentDir();
-  return [join(agentDir, ...configPath), join(agentDir, ...legacyConfigPath)];
+function userConfigPath(): string {
+  return join(userAgentDir(), ...configPath);
 }
 
-function projectConfigPaths(cwd: string): string[] {
-  return [join(cwd, ".pi", ...configPath), join(cwd, ".pi", ...legacyConfigPath)];
+function projectConfigPath(cwd: string): string {
+  return join(cwd, ".pi", ...configPath);
 }
 
 type ConfigFileSource = {
@@ -2741,29 +2852,26 @@ type ConfigFileSource = {
   hash: string;
 };
 
-function readConfigFileSource(paths: readonly string[]): ConfigFileSource | undefined {
-  for (const path of paths) {
+function readConfigFileSource(path: string): ConfigFileSource | undefined {
+  try {
+    let source: string;
     try {
-      let source: string;
-      try {
-        source = readFileSync(path, "utf8");
-      } catch (error) {
-        if (isMissing(error)) {
-          try {
-            lstatSync(path); // A dangling config symlink is not a missing config.
-          } catch (statError) {
-            if (isMissing(statError)) continue;
-            throw statError;
-          }
-        }
-        throw error;
-      }
-      return { path, source, hash: createHash("sha256").update(source).digest("hex") };
+      source = readFileSync(path, "utf8");
     } catch (error) {
-      throw new Error(`${path}: ${error instanceof Error ? error.message : String(error)}`);
+      if (isMissing(error)) {
+        try {
+          lstatSync(path); // A dangling config symlink is not a missing config.
+        } catch (statError) {
+          if (isMissing(statError)) return undefined;
+          throw statError;
+        }
+      }
+      throw error;
     }
+    return { path, source, hash: createHash("sha256").update(source).digest("hex") };
+  } catch (error) {
+    throw new Error(`${path}: ${error instanceof Error ? error.message : String(error)}`);
   }
-  return undefined;
 }
 
 export type ProjectConfigHashes = {
@@ -2798,14 +2906,7 @@ export function normalizeProjectPath(projectPath: string): string {
 }
 
 export function trustedProjectsStatePath(): string {
-  const envAgentDir = process.env.PI_CODING_AGENT_DIR?.trim();
-  if (envAgentDir) {
-    return join(userAgentDir(), "state", "permission-groups", "trusted-projects.json");
-  }
-  const stateBase = process.platform === "win32"
-    ? (process.env.LOCALAPPDATA?.trim() || join(homedir(), ".local", "state"))
-    : (process.env.XDG_STATE_HOME?.trim() || join(homedir(), ".local", "state"));
-  return join(stateBase, "pi", "permission-groups", "trusted-projects.json");
+  return join(userAgentDir(), "state", "permission-groups", "trusted-projects.json");
 }
 
 function isValidHashString(value: unknown): value is string {
@@ -2829,7 +2930,7 @@ export function readTrustedProjectsState(): Record<string, TrustedProjectRecord>
   if (!isRecord(parsed)) return {};
   const result: Record<string, TrustedProjectRecord> = {};
   for (const [key, value] of Object.entries(parsed)) {
-    if (!key || !isRecord(value)) continue;
+    if (!key || !isAbsolute(key) || !isRecord(value)) continue;
     const { globalHash, projectHash } = value;
     if ((globalHash === null || isValidHashString(globalHash)) && isValidHashString(projectHash)) {
       result[key] = { globalHash, projectHash };
@@ -2838,54 +2939,299 @@ export function readTrustedProjectsState(): Record<string, TrustedProjectRecord>
   return result;
 }
 
+const TRUSTED_PROJECTS_LOCK_TIMEOUT_MS = 10_000;
+const TRUSTED_PROJECTS_STALE_LOCK_MS = 30_000;
+const TICKET_ENTRY_RE = /^ticket\.(\d+)\.([1-9]\d*)\.(.+)$/;
+const lockSleepBuffer = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSync(ms: number): void {
+  Atomics.wait(lockSleepBuffer, 0, 0, Math.max(1, ms));
+}
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code !== "ESRCH";
+  }
+}
+
+type LockStaleness = "missing" | "live" | "stale";
+type ParsedTicket = { num: bigint; pid: number; nonce: string };
+
+function parseTicketEntry(name: string): ParsedTicket | undefined {
+  const match = TICKET_ENTRY_RE.exec(name);
+  if (!match) return undefined;
+  const num = BigInt(match[1]!);
+  const pid = Number(match[2]!);
+  if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
+  const nonce = match[3]!;
+  if (!nonce) return undefined;
+  return { num, pid, nonce };
+}
+
+function compareTickets(a: ParsedTicket, b: ParsedTicket): number {
+  if (a.num !== b.num) return a.num < b.num ? -1 : 1;
+  if (a.pid !== b.pid) return a.pid < b.pid ? -1 : 1;
+  if (a.nonce !== b.nonce) return a.nonce < b.nonce ? -1 : 1;
+  return 0;
+}
+
+function evaluateLockStaleness(lockPath: string): LockStaleness {
+  let stat;
+  try {
+    stat = lstatSync(lockPath, { bigint: true, throwIfNoEntry: false });
+  } catch {
+    return "live";
+  }
+  if (!stat) return "missing";
+  let raw: string;
+  try {
+    raw = readFileSync(lockPath, "utf8");
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "ENOENT" ? "missing" : "live";
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (isRecord(parsed) && typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0) {
+      // Never evict a live owner solely by age.
+      if (parsed.pid === process.pid || isProcessAlive(parsed.pid)) {
+        return "live";
+      }
+      return "stale";
+    }
+  } catch {
+    // Malformed or unparseable lock file: only consider stale after age threshold.
+  }
+  if (Date.now() - Number(stat.mtimeMs) > TRUSTED_PROJECTS_STALE_LOCK_MS) {
+    return "stale";
+  }
+  return "live";
+}
+
+function writeLockEntry(lockDir: string, tempName: string, targetName: string, nonce: string): void {
+  const tempPath = join(lockDir, tempName);
+  const targetPath = join(lockDir, targetName);
+  const payload = `${JSON.stringify({ pid: process.pid, nonce, createdAt: Date.now() })}\n`;
+  try {
+    writeFileSync(tempPath, payload, { encoding: "utf8", mode: 0o600 });
+    fs.renameSync(tempPath, targetPath);
+  } catch (error) {
+    try { unlinkSync(tempPath); } catch { /* Best-effort cleanup of temp lock staging file. */ }
+    throw error;
+  }
+}
+
+function tryUnlinkStaleEntry(entryPath: string): boolean {
+  try {
+    unlinkSync(entryPath);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "ENOENT";
+  }
+}
+
+function withTrustedProjectsLock<T>(fn: () => T): T {
+  const filePath = trustedProjectsStatePath();
+  const lockDir = `${filePath}.lock.d`;
+  mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+  const nonce = randomUUID();
+  const choosingName = `choosing.${process.pid}.${nonce}`;
+  const choosingPath = join(lockDir, choosingName);
+  const deadline = Date.now() + TRUSTED_PROJECTS_LOCK_TIMEOUT_MS;
+
+  writeLockEntry(lockDir, `.tmp.${process.pid}.${nonce}`, choosingName, nonce);
+  let myTicketPath: string | undefined;
+  let choosingPublished = true;
+  try {
+    let maxTicket = 0n;
+    for (const entry of readdirSync(lockDir)) {
+      const parsed = parseTicketEntry(entry);
+      if (parsed && parsed.num > maxTicket) {
+        maxTicket = parsed.num;
+      }
+    }
+    const myNum = maxTicket + 1n;
+    const myTicket: ParsedTicket = { num: myNum, pid: process.pid, nonce };
+    const myTicketName = `ticket.${myNum.toString().padStart(20, "0")}.${process.pid}.${nonce}`;
+    myTicketPath = join(lockDir, myTicketName);
+    writeLockEntry(lockDir, `.tmp.${process.pid}.${nonce}.ticket`, myTicketName, nonce);
+    try {
+      unlinkSync(choosingPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+    }
+    choosingPublished = false;
+
+    let attempt = 0;
+    while (true) {
+      let blocked = false;
+      let recheckImmediately = false;
+      const choosingEntries = readdirSync(lockDir);
+      let sawChoosing = false;
+      for (const entry of choosingEntries) {
+        if (!entry.startsWith("choosing.")) continue;
+        sawChoosing = true;
+        const entryPath = join(lockDir, entry);
+        const staleness = evaluateLockStaleness(entryPath);
+        if (staleness === "stale") {
+          if (tryUnlinkStaleEntry(entryPath)) {
+            recheckImmediately = true;
+          } else {
+            blocked = true;
+            break;
+          }
+        } else if (staleness === "missing") {
+          recheckImmediately = true;
+        } else {
+          blocked = true;
+          break;
+        }
+      }
+      if (sawChoosing) {
+        if (Date.now() >= deadline) {
+          throw new Error(`Timed out waiting for lock on ${filePath}`);
+        }
+        if (blocked) {
+          attempt++;
+          const backoff = Math.min(50, 4 * attempt) + Math.floor(Math.random() * 8);
+          sleepSync(backoff);
+        }
+        continue;
+      }
+
+      // Phase 2: take a fresh snapshot strictly after Phase 1 observed zero choosing.* entries.
+      const ticketEntries = readdirSync(lockDir);
+      for (const entry of ticketEntries) {
+        if (entry === myTicketName) continue;
+        if (entry.startsWith(".tmp.")) {
+          const tmpPath = join(lockDir, entry);
+          if (evaluateLockStaleness(tmpPath) === "stale") {
+            tryUnlinkStaleEntry(tmpPath);
+          }
+          continue;
+        }
+        if (!entry.startsWith("ticket.")) continue;
+        const entryPath = join(lockDir, entry);
+        const other = parseTicketEntry(entry);
+        if (!other) {
+          if (evaluateLockStaleness(entryPath) === "stale") {
+            tryUnlinkStaleEntry(entryPath);
+          }
+          continue;
+        }
+        if (compareTickets(other, myTicket) < 0) {
+          const staleness = evaluateLockStaleness(entryPath);
+          if (staleness === "stale") {
+            if (tryUnlinkStaleEntry(entryPath)) {
+              recheckImmediately = true;
+            } else {
+              blocked = true;
+              break;
+            }
+          } else if (staleness === "missing") {
+            recheckImmediately = true;
+          } else {
+            blocked = true;
+            break;
+          }
+        }
+      }
+
+      if (!blocked && !recheckImmediately) {
+        break;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for lock on ${filePath}`);
+      }
+      if (blocked) {
+        attempt++;
+        const backoff = Math.min(50, 4 * attempt) + Math.floor(Math.random() * 8);
+        sleepSync(backoff);
+      }
+    }
+
+    return fn();
+  } finally {
+    if (myTicketPath) {
+      try { unlinkSync(myTicketPath); } catch { /* Best-effort cleanup of our ticket file. */ }
+    }
+    if (choosingPublished) {
+      try { unlinkSync(choosingPath); } catch { /* Best-effort cleanup of our choosing file. */ }
+    }
+  }
+}
+
 function writeTrustedProjectsState(entriesMap: Record<string, TrustedProjectRecord>): void {
   const filePath = trustedProjectsStatePath();
   const dir = dirname(filePath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const tempPath = join(dir, `.trusted-projects.${process.pid}.${randomUUID()}.tmp`);
-  writeFileSync(tempPath, `${JSON.stringify(entriesMap, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-  renameSync(tempPath, filePath);
+  try {
+    writeFileSync(tempPath, `${JSON.stringify(entriesMap, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+    renameSync(tempPath, filePath);
+  } catch (error) {
+    try { unlinkSync(tempPath); } catch { /* Best-effort cleanup of temp file. */ }
+    throw error;
+  }
 }
 
 export function getTrustedProjectHashes(cwd: string): TrustedProjectRecord | undefined {
   const state = readTrustedProjectsState();
   const target = normalizeProjectPath(cwd);
-  if (Object.prototype.hasOwnProperty.call(state, target)) return state[target];
-  for (const [key, record] of Object.entries(state)) {
-    if (normalizeProjectPath(key) === target) return record;
-  }
-  return undefined;
+  return Object.prototype.hasOwnProperty.call(state, target) ? state[target] : undefined;
 }
 
 export function saveTrustedProjectHashes(cwd: string, hashes: ProjectConfigHashes): void {
-  const state = readTrustedProjectsState();
-  const target = normalizeProjectPath(cwd);
-  for (const key of Object.keys(state)) {
-    if (key !== target && normalizeProjectPath(key) === target) {
-      delete state[key];
+  withTrustedProjectsLock(() => {
+    const state = readTrustedProjectsState();
+    const target = normalizeProjectPath(cwd);
+    state[target] = { globalHash: hashes.globalHash, projectHash: hashes.projectHash };
+    writeTrustedProjectsState(state);
+  });
+}
+
+export function saveVerifiedTrustedProjectHashes(
+  cwd: string,
+  expectedCanonicalCwd: string,
+  expectedHashes: ProjectConfigHashes,
+): boolean {
+  return withTrustedProjectsLock(() => {
+    if (!isAbsolute(expectedCanonicalCwd) || normalizeProjectPath(cwd) !== expectedCanonicalCwd) return false;
+    const latest = getProjectConfigHashes(expectedCanonicalCwd);
+    if (
+      latest === undefined ||
+      latest.hashes.globalHash !== expectedHashes.globalHash ||
+      latest.hashes.projectHash !== expectedHashes.projectHash
+    ) {
+      return false;
     }
-  }
-  state[target] = { globalHash: hashes.globalHash, projectHash: hashes.projectHash };
-  writeTrustedProjectsState(state);
+    const state = readTrustedProjectsState();
+    state[expectedCanonicalCwd] = {
+      globalHash: expectedHashes.globalHash,
+      projectHash: expectedHashes.projectHash,
+    };
+    writeTrustedProjectsState(state);
+    return true;
+  });
 }
 
 export function removeTrustedProjectHashes(cwd: string): void {
-  const state = readTrustedProjectsState();
-  const target = normalizeProjectPath(cwd);
-  let changed = false;
-  for (const key of Object.keys(state)) {
-    if (key === target || normalizeProjectPath(key) === target) {
-      delete state[key];
-      changed = true;
+  withTrustedProjectsLock(() => {
+    const state = readTrustedProjectsState();
+    const target = normalizeProjectPath(cwd);
+    if (Object.prototype.hasOwnProperty.call(state, target)) {
+      delete state[target];
+      writeTrustedProjectsState(state);
     }
-  }
-  if (changed) writeTrustedProjectsState(state);
+  });
 }
 
 export function getProjectConfigHashes(cwd: string): { hashes: ProjectConfigHashes; projectConfigPath: string; globalConfigPath?: string } | undefined {
-  const projectFile = readConfigFileSource(projectConfigPaths(cwd));
+  const projectFile = readConfigFileSource(projectConfigPath(cwd));
   if (!projectFile) return undefined;
-  const globalFile = readConfigFileSource(userConfigPaths());
+  const globalFile = readConfigFileSource(userConfigPath());
   return {
     hashes: { globalHash: globalFile?.hash ?? null, projectHash: projectFile.hash },
     projectConfigPath: projectFile.path,
@@ -2993,8 +3339,9 @@ function isTargetLooserThan(
   registryReviewers: ReadonlyMap<string, ReviewerDefinition<any>>,
   resolveProjChain: (target: string) => string | undefined,
   resolveGlobalChain: (target: string) => string | undefined,
+  sandboxTargetNames?: ReadonlySet<string>,
 ): boolean {
-  if (projTarget === globalTarget) return false;
+  if (projTarget === globalTarget && !(!projTarget.includes(".") && bareChainNames.has(projTarget))) return false;
   const pPrio = targetStrictnessPriority(projTarget, reviewerChains, bareChainNames);
   const gPrio = targetStrictnessPriority(globalTarget, reviewerChains, bareChainNames);
   if (pPrio > gPrio) return true;
@@ -3005,7 +3352,300 @@ function isTargetLooserThan(
     if (!pChain || !gChain) return true;
     return isReviewerChainLoosening(pChain, gChain, reviewerChains, registryReviewers);
   }
+  if (pPrio === 3) {
+    // Sandbox routes are compared rule-by-rule in detectProjectPolicyLoosening and intersected at runtime.
+    const isSandboxRoute = (t: string) => t === "sandbox" || (sandboxTargetNames?.has(t) ?? false);
+    if (isSandboxRoute(projTarget) && isSandboxRoute(globalTarget)) return false;
+    // Different non-sandbox routes (e.g. custom policy types or custom vs sandbox) fail closed as loosening.
+    return true;
+  }
   return false;
+}
+
+function literalGlobPrefix(pat: string): string {
+  let prefix = "";
+  for (let i = 0; i < pat.length; i++) {
+    const ch = pat[i]!;
+    if (ch === "\\") {
+      if (i + 1 >= pat.length) break;
+      prefix += pat[i + 1]!;
+      i++;
+      continue;
+    }
+    if (/[*?[\]{}!+@()]/.test(ch)) break;
+    prefix += ch;
+  }
+  return prefix;
+}
+
+function literalGlobSuffix(pat: string): string {
+  let lastMeta = -1;
+  for (let i = 0; i < pat.length; i++) {
+    const ch = pat[i]!;
+    if (ch === "\\") {
+      if (i + 1 >= pat.length) {
+        lastMeta = i;
+        break;
+      }
+      i++;
+      continue;
+    }
+    if (/[*?[\]{}!+@()]/.test(ch)) {
+      lastMeta = i;
+    }
+  }
+  let suffix = "";
+  for (let i = lastMeta + 1; i < pat.length; i++) {
+    const ch = pat[i]!;
+    if (ch === "\\" && i + 1 < pat.length) {
+      suffix += pat[i + 1]!;
+      i++;
+      continue;
+    }
+    suffix += ch;
+  }
+  return suffix;
+}
+
+function globsDisjoint(a: string, b: string, caseInsensitive = false): boolean {
+  if (a.startsWith("!") || b.startsWith("!")) return false;
+  const pA = caseInsensitive ? literalGlobPrefix(a).toLowerCase() : literalGlobPrefix(a);
+  const pB = caseInsensitive ? literalGlobPrefix(b).toLowerCase() : literalGlobPrefix(b);
+  if (pA.length > 0 && pB.length > 0 && !pA.startsWith(pB) && !pB.startsWith(pA)) {
+    return true;
+  }
+  const sA = caseInsensitive ? literalGlobSuffix(a).toLowerCase() : literalGlobSuffix(a);
+  const sB = caseInsensitive ? literalGlobSuffix(b).toLowerCase() : literalGlobSuffix(b);
+  if (sA.length > 0 && sB.length > 0 && !sA.endsWith(sB) && !sB.endsWith(sA)) {
+    return true;
+  }
+  return false;
+}
+
+function sandboxGlobSubsumes(broaderAbs: string, narrowerAbs: string): boolean {
+  if (broaderAbs === narrowerAbs) return true;
+  const broaderBase = sandboxGlobBase(broaderAbs);
+  const narrowerBase = sandboxGlobBase(narrowerAbs);
+  const broaderPrefix = broaderBase === "/" ? "/" : `${broaderBase}/`;
+  if (broaderAbs === `${broaderPrefix}**`) {
+    return isWithin(narrowerBase, broaderBase) && narrowerAbs.startsWith(broaderPrefix);
+  }
+  if (broaderBase !== narrowerBase) return false;
+  if (!broaderAbs.startsWith(broaderPrefix) || !narrowerAbs.startsWith(broaderPrefix)) return false;
+  const broaderSeg = broaderAbs.slice(broaderPrefix.length);
+  const narrowerSeg = narrowerAbs.slice(broaderPrefix.length);
+  if (
+    broaderSeg.includes("/") || broaderSeg.includes("**") ||
+    narrowerSeg.includes("/") || narrowerSeg.includes("**") ||
+    narrowerSeg.includes("[")
+  ) {
+    return false;
+  }
+  if (/[?[\]{}]/.test(broaderSeg)) return false;
+  const starIdx = broaderSeg.indexOf("*");
+  if (starIdx === -1 || broaderSeg.indexOf("*", starIdx + 1) !== -1) return false;
+  const prefix = broaderSeg.slice(0, starIdx);
+  const suffix = broaderSeg.slice(starIdx + 1);
+  return narrowerSeg.length >= prefix.length + suffix.length &&
+    narrowerSeg.startsWith(prefix) &&
+    narrowerSeg.endsWith(suffix);
+}
+
+type ResolvedFsRulePattern = { pattern: string; literalOnly: boolean };
+
+function resolveFilesystemRulePatternForComparison(pattern: string): ResolvedFsRulePattern | undefined {
+  if (filesystemEnvPrefixPattern.test(pattern)) {
+    const resolved = resolveOptionalBuiltinFilesystemPattern(pattern);
+    return resolved === undefined ? undefined : { pattern: resolved, literalOnly: true };
+  }
+  return { pattern, literalOnly: false };
+}
+
+function filesystemPatternsMayOverlap(
+  cwd: string,
+  pRaw: string | ResolvedFsRulePattern,
+  gRaw: string | ResolvedFsRulePattern,
+): boolean {
+  const pInfo = typeof pRaw === "string" ? resolveFilesystemRulePatternForComparison(pRaw) : pRaw;
+  const gInfo = typeof gRaw === "string" ? resolveFilesystemRulePatternForComparison(gRaw) : gRaw;
+  if (pInfo === undefined || gInfo === undefined) return false;
+  const pPattern = pInfo.pattern;
+  const gPattern = gInfo.pattern;
+  if (pPattern === "" || pPattern === "/" || pPattern === "/**" ||
+      gPattern === "" || gPattern === "/" || gPattern === "/**") {
+    return true;
+  }
+  const pGlob = !pInfo.literalOnly && isSandboxGlob(pPattern);
+  const gGlob = !gInfo.literalOnly && isSandboxGlob(gPattern);
+  const pPaths = pGlob ? [resolvePath(cwd, expandHome(pPattern))] : filesystemPaths(cwd, pPattern);
+  const gPaths = gGlob ? [resolvePath(cwd, expandHome(gPattern))] : filesystemPaths(cwd, gPattern);
+
+  for (const pPath of pPaths) {
+    const pBase = pGlob ? sandboxGlobBase(pPath) : pPath;
+    for (const gPath of gPaths) {
+      const gBase = gGlob ? sandboxGlobBase(gPath) : gPath;
+      if (!pGlob && !gGlob) {
+        if (isWithin(pPath, gPath) || isWithin(gPath, pPath) ||
+            Boolean(nativePathMatcher(pPath)(gPath) || nativePathMatcher(gPath)(pPath))) {
+          return true;
+        }
+      } else if (pGlob && gGlob) {
+        // Two globs: fail closed whenever static bases are equal, ancestor/descendant, or aliased,
+        // unless normalized path segments prove disjointness.
+        const lexicalOverlap = isWithin(pBase, gBase) || isWithin(gBase, pBase);
+        const aliasedOverlap = !lexicalOverlap &&
+          Boolean(nativePathMatcher(pBase)(gBase) || nativePathMatcher(gBase)(pBase));
+        if (aliasedOverlap) return true;
+        if (lexicalOverlap) {
+          const pSegs = pPath.split("/");
+          const gSegs = gPath.split("/");
+          const pStarStar = pSegs.findIndex((seg) => seg.includes("**"));
+          const gStarStar = gSegs.findIndex((seg) => seg.includes("**"));
+          const limit = Math.min(
+            pStarStar === -1 ? pSegs.length : pStarStar,
+            gStarStar === -1 ? gSegs.length : gStarStar,
+          );
+          let disjoint = false;
+          for (let i = 0; i < limit; i++) {
+            if (globsDisjoint(pSegs[i]!, gSegs[i]!, true)) {
+              disjoint = true;
+              break;
+            }
+          }
+          if (!disjoint) return true;
+        }
+      } else if (pGlob && !gGlob) {
+        if (isWithin(pBase, gPath) || Boolean(nativePathMatcher(pBase)(gPath))) return true;
+        if (isWithin(gPath, pBase)) {
+          if (globMayMatchPathOrDescendant(pPath, pBase, gPath)) return true;
+        } else if (nativePathMatcher(gPath)(pBase)) {
+          return true;
+        }
+      } else {
+        if (isWithin(gBase, pPath) || Boolean(nativePathMatcher(gBase)(pPath))) return true;
+        if (isWithin(pPath, gBase)) {
+          if (globMayMatchPathOrDescendant(gPath, gBase, pPath)) return true;
+        } else if (nativePathMatcher(pPath)(gBase)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function socksWitnessEndpoints(projectPatterns: Iterable<string>, globalPatterns: Iterable<string>): string[] {
+  const endpoints = new Set<string>();
+  const exactHosts = new Set<string>([socksLoopback]);
+  const exactPorts = new Set<number>();
+  const hostPortGlobs: Array<{ hostMatcher: RegExp; portPattern: string; portMatcher: RegExp }> = [];
+  const seenGlobKeys = new Set<string>();
+  let hasWildcardHost = false;
+
+  const classify = (pattern: string) => {
+    if (pattern === "" || pattern === socksEndpointVariablePattern) return;
+    const colon = pattern.lastIndexOf(":");
+    if (colon === -1) return;
+    const hostPart = pattern.slice(0, colon);
+    const portPart = pattern.slice(colon + 1);
+    const hostIsGlob = /[*?[\]]/.test(hostPart);
+    if (hostIsGlob) {
+      hasWildcardHost = true;
+    } else if (hostPart) {
+      exactHosts.add(hostPart);
+    }
+    if (/^\d+$/.test(portPart)) {
+      const port = Number(portPart);
+      if (port > 0 && port <= 65535) exactPorts.add(port);
+      return;
+    }
+    if (portPart === "*") return;
+    const key = `${hostPart}\0${portPart}`;
+    if (seenGlobKeys.has(key)) return;
+    seenGlobKeys.add(key);
+    try {
+      hostPortGlobs.push({
+        hostMatcher: sandboxGlobMatcher(hostPart, { platform: "linux" }),
+        portPattern: portPart,
+        portMatcher: sandboxGlobMatcher(portPart, { platform: "linux" }),
+      });
+    } catch {
+      // Ignore malformed pattern
+    }
+  };
+
+  for (const p of projectPatterns) classify(p);
+  for (const g of globalPatterns) classify(g);
+
+  const hostsToCheck = [...exactHosts];
+  if (hasWildcardHost) {
+    for (let n = 1; n <= 254; n++) {
+      const freshHost = `198.51.100.${n}`;
+      if (!exactHosts.has(freshHost)) {
+        hostsToCheck.push(freshHost);
+        break;
+      }
+    }
+  }
+
+  for (const host of hostsToCheck) {
+    for (const port of exactPorts) {
+      endpoints.add(`${host}:${port}`);
+    }
+
+    const applicablePortMatchers: RegExp[] = [];
+    const seenPortPatterns = new Set<string>();
+    for (const entry of hostPortGlobs) {
+      if (seenPortPatterns.has(entry.portPattern)) continue;
+      if (entry.hostMatcher.test(host)) {
+        seenPortPatterns.add(entry.portPattern);
+        applicablePortMatchers.push(entry.portMatcher);
+      }
+    }
+
+    if (applicablePortMatchers.length === 0) {
+      for (let port = 65535; port >= 1; port--) {
+        if (!exactPorts.has(port)) {
+          endpoints.add(`${host}:${port}`);
+          break;
+        }
+      }
+      continue;
+    }
+
+    const count = applicablePortMatchers.length;
+    if (count <= 30) {
+      const seenMasks = new Set<number>();
+      for (let port = 1; port <= 65535; port++) {
+        if (exactPorts.has(port)) continue;
+        const portStr = String(port);
+        let mask = 0;
+        for (let i = 0; i < count; i++) {
+          if (applicablePortMatchers[i]!.test(portStr)) mask |= (1 << i);
+        }
+        if (!seenMasks.has(mask)) {
+          seenMasks.add(mask);
+          endpoints.add(`${host}:${port}`);
+        }
+      }
+    } else {
+      const seenSigs = new Set<string>();
+      for (let port = 1; port <= 65535; port++) {
+        if (exactPorts.has(port)) continue;
+        const portStr = String(port);
+        let sig = "";
+        for (let i = 0; i < count; i++) {
+          sig += applicablePortMatchers[i]!.test(portStr) ? "1" : "0";
+        }
+        if (!seenSigs.has(sig)) {
+          seenSigs.add(sig);
+          endpoints.add(`${host}:${port}`);
+        }
+      }
+    }
+  }
+
+  return [...endpoints];
 }
 
 function detectProjectPolicyLoosening(
@@ -3041,12 +3681,18 @@ function detectProjectPolicyLoosening(
 
   // 1. Custom policy types in project groups and defaultGroup
   const projectCompiledTargets = new Set<string>();
+  const projectDefinedCustomTypes = new Set<string>();
   for (const [targetId, entry] of groups) {
     if (!projectGroupNames.has(groupNameOf(targetId))) continue;
     projectCompiledTargets.add(targetId);
     if (BUILTIN_POLICY_TYPES.has(entry.type)) continue;
+    projectDefinedCustomTypes.add(entry.type);
     const typeDef = registryTypes.get(entry.type);
-    if (!typeDef || typeof typeDef.isLooseningGlobal !== "function") continue;
+    if (!typeDef) continue;
+    if (typeof typeDef.isLooseningGlobal !== "function") {
+      reasons.push(`custom policy type '${entry.type}' cannot be verified without isLooseningGlobal`);
+      continue;
+    }
     let globalTarget: string | undefined;
     let globalCompiled: unknown;
     const preferredGlobalTarget = `${globalDefaultGroup}.${entry.type}`;
@@ -3057,54 +3703,90 @@ function detectProjectPolicyLoosening(
       globalTarget = typeDef.defaultTarget;
       globalCompiled = (globalInherited.groups.get(typeDef.defaultTarget) as CustomGroup).compiled;
     }
-    const loosens = typeDef.isLooseningGlobal((entry as CustomGroup).compiled, globalCompiled, {
-      location: `groups.${targetId}`,
-      type: entry.type,
-      projectTarget: targetId,
-      ...(globalTarget ? { globalTarget } : {}),
-    });
+    const location = `groups.${targetId}`;
+    let loosens: unknown;
+    try {
+      loosens = typeDef.isLooseningGlobal((entry as CustomGroup).compiled, globalCompiled, {
+        location,
+        type: entry.type,
+        projectTarget: targetId,
+        ...(globalTarget ? { globalTarget } : {}),
+      });
+    } catch (error) {
+      invalid(location, error instanceof Error ? error.message : String(error));
+    }
+    if (typeof loosens !== "boolean") {
+      invalid(location, `policy type ${JSON.stringify(entry.type)}.isLooseningGlobal must return a boolean`);
+    }
     if (loosens) {
       reasons.push(`custom type "${entry.type}" in "${targetId}" loosens global policy`);
     }
   }
-  if (project.defaultGroup !== undefined) {
-    for (const [typeName, typeDef] of registryTypes) {
+  const resolveGlobalType = (refGroup: string, typeName: string, typeDef: PolicyTypeDefinition<any, any>): string | undefined => {
+    const candidate = `${refGroup}.${typeName}`;
+    if (globalInherited.groups.get(candidate)?.type === typeName) return candidate;
+    if (typeDef.defaultTarget && globalInherited.groups.get(typeDef.defaultTarget)?.type === typeName) {
+      return typeDef.defaultTarget;
+    }
+    return undefined;
+  };
+  const resolveProjectType = (refGroup: string, typeName: string, typeDef: PolicyTypeDefinition<any, any>): string | undefined => {
+    const candidate = `${refGroup}.${typeName}`;
+    if (groups.get(candidate)?.type === typeName) return candidate;
+    if (projectGroupNames.has(refGroup)) {
       const globalCandidate = `${globalDefaultGroup}.${typeName}`;
-      const globalTarget = globalInherited.groups.get(globalCandidate)?.type === typeName
-        ? globalCandidate
-        : (typeDef.defaultTarget && globalInherited.groups.get(typeDef.defaultTarget)?.type === typeName
-            ? typeDef.defaultTarget
-            : undefined);
-      const projectCandidate = `${project.defaultGroup}.${typeName}`;
-      const projectTarget = groups.get(projectCandidate)?.type === typeName
-        ? projectCandidate
-        : (projectGroupNames.has(project.defaultGroup) && globalInherited.groups.get(globalCandidate)?.type === typeName
-            ? globalCandidate
-            : (typeDef.defaultTarget && groups.get(typeDef.defaultTarget)?.type === typeName
-                ? typeDef.defaultTarget
-                : undefined));
-      if (projectTarget === globalTarget) continue;
-      if (projectTarget && projectCompiledTargets.has(projectTarget)) continue;
-      if (projectTarget === undefined) {
-        reasons.push(`defaultGroup "${project.defaultGroup}" drops global policy for type "${typeName}"`);
-        continue;
+      if (globalInherited.groups.get(globalCandidate)?.type === typeName) return globalCandidate;
+    }
+    if (typeDef.defaultTarget && groups.get(typeDef.defaultTarget)?.type === typeName) {
+      return typeDef.defaultTarget;
+    }
+    return undefined;
+  };
+  for (const [typeName, typeDef] of registryTypes) {
+    if (BUILTIN_POLICY_TYPES.has(typeName)) continue;
+    const globalTarget = resolveGlobalType(globalDefaultGroup, typeName, typeDef);
+    const projectTarget = resolveProjectType(projectDefaultGroup, typeName, typeDef);
+    if (typeof typeDef.isLooseningGlobal !== "function") {
+      if (projectDefinedCustomTypes.has(typeName)) continue;
+      if (
+        projectTarget !== globalTarget ||
+        (projectTarget !== undefined && projectDefaultGroup !== globalDefaultGroup)
+      ) {
+        reasons.push(`custom policy type '${typeName}' cannot be verified without isLooseningGlobal`);
       }
-      if (typeof typeDef.isLooseningGlobal !== "function") continue;
-      const projectCompiled = (groups.get(projectTarget) as CustomGroup).compiled;
-      const globalCompiled = globalTarget ? (globalInherited.groups.get(globalTarget) as CustomGroup).compiled : undefined;
-      const loosens = typeDef.isLooseningGlobal(projectCompiled, globalCompiled, {
-        location: "config.defaultGroup",
+      continue;
+    }
+    if (project.defaultGroup === undefined) continue;
+    if (projectTarget === globalTarget) continue;
+    if (projectTarget && projectCompiledTargets.has(projectTarget)) continue;
+    if (projectTarget === undefined) {
+      reasons.push(`defaultGroup "${project.defaultGroup}" drops global policy for type "${typeName}"`);
+      continue;
+    }
+    const projectCompiled = (groups.get(projectTarget) as CustomGroup).compiled;
+    const globalCompiled = globalTarget ? (globalInherited.groups.get(globalTarget) as CustomGroup).compiled : undefined;
+    const location = "config.defaultGroup";
+    let loosens: unknown;
+    try {
+      loosens = typeDef.isLooseningGlobal(projectCompiled, globalCompiled, {
+        location,
         type: typeName,
         projectTarget,
         ...(globalTarget ? { globalTarget } : {}),
       });
-      if (loosens) {
-        reasons.push(`defaultGroup "${project.defaultGroup}" loosens global policy for type "${typeName}"`);
-      }
+    } catch (error) {
+      invalid(location, error instanceof Error ? error.message : String(error));
+    }
+    if (typeof loosens !== "boolean") {
+      invalid(location, `policy type ${JSON.stringify(typeName)}.isLooseningGlobal must return a boolean`);
+    }
+    if (loosens) {
+      reasons.push(`defaultGroup "${project.defaultGroup}" loosens global policy for type "${typeName}"`);
     }
   }
 
-  // 2. Reviewer chains defined by project overriding global/builtin bare chain names
+  // 2. Reviewer chains defined by project or selected via a different inherited defaultGroup
+  const checkedBareChains = new Set<string>();
   for (const chainId of project.definedReviewerChainNames) {
     const dot = chainId.indexOf(".");
     const bareName = dot === -1 ? chainId : chainId.slice(dot + 1);
@@ -3112,67 +3794,779 @@ function detectProjectPolicyLoosening(
     if (globalChain && isReviewerChainLoosening(chainId, globalChain, reviewerChains, registryReviewers)) {
       reasons.push(`reviewer chain "${chainId}" loosens global chain "${globalChain}"`);
     }
+    checkedBareChains.add(bareName);
+  }
+  if (projectDefaultGroup !== globalDefaultGroup) {
+    for (const chainId of reviewerChains.keys()) {
+      const dot = chainId.indexOf(".");
+      const bareName = dot === -1 ? chainId : chainId.slice(dot + 1);
+      if (checkedBareChains.has(bareName)) continue;
+      const projChain = resolveProjChain(bareName, projectDefaultGroup);
+      const globalChain = resolveGlobalChain(bareName);
+      if (projChain && globalChain && projChain !== globalChain &&
+          isReviewerChainLoosening(projChain, globalChain, reviewerChains, registryReviewers)) {
+        reasons.push(`defaultGroup "${projectDefaultGroup}" reviewer chain "${projChain}" loosens global chain "${globalChain}"`);
+        checkedBareChains.add(bareName);
+      }
+    }
   }
 
   // 3. userShell
+  const sandboxTargetNames = new Set<string>();
+  for (const [name, grp] of groups) {
+    if (grp.type === "sandbox") sandboxTargetNames.add(name);
+  }
+  const globalSandboxEntry = globalInherited.groups.has(`${globalDefaultGroup}.sandbox`) ? `${globalDefaultGroup}.sandbox` : undefined;
+  const projectDefaultSandboxEntry = groups.has(`${projectDefaultGroup}.sandbox`)
+    ? `${projectDefaultGroup}.sandbox`
+    : (projectGroupNames.has(projectDefaultGroup) ? globalSandboxEntry : undefined);
+
+  const resolveProjectSandboxTarget = (targetName: string, refGroup: string): string | undefined => {
+    const resolved = targetName === "sandbox"
+      ? (groups.has(`${refGroup}.sandbox`) ? `${refGroup}.sandbox` : (projectGroupNames.has(refGroup) ? globalSandboxEntry : undefined))
+      : targetName;
+    return resolved !== undefined && groups.get(resolved)?.type === "sandbox" ? resolved : undefined;
+  };
+  const resolveGlobalSandboxTarget = (targetName: string): string | undefined => {
+    const resolved = targetName === "sandbox" ? globalSandboxEntry : targetName;
+    return resolved !== undefined && globalInherited.groups.get(resolved)?.type === "sandbox" ? resolved : undefined;
+  };
+
+  const sandboxPairsToCompare: [projectSandboxTarget: string, globalBaselineSandboxTarget: string | undefined, projectRefGroup: string][] = [];
+  const seenSandboxPairs = new Set<string>();
+  const omittedGlobalSandboxes = new Set<string>();
+  const enqueueSandboxComparison = (
+    projectSandboxTarget: string,
+    globalBaselineSandboxTarget: string | undefined,
+    projectRefGroup: string,
+  ) => {
+    if (projectSandboxTarget === globalBaselineSandboxTarget && projectRefGroup === globalDefaultGroup) return;
+    if (groups.get(projectSandboxTarget)?.type !== "sandbox") return;
+    if (globalBaselineSandboxTarget !== undefined && globalInherited.groups.get(globalBaselineSandboxTarget)?.type !== "sandbox") return;
+    const key = `${projectSandboxTarget}\0${globalBaselineSandboxTarget ?? ""}\0${projectRefGroup}`;
+    if (seenSandboxPairs.has(key)) return;
+    seenSandboxPairs.add(key);
+    sandboxPairsToCompare.push([projectSandboxTarget, globalBaselineSandboxTarget, projectRefGroup]);
+  };
+
   const gUserShell = globalPolicy.userShell();
+  const globalUserShellSandbox = resolveGlobalSandboxTarget(gUserShell) ?? globalSandboxEntry;
   const pUserShell = projectPolicy.userShell();
-  if (isTargetLooserThan(pUserShell, gUserShell, reviewerChains, bareChainNames, registryReviewers, resolveProjChain, resolveGlobalChain)) {
+  if (isTargetLooserThan(pUserShell, gUserShell, reviewerChains, bareChainNames, registryReviewers, resolveProjChain, resolveGlobalChain, sandboxTargetNames)) {
     reasons.push(`userShell loosens global policy ("${gUserShell}" -> "${pUserShell}")`);
+  }
+  if (pUserShell === "sandbox" || sandboxTargetNames.has(pUserShell)) {
+    const pShellSb = resolveProjectSandboxTarget(pUserShell, projectDefaultGroup);
+    if (pShellSb !== undefined) {
+      enqueueSandboxComparison(pShellSb, globalUserShellSandbox, projectDefaultGroup);
+    } else if (globalUserShellSandbox !== undefined) {
+      omittedGlobalSandboxes.add(globalUserShellSandbox);
+    }
+  }
+  for (const groupName of projectGroupNames) {
+    const shellTargetId = `${groupName}.userShell`;
+    if (groups.get(shellTargetId)?.type !== "userShell") continue;
+    const evalRes = projectPolicy.evaluateTarget(shellTargetId, {}, { referencingGroup: groupName });
+    const declaredShell = evalRes?.target ?? (groups.has(`${groupName}.sandbox`) ? `${groupName}.sandbox` : (globalSandboxEntry ?? "sandbox"));
+    if (isTargetLooserThan(declaredShell, gUserShell, reviewerChains, bareChainNames, registryReviewers, (t) => resolveProjChain(t, groupName), resolveGlobalChain, sandboxTargetNames)) {
+      reasons.push(`userShell "${shellTargetId}" loosens global policy ("${gUserShell}" -> "${declaredShell}")`);
+    }
+    if (declaredShell === "sandbox" || sandboxTargetNames.has(declaredShell)) {
+      const pShellSb = resolveProjectSandboxTarget(declaredShell, groupName);
+      if (pShellSb !== undefined) {
+        enqueueSandboxComparison(pShellSb, globalUserShellSandbox, groupName);
+      } else if (globalUserShellSandbox !== undefined) {
+        omittedGlobalSandboxes.add(globalUserShellSandbox);
+      }
+    }
   }
 
   // Helpers for built-in tool and sandbox graph traversal
-  const isGlobalOrBuiltinTarget = (dest: string) =>
-    !isTerminalAction(dest) && !isReviewerChainRef(dest, reviewerChains, bareChainNames) && !isPolicyType(dest, registryTypes) && !projectGroupNames.has(groupNameOf(dest));
+  const isSameTypeDelegation = (dest: string, expectedType: "tool" | "sandbox", map: ReadonlyMap<string, Group>) =>
+    dest === expectedType || map.get(dest)?.type === expectedType;
 
-  const collectReachableGlobalTargets = (start: string | undefined, expectedType: "tool" | "sandbox"): Set<string> => {
+  const globalBareChainNames = bareChainNamesOf(globalInherited.reviewerChains);
+  const resolveTypeRef = (
+    dest: string,
+    refGroup: string,
+    groupMap: ReadonlyMap<string, Group>,
+    allowGlobalFallback: boolean,
+  ): string | undefined => {
+    if (isPolicyType(dest, registryTypes)) {
+      const direct = `${refGroup}.${dest}`;
+      if (groupMap.has(direct)) return direct;
+      if (allowGlobalFallback) {
+        const fallback = `${globalDefaultGroup}.${dest}`;
+        if (groupMap.has(fallback)) return fallback;
+      }
+      return undefined;
+    }
+    return dest;
+  };
+  const isCustomGroup = (g: Group) => g.type !== "tool" && g.type !== "sandbox" && g.type !== "userShell";
+
+  const collectReachableGlobalTargets = (
+    start: string | undefined,
+    expectedType: "tool" | "sandbox",
+    refGroup: string,
+  ): Set<string> => {
+    const targets = new Set<string>();
     const visited = new Set<string>();
-    const queue = start ? [start] : [];
+    if (!start) return targets;
+    const queue = [start];
     while (queue.length) {
       const curr = queue.pop()!;
       if (visited.has(curr)) continue;
       const g = globalInherited.groups.get(curr);
-      if (!g || g.type !== expectedType) continue;
+      if (!g || (g.type !== expectedType && !isCustomGroup(g))) continue;
       visited.add(curr);
-      for (const ref of groupReferences(g, globalInherited.reviewerChains, bareChainNamesOf(globalInherited.reviewerChains))) {
-        if (ref.includes(".") && globalInherited.groups.get(ref)?.type === expectedType) {
-          queue.push(ref);
+      if (g.type === expectedType) targets.add(curr);
+      for (const ref of groupReferences(g, globalInherited.reviewerChains, globalBareChainNames)) {
+        const resolved = resolveTypeRef(ref, refGroup, globalInherited.groups, false);
+        if (!resolved) continue;
+        const next = globalInherited.groups.get(resolved);
+        if (next && (next.type === expectedType || isCustomGroup(next))) {
+          queue.push(resolved);
         }
       }
     }
-    return visited;
+    return targets;
+  };
+
+  type GuardedCustomRoute = {
+    pattern: string | undefined;
+    edgePattern: string;
+    customTarget: string;
+    reachedSandbox: string;
+  };
+
+  type GuardedCustomTargetRoute = {
+    pattern: string | undefined;
+    edgePattern: string;
+    customTarget: string;
+  };
+
+  const isUniversalCustomRoutePattern = (
+    kind: "network" | "unauthenticatedSocksProxy",
+    pattern: string,
+  ): boolean => {
+    if (pattern === "" || pattern === "*") return true;
+    return kind === "unauthenticatedSocksProxy" && pattern === "*:*";
+  };
+
+  const customRoutePatternCovers = (
+    kind: "network" | "unauthenticatedSocksProxy",
+    broader: string | undefined,
+    narrower: string | undefined,
+  ): boolean => {
+    if (broader === undefined) return false;
+    if (isUniversalCustomRoutePattern(kind, broader)) return true;
+    if (narrower === undefined || isUniversalCustomRoutePattern(kind, narrower)) return false;
+    if (broader === narrower) return true;
+    if (kind === "network") {
+      if (broader.startsWith("*.")) {
+        if (narrower.startsWith("*.")) {
+          const bSuffix = broader.slice(2);
+          const nSuffix = narrower.slice(2);
+          return nSuffix === bSuffix || nSuffix.endsWith(`.${bSuffix}`);
+        }
+        return matchesDomain(narrower, broader);
+      }
+      return false;
+    }
+    if (broader === socksEndpointVariablePattern || narrower === socksEndpointVariablePattern) {
+      return broader === narrower;
+    }
+    const bColon = broader.lastIndexOf(":");
+    const nColon = narrower.lastIndexOf(":");
+    if (bColon === -1 || nColon === -1) return false;
+    const bHost = broader.slice(0, bColon);
+    const bPort = broader.slice(bColon + 1);
+    const nHost = narrower.slice(0, nColon);
+    const nPort = narrower.slice(nColon + 1);
+    const hostCovers = bHost === "*" || bHost === nHost ||
+      (!/[*?[\]]/.test(nHost) && sandboxGlobMatcher(bHost, { platform: "linux" }).test(nHost));
+    const portCovers = bPort === "*" || bPort === nPort ||
+      (/^\d+$/.test(nPort) && sandboxGlobMatcher(bPort, { platform: "linux" }).test(nPort));
+    return hostCovers && portCovers;
+  };
+
+  const customRoutePatternsOverlap = (
+    kind: "network" | "unauthenticatedSocksProxy",
+    a: string | undefined,
+    b: string | undefined,
+  ): boolean => {
+    if (a === undefined || b === undefined) return true;
+    if (isUniversalCustomRoutePattern(kind, a) || isUniversalCustomRoutePattern(kind, b)) return true;
+    if (a === b) return true;
+    if (kind === "network") {
+      if (a.startsWith("*.")) {
+        if (b.startsWith("*.")) {
+          const aSuffix = a.slice(2);
+          const bSuffix = b.slice(2);
+          return aSuffix === bSuffix || aSuffix.endsWith(`.${bSuffix}`) || bSuffix.endsWith(`.${aSuffix}`);
+        }
+        return matchesDomain(b, a);
+      }
+      if (b.startsWith("*.")) return matchesDomain(a, b);
+      return a === b;
+    }
+    if (a === socksEndpointVariablePattern || b === socksEndpointVariablePattern) return true;
+    const aColon = a.lastIndexOf(":");
+    const bColon = b.lastIndexOf(":");
+    if (aColon === -1 || bColon === -1) return true;
+    const globPartOverlaps = (x: string, y: string): boolean => {
+      if (x === "*" || y === "*" || x === y) return true;
+      const xGlob = /[*?[\]]/.test(x);
+      const yGlob = /[*?[\]]/.test(y);
+      if (!xGlob && !yGlob) return x === y;
+      if (!xGlob) return sandboxGlobMatcher(y, { platform: "linux" }).test(x);
+      if (!yGlob) return sandboxGlobMatcher(x, { platform: "linux" }).test(y);
+      return true;
+    };
+    return globPartOverlaps(a.slice(0, aColon), b.slice(0, bColon)) &&
+      globPartOverlaps(a.slice(aColon + 1), b.slice(bColon + 1));
+  };
+
+  const rulePatternSpecificity = (
+    kind: "network" | "unauthenticatedSocksProxy",
+    pattern: string,
+  ): Specificity => {
+    if (kind === "network") {
+      if (pattern === "" || pattern === "*") return [2];
+      if (pattern.startsWith("*.")) return [1, -pattern.length];
+      return exactSpecificity;
+    }
+    if (pattern === "") return [2];
+    if (pattern === socksEndpointVariablePattern) return [1];
+    if (!/[*?[\]]/.test(pattern)) return exactSpecificity;
+    const [, wildcards, literals] = globRank(pattern);
+    return [2, literals, wildcards];
+  };
+
+  const collectDirectSandboxGuards = (
+    start: string | undefined,
+    kind: "network" | "unauthenticatedSocksProxy",
+    refGroup: string,
+    groupMap: ReadonlyMap<string, Group>,
+    allowGlobalFallback: boolean,
+    targetReviewerChains: ReadonlyMap<string, CompiledReviewerChain>,
+    targetBareChainNames: ReadonlySet<string>,
+  ): Map<string, (string | undefined)[]> => {
+    const guards = new Map<string, (string | undefined)[]>();
+    if (!start) return guards;
+    const seenStates = new Set<string>();
+    const queue: { name: string; guardPattern: string | undefined }[] = [{ name: start, guardPattern: "" }];
+    while (queue.length) {
+      const { name: curr, guardPattern } = queue.pop()!;
+      const stateKey = `${curr}\0${guardPattern ?? "\u0001compound"}`;
+      if (seenStates.has(stateKey)) continue;
+      seenStates.add(stateKey);
+      const g = groupMap.get(curr);
+      if (!g || g.type !== "sandbox") continue;
+      let list = guards.get(curr);
+      if (!list) {
+        list = [];
+        guards.set(curr, list);
+      }
+      list.push(guardPattern);
+      for (const [edgePattern, dest] of (g as SandboxGroup).sandbox[kind]) {
+        if (isTerminalAction(dest) || isReviewerChainRef(dest, targetReviewerChains, targetBareChainNames)) continue;
+        const resolved = resolveTypeRef(dest, refGroup, groupMap, allowGlobalFallback);
+        if (!resolved) continue;
+        const next = groupMap.get(resolved);
+        if (next && next.type === "sandbox") {
+          queue.push({ name: resolved, guardPattern: narrowCustomRoutePattern(kind, guardPattern, edgePattern) });
+        }
+      }
+    }
+    return guards;
+  };
+
+  const narrowCustomRoutePattern = (
+    kind: "network" | "unauthenticatedSocksProxy",
+    currentGuard: string | undefined,
+    edgePattern: string,
+  ): string | undefined => {
+    if (isUniversalCustomRoutePattern(kind, edgePattern)) return currentGuard;
+    if (currentGuard === "") return edgePattern;
+    if (currentGuard === undefined) return undefined;
+    if (customRoutePatternCovers(kind, currentGuard, edgePattern)) return edgePattern;
+    if (customRoutePatternCovers(kind, edgePattern, currentGuard)) return currentGuard;
+    return undefined;
+  };
+
+  const collectCustomReachedSandboxes = (
+    start: string | undefined,
+    kind: "network" | "unauthenticatedSocksProxy",
+    refGroup: string,
+    groupMap: ReadonlyMap<string, Group>,
+    allowGlobalFallback: boolean,
+    targetReviewerChains: ReadonlyMap<string, CompiledReviewerChain>,
+    targetBareChainNames: ReadonlySet<string>,
+  ): GuardedCustomRoute[] => {
+    const routes: GuardedCustomRoute[] = [];
+    if (!start) return routes;
+    const seenSandboxStates = new Set<string>();
+    const seenRoutes = new Set<string>();
+    const sandboxQueue: { name: string; guardPattern: string | undefined }[] = [{ name: start, guardPattern: "" }];
+
+    const collectSandboxesFromCustom = (customTarget: string): Set<string> => {
+      const reached = new Set<string>();
+      const seenNodes = new Set<string>();
+      const innerQueue = [customTarget];
+      while (innerQueue.length) {
+        const curr = innerQueue.pop()!;
+        if (seenNodes.has(curr)) continue;
+        seenNodes.add(curr);
+        const g = groupMap.get(curr);
+        if (!g) continue;
+        if (g.type === "sandbox") {
+          reached.add(curr);
+          for (const dest of (g as SandboxGroup).sandbox[kind].values()) {
+            if (isTerminalAction(dest) || isReviewerChainRef(dest, targetReviewerChains, targetBareChainNames)) continue;
+            const resolved = resolveTypeRef(dest, refGroup, groupMap, allowGlobalFallback);
+            if (!resolved) continue;
+            const next = groupMap.get(resolved);
+            if (next && (next.type === "sandbox" || isCustomGroup(next))) {
+              innerQueue.push(resolved);
+            }
+          }
+        } else if (isCustomGroup(g)) {
+          for (const ref of groupReferences(g, targetReviewerChains, targetBareChainNames)) {
+            const resolved = resolveTypeRef(ref, refGroup, groupMap, allowGlobalFallback);
+            if (!resolved) continue;
+            const next = groupMap.get(resolved);
+            if (next && (next.type === "sandbox" || isCustomGroup(next))) {
+              innerQueue.push(resolved);
+            }
+          }
+        }
+      }
+      return reached;
+    };
+
+    const customTargetCache = new Map<string, Set<string>>();
+    while (sandboxQueue.length) {
+      const { name: curr, guardPattern } = sandboxQueue.pop()!;
+      const stateKey = `${curr}\0${guardPattern ?? "\u0001compound"}`;
+      if (seenSandboxStates.has(stateKey)) continue;
+      seenSandboxStates.add(stateKey);
+      const g = groupMap.get(curr);
+      if (!g || g.type !== "sandbox") continue;
+      for (const [edgePattern, dest] of (g as SandboxGroup).sandbox[kind]) {
+        if (isTerminalAction(dest) || isReviewerChainRef(dest, targetReviewerChains, targetBareChainNames)) continue;
+        const resolved = resolveTypeRef(dest, refGroup, groupMap, allowGlobalFallback);
+        if (!resolved) continue;
+        const next = groupMap.get(resolved);
+        if (!next) continue;
+        const nextGuard = narrowCustomRoutePattern(kind, guardPattern, edgePattern);
+        if (next.type === "sandbox") {
+          sandboxQueue.push({ name: resolved, guardPattern: nextGuard });
+        } else if (isCustomGroup(next)) {
+          let reached = customTargetCache.get(resolved);
+          if (!reached) {
+            reached = collectSandboxesFromCustom(resolved);
+            customTargetCache.set(resolved, reached);
+          }
+          for (const reachedSandbox of reached) {
+            const routeKey = `${nextGuard ?? "\u0001compound"}\0${edgePattern}\0${resolved}\0${reachedSandbox}`;
+            if (seenRoutes.has(routeKey)) continue;
+            seenRoutes.add(routeKey);
+            routes.push({ pattern: nextGuard, edgePattern, customTarget: resolved, reachedSandbox });
+          }
+        }
+      }
+    }
+    return routes;
+  };
+
+  const collectGuardedCustomRoutes = (
+    start: string | undefined,
+    kind: "network" | "unauthenticatedSocksProxy",
+    refGroup: string,
+    groupMap: ReadonlyMap<string, Group>,
+    allowGlobalFallback: boolean,
+    targetReviewerChains: ReadonlyMap<string, CompiledReviewerChain>,
+    targetBareChainNames: ReadonlySet<string>,
+  ): GuardedCustomTargetRoute[] => {
+    const routes: GuardedCustomTargetRoute[] = [];
+    if (!start) return routes;
+    const seenSandboxStates = new Set<string>();
+    const seenRoutes = new Set<string>();
+    const sandboxQueue: { name: string; guardPattern: string | undefined }[] = [{ name: start, guardPattern: "" }];
+    while (sandboxQueue.length) {
+      const { name: curr, guardPattern } = sandboxQueue.pop()!;
+      const stateKey = `${curr}\0${guardPattern ?? "\u0001compound"}`;
+      if (seenSandboxStates.has(stateKey)) continue;
+      seenSandboxStates.add(stateKey);
+      const g = groupMap.get(curr);
+      if (!g || g.type !== "sandbox") continue;
+      for (const [edgePattern, dest] of (g as SandboxGroup).sandbox[kind]) {
+        if (isTerminalAction(dest) || isReviewerChainRef(dest, targetReviewerChains, targetBareChainNames)) continue;
+        const resolved = resolveTypeRef(dest, refGroup, groupMap, allowGlobalFallback);
+        if (!resolved) continue;
+        const next = groupMap.get(resolved);
+        if (!next) continue;
+        const nextGuard = narrowCustomRoutePattern(kind, guardPattern, edgePattern);
+        if (next.type === "sandbox") {
+          sandboxQueue.push({ name: resolved, guardPattern: nextGuard });
+        } else if (isCustomGroup(next)) {
+          const routeKey = `${nextGuard ?? "\u0001compound"}\0${edgePattern}\0${resolved}`;
+          if (seenRoutes.has(routeKey)) continue;
+          seenRoutes.add(routeKey);
+          routes.push({ pattern: nextGuard, edgePattern, customTarget: resolved });
+        }
+      }
+    }
+    return routes;
+  };
+
+  const customRouteResolvesIdentically = (
+    customTarget: string,
+    kind: "network" | "unauthenticatedSocksProxy",
+    projectRefGroup: string,
+    globalRefGroup: string,
+  ): boolean => {
+    const visited = new Set<string>();
+    const queue = [customTarget];
+    const projAllowGlobalFallback = projectGroupNames.has(projectRefGroup);
+    while (queue.length) {
+      const curr = queue.pop()!;
+      if (visited.has(curr)) continue;
+      visited.add(curr);
+      const gGroup = globalInherited.groups.get(curr);
+      const pGroup = groups.get(curr);
+      if (!gGroup || !pGroup || gGroup !== pGroup) return false;
+      const checkDest = (dest: string): boolean => {
+        if (isTerminalAction(dest)) return true;
+        if (isReviewerChainRef(dest, globalInherited.reviewerChains, globalBareChainNames) ||
+            isReviewerChainRef(dest, reviewerChains, bareChainNames)) {
+          return resolveProjChain(dest, projectRefGroup) === resolveGlobalChain(dest);
+        }
+        const gResolved = resolveTypeRef(dest, globalRefGroup, globalInherited.groups, false);
+        const pResolved = resolveTypeRef(dest, projectRefGroup, groups, projAllowGlobalFallback);
+        if (gResolved !== pResolved) return false;
+        if (gResolved !== undefined) {
+          const next = globalInherited.groups.get(gResolved);
+          if (next && (next.type === "sandbox" || isCustomGroup(next))) {
+            queue.push(gResolved);
+          }
+        }
+        return true;
+      };
+      if (gGroup.type === "sandbox") {
+        for (const dest of (gGroup as SandboxGroup).sandbox[kind].values()) {
+          if (!checkDest(dest)) return false;
+        }
+      } else if (isCustomGroup(gGroup)) {
+        for (const ref of (gGroup as CustomGroup).references) {
+          if (!checkDest(ref)) return false;
+        }
+      }
+    }
+    return true;
   };
 
   // 4. Tool rules
   const globalToolEntry = globalInherited.groups.has(`${globalDefaultGroup}.tool`) ? `${globalDefaultGroup}.tool` : undefined;
-  const projectToolEntry = groups.has(`${projectDefaultGroup}.tool`) ? `${projectDefaultGroup}.tool` : globalToolEntry;
-  const globalToolTargets = collectReachableGlobalTargets(globalToolEntry, "tool");
+  const projectToolEntry = groups.has(`${projectDefaultGroup}.tool`)
+    ? `${projectDefaultGroup}.tool`
+    : (projectGroupNames.has(projectDefaultGroup) ? globalToolEntry : undefined);
+  const globalToolTargets = collectReachableGlobalTargets(globalToolEntry, "tool", globalDefaultGroup);
   const defaultReviewTarget = resolveGlobalChain("review") ?? `${defaultConfig.defaultGroup}.review`;
+  const projectDefaultReview = resolveProjChain("review", projectDefaultGroup) ?? defaultReviewTarget;
 
-  const strictestGlobalToolDecision = (toolPattern: string, argPattern?: string): string => {
-    let strictest: string | undefined;
-    const consider = (candidate: string) => {
-      if (isGlobalOrBuiltinTarget(candidate) || candidate === "tool") return;
-      if (strictest === undefined) {
-        strictest = candidate;
-        return;
+  const toolSampleInput = (toolPattern: string, argPattern?: string): Record<string, unknown> => {
+    if (argPattern !== undefined && argPattern !== "") {
+      if (toolPattern === "codemode") {
+        return { code: argPattern };
       }
-      if (isTargetLooserThan(strictest, candidate, reviewerChains, bareChainNames, registryReviewers, resolveGlobalChain, resolveGlobalChain)) {
-        strictest = candidate;
+      const isGlob = /[*?[\]{}!]/.test(argPattern);
+      if (commandTools.has(toolPattern)) {
+        const sample = isGlob ? samplesFromGlob(argPattern)[0] : argPattern;
+        if (sample !== undefined) return { command: sample };
+      } else {
+        const sample = isGlob
+          ? samplesFromGlob(argPattern, {
+              isPath: true,
+              matcher: (candidate) => {
+                try {
+                  const m = pathGlobMatcher(cwd, candidate);
+                  return m.valid && m.match(argPattern).direct;
+                } catch {
+                  return false;
+                }
+              },
+            })[0]
+          : argPattern;
+        if (sample !== undefined) return { path: sample };
       }
-    };
+    }
+    return {};
+  };
 
+  const visitMatchingGlobalToolDecisions = (
+    toolPattern: string,
+    argPattern: string | undefined,
+    onCandidate: (candidate: string) => void,
+    shouldSkipOverlappingGlobalRule?: (
+      gPattern: string,
+      gArg: string | undefined,
+      gExpandedPath: string | undefined,
+      gTarget: string,
+      gCombinedSpec: Specificity,
+    ) => boolean,
+    shouldSkipSampleDecision?: (
+      sample: Record<string, unknown>,
+      sampleGlobal: string,
+    ) => boolean,
+  ) => {
+    const combinedToolSpecificity = (toolSpec: Specificity, argSpec: Specificity): Specificity => [
+      toolSpec[0], toolSpec[1] ?? 0, toolSpec[2] ?? 0, toolSpec[3] ?? 0, ...argSpec,
+    ];
     const isExactTool = !/[*?[\]{}!]/.test(toolPattern) && toolPattern !== "";
     if (isExactTool) {
-      if (argPattern !== undefined && !/[*?[\]{}!]/.test(argPattern) && argPattern !== "") {
-        const sampleInput: Record<string, unknown> = commandTools.has(toolPattern)
-          ? { command: argPattern }
-          : toolPattern === "codemode"
-            ? { code: argPattern }
-            : { path: argPattern };
-        consider(globalPolicy(toolPattern, sampleInput));
-      } else {
-        consider(globalPolicy(toolPattern, {}));
+      const isExactArg = argPattern !== undefined && (toolPattern === "codemode" || !/[*?[\]{}!]/.test(argPattern)) && argPattern !== "";
+      const sample = toolSampleInput(toolPattern, argPattern);
+      const sampleGlobal = globalPolicy(toolPattern, sample);
+      if (isExactArg || !shouldSkipSampleDecision?.(sample, sampleGlobal)) {
+        onCandidate(sampleGlobal);
+      }
+      if (isExactArg) {
+        return;
+      }
+
+      const toolHasSubject = supportsPathRules(toolPattern) || toolPattern === "codemode" || commandTools.has(toolPattern);
+      const argSpecificityOf = (arg: string): Specificity =>
+        arg === ""
+          ? unconditionalSpecificity
+          : (toolPattern === "codemode" || !/[*?[\]{}!]/.test(arg) ? exactSpecificity : globSpecificity(arg));
+      const argSubsumesExactToolArg = (gGroup: ToolGroup, gArg: string, pArg: string | undefined): boolean => {
+        if (gArg === "") return true;
+        if (pArg === undefined || pArg === "") return false;
+        if (gArg === pArg) {
+          return !supportsPathRules(toolPattern) || gGroup !== builtinToolEntry;
+        }
+        if (commandTools.has(toolPattern) && gArg === "**") return true;
+        return false;
+      };
+      const argCouldOverlapExactToolArg = (gArg: string, pArg: string | undefined): boolean => {
+        if (pArg === undefined || pArg === "" || gArg === "" || gArg === pArg) return true;
+        if (toolPattern === "codemode") return false;
+        const gIsGlob = /[*?[\]{}!]/.test(gArg);
+        const pIsGlob = /[*?[\]{}!]/.test(pArg);
+        if (!gIsGlob && !pIsGlob) return false;
+        if (supportsPathRules(toolPattern)) {
+          if (!gIsGlob && pIsGlob) {
+            try {
+              const m = pathGlobMatcher(cwd, gArg);
+              return m.valid && (m.match(pArg).direct || m.match(pArg).linked);
+            } catch {
+              return true;
+            }
+          }
+          return true;
+        }
+        if (!gIsGlob && pIsGlob) return posix.matchesGlob(gArg, pArg);
+        if (gIsGlob && !pIsGlob) return posix.matchesGlob(pArg, gArg);
+        const gPref = literalGlobPrefix(gArg);
+        const pPref = literalGlobPrefix(pArg);
+        if (gPref.length > 0 && pPref.length > 0 && !gPref.startsWith(pPref) && !pPref.startsWith(gPref)) {
+          return false;
+        }
+        return true;
+      };
+
+      // Walk subsuming global tool delegations to compute the most specific combined (toolSpec, argSpec)
+      // that unconditionally covers every call matching (toolPattern, argPattern).
+      let bestSubsumingCombinedSpec: Specificity | undefined;
+      {
+        const visited = new Set<string>();
+        const queue = globalToolEntry ? [globalToolEntry] : [];
+        while (queue.length) {
+          const gName = queue.pop()!;
+          if (visited.has(gName)) continue;
+          const g = globalInherited.groups.get(gName) as ToolGroup | undefined;
+          if (!g || g.type !== "tool") continue;
+          visited.add(gName);
+
+          for (const [gPattern, gRule] of g.tools) {
+            const normalizedGPattern = gPattern === "" ? "**" : gPattern;
+            const matches = normalizedGPattern === "**" ||
+              normalizedGPattern === toolPattern ||
+              posix.matchesGlob(toolPattern, normalizedGPattern);
+            if (!matches) continue;
+            const gSpec = normalizedGPattern === "**"
+              ? globSpecificity("**")
+              : (/[*?[\]{}!]/.test(normalizedGPattern) ? globSpecificity(normalizedGPattern) : exactSpecificity);
+            if (typeof gRule === "string") {
+              if (isSameTypeDelegation(gRule, "tool", globalInherited.groups)) {
+                const nextName = resolveTypeRef(gRule, groupNameOf(gName), globalInherited.groups, true);
+                if (nextName !== undefined) queue.push(nextName);
+              } else {
+                const combined = combinedToolSpecificity(gSpec, unconditionalSpecificity);
+                if (bestSubsumingCombinedSpec === undefined || compareSpecificity(combined, bestSubsumingCombinedSpec) < 0) {
+                  bestSubsumingCombinedSpec = combined;
+                }
+              }
+            } else if (toolHasSubject) {
+              for (const [gArg, gTarget] of gRule.raw) {
+                if (!argSubsumesExactToolArg(g, gArg, argPattern)) continue;
+                if (isSameTypeDelegation(gTarget, "tool", globalInherited.groups)) {
+                  const nextName = resolveTypeRef(gTarget, groupNameOf(gName), globalInherited.groups, true);
+                  if (nextName !== undefined) queue.push(nextName);
+                } else {
+                  const combined = combinedToolSpecificity(gSpec, argSpecificityOf(gArg));
+                  if (bestSubsumingCombinedSpec === undefined || compareSpecificity(combined, bestSubsumingCombinedSpec) < 0) {
+                    bestSubsumingCombinedSpec = combined;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      const visited = new Set<string>();
+      const queue = globalToolEntry ? [globalToolEntry] : [];
+      while (queue.length) {
+        const gName = queue.pop()!;
+        if (visited.has(gName)) continue;
+        const g = globalInherited.groups.get(gName) as ToolGroup | undefined;
+        if (!g || g.type !== "tool") continue;
+        visited.add(gName);
+
+        for (const [gPattern, gRule] of g.tools) {
+          const normalizedGPattern = gPattern === "" ? "**" : gPattern;
+          const matches = normalizedGPattern === "**" ||
+            normalizedGPattern === toolPattern ||
+            posix.matchesGlob(toolPattern, normalizedGPattern);
+          if (!matches) continue;
+          const gSpec = normalizedGPattern === "**"
+            ? globSpecificity("**")
+            : (/[*?[\]{}!]/.test(normalizedGPattern) ? globSpecificity(normalizedGPattern) : exactSpecificity);
+
+          if (typeof gRule === "string") {
+            if (isSameTypeDelegation(gRule, "tool", globalInherited.groups)) {
+              const nextName = resolveTypeRef(gRule, groupNameOf(gName), globalInherited.groups, true);
+              if (nextName !== undefined) queue.push(nextName);
+            } else {
+              const combined = combinedToolSpecificity(gSpec, unconditionalSpecificity);
+              if (bestSubsumingCombinedSpec !== undefined && compareSpecificity(combined, bestSubsumingCombinedSpec) > 0) {
+                continue;
+              }
+              onCandidate(gRule);
+            }
+          } else if (toolHasSubject) {
+            const pArgSpec = argPattern !== undefined ? argSpecificityOf(argPattern) : undefined;
+            const pathEntries = gRule.paths;
+            let argIdx = 0;
+            for (const [gArg, gTarget] of gRule.raw) {
+              const gExpandedPath = pathEntries?.[argIdx]?.[0];
+              argIdx++;
+              if (!argCouldOverlapExactToolArg(gArg, argPattern)) continue;
+              const gArgSpec = argSpecificityOf(gArg);
+              if (pArgSpec !== undefined && compareSpecificity(pArgSpec, gArgSpec) > 0) continue;
+              if (isSameTypeDelegation(gTarget, "tool", globalInherited.groups)) {
+                const nextName = resolveTypeRef(gTarget, groupNameOf(gName), globalInherited.groups, true);
+                if (nextName !== undefined) queue.push(nextName);
+              } else {
+                const combined = combinedToolSpecificity(gSpec, gArgSpec);
+                if (bestSubsumingCombinedSpec !== undefined && compareSpecificity(combined, bestSubsumingCombinedSpec) > 0) {
+                  continue;
+                }
+                if (!argSubsumesExactToolArg(g, gArg, argPattern) &&
+                    shouldSkipOverlappingGlobalRule?.(gPattern, gArg, gExpandedPath, gTarget, combined)) {
+                  continue;
+                }
+                onCandidate(gTarget);
+              }
+            }
+          }
+        }
+      }
+      return;
+    }
+
+    const normalizedPPattern = toolPattern === "" ? "**" : toolPattern;
+    const globCouldMatchPathTool = normalizedPPattern === "**" ||
+      [...fileTools, ...searchTools].some((t) => posix.matchesGlob(t, normalizedPPattern));
+    const globArgSpecificityOf = (arg: string): Specificity =>
+      arg === ""
+        ? unconditionalSpecificity
+        : (/[*?[\]{}!]/.test(arg) ? globSpecificity(arg) : exactSpecificity);
+    const subsumesToolPattern = (gPat: string, pPat: string): boolean =>
+      gPat === "**" || gPat === pPat;
+    const argSubsumesGlobToolArg = (gGroup: ToolGroup, gArg: string, pArg: string | undefined): boolean => {
+      if (pArg === undefined) return false;
+      if (gArg === "") return true;
+      if (pArg === "") return false;
+      if (gArg === pArg) {
+        return !globCouldMatchPathTool || gGroup !== builtinToolEntry;
+      }
+      return false;
+    };
+    const argCouldOverlapGlobToolArg = (gArg: string, pArg: string | undefined): boolean => {
+      if (pArg === undefined || pArg === "" || gArg === "" || gArg === pArg) return true;
+      const gIsGlob = /[*?[\]{}!]/.test(gArg);
+      const pIsGlob = /[*?[\]{}!]/.test(pArg);
+      if (!gIsGlob && !pIsGlob) return false;
+      if (globCouldMatchPathTool) return true;
+      if (!gIsGlob && pIsGlob) return posix.matchesGlob(gArg, pArg);
+      if (gIsGlob && !pIsGlob) return posix.matchesGlob(pArg, gArg);
+      const gPref = literalGlobPrefix(gArg);
+      const pPref = literalGlobPrefix(pArg);
+      if (gPref.length > 0 && pPref.length > 0 && !gPref.startsWith(pPref) && !pPref.startsWith(gPref)) {
+        return false;
+      }
+      return true;
+    };
+
+    // Walk subsuming global tool delegations to compute the most specific combined (toolSpec, argSpec)
+    // that unconditionally covers every call matching (normalizedPPattern, argPattern).
+    let bestSubsumingCombinedSpec: Specificity | undefined;
+    {
+      const visited = new Set<string>();
+      const queue = globalToolEntry ? [globalToolEntry] : [];
+      while (queue.length) {
+        const gName = queue.pop()!;
+        if (visited.has(gName)) continue;
+        const g = globalInherited.groups.get(gName) as ToolGroup | undefined;
+        if (!g || g.type !== "tool") continue;
+        visited.add(gName);
+
+        for (const [gPattern, gRule] of g.tools) {
+          const normalizedGPattern = gPattern === "" ? "**" : gPattern;
+          if (!subsumesToolPattern(normalizedGPattern, normalizedPPattern)) continue;
+          const gSpec = normalizedGPattern === "**"
+            ? globSpecificity("**")
+            : (/[*?[\]{}!]/.test(normalizedGPattern) ? globSpecificity(normalizedGPattern) : exactSpecificity);
+          if (typeof gRule === "string") {
+            if (isSameTypeDelegation(gRule, "tool", globalInherited.groups)) {
+              const nextName = resolveTypeRef(gRule, groupNameOf(gName), globalInherited.groups, true);
+              if (nextName !== undefined) queue.push(nextName);
+            } else {
+              const combined = combinedToolSpecificity(gSpec, unconditionalSpecificity);
+              if (bestSubsumingCombinedSpec === undefined || compareSpecificity(combined, bestSubsumingCombinedSpec) < 0) {
+                bestSubsumingCombinedSpec = combined;
+              }
+            }
+          } else if (argPattern !== undefined) {
+            for (const [gArg, gTarget] of gRule.raw) {
+              if (!argSubsumesGlobToolArg(g, gArg, argPattern)) continue;
+              if (isSameTypeDelegation(gTarget, "tool", globalInherited.groups)) {
+                const nextName = resolveTypeRef(gTarget, groupNameOf(gName), globalInherited.groups, true);
+                if (nextName !== undefined) queue.push(nextName);
+              } else {
+                const combined = combinedToolSpecificity(gSpec, globArgSpecificityOf(gArg));
+                if (bestSubsumingCombinedSpec === undefined || compareSpecificity(combined, bestSubsumingCombinedSpec) < 0) {
+                  bestSubsumingCombinedSpec = combined;
+                }
+              }
+            }
+          }
+        }
       }
     }
 
@@ -3182,390 +4576,1974 @@ function detectProjectPolicyLoosening(
       if (!g) continue;
       for (const [gPattern, gRule] of g.tools) {
         const normalizedGPattern = gPattern === "" ? "**" : gPattern;
-        const normalizedPPattern = toolPattern === "" ? "**" : toolPattern;
+        const gIsGlob = /[*?[\]{}!]/.test(normalizedGPattern);
         const toolCouldOverlap = normalizedPPattern === "**" || normalizedGPattern === "**" ||
           normalizedGPattern === normalizedPPattern ||
-          (isExactTool && posix.matchesGlob(toolPattern, normalizedGPattern)) ||
-          (!isExactTool && posix.matchesGlob(normalizedGPattern, normalizedPPattern)) ||
-          (!isExactTool && /[*?[\]{}!]/.test(normalizedGPattern));
+          (!gIsGlob && posix.matchesGlob(normalizedGPattern, normalizedPPattern)) ||
+          (gIsGlob && !globsDisjoint(normalizedGPattern, normalizedPPattern));
         if (!toolCouldOverlap) continue;
 
+        const gSpec = normalizedGPattern === "**"
+          ? globSpecificity("**")
+          : (/[*?[\]{}!]/.test(normalizedGPattern) ? globSpecificity(normalizedGPattern) : exactSpecificity);
+
         if (typeof gRule === "string") {
-          // If global rule is strictly more specific than project rule, project can't override it when delegating;
-          // still check if equal or less specific (or if exact match).
-          const gSpec = normalizedGPattern === "**" ? globSpecificity("**") : (/[*?[\]{}!]/.test(normalizedGPattern) ? globSpecificity(normalizedGPattern) : exactSpecificity);
-          const pSpec = normalizedPPattern === "**" ? globSpecificity("**") : (isExactTool ? exactSpecificity : globSpecificity(normalizedPPattern));
+          const combined = combinedToolSpecificity(gSpec, unconditionalSpecificity);
+          if (bestSubsumingCombinedSpec !== undefined && compareSpecificity(combined, bestSubsumingCombinedSpec) > 0) {
+            continue;
+          }
+          const pSpec = normalizedPPattern === "**" ? globSpecificity("**") : globSpecificity(normalizedPPattern);
           if (compareSpecificity(pSpec, gSpec) <= 0) {
-            consider(gRule);
+            if (!subsumesToolPattern(normalizedGPattern, normalizedPPattern) &&
+                shouldSkipOverlappingGlobalRule?.(gPattern, undefined, undefined, gRule, combined)) {
+              continue;
+            }
+            onCandidate(gRule);
           }
         } else {
+          const pArgSpec = argPattern !== undefined ? globArgSpecificityOf(argPattern) : undefined;
+          const pathEntries = gRule.paths;
+          let argIdx = 0;
           for (const [gArg, gTarget] of gRule.raw) {
-            if (argPattern === undefined) {
-              // Whole-tool project rule vs global arg rule: global arg rule is more specific,
-              // except when project does not delegate (checked separately) or global arg is "" fallback.
-              if (gArg === "") consider(gTarget);
-            } else if (gArg === argPattern || gArg === "" || argPattern === "" || /[*?[\]{}!]/.test(gArg) || /[*?[\]{}!]/.test(argPattern)) {
-              const gArgSpec = gArg === "" ? unconditionalSpecificity : (/[*?[\]{}!]/.test(gArg) ? globSpecificity(gArg) : exactSpecificity);
-              const pArgSpec = argPattern === "" ? unconditionalSpecificity : (/[*?[\]{}!]/.test(argPattern) ? globSpecificity(argPattern) : exactSpecificity);
-              if (compareSpecificity(pArgSpec, gArgSpec) <= 0) {
-                consider(gTarget);
+            const gExpandedPath = pathEntries?.[argIdx]?.[0];
+            argIdx++;
+            if (!argCouldOverlapGlobToolArg(gArg, argPattern)) continue;
+            const gArgSpec = globArgSpecificityOf(gArg);
+            if (pArgSpec !== undefined && compareSpecificity(pArgSpec, gArgSpec) > 0) continue;
+            const combined = combinedToolSpecificity(gSpec, gArgSpec);
+            if (bestSubsumingCombinedSpec !== undefined && compareSpecificity(combined, bestSubsumingCombinedSpec) > 0) {
+              continue;
+            }
+            if ((!subsumesToolPattern(normalizedGPattern, normalizedPPattern) || !argSubsumesGlobToolArg(g, gArg, argPattern)) &&
+                shouldSkipOverlappingGlobalRule?.(gPattern, gArg, gExpandedPath, gTarget, combined)) {
+              continue;
+            }
+            onCandidate(gTarget);
+          }
+        }
+      }
+    }
+  };
+
+  const strictestGlobalToolDecision = (
+    toolPattern: string,
+    argPattern?: string,
+    shouldSkipOverlappingGlobalRule?: (
+      gPattern: string,
+      gArg: string | undefined,
+      gExpandedPath: string | undefined,
+      gTarget: string,
+      gCombinedSpec: Specificity,
+    ) => boolean,
+    shouldSkipSampleDecision?: (
+      sample: Record<string, unknown>,
+      sampleGlobal: string,
+    ) => boolean,
+  ): string => {
+    let strictest: string | undefined;
+    visitMatchingGlobalToolDecisions(toolPattern, argPattern, (candidate) => {
+      if (isSameTypeDelegation(candidate, "tool", globalInherited.groups)) return;
+      if (strictest === undefined) {
+        strictest = candidate;
+        return;
+      }
+      if (isTargetLooserThan(strictest, candidate, reviewerChains, bareChainNames, registryReviewers, resolveGlobalChain, resolveGlobalChain, sandboxTargetNames)) {
+        strictest = candidate;
+      }
+    }, shouldSkipOverlappingGlobalRule, shouldSkipSampleDecision);
+    return strictest ?? defaultReviewTarget;
+  };
+
+  const enqueueToolSandboxComparisons = (projTarget: string, refGroup: string, pattern: string, argPattern?: string) => {
+    if (projTarget !== "sandbox" && !sandboxTargetNames.has(projTarget)) return;
+    const pSb = resolveProjectSandboxTarget(projTarget, refGroup);
+    const matchedGlobalSandboxes = new Set<string | undefined>();
+    visitMatchingGlobalToolDecisions(pattern, argPattern, (candidate) => {
+      if (candidate === "sandbox" || globalInherited.groups.get(candidate)?.type === "sandbox") {
+        matchedGlobalSandboxes.add(resolveGlobalSandboxTarget(candidate));
+      }
+    });
+    for (const gSb of matchedGlobalSandboxes) {
+      if (pSb !== undefined) enqueueSandboxComparison(pSb, gSb, refGroup);
+      else if (gSb !== undefined) omittedGlobalSandboxes.add(gSb);
+    }
+  };
+
+  if (projectToolEntry === undefined) {
+    if (isTargetLooserThan(projectDefaultReview, defaultReviewTarget, reviewerChains, bareChainNames, registryReviewers, (dest) => resolveProjChain(dest, projectDefaultGroup), resolveGlobalChain, sandboxTargetNames)) {
+      reasons.push(`defaultGroup "${projectDefaultGroup}" omits global tool policy and loosens default review ("${defaultReviewTarget}" -> "${projectDefaultReview}")`);
+    }
+    for (const gName of globalToolTargets) {
+      const g = globalInherited.groups.get(gName) as ToolGroup | undefined;
+      if (!g) continue;
+      for (const [gPattern, gRule] of g.tools) {
+        const ruleEntries: [string | undefined, string][] = typeof gRule === "string"
+          ? [[undefined, gRule]]
+          : [...gRule.raw.entries()];
+        for (const [gArg, t] of ruleEntries) {
+          if (isSameTypeDelegation(t, "tool", globalInherited.groups)) continue;
+          if (isTargetLooserThan(projectDefaultReview, t, reviewerChains, bareChainNames, registryReviewers, (dest) => resolveProjChain(dest, projectDefaultGroup), resolveGlobalChain, sandboxTargetNames)) {
+            const label = gArg !== undefined ? `"${gPattern || "**"}" rule "${gArg}"` : `"${gPattern || "**"}"`;
+            reasons.push(`defaultGroup "${projectDefaultGroup}" omits global tool policy and loosens tool ${label} ("${t}" -> "${projectDefaultReview}")`);
+          }
+        }
+      }
+    }
+  }
+
+  const toolRootsToInspect = new Set<string>();
+  if (projectToolEntry !== undefined && (projectToolEntry !== globalToolEntry || projectDefaultGroup !== globalDefaultGroup)) {
+    toolRootsToInspect.add(projectToolEntry);
+  }
+  for (const groupName of projectGroupNames) {
+    const toolTargetId = `${groupName}.tool`;
+    if (groups.get(toolTargetId)?.type === "tool") {
+      toolRootsToInspect.add(toolTargetId);
+    }
+  }
+
+  const toolSampleInputs = (
+    sampleTool: string,
+    argPattern: string | undefined,
+    expandedPathPattern?: string,
+  ): Record<string, unknown>[] => {
+    if (supportsPathRules(sampleTool)) {
+      const effectiveArg = expandedPathPattern ?? argPattern;
+      if (effectiveArg === undefined || effectiveArg === "") {
+        return [{ path: "./__pg_probe_a__" }];
+      }
+      if (!/[*?[\]{}!]/.test(effectiveArg)) {
+        return [{ path: effectiveArg }];
+      }
+      const samples = samplesFromGlob(effectiveArg, {
+        isPath: true,
+        matcher: (candidate) => {
+          try {
+            const m = pathGlobMatcher(cwd, candidate);
+            return m.valid && m.match(effectiveArg).direct;
+          } catch {
+            return false;
+          }
+        },
+      });
+      return samples.length ? samples.map((path) => ({ path })) : [];
+    }
+    if (commandTools.has(sampleTool)) {
+      if (argPattern === undefined || argPattern === "") {
+        return [{ command: "__pg_probe_a__" }];
+      }
+      if (!/[*?[\]{}!]/.test(argPattern)) {
+        return [{ command: argPattern }];
+      }
+      const samples = samplesFromGlob(argPattern);
+      return samples.length ? samples.map((command) => ({ command })) : [];
+    }
+    if (sampleTool === "codemode") {
+      if (argPattern === undefined || argPattern === "") {
+        return [{ code: "__pg_probe_a__" }];
+      }
+      return [{ code: argPattern }];
+    }
+    return [{}];
+  };
+
+  type ToolDelegationGate = {
+    toolPattern: string;
+    argPattern: string | undefined;
+    expandedPath: string | undefined;
+  };
+  type GlobalToolRuleEntry = {
+    toolPattern: string;
+    argPattern: string | undefined;
+    expandedPath: string | undefined;
+    target: string;
+    gates: readonly ToolDelegationGate[];
+  };
+  const isUniversalToolGate = (toolPat: string, argPat: string | undefined) =>
+    (toolPat === "" || toolPat === "**") && (argPat === undefined || argPat === "");
+  const gateKey = (gates: readonly ToolDelegationGate[]) =>
+    gates.map((gt) => `${gt.toolPattern}\0${gt.argPattern ?? ""}\0${gt.expandedPath ?? ""}`).join("\x01");
+  const globalReachableToolRules: GlobalToolRuleEntry[] = [];
+  if (globalToolEntry !== undefined) {
+    type GlobalQueueItem = {
+      groupName: string;
+      gates: readonly ToolDelegationGate[];
+      path: ReadonlySet<string>;
+    };
+    const seen = new Set<string>();
+    const queue: GlobalQueueItem[] = [{ groupName: globalToolEntry, gates: [], path: new Set([globalToolEntry]) }];
+    while (queue.length) {
+      const { groupName: curr, gates, path } = queue.pop()!;
+      const stateKey = `${curr}\x02${gateKey(gates)}`;
+      if (seen.has(stateKey)) continue;
+      const g = globalInherited.groups.get(curr);
+      if (!g || g.type !== "tool" || !("tools" in g)) continue;
+      seen.add(stateKey);
+
+      for (const [gTool, gRule] of g.tools) {
+        if (typeof gRule === "string") {
+          if (isSameTypeDelegation(gRule, "tool", globalInherited.groups)) {
+            const nextName = resolveTypeRef(gRule, groupNameOf(curr), globalInherited.groups, true);
+            if (nextName !== undefined && !path.has(nextName)) {
+              const nextGates = isUniversalToolGate(gTool, undefined)
+                ? gates
+                : [...gates, { toolPattern: gTool, argPattern: undefined, expandedPath: undefined }];
+              const nextPath = new Set(path);
+              nextPath.add(nextName);
+              queue.push({ groupName: nextName, gates: nextGates, path: nextPath });
+            }
+          } else {
+            globalReachableToolRules.push({
+              toolPattern: gTool,
+              argPattern: undefined,
+              expandedPath: undefined,
+              target: gRule,
+              gates,
+            });
+          }
+        } else {
+          const gPaths = gRule.paths;
+          let idx = 0;
+          for (const [gArg, gTarget] of gRule.raw) {
+            const gExpanded = gPaths?.[idx]?.[0];
+            idx++;
+            if (isSameTypeDelegation(gTarget, "tool", globalInherited.groups)) {
+              const nextName = resolveTypeRef(gTarget, groupNameOf(curr), globalInherited.groups, true);
+              if (nextName !== undefined && !path.has(nextName)) {
+                const nextGates = isUniversalToolGate(gTool, gArg)
+                  ? gates
+                  : [...gates, { toolPattern: gTool, argPattern: gArg, expandedPath: gExpanded }];
+                const nextPath = new Set(path);
+                nextPath.add(nextName);
+                queue.push({ groupName: nextName, gates: nextGates, path: nextPath });
+              }
+            } else {
+              globalReachableToolRules.push({
+                toolPattern: gTool,
+                argPattern: gArg,
+                expandedPath: gExpanded,
+                target: gTarget,
+                gates,
+              });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  for (const rootTool of toolRootsToInspect) {
+    const visitedToolGroups = new Set<string>();
+    const toolQueue = [rootTool];
+    const rootRefGroup = rootTool === projectToolEntry ? projectDefaultGroup : groupNameOf(rootTool);
+    const rootDefaultReview = resolveProjChain("review", rootRefGroup) ?? defaultReviewTarget;
+    const projectCoversExactToolSample = (
+      toolPat: string,
+      sample: Record<string, unknown>,
+      sampleGlobal: string,
+    ): boolean => {
+      const sampleProj = projectPolicy.evaluateTarget(
+        rootTool,
+        { tool: toolPat, input: sample },
+        { referencingGroup: rootRefGroup },
+      )?.target ?? rootDefaultReview;
+      return !isTargetLooserThan(
+        sampleProj,
+        sampleGlobal,
+        reviewerChains,
+        bareChainNames,
+        registryReviewers,
+        (dest) => resolveProjChain(dest, rootRefGroup),
+        resolveGlobalChain,
+        sandboxTargetNames,
+      );
+    };
+
+    // Collect all terminal tool rules reachable from rootTool (including global/builtin delegations)
+    // so both Pass A (preserved overlapping restrictions) and Pass B (unsampled glob alternatives)
+    // can reason about the project's full reachable tool rule set.
+    type ProjectToolRuleEntry = {
+      toolPattern: string;
+      argPattern: string | undefined;
+      expandedPath: string | undefined;
+      target: string;
+      fromGlobalBaseline: boolean;
+      gates: readonly ToolDelegationGate[];
+    };
+    const projectReachableToolRules: ProjectToolRuleEntry[] = [];
+    {
+      type QueueItem = {
+        groupName: string;
+        gates: readonly ToolDelegationGate[];
+        path: ReadonlySet<string>;
+      };
+      const seen = new Set<string>();
+      const queue: QueueItem[] = [{ groupName: rootTool, gates: [], path: new Set([rootTool]) }];
+      while (queue.length) {
+        const { groupName: curr, gates, path } = queue.pop()!;
+        const stateKey = `${curr}\x02${gateKey(gates)}`;
+        if (seen.has(stateKey)) continue;
+        const g = groups.get(curr);
+        if (!g || g.type !== "tool" || !("tools" in g)) continue;
+        seen.add(stateKey);
+        const fromGlobalBaseline = globalToolTargets.has(curr);
+        for (const [pTool, pRule] of g.tools) {
+          if (typeof pRule === "string") {
+            if (groups.get(pRule)?.type === "tool") {
+              if (!path.has(pRule)) {
+                const nextGates = isUniversalToolGate(pTool, undefined)
+                  ? gates
+                  : [...gates, { toolPattern: pTool, argPattern: undefined, expandedPath: undefined }];
+                const nextPath = new Set(path);
+                nextPath.add(pRule);
+                queue.push({ groupName: pRule, gates: nextGates, path: nextPath });
+              }
+            } else {
+              projectReachableToolRules.push({
+                toolPattern: pTool,
+                argPattern: undefined,
+                expandedPath: undefined,
+                target: pRule,
+                fromGlobalBaseline,
+                gates,
+              });
+            }
+          } else {
+            const pPaths = pRule.paths;
+            let idx = 0;
+            for (const [pArg, pTarget] of pRule.raw) {
+              const pExpanded = pPaths?.[idx]?.[0];
+              idx++;
+              if (groups.get(pTarget)?.type === "tool") {
+                if (!path.has(pTarget)) {
+                  const nextGates = isUniversalToolGate(pTool, pArg)
+                    ? gates
+                    : [...gates, { toolPattern: pTool, argPattern: pArg, expandedPath: pExpanded }];
+                  const nextPath = new Set(path);
+                  nextPath.add(pTarget);
+                  queue.push({ groupName: pTarget, gates: nextGates, path: nextPath });
+                }
+              } else {
+                projectReachableToolRules.push({
+                  toolPattern: pTool,
+                  argPattern: pArg,
+                  expandedPath: pExpanded,
+                  target: pTarget,
+                  fromGlobalBaseline,
+                  gates,
+                });
               }
             }
           }
         }
       }
     }
-    return strictest ?? defaultReviewTarget;
-  };
 
-  const reachableProjectSandboxes = new Set<string>();
-  const addProjectSandboxIfAny = (targetName: string, refGroup: string) => {
-    const resolved = targetName === "sandbox" ? `${refGroup}.sandbox` : targetName;
-    if (projectGroupNames.has(groupNameOf(resolved)) && groups.get(resolved)?.type === "sandbox") {
-      reachableProjectSandboxes.add(resolved);
-    }
-  };
-  if (groups.get(`${projectDefaultGroup}.sandbox`)?.type === "sandbox" && projectGroupNames.has(projectDefaultGroup)) {
-    reachableProjectSandboxes.add(`${projectDefaultGroup}.sandbox`);
-  }
-  addProjectSandboxIfAny(pUserShell, projectDefaultGroup);
+    const isGlobPattern = (pat: string) => /[*?[\]{}!]/.test(pat);
+    const ruleSpecificity = (toolPat: string, argPat: string | undefined): Specificity => {
+      const normTool = toolPat === "" ? "**" : toolPat;
+      const tSpec = normTool === "**"
+        ? globSpecificity("**")
+        : (isGlobPattern(normTool) ? globSpecificity(normTool) : exactSpecificity);
+      const aSpec = argPat === undefined || argPat === ""
+        ? unconditionalSpecificity
+        : (normTool === "codemode" || !isGlobPattern(argPat) ? exactSpecificity : globSpecificity(argPat));
+      return [tSpec[0], tSpec[1] ?? 0, tSpec[2] ?? 0, tSpec[3] ?? 0, ...aSpec];
+    };
+    const toolSubsumes = (pTool: string, gTool: string): boolean => {
+      const p = pTool === "" ? "**" : pTool;
+      const g = gTool === "" ? "**" : gTool;
+      if (p === "**" || p === g) return true;
+      if (g !== "**" && !isGlobPattern(g) && isGlobPattern(p)) return posix.matchesGlob(g, p);
+      return false;
+    };
+    const toolsCouldOverlap = (pTool: string, gTool: string): boolean => {
+      const p = pTool === "" ? "**" : pTool;
+      const g = gTool === "" ? "**" : gTool;
+      if (p === "**" || g === "**" || p === g) return true;
+      const pGlob = isGlobPattern(p);
+      const gGlob = isGlobPattern(g);
+      if (!pGlob && !gGlob) return false;
+      if (!pGlob && gGlob) return posix.matchesGlob(p, g);
+      if (pGlob && !gGlob) return posix.matchesGlob(g, p);
+      return !globsDisjoint(g, p);
+    };
+    const argSubsumes = (
+      gTool: string,
+      pArg: string | undefined,
+      pExpandedPath: string | undefined,
+      gArg: string | undefined,
+      gExpandedPath: string | undefined,
+    ): boolean => {
+      if (pArg === undefined || pArg === "") return true;
+      if (gArg === undefined || gArg === "") return false;
+      if (pArg === gArg) {
+        return pExpandedPath === undefined || gExpandedPath === undefined || pExpandedPath === gExpandedPath;
+      }
+      if (gTool === "codemode") return false;
+      if (supportsPathRules(gTool)) {
+        const pPat = pExpandedPath ?? pArg;
+        const gPat = gExpandedPath ?? gArg;
+        if (pPat === gPat) return true;
+        if (!isGlobPattern(gPat) && isGlobPattern(pPat)) {
+          try {
+            const m = pathGlobMatcher(cwd, gPat);
+            return m.valid && m.match(pPat).direct;
+          } catch {
+            return false;
+          }
+        }
+        return false;
+      }
+      if (pArg === "**" && commandTools.has(gTool)) return true;
+      if (!isGlobPattern(gArg) && isGlobPattern(pArg)) return posix.matchesGlob(gArg, pArg);
+      return false;
+    };
+    const argsCouldOverlap = (
+      gTool: string,
+      pArg: string | undefined,
+      pExpandedPath: string | undefined,
+      gArg: string | undefined,
+      gExpandedPath: string | undefined,
+    ): boolean => {
+      if (pArg === undefined || pArg === "" || gArg === undefined || gArg === "") return true;
+      if (pArg === gArg) return true;
+      if (gTool === "codemode") return false;
+      if (supportsPathRules(gTool)) {
+        const pPat = pExpandedPath ?? pArg;
+        const gPat = gExpandedPath ?? gArg;
+        if (pPat === gPat) return true;
+        const pGlob = isGlobPattern(pPat);
+        const gGlob = isGlobPattern(gPat);
+        if (!pGlob && !gGlob) return false;
+        if (!pGlob && gGlob) {
+          try {
+            const m = pathGlobMatcher(cwd, pPat);
+            return m.valid && (m.match(gPat).direct || m.match(gPat).linked);
+          } catch {
+            return true;
+          }
+        }
+        if (pGlob && !gGlob) {
+          try {
+            const m = pathGlobMatcher(cwd, gPat);
+            return m.valid && (m.match(pPat).direct || m.match(pPat).linked);
+          } catch {
+            return true;
+          }
+        }
+        return true;
+      }
+      const pGlob = isGlobPattern(pArg);
+      const gGlob = isGlobPattern(gArg);
+      if (!pGlob && !gGlob) return false;
+      if (!pGlob && gGlob) return posix.matchesGlob(pArg, gArg);
+      if (pGlob && !gGlob) return posix.matchesGlob(gArg, pArg);
+      return true;
+    };
 
-  if (projectToolEntry && projectGroupNames.has(groupNameOf(projectToolEntry))) {
-    const visitedToolGroups = new Set<string>();
-    const toolQueue = [projectToolEntry];
-    let delegatesToGlobalTool = false;
-    let projectToolFallback: string | undefined;
+    const ruleAndGatesSubsume = (
+      p: ProjectToolRuleEntry,
+      gTool: string,
+      gArg: string | undefined,
+      gExpanded: string | undefined,
+    ): boolean => {
+      if (!toolSubsumes(p.toolPattern, gTool) || !argSubsumes(gTool, p.argPattern, p.expandedPath, gArg, gExpanded)) {
+        return false;
+      }
+      for (const gate of p.gates) {
+        if (!toolSubsumes(gate.toolPattern, gTool) || !argSubsumes(gTool, gate.argPattern, gate.expandedPath, gArg, gExpanded)) {
+          return false;
+        }
+      }
+      return true;
+    };
+    const ruleAndGatesCouldOverlap = (
+      p: ProjectToolRuleEntry,
+      gTool: string,
+      gArg: string | undefined,
+      gExpanded: string | undefined,
+    ): boolean => {
+      if (!toolsCouldOverlap(p.toolPattern, gTool) || !argsCouldOverlap(gTool, p.argPattern, p.expandedPath, gArg, gExpanded)) {
+        return false;
+      }
+      for (const gate of p.gates) {
+        if (!toolsCouldOverlap(gate.toolPattern, gTool) || !argsCouldOverlap(gTool, gate.argPattern, gate.expandedPath, gArg, gExpanded)) {
+          return false;
+        }
+      }
+      return true;
+    };
+    const projectPreservesGlobalToolRuleOver = (
+      gPattern: string,
+      gArg: string | undefined,
+      gExpandedPath: string | undefined,
+      gTarget: string,
+      gSpec: Specificity,
+      pTarget: string,
+      pSpec: Specificity,
+      pFromGlobalBaseline: boolean,
+    ): boolean => {
+      if (compareSpecificity(gSpec, pSpec) > 0) return false;
+      for (const sub of projectReachableToolRules) {
+        if (!ruleAndGatesSubsume(sub, gPattern, gArg, gExpandedPath)) continue;
+        if (isTargetLooserThan(sub.target, gTarget, reviewerChains, bareChainNames, registryReviewers, (dest) => resolveProjChain(dest, rootRefGroup), resolveGlobalChain, sandboxTargetNames)) {
+          continue;
+        }
+        const subSpec = ruleSpecificity(sub.toolPattern, sub.argPattern);
+        if (compareSpecificity(subSpec, gSpec) > 0) continue;
+        const specCmp = compareSpecificity(subSpec, pSpec);
+        if (specCmp < 0) return true;
+        if (specCmp === 0) {
+          if (sub.fromGlobalBaseline && !pFromGlobalBaseline) continue;
+          const subPrio = targetStrictnessPriority(sub.target, reviewerChains, bareChainNames);
+          const pPrio = targetStrictnessPriority(pTarget, reviewerChains, bareChainNames);
+          if (subPrio < pPrio) return true;
+        }
+      }
+      return false;
+    };
 
     while (toolQueue.length) {
       const curr = toolQueue.pop()!;
       if (visitedToolGroups.has(curr)) continue;
       const g = groups.get(curr);
-      if (!g || g.type !== "tool") continue;
+      if (!g || g.type !== "tool" || !("tools" in g)) continue;
       visitedToolGroups.add(curr);
-      const refGroup = groupNameOf(curr);
+      const isInheritedGlobalRoot = rootTool === globalToolEntry && globalToolTargets.has(curr);
+      const currFromGlobalBaseline = globalToolTargets.has(curr);
 
       for (const [pattern, rule] of g.tools) {
-        const isWildcardAll = pattern === "**" || pattern === "";
+        const isExactPattern = pattern !== "" && !/[*?[\]{}!]/.test(pattern);
         if (typeof rule === "string") {
-          if (isWildcardAll && globalToolEntry && (rule === globalToolEntry || (rule === `${defaultConfig.defaultGroup}.tool` && globalToolEntry === `${defaultConfig.defaultGroup}.tool`))) {
-            delegatesToGlobalTool = true;
-            continue;
-          }
-          if (isGlobalOrBuiltinTarget(rule)) {
-            if (isWildcardAll && globalToolTargets.has(rule)) delegatesToGlobalTool = true;
-            continue;
-          }
-          if (projectGroupNames.has(groupNameOf(rule)) && groups.get(rule)?.type === "tool") {
+          if (globalToolEntry && rule === globalToolEntry) continue;
+          if (groups.get(rule)?.type === "tool") {
             toolQueue.push(rule);
             continue;
           }
-          addProjectSandboxIfAny(rule, refGroup);
-          if (isWildcardAll) projectToolFallback = rule;
-          if (rule === "deny") continue;
-          const globalTarget = strictestGlobalToolDecision(pattern);
-          if (isTargetLooserThan(rule, globalTarget, reviewerChains, bareChainNames, registryReviewers, (t) => resolveProjChain(t, refGroup), resolveGlobalChain)) {
-            reasons.push(`tool "${pattern}" loosens global policy ("${globalTarget}" -> "${rule}")`);
+          const effectiveRule = curr !== rootTool && isExactPattern
+            ? (projectPolicy.evaluateTarget(rootTool, { tool: pattern, input: toolSampleInput(pattern) }, { referencingGroup: rootRefGroup })?.target ?? rule)
+            : rule;
+          enqueueToolSandboxComparisons(effectiveRule, rootRefGroup, pattern);
+          if (effectiveRule === "deny") continue;
+          const pSpec = ruleSpecificity(pattern, undefined);
+          const globalTarget = isInheritedGlobalRoot
+            ? (curr !== rootTool && isExactPattern ? globalPolicy(pattern, toolSampleInput(pattern)) : rule)
+            : strictestGlobalToolDecision(
+                pattern,
+                undefined,
+                (gp, ga, ge, gt, gs) => projectPreservesGlobalToolRuleOver(gp, ga, ge, gt, gs, effectiveRule, pSpec, currFromGlobalBaseline),
+                (sample, sampleGlobal) => projectCoversExactToolSample(pattern, sample, sampleGlobal),
+              );
+          if (isTargetLooserThan(effectiveRule, globalTarget, reviewerChains, bareChainNames, registryReviewers, (t) => resolveProjChain(t, rootRefGroup), resolveGlobalChain, sandboxTargetNames)) {
+            reasons.push(`tool "${pattern}" loosens global policy ("${globalTarget}" -> "${effectiveRule}")`);
           }
         } else {
           for (const [argPattern, target] of rule.raw) {
-            if (isGlobalOrBuiltinTarget(target)) continue;
-            if (projectGroupNames.has(groupNameOf(target)) && groups.get(target)?.type === "tool") {
+            if (globalToolEntry && target === globalToolEntry) continue;
+            if (groups.get(target)?.type === "tool") {
               toolQueue.push(target);
               continue;
             }
-            addProjectSandboxIfAny(target, refGroup);
-            if (target === "deny") continue;
-            const globalTarget = strictestGlobalToolDecision(pattern, argPattern);
-            if (isTargetLooserThan(target, globalTarget, reviewerChains, bareChainNames, registryReviewers, (t) => resolveProjChain(t, refGroup), resolveGlobalChain)) {
-              reasons.push(`tool "${pattern}" rule "${argPattern}" loosens global policy ("${globalTarget}" -> "${target}")`);
+            const isExactArg = argPattern !== "" && !/[*?[\]{}!]/.test(argPattern);
+            const effectiveTarget = curr !== rootTool && isExactPattern && isExactArg
+              ? (projectPolicy.evaluateTarget(rootTool, { tool: pattern, input: toolSampleInput(pattern, argPattern) }, { referencingGroup: rootRefGroup })?.target ?? target)
+              : target;
+            enqueueToolSandboxComparisons(effectiveTarget, rootRefGroup, pattern, argPattern);
+            if (effectiveTarget === "deny") continue;
+            const pSpec = ruleSpecificity(pattern, argPattern);
+            const globalTarget = isInheritedGlobalRoot
+              ? (curr !== rootTool && isExactPattern && isExactArg ? globalPolicy(pattern, toolSampleInput(pattern, argPattern)) : target)
+              : strictestGlobalToolDecision(
+                  pattern,
+                  argPattern,
+                  (gp, ga, ge, gt, gs) => projectPreservesGlobalToolRuleOver(gp, ga, ge, gt, gs, effectiveTarget, pSpec, currFromGlobalBaseline),
+                  (sample, sampleGlobal) => projectCoversExactToolSample(pattern, sample, sampleGlobal),
+                );
+            if (isTargetLooserThan(effectiveTarget, globalTarget, reviewerChains, bareChainNames, registryReviewers, (t) => resolveProjChain(t, rootRefGroup), resolveGlobalChain, sandboxTargetNames)) {
+              reasons.push(`tool "${pattern}" rule "${argPattern}" loosens global policy ("${globalTarget}" -> "${effectiveTarget}")`);
             }
           }
         }
       }
     }
 
-    if (globalToolEntry && !delegatesToGlobalTool) {
-      const effectiveFallback = projectToolFallback ?? defaultReviewTarget;
-      // Check if any global tool rule is stricter than what the project decides for that selector.
-      let droppedStricter = false;
-      for (const gName of globalToolTargets) {
-        const g = globalInherited.groups.get(gName) as ToolGroup | undefined;
-        if (!g) continue;
-        for (const [gPattern, gRule] of g.tools) {
-          const isExactGlobalTool = gPattern !== "" && !/[*?[\]{}!]/.test(gPattern);
-          const targets = typeof gRule === "string" ? [gRule] : [...gRule.raw.values()];
-          for (const t of targets) {
-            if (isGlobalOrBuiltinTarget(t) || t === "tool") continue;
-            const projDecision = isExactGlobalTool ? projectPolicy(gPattern, {}) : effectiveFallback;
-            if (isTargetLooserThan(projDecision, t, reviewerChains, bareChainNames, registryReviewers, resolveProjChain, resolveGlobalChain)) {
-              droppedStricter = true;
-              break;
+    // Compare project's final effective tool policy against every global rule and unmatched default.
+    const checkToolSample = (
+      sampleTool: string,
+      sampleInput: Record<string, unknown>,
+      label: string,
+      fallbackGlobalTarget?: string,
+    ) => {
+      const globalEff = fallbackGlobalTarget ?? globalPolicy(sampleTool, sampleInput);
+      const projEff = projectPolicy.evaluateTarget(rootTool, { tool: sampleTool, input: sampleInput }, { referencingGroup: rootRefGroup })?.target ?? rootDefaultReview;
+      if (isTargetLooserThan(projEff, globalEff, reviewerChains, bareChainNames, registryReviewers, (dest) => resolveProjChain(dest, rootRefGroup), resolveGlobalChain, sandboxTargetNames)) {
+        reasons.push(`tool ${label} in "${rootTool}" loosens global policy ("${globalEff}" -> "${projEff}")`);
+        return true;
+      }
+      if ((globalEff === "sandbox" || globalInherited.groups.get(globalEff)?.type === "sandbox") &&
+          (projEff === "sandbox" || sandboxTargetNames.has(projEff))) {
+        const gSb = resolveGlobalSandboxTarget(globalEff);
+        const pSb = resolveProjectSandboxTarget(projEff, rootRefGroup);
+        if (pSb !== undefined) enqueueSandboxComparison(pSb, gSb, rootRefGroup);
+        else if (gSb !== undefined) omittedGlobalSandboxes.add(gSb);
+      }
+      return false;
+    };
+
+    // Always verify unmatched fallback tool behavior against global default.
+    checkToolSample("__pg_unmatched_tool__", {}, `"**"`);
+
+    const toolMatchesPattern = (tool: string, pat: string): boolean => {
+      const norm = pat === "" ? "**" : pat;
+      if (norm === "**" || norm === tool) return true;
+      return isGlobPattern(norm) && posix.matchesGlob(tool, norm);
+    };
+    const inputMatchesConstraint = (
+      sampleTool: string,
+      sampleInput: Record<string, unknown>,
+      c: ToolDelegationGate,
+    ): boolean => {
+      if (c.argPattern === undefined || c.argPattern === "") return true;
+      if (sampleTool === "codemode") return sampleInput.code === c.argPattern;
+      if (supportsPathRules(sampleTool)) {
+        const pathVal = typeof sampleInput.path === "string" ? sampleInput.path : undefined;
+        if (pathVal === undefined) return false;
+        const pat = c.expandedPath ?? c.argPattern;
+        if (!isGlobPattern(pat)) return pathVal === pat;
+        try {
+          const m = pathGlobMatcher(cwd, pathVal);
+          return m.valid && m.match(pat).direct;
+        } catch {
+          return false;
+        }
+      }
+      if (commandTools.has(sampleTool)) {
+        const cmd = typeof sampleInput.command === "string" ? sampleInput.command : undefined;
+        if (cmd === undefined) return false;
+        return isGlobPattern(c.argPattern) ? posix.matchesGlob(cmd, c.argPattern) : cmd === c.argPattern;
+      }
+      return true;
+    };
+    const ruleAndGatesSubsumeConstraints = (
+      p: ProjectToolRuleEntry,
+      gConstraints: readonly ToolDelegationGate[],
+      effTool: string,
+    ): boolean => {
+      const pConstraints: readonly ToolDelegationGate[] = [
+        { toolPattern: p.toolPattern, argPattern: p.argPattern, expandedPath: p.expandedPath },
+        ...p.gates,
+      ];
+      for (const pc of pConstraints) {
+        if (!gConstraints.some((gc) => toolSubsumes(pc.toolPattern, gc.toolPattern))) return false;
+        if (!gConstraints.some((gc) => argSubsumes(effTool, pc.argPattern, pc.expandedPath, gc.argPattern, gc.expandedPath))) return false;
+      }
+      return true;
+    };
+    const ruleAndGatesCouldOverlapConstraints = (
+      p: ProjectToolRuleEntry,
+      gConstraints: readonly ToolDelegationGate[],
+    ): boolean => {
+      for (const gc of gConstraints) {
+        if (!ruleAndGatesCouldOverlap(p, gc.toolPattern, gc.argPattern, gc.expandedPath)) return false;
+      }
+      return true;
+    };
+
+    for (const { toolPattern: gPattern, argPattern: gArg, expandedPath, target: t, gates: gGates } of globalReachableToolRules) {
+      const gConstraints: readonly ToolDelegationGate[] = [
+        { toolPattern: gPattern, argPattern: gArg, expandedPath },
+        ...gGates,
+      ];
+
+      // Determine the narrowest tool pattern across the global rule and its delegation gates.
+      let narrowestToolPattern = gPattern;
+      let narrowestToolSpec = ruleSpecificity(gPattern, undefined);
+      let constraintsSatisfiable = true;
+      for (let i = 0; i < gConstraints.length; i++) {
+        const ci = gConstraints[i]!;
+        const ciToolSpec = ruleSpecificity(ci.toolPattern, undefined);
+        if (compareSpecificity(ciToolSpec, narrowestToolSpec) < 0) {
+          narrowestToolSpec = ciToolSpec;
+          narrowestToolPattern = ci.toolPattern;
+        }
+        for (let j = i + 1; j < gConstraints.length; j++) {
+          const cj = gConstraints[j]!;
+          if (!toolsCouldOverlap(ci.toolPattern, cj.toolPattern)) {
+            constraintsSatisfiable = false;
+            break;
+          }
+        }
+        if (!constraintsSatisfiable) break;
+      }
+      if (!constraintsSatisfiable) continue;
+      for (let i = 0; i < gConstraints.length; i++) {
+        const ci = gConstraints[i]!;
+        for (let j = i + 1; j < gConstraints.length; j++) {
+          const cj = gConstraints[j]!;
+          if (!argsCouldOverlap(narrowestToolPattern, ci.argPattern, ci.expandedPath, cj.argPattern, cj.expandedPath)) {
+            constraintsSatisfiable = false;
+            break;
+          }
+        }
+        if (!constraintsSatisfiable) break;
+      }
+      if (!constraintsSatisfiable) continue;
+
+      const label = gArg !== undefined ? `"${gPattern || "**"}" rule "${gArg}"` : `"${gPattern || "**"}"`;
+
+      // Structural subsumption check: verify whether the project's reachable tool rules provably
+      // subsume this global rule (under its delegation gates) without any overlapping looser rule
+      // or unmatched fallback loosening it.
+      let flagged = false;
+      if (t !== "allow") {
+        const gSpec = ruleSpecificity(gPattern, gArg);
+        let bestSubSpec: Specificity | undefined;
+        const matchingStrictSubsumers: { rule: ProjectToolRuleEntry; spec: Specificity }[] = [];
+        let hasAnySubsumer = false;
+        const gIsSandbox = t === "sandbox" || globalInherited.groups.get(t)?.type === "sandbox";
+        for (const p of projectReachableToolRules) {
+          if (!ruleAndGatesSubsumeConstraints(p, gConstraints, narrowestToolPattern)) {
+            continue;
+          }
+          hasAnySubsumer = true;
+          if (!isTargetLooserThan(p.target, t, reviewerChains, bareChainNames, registryReviewers, (dest) => resolveProjChain(dest, rootRefGroup), resolveGlobalChain, sandboxTargetNames)) {
+            const pSpec = ruleSpecificity(p.toolPattern, p.argPattern);
+            matchingStrictSubsumers.push({ rule: p, spec: pSpec });
+            if (bestSubSpec === undefined || compareSpecificity(pSpec, bestSubSpec) < 0) {
+              bestSubSpec = pSpec;
+            }
+            if (gIsSandbox && (p.target === "sandbox" || sandboxTargetNames.has(p.target))) {
+              const gSb = resolveGlobalSandboxTarget(t);
+              const pSb = resolveProjectSandboxTarget(p.target, rootRefGroup);
+              if (pSb !== undefined) enqueueSandboxComparison(pSb, gSb, rootRefGroup);
+              else if (gSb !== undefined) omittedGlobalSandboxes.add(gSb);
             }
           }
-          if (droppedStricter) break;
         }
-        if (droppedStricter) break;
+        for (const p of projectReachableToolRules) {
+          if (!ruleAndGatesCouldOverlapConstraints(p, gConstraints)) {
+            continue;
+          }
+          if (!isTargetLooserThan(p.target, t, reviewerChains, bareChainNames, registryReviewers, (dest) => resolveProjChain(dest, rootRefGroup), resolveGlobalChain, sandboxTargetNames)) {
+            continue;
+          }
+          const pSpec = ruleSpecificity(p.toolPattern, p.argPattern);
+          if (bestSubSpec !== undefined) {
+            if (compareSpecificity(pSpec, bestSubSpec) > 0) continue;
+            if (p.fromGlobalBaseline) continue;
+            if (compareSpecificity(pSpec, gSpec) === 0 &&
+                matchingStrictSubsumers.some(({ rule: sub, spec: subSpec }) =>
+                  compareSpecificity(subSpec, gSpec) <= 0 &&
+                  compareSpecificity(subSpec, pSpec) === 0 &&
+                  !(sub.fromGlobalBaseline && !p.fromGlobalBaseline) &&
+                  targetStrictnessPriority(sub.target, reviewerChains, bareChainNames) <
+                    targetStrictnessPriority(p.target, reviewerChains, bareChainNames)
+                )) {
+              continue;
+            }
+          }
+          if (compareSpecificity(pSpec, gSpec) < 0) {
+            if (p.fromGlobalBaseline) continue;
+            const globalForP = strictestGlobalToolDecision(
+              p.toolPattern,
+              p.argPattern,
+              (gp, ga, ge, gt, gs) => projectPreservesGlobalToolRuleOver(gp, ga, ge, gt, gs, p.target, pSpec, p.fromGlobalBaseline),
+              (sample, sampleGlobal) => projectCoversExactToolSample(p.toolPattern, sample, sampleGlobal),
+            );
+            if (!isTargetLooserThan(p.target, globalForP, reviewerChains, bareChainNames, registryReviewers, (dest) => resolveProjChain(dest, rootRefGroup), resolveGlobalChain, sandboxTargetNames)) {
+              continue;
+            }
+          }
+          reasons.push(`tool ${label} in "${rootTool}" loosens global policy ("${t}" -> "${p.target}")`);
+          flagged = true;
+          break;
+        }
+        if (!flagged && bestSubSpec === undefined && !hasAnySubsumer &&
+            isTargetLooserThan(rootDefaultReview, t, reviewerChains, bareChainNames, registryReviewers, (dest) => resolveProjChain(dest, rootRefGroup), resolveGlobalChain, sandboxTargetNames)) {
+          reasons.push(`tool ${label} in "${rootTool}" loosens global policy ("${t}" -> "${rootDefaultReview}")`);
+          flagged = true;
+        }
       }
-      if (droppedStricter) {
-        reasons.push(`project tool group "${projectToolEntry}" omits delegation to global "${globalToolEntry}"`);
+      if (flagged) continue;
+
+      const rawSampleTools = narrowestToolPattern === "" || narrowestToolPattern === "**"
+        ? ["__pg_tool_a__", "__pg_tool_b__"]
+        : (/[*?[\]{}!]/.test(narrowestToolPattern) ? samplesFromGlob(narrowestToolPattern) : [narrowestToolPattern]);
+      const sampleTools = gGates.length === 0
+        ? rawSampleTools
+        : rawSampleTools.filter((tool) => gConstraints.every((c) => toolMatchesPattern(tool, c.toolPattern)));
+
+      if (!sampleTools.length) {
+        if (gGates.length === 0) {
+          checkToolSample("__pg_unmatched_tool__", {}, label, t);
+        }
+        continue;
+      }
+      for (const sampleTool of sampleTools) {
+        let narrowestArgConstraint: ToolDelegationGate = gConstraints[0]!;
+        let narrowestArgSpec = ruleSpecificity(sampleTool, narrowestArgConstraint.argPattern);
+        for (let i = 1; i < gConstraints.length; i++) {
+          const c = gConstraints[i]!;
+          const cSpec = ruleSpecificity(sampleTool, c.argPattern);
+          if (compareSpecificity(cSpec, narrowestArgSpec) < 0) {
+            narrowestArgSpec = cSpec;
+            narrowestArgConstraint = c;
+          }
+        }
+        const rawInputs = toolSampleInputs(sampleTool, narrowestArgConstraint.argPattern, narrowestArgConstraint.expandedPath);
+        const inputs = gGates.length === 0
+          ? rawInputs
+          : rawInputs.filter((inp) => gConstraints.every((c) => inputMatchesConstraint(sampleTool, inp, c)));
+        if (!inputs.length) {
+          if (gGates.length === 0 && checkToolSample(sampleTool, {}, label, t)) {
+            flagged = true;
+            break;
+          }
+          continue;
+        }
+        for (const sampleInput of inputs) {
+          if (checkToolSample(sampleTool, sampleInput, label)) {
+            flagged = true;
+            break;
+          }
+        }
+        if (flagged) break;
       }
     }
   }
 
   // 5. Sandbox rules
-  const globalSandboxEntry = globalInherited.groups.has(`${globalDefaultGroup}.sandbox`) ? `${globalDefaultGroup}.sandbox` : undefined;
-  const globalSandboxTargets = collectReachableGlobalTargets(globalSandboxEntry, "sandbox");
-  const globalSandbox = globalPolicy.defaultSandbox();
+  if (projectDefaultSandboxEntry !== undefined) {
+    enqueueSandboxComparison(projectDefaultSandboxEntry, globalSandboxEntry, projectDefaultGroup);
+  } else if (globalSandboxEntry !== undefined) {
+    omittedGlobalSandboxes.add(globalSandboxEntry);
+  }
+  for (const groupName of projectGroupNames) {
+    const sbTargetId = `${groupName}.sandbox`;
+    if (groups.get(sbTargetId)?.type === "sandbox") {
+      enqueueSandboxComparison(sbTargetId, globalSandboxEntry, groupName);
+    }
+  }
 
-  const strictestGlobalSandboxDecision = (kind: Resource, pattern: string): string => {
-    let strictest: string | undefined;
-    const consider = (candidate: string) => {
-      if (isGlobalOrBuiltinTarget(candidate) || candidate === "sandbox") return;
-      if (strictest === undefined) {
-        strictest = candidate;
-        return;
-      }
-      if (isTargetLooserThan(strictest, candidate, reviewerChains, bareChainNames, registryReviewers, resolveGlobalChain, resolveGlobalChain)) {
-        strictest = candidate;
-      }
-    };
+  const globalSandboxBaselineCache = new Map<string, { targets: Set<string>; policy: SandboxPolicy }>();
+  const getGlobalSandboxBaseline = (baselineTarget: string) => {
+    let cached = globalSandboxBaselineCache.get(baselineTarget);
+    if (!cached) {
+      cached = {
+        targets: collectReachableGlobalTargets(baselineTarget, "sandbox", globalDefaultGroup),
+        policy: globalPolicy.sandboxTarget(baselineTarget, undefined, { referencingGroup: globalDefaultGroup }),
+      };
+      globalSandboxBaselineCache.set(baselineTarget, cached);
+    }
+    return cached;
+  };
 
-    if (kind === "network") {
-      const host = pattern === "*" || pattern === "" ? undefined : pattern.replace(/^\*\./, "sub.");
-      if (host && !/[*?[\]{}!]/.test(host)) {
-        consider(globalSandbox.domain(host));
-      } else {
-        consider(globalSandbox.domain("example.invalid"));
-      }
-    } else if (kind === "unauthenticatedSocksProxy") {
-      const resolved = pattern === "" ? "127.0.0.1:65535" : pattern.replace(/\*/g, "1");
-      consider(globalSandbox.unauthenticatedSocksEndpointDecision()(resolved).action);
-    } else if (kind === "filesystem") {
-      if (pattern !== "" && !isSandboxGlob(pattern)) {
-        const resolved = resolvePath(cwd, expandHome(pattern));
-        const readDec = globalSandbox.path([resolved], false, "read");
-        const writeDec = globalSandbox.path([resolved], false, "write");
-        if (readDec === "allow" && writeDec === "deny") {
-          consider("denyWrite");
-        } else if (readDec === "allow" && writeDec !== "allow") {
-          consider("allowRead");
-        } else {
-          consider(readDec);
-          consider(writeDec);
+  for (const omittedBaseline of omittedGlobalSandboxes) {
+    const { targets: baselineTargets } = getGlobalSandboxBaseline(omittedBaseline);
+    let omittedStricter = isTargetLooserThan(
+      projectDefaultReview,
+      defaultReviewTarget,
+      reviewerChains,
+      bareChainNames,
+      registryReviewers,
+      (dest) => resolveProjChain(dest, projectDefaultGroup),
+      resolveGlobalChain,
+      sandboxTargetNames,
+    );
+    if (!omittedStricter) {
+      for (const gName of baselineTargets) {
+        const gg = globalInherited.groups.get(gName) as SandboxGroup | undefined;
+        if (!gg) continue;
+        if (gg.unixSocketsWildcard !== undefined &&
+            isTargetLooserThan(projectDefaultReview, gg.unixSocketsWildcard, reviewerChains, bareChainNames, registryReviewers, (dest) => resolveProjChain(dest, projectDefaultGroup), resolveGlobalChain, sandboxTargetNames)) {
+          omittedStricter = true;
+          break;
         }
-      } else {
-        // For glob or fallback, evaluate against global rules of equal or lesser specificity
-        const pSpec = pattern === "" ? unconditionalSpecificity : (pattern === "/" || pattern === "/**" ? [1, 1, 0, 0] as Specificity : globSpecificity(pattern));
-        for (const gName of globalSandboxTargets) {
-          const g = globalInherited.groups.get(gName) as SandboxGroup | undefined;
-          if (!g) continue;
-          for (const [gPattern, gTarget] of g.sandbox.filesystem) {
-            if (isGlobalOrBuiltinTarget(gTarget) || gTarget === "sandbox") continue;
-            if (gPattern === "" || gPattern === "/" || gPattern === "/**" || gPattern === pattern) {
-              const gSpec = gPattern === "" ? unconditionalSpecificity : (isSandboxGlob(gPattern) ? globSpecificity(gPattern) : exactSpecificity);
-              if (compareSpecificity(pSpec, gSpec) <= 0) {
-                consider(gTarget);
+        for (const kind of resources) {
+          for (const [, gTarget] of gg.sandbox[kind]) {
+            if (isSameTypeDelegation(gTarget, "sandbox", globalInherited.groups)) continue;
+            const fallbackForKind = kind === "unauthenticatedSocksProxy" ? "deny" : projectDefaultReview;
+            if (kind === "filesystem") {
+              const gPair = gTarget === "denyWrite" ? { read: "allow", write: "deny" }
+                : gTarget === "allowRead" ? { read: "allow", write: defaultReviewTarget }
+                  : { read: gTarget, write: gTarget };
+              if (isTargetLooserThan(projectDefaultReview, gPair.read, reviewerChains, bareChainNames, registryReviewers, (dest) => resolveProjChain(dest, projectDefaultGroup), resolveGlobalChain, sandboxTargetNames) ||
+                  isTargetLooserThan(projectDefaultReview, gPair.write, reviewerChains, bareChainNames, registryReviewers, (dest) => resolveProjChain(dest, projectDefaultGroup), resolveGlobalChain, sandboxTargetNames)) {
+                omittedStricter = true;
+                break;
+              }
+            } else if (isTargetLooserThan(fallbackForKind, gTarget, reviewerChains, bareChainNames, registryReviewers, (dest) => resolveProjChain(dest, projectDefaultGroup), resolveGlobalChain, sandboxTargetNames)) {
+              omittedStricter = true;
+              break;
+            }
+          }
+          if (omittedStricter) break;
+        }
+        if (omittedStricter) break;
+      }
+    }
+    if (omittedStricter) {
+      reasons.push(`defaultGroup "${projectDefaultGroup}" omits global sandbox "${omittedBaseline}"`);
+    }
+  }
+
+  const compareProjectSandboxAgainstGlobal = (
+    projectSandboxTarget: string,
+    globalBaselineSandboxTarget: string | undefined,
+    projectRefGroup: string,
+  ) => {
+    if (projectSandboxTarget === globalBaselineSandboxTarget && projectRefGroup === globalDefaultGroup) return;
+    const baseline = globalBaselineSandboxTarget !== undefined ? getGlobalSandboxBaseline(globalBaselineSandboxTarget) : undefined;
+    const globalSandboxTargets = baseline?.targets ?? new Set<string>();
+    const globalSandbox = baseline?.policy;
+    const globalBaselineLabel = globalBaselineSandboxTarget ?? "empty sandbox";
+    const projectSandbox = projectPolicy.sandboxTarget(projectSandboxTarget, undefined, { referencingGroup: projectRefGroup });
+
+    const visitedSandboxGroups = new Set<string>();
+    const visitedProjectNodes = new Set<string>();
+    const sandboxQueue = [projectSandboxTarget];
+    while (sandboxQueue.length) {
+      const curr = sandboxQueue.pop()!;
+      if (visitedProjectNodes.has(curr)) continue;
+      const g = groups.get(curr);
+      if (!g || (g.type !== "sandbox" && !isCustomGroup(g))) continue;
+      visitedProjectNodes.add(curr);
+      if (g.type === "sandbox") visitedSandboxGroups.add(curr);
+      for (const ref of groupReferences(g, reviewerChains, bareChainNames)) {
+        const resolved = resolveTypeRef(ref, projectRefGroup, groups, projectGroupNames.has(projectRefGroup));
+        if (!resolved) continue;
+        const next = groups.get(resolved);
+        if (next && (next.type === "sandbox" || isCustomGroup(next))) {
+          sandboxQueue.push(resolved);
+        }
+      }
+    }
+
+    const stricterGlobalDecision = (current: string, candidate: string): string =>
+      isTargetLooserThan(current, candidate, reviewerChains, bareChainNames, registryReviewers, resolveGlobalChain, resolveGlobalChain, sandboxTargetNames)
+        ? candidate
+        : current;
+
+    const unpreservedCustomGlobalSandboxes = (kind: "network" | "unauthenticatedSocksProxy"): SandboxPolicy[] => {
+      const globalCustomRoutes = collectGuardedCustomRoutes(
+        globalBaselineSandboxTarget,
+        kind,
+        globalDefaultGroup,
+        globalInherited.groups,
+        false,
+        globalInherited.reviewerChains,
+        globalBareChainNames,
+      );
+      if (!globalCustomRoutes.length) return [];
+      const projectCustomRoutes = collectGuardedCustomRoutes(
+        projectSandboxTarget,
+        kind,
+        projectRefGroup,
+        groups,
+        projectGroupNames.has(projectRefGroup),
+        reviewerChains,
+        bareChainNames,
+      );
+      const globalRoutes = collectCustomReachedSandboxes(
+        globalBaselineSandboxTarget,
+        kind,
+        globalDefaultGroup,
+        globalInherited.groups,
+        false,
+        globalInherited.reviewerChains,
+        globalBareChainNames,
+      );
+      const projectRoutes = globalRoutes.length
+        ? collectCustomReachedSandboxes(
+          projectSandboxTarget,
+          kind,
+          projectRefGroup,
+          groups,
+          projectGroupNames.has(projectRefGroup),
+          reviewerChains,
+          bareChainNames,
+        )
+        : [];
+      const identicalResolutionCache = new Map<string, boolean>();
+      const resolvesIdentically = (customTarget: string): boolean => {
+        let cached = identicalResolutionCache.get(customTarget);
+        if (cached === undefined) {
+          cached = customRouteResolvesIdentically(customTarget, kind, projectRefGroup, globalDefaultGroup);
+          identicalResolutionCache.set(customTarget, cached);
+        }
+        return cached;
+      };
+      const globalDirectGuards = collectDirectSandboxGuards(
+        globalBaselineSandboxTarget,
+        kind,
+        globalDefaultGroup,
+        globalInherited.groups,
+        false,
+        globalInherited.reviewerChains,
+        globalBareChainNames,
+      );
+      const projectDirectGuards = collectDirectSandboxGuards(
+        projectSandboxTarget,
+        kind,
+        projectRefGroup,
+        groups,
+        projectGroupNames.has(projectRefGroup),
+        reviewerChains,
+        bareChainNames,
+      );
+      const customRouteSandboxesCache = new Map<string, ReadonlySet<string>>();
+      const customRouteSandboxes = (customTarget: string): ReadonlySet<string> => {
+        let cached = customRouteSandboxesCache.get(customTarget);
+        if (!cached) {
+          const reached = new Set<string>();
+          const seenNodes = new Set<string>();
+          const queue = [customTarget];
+          while (queue.length) {
+            const curr = queue.pop()!;
+            if (seenNodes.has(curr)) continue;
+            seenNodes.add(curr);
+            const g = globalInherited.groups.get(curr);
+            if (!g) continue;
+            if (g.type === "sandbox") {
+              reached.add(curr);
+              for (const dest of (g as SandboxGroup).sandbox[kind].values()) {
+                if (isTerminalAction(dest) || isReviewerChainRef(dest, globalInherited.reviewerChains, globalBareChainNames)) continue;
+                const resolved = resolveTypeRef(dest, globalDefaultGroup, globalInherited.groups, false);
+                if (!resolved) continue;
+                const next = globalInherited.groups.get(resolved);
+                if (next && (next.type === "sandbox" || isCustomGroup(next))) queue.push(resolved);
+              }
+            } else if (isCustomGroup(g)) {
+              for (const ref of groupReferences(g, globalInherited.reviewerChains, globalBareChainNames)) {
+                const resolved = resolveTypeRef(ref, globalDefaultGroup, globalInherited.groups, false);
+                if (!resolved) continue;
+                const next = globalInherited.groups.get(resolved);
+                if (next && (next.type === "sandbox" || isCustomGroup(next))) queue.push(resolved);
+              }
+            }
+          }
+          cached = reached;
+          customRouteSandboxesCache.set(customTarget, cached);
+        }
+        return cached;
+      };
+      const isProjectGuaranteedDeny = (pattern: string | undefined): boolean => {
+        let hasCoveringDeny = false;
+        for (const pName of visitedSandboxGroups) {
+          const pGroup = groups.get(pName) as SandboxGroup | undefined;
+          if (!pGroup) continue;
+          const pGuards = projectDirectGuards.get(pName);
+          if (pGuards && pGuards.length > 0 && !pGuards.some((pg) => customRoutePatternsOverlap(kind, pg, pattern))) {
+            continue;
+          }
+          for (const [rulePat, dest] of pGroup.sandbox[kind]) {
+            if (isSameTypeDelegation(dest, "sandbox", groups)) continue;
+            if (!customRoutePatternsOverlap(kind, rulePat, pattern)) continue;
+            if (dest !== "deny") return false;
+            if (
+              pGuards &&
+              pGuards.length > 0 &&
+              pGuards.some((pg) => customRoutePatternCovers(kind, narrowCustomRoutePattern(kind, pg, rulePat), pattern))
+            ) {
+              hasCoveringDeny = true;
+            }
+          }
+        }
+        return hasCoveringDeny;
+      };
+      const projectCanSupersedeCustomTargetRoute = (
+        gRoute: GuardedCustomTargetRoute,
+        pRoute: GuardedCustomTargetRoute,
+      ): boolean => {
+        const routeSandboxes = customRouteSandboxes(gRoute.customTarget);
+        const gRouteSpec = rulePatternSpecificity(kind, gRoute.edgePattern);
+        const pRouteSpec = rulePatternSpecificity(kind, pRoute.edgePattern);
+        const routeRetainsSpecificity = compareSpecificity(pRouteSpec, gRouteSpec) <= 0;
+        for (const pName of visitedSandboxGroups) {
+          const pGuards = projectDirectGuards.get(pName);
+          if (routeSandboxes.has(pName) && !(pGuards?.length)) continue;
+          const pGroup = groups.get(pName) as SandboxGroup | undefined;
+          if (!pGroup) continue;
+          const isProjectOwned = projectGroupNames.has(groupNameOf(pName));
+          if (!isProjectOwned && routeRetainsSpecificity) {
+            const gGuards = globalDirectGuards.get(pName);
+            if (
+              pGuards &&
+              pGuards.length > 0 &&
+              gGuards &&
+              gGuards.length > 0 &&
+              pGuards.every((pg) => gGuards.some((gg) => customRoutePatternCovers(kind, gg, pg)))
+            ) {
+              continue;
+            }
+          }
+          if (pGuards && pGuards.length > 0 && !pGuards.some((pg) => customRoutePatternsOverlap(kind, pg, gRoute.pattern))) {
+            continue;
+          }
+          for (const [rulePat, dest] of pGroup.sandbox[kind]) {
+            if (dest === "deny") continue;
+            if (isSameTypeDelegation(dest, "sandbox", groups)) continue;
+            if (!customRoutePatternsOverlap(kind, rulePat, gRoute.pattern)) continue;
+            if (!isTerminalAction(dest) && !isReviewerChainRef(dest, reviewerChains, bareChainNames)) {
+              const resolvedDest = resolveTypeRef(dest, projectRefGroup, groups, projectGroupNames.has(projectRefGroup));
+              if (resolvedDest === pRoute.customTarget) continue;
+              const resolvedGroup = resolvedDest ? groups.get(resolvedDest) : undefined;
+              if (resolvedGroup && isCustomGroup(resolvedGroup)) return true;
+              continue;
+            }
+            const ruleSpec = rulePatternSpecificity(kind, rulePat);
+            if (compareSpecificity(ruleSpec, pRouteSpec) <= 0) {
+              return true;
+            }
+          }
+        }
+        return false;
+      };
+      for (const gRoute of globalCustomRoutes) {
+        const preserved = projectCustomRoutes.some((pRoute) =>
+          pRoute.customTarget === gRoute.customTarget &&
+          customRoutePatternCovers(kind, pRoute.pattern, gRoute.pattern) &&
+          resolvesIdentically(gRoute.customTarget) &&
+          !projectCanSupersedeCustomTargetRoute(gRoute, pRoute));
+        if (!preserved && !isProjectGuaranteedDeny(gRoute.pattern)) {
+          reasons.push(`sandbox.${kind} "${gRoute.pattern || "*"}" loosens global "${globalBaselineLabel}" custom route "${gRoute.customTarget}"`);
+        }
+      }
+      if (!globalRoutes.length) return [];
+      const projectCanSupersedeRoute = (gRoute: GuardedCustomRoute, pRoute: GuardedCustomRoute): boolean => {
+        const reachedGroup = globalInherited.groups.get(gRoute.reachedSandbox) as SandboxGroup | undefined;
+        if (!reachedGroup) return false;
+        const routeSandboxes = customRouteSandboxes(gRoute.customTarget);
+        const gRouteSpec = rulePatternSpecificity(kind, gRoute.edgePattern);
+        const pRouteSpec = rulePatternSpecificity(kind, pRoute.edgePattern);
+        const routeRetainsSpecificity = compareSpecificity(pRouteSpec, gRouteSpec) <= 0;
+        for (const pName of visitedSandboxGroups) {
+          const pGuards = projectDirectGuards.get(pName);
+          if (routeSandboxes.has(pName) && !(pGuards?.length)) continue;
+          const pGroup = groups.get(pName) as SandboxGroup | undefined;
+          if (!pGroup) continue;
+          const isProjectOwned = projectGroupNames.has(groupNameOf(pName));
+          if (!isProjectOwned && routeRetainsSpecificity) {
+            const gGuards = globalDirectGuards.get(pName);
+            if (
+              pGuards &&
+              pGuards.length > 0 &&
+              gGuards &&
+              gGuards.length > 0 &&
+              pGuards.every((pg) => gGuards.some((gg) => customRoutePatternCovers(kind, gg, pg)))
+            ) {
+              continue;
+            }
+          }
+          if (pGuards && pGuards.length > 0 && !pGuards.some((pg) => customRoutePatternsOverlap(kind, pg, gRoute.pattern))) {
+            continue;
+          }
+          for (const [rulePat, dest] of pGroup.sandbox[kind]) {
+            if (dest === "deny") continue;
+            if (isSameTypeDelegation(dest, "sandbox", groups)) continue;
+            if (!customRoutePatternsOverlap(kind, rulePat, gRoute.pattern)) continue;
+            if (!isTerminalAction(dest) && !isReviewerChainRef(dest, reviewerChains, bareChainNames)) {
+              const resolvedDest = resolveTypeRef(dest, projectRefGroup, groups, projectGroupNames.has(projectRefGroup));
+              if (resolvedDest === pRoute.customTarget) continue;
+              const resolvedGroup = resolvedDest ? groups.get(resolvedDest) : undefined;
+              if (resolvedGroup && isCustomGroup(resolvedGroup)) {
+                for (const [rPat, rDest] of reachedGroup.sandbox[kind]) {
+                  if (isSameTypeDelegation(rDest, "sandbox", globalInherited.groups)) continue;
+                  if (customRoutePatternsOverlap(kind, rulePat, rPat)) return true;
+                }
+              }
+              continue;
+            }
+            const ruleSpec = rulePatternSpecificity(kind, rulePat);
+            for (const [rPat, rDest] of reachedGroup.sandbox[kind]) {
+              if (isSameTypeDelegation(rDest, "sandbox", globalInherited.groups)) continue;
+              if (!customRoutePatternsOverlap(kind, rulePat, rPat)) continue;
+              if (pGuards && pGuards.length > 0 && !pGuards.some((pg) => customRoutePatternsOverlap(kind, pg, rPat))) {
+                continue;
+              }
+              if (!isTerminalAction(rDest) && !isReviewerChainRef(rDest, globalInherited.reviewerChains, globalBareChainNames)) {
+                return true;
+              }
+              if (!isTargetLooserThan(dest, rDest, reviewerChains, bareChainNames, registryReviewers, (t) => resolveProjChain(t, projectRefGroup), resolveGlobalChain, sandboxTargetNames)) {
+                continue;
+              }
+              if (compareSpecificity(ruleSpec, rulePatternSpecificity(kind, rPat)) <= 0) {
+                return true;
               }
             }
           }
         }
+        return false;
+      };
+      const unpreserved = new Set<string>();
+      for (const gRoute of globalRoutes) {
+        const preserved = projectRoutes.some((pRoute) =>
+          pRoute.customTarget === gRoute.customTarget &&
+          pRoute.reachedSandbox === gRoute.reachedSandbox &&
+          customRoutePatternCovers(kind, pRoute.pattern, gRoute.pattern) &&
+          resolvesIdentically(gRoute.customTarget) &&
+          !projectCanSupersedeRoute(gRoute, pRoute));
+        if (!preserved) {
+          unpreserved.add(gRoute.reachedSandbox);
+        }
       }
-    } else if (kind === "unixSockets") {
-      if (pattern !== "") {
-        for (const gName of globalSandboxTargets) {
-          const g = globalInherited.groups.get(gName) as SandboxGroup | undefined;
-          if (!g) continue;
-          for (const [gPattern, gTarget] of g.sandbox.unixSockets) {
-            if (isGlobalOrBuiltinTarget(gTarget) || gTarget === "sandbox") continue;
-            if (gPattern === "" || gPattern === pattern) consider(gTarget);
+      return [...unpreserved].map((gName) => globalPolicy.sandboxTarget(gName, undefined, { referencingGroup: globalDefaultGroup }));
+    };
+
+    const customGlobalNetworkSandboxes = unpreservedCustomGlobalSandboxes("network");
+    const customGlobalSocksSandboxes = unpreservedCustomGlobalSandboxes("unauthenticatedSocksProxy");
+
+    const isUnmaterializedReadException = (g: SandboxGroup, pattern: string, target: string) =>
+      g === builtinSandboxEntry && isReadOnlyAction(target) && pattern.startsWith("~/") && !isSandboxGlob(pattern) &&
+      builtinSandboxEntry.sandbox.filesystem.get(posix.dirname(pattern)) === "deny" &&
+      !unaliasedRegularFile(expandHome(pattern));
+
+    const pairFromTarget = (t: string): { read: string; write: string } =>
+      t === "denyWrite" ? { read: "allow", write: "deny" }
+        : t === "allowRead" ? { read: "allow", write: defaultReviewTarget }
+          : { read: t, write: t };
+
+    const isPairLooser = (projPair: { read: string; write: string }, globPair: { read: string; write: string }) =>
+      isTargetLooserThan(projPair.read, globPair.read, reviewerChains, bareChainNames, registryReviewers, (t) => resolveProjChain(t, projectRefGroup), resolveGlobalChain, sandboxTargetNames) ||
+      isTargetLooserThan(projPair.write, globPair.write, reviewerChains, bareChainNames, registryReviewers, (t) => resolveProjChain(t, projectRefGroup), resolveGlobalChain, sandboxTargetNames);
+
+    // 5a. Network: compare final effective decisions on all project, global, and fresh wildcard remainder hosts.
+    const fallbackWildcardNetworkDecision = (
+      pattern: string,
+      groupMap: ReadonlyMap<string, Group>,
+      targetSet: ReadonlySet<string>,
+      resolveChainFn: (dest: string) => string | undefined,
+    ): string => {
+      const suffix = pattern.startsWith("*.") ? pattern.slice(2) : pattern;
+      let bestRank = -1;
+      let bestTarget: string | undefined;
+      const consider = (rank: number, dest: string) => {
+        if (isSameTypeDelegation(dest, "sandbox", groupMap)) return;
+        if (rank > bestRank) {
+          bestRank = rank;
+          bestTarget = dest;
+        } else if (rank === bestRank && bestTarget !== undefined) {
+          if (isTargetLooserThan(bestTarget, dest, reviewerChains, bareChainNames, registryReviewers, resolveChainFn, resolveChainFn, sandboxTargetNames)) {
+            bestTarget = dest;
+          }
+        }
+      };
+      for (const name of targetSet) {
+        const g = groupMap.get(name) as SandboxGroup | undefined;
+        if (!g) continue;
+        for (const [rulePat, dest] of g.sandbox.network) {
+          if (rulePat === "" || rulePat === "*") {
+            consider(0, dest);
+          } else if (rulePat === pattern) {
+            consider(suffix.length + 1, dest);
+          } else if (rulePat.startsWith("*.")) {
+            const ruleSuffix = rulePat.slice(2);
+            if (suffix.endsWith(`.${ruleSuffix}`)) {
+              consider(ruleSuffix.length + 1, dest);
+            }
           }
         }
       }
-    }
+      return bestTarget ?? defaultReviewTarget;
+    };
 
-    // Also check exact same pattern in global sandbox groups
+    const networkPatterns = new Set<string>([""]);
+    for (const pName of visitedSandboxGroups) {
+      const g = groups.get(pName) as SandboxGroup | undefined;
+      if (!g) continue;
+      for (const pattern of g.sandbox.network.keys()) networkPatterns.add(pattern);
+    }
     for (const gName of globalSandboxTargets) {
       const g = globalInherited.groups.get(gName) as SandboxGroup | undefined;
       if (!g) continue;
-      const direct = g.sandbox[kind].get(pattern);
-      if (direct !== undefined) consider(direct);
+      for (const pattern of g.sandbox.network.keys()) networkPatterns.add(pattern);
     }
-
-    return strictest ?? defaultReviewTarget;
-  };
-
-  const visitedSandboxGroups = new Set<string>();
-  const sandboxQueue = [...reachableProjectSandboxes];
-  while (sandboxQueue.length) {
-    const curr = sandboxQueue.pop()!;
-    if (visitedSandboxGroups.has(curr)) continue;
-    const g = groups.get(curr);
-    if (!g || g.type !== "sandbox") continue;
-    visitedSandboxGroups.add(curr);
-    const refGroup = groupNameOf(curr);
-
-    for (const kind of resources) {
-      const rules = g.sandbox[kind];
-      let delegatesKind = false;
-      let fallbackTarget: string | undefined;
-      for (const [pattern, target] of rules) {
-        const isCatchAll = pattern === "" || (kind === "network" && pattern === "*") || (kind === "filesystem" && (pattern === "/" || pattern === "/**"));
-        if (isGlobalOrBuiltinTarget(target)) {
-          if (isCatchAll && globalSandboxTargets.has(target)) delegatesKind = true;
-          continue;
-        }
-        if (projectGroupNames.has(groupNameOf(target)) && groups.get(target)?.type === "sandbox") {
-          sandboxQueue.push(target);
-          if (isCatchAll) delegatesKind = true;
-          continue;
-        }
-        if (isCatchAll) fallbackTarget = target;
-        if (target === "deny") continue;
-        const globalTarget = strictestGlobalSandboxDecision(kind, pattern);
-        if (isTargetLooserThan(target, globalTarget, reviewerChains, bareChainNames, registryReviewers, (t) => resolveProjChain(t, refGroup), resolveGlobalChain)) {
-          reasons.push(`sandbox.${kind} "${pattern || "*"}" loosens global policy ("${globalTarget}" -> "${target}")`);
+    for (const probe of networkProbeHosts(networkPatterns)) {
+      const { pattern } = probe;
+      let projDec: string;
+      let globDec: string;
+      if (probe.unprobeable) {
+        projDec = fallbackWildcardNetworkDecision(pattern, groups, visitedSandboxGroups, (t) => resolveProjChain(t, projectRefGroup));
+        globDec = globalSandbox
+          ? fallbackWildcardNetworkDecision(pattern, globalInherited.groups, globalSandboxTargets, resolveGlobalChain)
+          : defaultReviewTarget;
+      } else {
+        const host = probe.host;
+        projDec = projectSandbox.domain(host);
+        globDec = globalSandbox ? globalSandbox.domain(host) : defaultReviewTarget;
+        for (const customSb of customGlobalNetworkSandboxes) {
+          globDec = stricterGlobalDecision(globDec, customSb.domain(host));
         }
       }
+      if (isTargetLooserThan(projDec, globDec, reviewerChains, bareChainNames, registryReviewers, (t) => resolveProjChain(t, projectRefGroup), resolveGlobalChain, sandboxTargetNames)) {
+        reasons.push(`sandbox.network "${pattern || "*"}" loosens global "${globalBaselineLabel}" ("${globDec}" -> "${projDec}")`);
+      }
+    }
 
-      if (globalSandboxEntry && !delegatesKind && rules.size > 0) {
-        const effectiveFallback = fallbackTarget ?? defaultReviewTarget;
-        let droppedStricter = false;
+    // 5b. Unauthenticated SOCKS proxy: evaluate actual effective decisions on exact, wildcard, glob, and intersection endpoints.
+    const evalSocks = (sp: SandboxPolicy | undefined, endpoint: string): string => {
+      if (!sp) return "deny";
+      const fn = sp.unauthenticatedSocksEndpointDecision(true, defaultReviewTarget);
+      if (!fn) return "deny";
+      const res = fn(endpoint);
+      if ("rules" in res && res.rules === "[]") return "deny";
+      return res.action;
+    };
+    const projSocksPatterns = new Set<string>();
+    for (const pName of visitedSandboxGroups) {
+      const g = groups.get(pName) as SandboxGroup | undefined;
+      if (!g) continue;
+      for (const pattern of g.sandbox.unauthenticatedSocksProxy.keys()) projSocksPatterns.add(pattern);
+    }
+    const globSocksPatterns = new Set<string>();
+    for (const gName of globalSandboxTargets) {
+      const g = globalInherited.groups.get(gName) as SandboxGroup | undefined;
+      if (!g) continue;
+      for (const pattern of g.sandbox.unauthenticatedSocksProxy.keys()) globSocksPatterns.add(pattern);
+    }
+    for (const endpoint of socksWitnessEndpoints(projSocksPatterns, globSocksPatterns)) {
+      const projDec = evalSocks(projectSandbox, endpoint);
+      let globDec = evalSocks(globalSandbox, endpoint);
+      for (const customSb of customGlobalSocksSandboxes) {
+        globDec = stricterGlobalDecision(globDec, evalSocks(customSb, endpoint));
+      }
+      if (isTargetLooserThan(projDec, globDec, reviewerChains, bareChainNames, registryReviewers, (t) => resolveProjChain(t, projectRefGroup), resolveGlobalChain, sandboxTargetNames)) {
+        reasons.push(`sandbox.unauthenticatedSocksProxy "${endpoint}" loosens global "${globalBaselineLabel}" ("${globDec}" -> "${projDec}")`);
+      }
+    }
+
+    // 5c. Unix sockets: evaluate actual effective decisions on all project, global, subtree, and catch-all socket paths.
+    const unixSocketPatterns = new Set<string>(["*"]);
+    const addUnixSocketPatterns = (groupMap: ReadonlyMap<string, Group>, targetSet: Iterable<string>) => {
+      for (const name of targetSet) {
+        const g = groupMap.get(name) as SandboxGroup | undefined;
+        if (!g) continue;
+        if (g.unixSocketsWildcard !== undefined) unixSocketPatterns.add("*");
+        for (const pattern of g.sandbox.unixSockets.keys()) {
+          if (g === builtinSandboxEntry && environmentVariablePattern.test(pattern)) continue;
+          unixSocketPatterns.add(pattern);
+        }
+      }
+    };
+    addUnixSocketPatterns(groups, visitedSandboxGroups);
+    addUnixSocketPatterns(globalInherited.groups, globalSandboxTargets);
+    for (const sampleSock of unixSocketSamples(unixSocketPatterns, cwd)) {
+      const projDec = projectSandbox.unixSocket(sampleSock, defaultReviewTarget);
+      const globDec = globalSandbox ? globalSandbox.unixSocket(sampleSock, defaultReviewTarget) : defaultReviewTarget;
+      if (isTargetLooserThan(projDec, globDec, reviewerChains, bareChainNames, registryReviewers, (t) => resolveProjChain(t, projectRefGroup), resolveGlobalChain, sandboxTargetNames)) {
+        reasons.push(`sandbox.unixSockets "${sampleSock}" loosens global "${globalBaselineLabel}" ("${globDec}" -> "${projDec}")`);
+      }
+    }
+
+    // 5d. Filesystem: compare final effective read/write decisions across literal paths, globs, and descendant glob restrictions.
+    const projectGlobRuleMap = new Map(projectSandbox.filesystemGlobRules().map((r) => [r.pattern, r]));
+    const globalGlobRuleMap = new Map(globalSandbox ? globalSandbox.filesystemGlobRules().map((r) => [r.pattern, r]) : []);
+
+    const globMayDeferWriteIn = (
+      pAbs: string,
+      groupMap: ReadonlyMap<string, Group>,
+      targetSet: Iterable<string>,
+    ): boolean => {
+      const checkDelegatedGroup = (startName: string): boolean => {
+        const visited = new Set<string>();
+        const queue = [startName];
+        while (queue.length) {
+          const name = queue.pop()!;
+          if (visited.has(name)) continue;
+          visited.add(name);
+          const sg = groupMap.get(name) as SandboxGroup | undefined;
+          if (!sg || sg.type !== "sandbox") continue;
+          for (const [pat, dest] of sg.sandbox.filesystem) {
+            const matchesExact = pat === "" || (() => {
+              const info = resolveFilesystemRulePatternForComparison(pat);
+              return info !== undefined && !info.literalOnly && isSandboxGlob(info.pattern) &&
+                resolvePath(cwd, expandHome(info.pattern)) === pAbs;
+            })();
+            if (!matchesExact) continue;
+            if (dest === "allowRead") return true;
+            if (isSameTypeDelegation(dest, "sandbox", groupMap)) {
+              const nextName = resolveTypeRef(dest, groupNameOf(name), groupMap, true);
+              if (nextName !== undefined) queue.push(nextName);
+              continue;
+            }
+            const resolved = resolveTypeRef(dest, groupNameOf(name), groupMap, true);
+            const destGroup = resolved !== undefined ? groupMap.get(resolved) : undefined;
+            if (destGroup && isCustomGroup(destGroup)) return true;
+          }
+        }
+        return false;
+      };
+      for (const name of targetSet) {
+        const g = groupMap.get(name) as SandboxGroup | undefined;
+        if (!g) continue;
+        for (const [pat, dest] of g.sandbox.filesystem) {
+          const info = resolveFilesystemRulePatternForComparison(pat);
+          if (!info || info.literalOnly || !isSandboxGlob(info.pattern)) continue;
+          if (resolvePath(cwd, expandHome(info.pattern)) !== pAbs) continue;
+          if (dest === "allowRead") return true;
+          if (isSameTypeDelegation(dest, "sandbox", groupMap)) {
+            const nextName = resolveTypeRef(dest, groupNameOf(name), groupMap, true);
+            if (nextName !== undefined && checkDelegatedGroup(nextName)) return true;
+            continue;
+          }
+          const resolved = resolveTypeRef(dest, groupNameOf(name), groupMap, true);
+          const destGroup = resolved !== undefined ? groupMap.get(resolved) : undefined;
+          if (destGroup && isCustomGroup(destGroup)) return true;
+        }
+      }
+      return false;
+    };
+
+    const projectGlobDefinitelyDefersWrite = (pAbs: string): boolean => {
+      let sawTerminal = false;
+      const checkDelegatedGroup = (startName: string): boolean => {
+        const visited = new Set<string>();
+        const queue = [startName];
+        while (queue.length) {
+          const name = queue.pop()!;
+          if (visited.has(name)) continue;
+          visited.add(name);
+          const sg = groups.get(name) as SandboxGroup | undefined;
+          if (!sg || sg.type !== "sandbox") continue;
+          for (const [pat, dest] of sg.sandbox.filesystem) {
+            const matchesExact = pat === "" || (() => {
+              const info = resolveFilesystemRulePatternForComparison(pat);
+              return info !== undefined && !info.literalOnly && isSandboxGlob(info.pattern) &&
+                resolvePath(cwd, expandHome(info.pattern)) === pAbs;
+            })();
+            if (!matchesExact) continue;
+            if (isSameTypeDelegation(dest, "sandbox", groups)) {
+              const nextName = resolveTypeRef(dest, groupNameOf(name), groups, true);
+              if (nextName !== undefined) queue.push(nextName);
+              continue;
+            }
+            sawTerminal = true;
+            if (dest !== "allowRead") return false;
+          }
+        }
+        return true;
+      };
+      for (const pName of visitedSandboxGroups) {
+        const g = groups.get(pName) as SandboxGroup | undefined;
+        if (!g) continue;
+        for (const [pat, dest] of g.sandbox.filesystem) {
+          const info = resolveFilesystemRulePatternForComparison(pat);
+          if (!info || info.literalOnly || !isSandboxGlob(info.pattern)) continue;
+          if (resolvePath(cwd, expandHome(info.pattern)) !== pAbs) continue;
+          if (isSameTypeDelegation(dest, "sandbox", groups)) {
+            const nextName = resolveTypeRef(dest, groupNameOf(pName), groups, true);
+            if (nextName !== undefined && !checkDelegatedGroup(nextName)) return false;
+            continue;
+          }
+          sawTerminal = true;
+          if (dest !== "allowRead") return false;
+        }
+      }
+      return sawTerminal;
+    };
+
+    const projectGlobEffectivePair = (pAbs: string): { read: string; write: string } | undefined => {
+      const globRule = projectGlobRuleMap.get(pAbs);
+      if (!globRule) return undefined;
+      if (!projectGlobDefinitelyDefersWrite(pAbs)) {
+        return { read: globRule.read, write: globRule.write };
+      }
+      let bestRank: readonly [number, number, number] | undefined;
+      let bestWrites: string[] = [];
+      for (const [otherAbs, otherRule] of projectGlobRuleMap) {
+        if (otherAbs === pAbs) continue;
+        if (!sandboxGlobSubsumes(otherAbs, pAbs)) continue;
+        if (globMayDeferWriteIn(otherAbs, groups, visitedSandboxGroups)) continue;
+        const rank = globRank(otherAbs);
+        const cmp = bestRank === undefined ? -1 : compareSpecificity(rank, bestRank);
+        if (cmp < 0) {
+          bestRank = rank;
+          bestWrites = [otherRule.write];
+        } else if (cmp === 0) {
+          bestWrites.push(otherRule.write);
+        }
+      }
+      if (!bestWrites.length) {
+        return { read: globRule.read, write: globRule.write };
+      }
+      let resolvedWrite = bestWrites[0]!;
+      for (let i = 1; i < bestWrites.length; i++) {
+        const cand = bestWrites[i]!;
+        if (cand !== resolvedWrite &&
+            targetStrictnessPriority(cand, reviewerChains, bareChainNames) <
+              targetStrictnessPriority(resolvedWrite, reviewerChains, bareChainNames)) {
+          resolvedWrite = cand;
+        }
+      }
+      return { read: globRule.read, write: resolvedWrite };
+    };
+
+    const projectRuleEffectivePair = (
+      pInfo: ResolvedFsRulePattern,
+      rawTarget: string,
+    ): { read: string; write: string } => {
+      const pPattern = pInfo.pattern;
+      if (pPattern === "" || pPattern === "/" || pPattern === "/**") {
+        return {
+          read: projectSandbox.path(["/"], false, "read"),
+          write: projectSandbox.path(["/"], false, "write"),
+        };
+      }
+      if (!pInfo.literalOnly && isSandboxGlob(pPattern)) {
+        const pAbs = resolvePath(cwd, expandHome(pPattern));
+        const effPair = projectGlobEffectivePair(pAbs);
+        if (effPair) return effPair;
+        return pairFromTarget(rawTarget);
+      }
+      const abs = resolvePath(cwd, expandHome(pPattern));
+      return {
+        read: projectSandbox.path([abs], false, "read"),
+        write: projectSandbox.path([abs], false, "write"),
+      };
+    };
+
+    // Collect resolved project filesystem rules up front for structural glob coverage, Pass A, and overlap checks.
+    const projectFsRules: { pattern: string; info: ResolvedFsRulePattern; pair: { read: string; write: string }; fromGlobalBaseline: boolean }[] = [];
+    const projectOwnGlobAbs = new Set<string>();
+    for (const pName of visitedSandboxGroups) {
+      const g = groups.get(pName) as SandboxGroup | undefined;
+      if (!g) continue;
+      const fromGlobalBaseline = globalSandboxTargets.has(pName);
+      for (const [pattern, target] of g.sandbox.filesystem) {
+        if (isSameTypeDelegation(target, "sandbox", groups)) continue;
+        if (isUnmaterializedReadException(g, pattern, target)) continue;
+        const pInfo = resolveFilesystemRulePatternForComparison(pattern);
+        if (pInfo === undefined) continue;
+        const pPair = projectRuleEffectivePair(pInfo, target);
+        projectFsRules.push({ pattern, info: pInfo, pair: pPair, fromGlobalBaseline });
+        if (!fromGlobalBaseline && !pInfo.literalOnly && isSandboxGlob(pInfo.pattern)) {
+          projectOwnGlobAbs.add(resolvePath(cwd, expandHome(pInfo.pattern)));
+        }
+      }
+    }
+
+    const freshDescendantUnder = (base: string): string | undefined => {
+      const maxAttempts = 64;
+      let attempts = 0;
+      const collidesWithProjectRule = (candidate: string): boolean => {
+        for (const pRule of projectFsRules) {
+          const pPat = pRule.info.pattern;
+          if (pPat === "" || pPat === "/" || pPat === "/**") continue;
+          if (!pRule.info.literalOnly && isSandboxGlob(pPat)) {
+            const pAbs = resolvePath(cwd, expandHome(pPat));
+            if (sandboxGlobMatcher(pAbs).test(candidate)) return true;
+          } else {
+            const pAbs = resolvePath(cwd, expandHome(pPat));
+            if (!isWithin(base, pAbs) && (isWithin(candidate, pAbs) || candidate === pAbs)) return true;
+          }
+        }
+        return false;
+      };
+      for (let n = 0; attempts < maxAttempts; n++) {
+        const candidates = [
+          resolvePath(base, `__pg_fs_rem_f_${n}__`),
+          resolvePath(base, `__pg_fs_rem_d_${n}__`, `__pg_fs_rem_f_${n}__`),
+          resolvePath(base, `__pg_fs_rem_a_${n}__`, `__pg_fs_rem_b_${n}__`, `__pg_fs_rem_f_${n}__`),
+        ];
+        for (const candidate of candidates) {
+          if (attempts >= maxAttempts) return undefined;
+          attempts++;
+          if (!collidesWithProjectRule(candidate)) return candidate;
+        }
+      }
+      return undefined;
+    };
+
+    const projectFallbackPairForGlobBase = (gAbs: string): { read: string; write: string } | undefined => {
+      const fresh = freshDescendantUnder(sandboxGlobBase(gAbs));
+      if (fresh === undefined) return undefined;
+      return {
+        read: projectSandbox.path([fresh], false, "read"),
+        write: projectSandbox.path([fresh], false, "write"),
+      };
+    };
+
+    const isStrictLiteralAncestorOf = (pInfo: ResolvedFsRulePattern, base: string): boolean => {
+      const pPat = pInfo.pattern;
+      if (pPat === "" || pPat === "/" || pPat === "/**") return base !== "/";
+      if (!pInfo.literalOnly && isSandboxGlob(pPat)) return false;
+      const pAbs = resolvePath(cwd, expandHome(pPat));
+      return pAbs !== base && isWithin(base, pAbs);
+    };
+
+    const projectPreservesGlobalGlob = (
+      gAbs: string,
+      gPair: { read: string; write: string },
+      gInfo: ResolvedFsRulePattern,
+    ): boolean => {
+      const pGlobPair = projectGlobEffectivePair(gAbs);
+      if (pGlobPair !== undefined && !isPairLooser(pGlobPair, gPair)) {
+        return true;
+      }
+      const gBase = sandboxGlobBase(gAbs);
+      const fallbackPair = projectFallbackPairForGlobBase(gAbs);
+      if (fallbackPair === undefined || isPairLooser(fallbackPair, gPair)) return false;
+      for (const pRule of projectFsRules) {
+        if (isStrictLiteralAncestorOf(pRule.info, gBase)) continue;
+        if (!filesystemPatternsMayOverlap(cwd, pRule.info, gInfo)) continue;
+        if (isPairLooser(pRule.pair, gPair)) return false;
+      }
+      return true;
+    };
+
+    const strictestGlobalFilesystemDecisions = (
+      pattern: string,
+      pPair: { read: string; write: string },
+      pFromGlobalBaseline: boolean,
+    ): { read: string; write: string } => {
+      if (!globalSandbox) {
+        return { read: defaultReviewTarget, write: defaultReviewTarget };
+      }
+      let strictestRead: string | undefined;
+      let strictestWrite: string | undefined;
+      const considerSingle = (current: string | undefined, candidate: string): string => {
+        if (isSameTypeDelegation(candidate, "sandbox", globalInherited.groups)) return current ?? candidate;
+        if (current === undefined) return candidate;
+        return isTargetLooserThan(current, candidate, reviewerChains, bareChainNames, registryReviewers, resolveGlobalChain, resolveGlobalChain, sandboxTargetNames)
+          ? candidate
+          : current;
+      };
+      const considerRead = (readDec: string) => {
+        if (!isSameTypeDelegation(readDec, "sandbox", globalInherited.groups)) {
+          strictestRead = considerSingle(strictestRead, readDec);
+        }
+      };
+      const considerWrite = (writeDec: string) => {
+        if (!isSameTypeDelegation(writeDec, "sandbox", globalInherited.groups)) {
+          strictestWrite = considerSingle(strictestWrite, writeDec);
+        }
+      };
+      const considerPair = (readDec: string, writeDec: string) => {
+        considerRead(readDec);
+        considerWrite(writeDec);
+      };
+
+      const exactGlobMayDeferWrite = (pAbs: string): boolean =>
+        globMayDeferWriteIn(pAbs, globalInherited.groups, globalSandboxTargets);
+
+      const projectPreservesStrictDescendantLiteral = (
+        gAbs: string,
+        gLitPair: { read: string; write: string },
+        gPathPair: { read: string; write: string },
+        pBase: string,
+      ): boolean => {
+        const projLitPair = {
+          read: projectSandbox.literalPath([gAbs], false, "read"),
+          write: projectSandbox.literalPath([gAbs], false, "write"),
+        };
+        if (isPairLooser(projLitPair, gLitPair)) return false;
+        const projPathPair = {
+          read: projectSandbox.path([gAbs], false, "read"),
+          write: projectSandbox.path([gAbs], false, "write"),
+        };
+        if (isPairLooser(projPathPair, gPathPair)) return false;
+        let coveredByDescendant = false;
+        for (const pRule of projectFsRules) {
+          const pPat = pRule.info.pattern;
+          if (pPat === "" || pPat === "/" || pPat === "/**") continue;
+          if (!pRule.info.literalOnly && isSandboxGlob(pPat)) continue;
+          const projLitAbs = resolvePath(cwd, expandHome(pPat));
+          if (projLitAbs !== pBase && isWithin(projLitAbs, pBase) && (gAbs === projLitAbs || isWithin(gAbs, projLitAbs))) {
+            coveredByDescendant = true;
+          }
+          if (projLitAbs !== gAbs && isWithin(projLitAbs, gAbs)) {
+            const subLitPair = {
+              read: projectSandbox.literalPath([projLitAbs], false, "read"),
+              write: projectSandbox.literalPath([projLitAbs], false, "write"),
+            };
+            if (isPairLooser(subLitPair, gLitPair)) return false;
+          }
+        }
+        return coveredByDescendant;
+      };
+
+      const pInfo = resolveFilesystemRulePatternForComparison(pattern);
+      if (pInfo === undefined) {
+        return { read: "allow", write: "allow" };
+      }
+      const resolvedPattern = pInfo.pattern;
+      const isCatchAll = resolvedPattern === "" || resolvedPattern === "/" || resolvedPattern === "/**";
+      const pGlob = !isCatchAll && !pInfo.literalOnly && isSandboxGlob(resolvedPattern);
+
+      if (!isCatchAll && !pGlob) {
+        const resolved = resolvePath(cwd, expandHome(resolvedPattern));
+        considerPair(globalSandbox.path([resolved], false, "read"), globalSandbox.path([resolved], false, "write"));
+        // Descendant global glob restrictions inside this literal directory: if the project's
+        // final effective policy does not preserve an equally strict or stricter rule for that
+        // glob, include the global glob's decision so dropping it is caught as loosening.
         for (const gName of globalSandboxTargets) {
-          const gg = globalInherited.groups.get(gName) as SandboxGroup | undefined;
-          if (!gg) continue;
-          for (const [, gTarget] of gg.sandbox[kind]) {
-            if (isGlobalOrBuiltinTarget(gTarget) || gTarget === "sandbox") continue;
-            if (isTargetLooserThan(effectiveFallback, gTarget, reviewerChains, bareChainNames, registryReviewers, resolveProjChain, resolveGlobalChain)) {
-              droppedStricter = true;
+          const g = globalInherited.groups.get(gName) as SandboxGroup | undefined;
+          if (!g) continue;
+          for (const [gPattern, gTarget] of g.sandbox.filesystem) {
+            if (isSameTypeDelegation(gTarget, "sandbox", globalInherited.groups)) continue;
+            const gInfo = resolveFilesystemRulePatternForComparison(gPattern);
+            if (!gInfo || gInfo.literalOnly || !isSandboxGlob(gInfo.pattern)) continue;
+            if (!filesystemPatternsMayOverlap(cwd, pInfo, gInfo)) continue;
+            const gAbs = resolvePath(cwd, expandHome(gInfo.pattern));
+            const gGlob = globalGlobRuleMap.get(gAbs);
+            const gGlobPair = gGlob ? { read: gGlob.read, write: gGlob.write } : pairFromTarget(gTarget);
+            if (!projectPreservesGlobalGlob(gAbs, gGlobPair, gInfo)) {
+              considerPair(gGlobPair.read, gGlobPair.write);
+            }
+          }
+        }
+      } else if (pGlob) {
+        const pAbs = resolvePath(cwd, expandHome(resolvedPattern));
+        const pBase = sandboxGlobBase(pAbs);
+        let bestSubsumingRank: readonly [number, number, number] | undefined;
+        let bestSubsumingGlobs: Array<[string, { read: string; write: string }]> = [];
+        for (const [gAbs, gGlob] of globalGlobRuleMap) {
+          if (!sandboxGlobSubsumes(gAbs, pAbs)) continue;
+          const rank = globRank(gAbs);
+          const cmp = bestSubsumingRank === undefined ? -1 : compareSpecificity(rank, bestSubsumingRank);
+          if (cmp < 0) {
+            bestSubsumingRank = rank;
+            bestSubsumingGlobs = [[gAbs, gGlob]];
+          } else if (cmp === 0) {
+            bestSubsumingGlobs.push([gAbs, gGlob]);
+          }
+        }
+        const subsumingGlobCoversRead = bestSubsumingGlobs.length > 0;
+        const subsumingGlobCoversWrite = bestSubsumingGlobs.length > 0 &&
+          bestSubsumingGlobs.every(([gAbs]) => !exactGlobMayDeferWrite(gAbs));
+        for (const [, gGlob] of bestSubsumingGlobs) {
+          considerPair(gGlob.read, gGlob.write);
+        }
+        if (!subsumingGlobCoversRead) considerRead(globalSandbox.path([pBase], false, "read"));
+        if (!subsumingGlobCoversWrite) considerWrite(globalSandbox.path([pBase], false, "write"));
+        for (const gName of globalSandboxTargets) {
+          const g = globalInherited.groups.get(gName) as SandboxGroup | undefined;
+          if (!g) continue;
+          for (const [gPattern, gTarget] of g.sandbox.filesystem) {
+            if (isSameTypeDelegation(gTarget, "sandbox", globalInherited.groups)) continue;
+            const gInfo = resolveFilesystemRulePatternForComparison(gPattern);
+            if (gInfo === undefined) continue;
+            const gResolved = gInfo.pattern;
+            if (gResolved === "" || gResolved === "/" || gResolved === "/**") continue;
+            if (!gInfo.literalOnly && isSandboxGlob(gResolved)) {
+              if (filesystemPatternsMayOverlap(cwd, pInfo, gInfo)) {
+                const gAbs = resolvePath(cwd, expandHome(gResolved));
+                const gGlob = globalGlobRuleMap.get(gAbs);
+                const gPair = gGlob ? { read: gGlob.read, write: gGlob.write } : pairFromTarget(gTarget);
+                const rankCmp = compareSpecificity(globRank(gAbs), globRank(pAbs));
+                if (gAbs !== pAbs && rankCmp <= 0 &&
+                    projectPreservesGlobalGlob(gAbs, gPair, gInfo)) {
+                  if (rankCmp < 0) continue;
+                  const pGlobPair = projectGlobEffectivePair(gAbs);
+                  const canBeatOrigin = pFromGlobalBaseline || projectOwnGlobAbs.has(gAbs);
+                  const equalRankBeats = (subDec: string, pDec: string, gDec: string): boolean => {
+                    if (!isTargetLooserThan(pDec, gDec, reviewerChains, bareChainNames, registryReviewers, (t) => resolveProjChain(t, projectRefGroup), resolveGlobalChain, sandboxTargetNames)) {
+                      return true;
+                    }
+                    const subPrio = targetStrictnessPriority(subDec, reviewerChains, bareChainNames);
+                    const pPrio = targetStrictnessPriority(pDec, reviewerChains, bareChainNames);
+                    return subPrio < pPrio;
+                  };
+                  if (canBeatOrigin && pGlobPair !== undefined) {
+                    const shadowedBySubsumingGlob = bestSubsumingRank !== undefined &&
+                      compareSpecificity(bestSubsumingRank, globRank(gAbs)) < 0;
+                    if ((!shadowedBySubsumingGlob || !subsumingGlobCoversRead) && !equalRankBeats(pGlobPair.read, pPair.read, gPair.read)) {
+                      considerRead(gPair.read);
+                    }
+                    if ((!shadowedBySubsumingGlob || !subsumingGlobCoversWrite) && !equalRankBeats(pGlobPair.write, pPair.write, gPair.write)) {
+                      considerWrite(gPair.write);
+                    }
+                    continue;
+                  }
+                }
+                const shadowedBySubsumingGlob = bestSubsumingRank !== undefined &&
+                  compareSpecificity(bestSubsumingRank, globRank(gAbs)) < 0;
+                if (!shadowedBySubsumingGlob || !subsumingGlobCoversRead) considerRead(gPair.read);
+                if (!shadowedBySubsumingGlob || !subsumingGlobCoversWrite) considerWrite(gPair.write);
+              }
+            } else {
+              const gPaths = filesystemPaths(cwd, gResolved);
+              const isStrictDescendant = gPaths.some((gp) =>
+                (gp !== pBase && isWithin(gp, pBase)) ||
+                ((nativePathMatcher(gp)(pBase)?.distance ?? 0) > 0));
+              const isAtBase = gPaths.some((gp) =>
+                gp === pBase || nativePathMatcher(gp)(pBase)?.distance === 0);
+              if ((isStrictDescendant || isAtBase) && filesystemPatternsMayOverlap(cwd, pInfo, gInfo)) {
+                const gAbs = resolvePath(cwd, expandHome(gResolved));
+                if (isStrictDescendant) {
+                  const gPathPair = {
+                    read: globalSandbox.path([gAbs], false, "read"),
+                    write: globalSandbox.path([gAbs], false, "write"),
+                  };
+                  considerPair(gPathPair.read, gPathPair.write);
+                  const gLitPair = {
+                    read: globalSandbox.literalPath([gAbs], false, "read"),
+                    write: globalSandbox.literalPath([gAbs], false, "write"),
+                  };
+                  if (!projectPreservesStrictDescendantLiteral(gAbs, gLitPair, gPathPair, pBase)) {
+                    considerPair(gLitPair.read, gLitPair.write);
+                  }
+                } else {
+                  if (!subsumingGlobCoversRead) considerRead(globalSandbox.path([gAbs], false, "read"));
+                  if (!subsumingGlobCoversWrite) considerWrite(globalSandbox.path([gAbs], false, "write"));
+                }
+              }
+            }
+          }
+        }
+      } else {
+        // Catch-all ("", "/", "/**"): compare root decision here; narrower global rules are checked below.
+        considerPair(globalSandbox.path(["/"], false, "read"), globalSandbox.path(["/"], false, "write"));
+      }
+
+      return {
+        read: strictestRead ?? defaultReviewTarget,
+        write: strictestWrite ?? defaultReviewTarget,
+      };
+    };
+
+    // Pass A: check each project filesystem rule against the strictest global decision it overlaps.
+    for (const { pattern, pair: pPair, fromGlobalBaseline } of projectFsRules) {
+      if (pPair.read === "deny" && pPair.write === "deny") continue;
+      const gPair = strictestGlobalFilesystemDecisions(pattern, pPair, fromGlobalBaseline);
+      if (isPairLooser(pPair, gPair)) {
+        const globalSummary = gPair.read === gPair.write ? gPair.read : `${gPair.read}/${gPair.write}`;
+        const projSummary = pPair.read === pPair.write ? pPair.read : `${pPair.read}/${pPair.write}`;
+        reasons.push(`sandbox.filesystem "${pattern || "*"}" loosens global "${globalBaselineLabel}" ("${globalSummary}" -> "${projSummary}")`);
+      }
+    }
+
+    // Pass B: evaluate project's final effective filesystem policy against root "/" and every global rule.
+    const rootGlobalPair = globalSandbox
+      ? { read: globalSandbox.path(["/"], false, "read"), write: globalSandbox.path(["/"], false, "write") }
+      : { read: defaultReviewTarget, write: defaultReviewTarget };
+    const rootProjPair = {
+      read: projectSandbox.path(["/"], false, "read"),
+      write: projectSandbox.path(["/"], false, "write"),
+    };
+    if (isPairLooser(rootProjPair, rootGlobalPair)) {
+      const globalSummary = rootGlobalPair.read === rootGlobalPair.write ? rootGlobalPair.read : `${rootGlobalPair.read}/${rootGlobalPair.write}`;
+      const projSummary = rootProjPair.read === rootProjPair.write ? rootProjPair.read : `${rootProjPair.read}/${rootProjPair.write}`;
+      reasons.push(`sandbox.filesystem "/" loosens global "${globalBaselineLabel}" ("${globalSummary}" -> "${projSummary}")`);
+    }
+
+    for (const gName of globalSandboxTargets) {
+      const gg = globalInherited.groups.get(gName) as SandboxGroup | undefined;
+      if (!gg) continue;
+      for (const [gPattern, gTarget] of gg.sandbox.filesystem) {
+        if (isSameTypeDelegation(gTarget, "sandbox", globalInherited.groups)) continue;
+        if (isUnmaterializedReadException(gg, gPattern, gTarget)) continue;
+        const gInfo = resolveFilesystemRulePatternForComparison(gPattern);
+        if (gInfo === undefined) continue;
+        const gResolved = gInfo.pattern;
+        if (gResolved === "" || gResolved === "/" || gResolved === "/**") continue;
+
+        if (!gInfo.literalOnly && isSandboxGlob(gResolved)) {
+          const gAbs = resolvePath(cwd, expandHome(gResolved));
+          const gGlob = globalGlobRuleMap.get(gAbs);
+          const gPair = gGlob ? { read: gGlob.read, write: gGlob.write } : pairFromTarget(gTarget);
+          if (projectPreservesGlobalGlob(gAbs, gPair, gInfo)) continue;
+
+          // Project did not structurally cover this global glob: check concrete samples,
+          // the effective fallback decision for uncovered remainders under the glob base,
+          // and any overlapping project rules.
+          let loosened = false;
+          const samples = samplesFromGlob(gAbs, {
+            isPath: true,
+            matcher: (candidate) => sandboxGlobMatcher(gAbs).test(candidate),
+          });
+          for (const sample of samples) {
+            const pSamplePair = {
+              read: projectSandbox.path([sample], false, "read"),
+              write: projectSandbox.path([sample], false, "write"),
+            };
+            if (isPairLooser(pSamplePair, gPair)) {
+              const globalSummary = gPair.read === gPair.write ? gPair.read : `${gPair.read}/${gPair.write}`;
+              const projSummary = pSamplePair.read === pSamplePair.write ? pSamplePair.read : `${pSamplePair.read}/${pSamplePair.write}`;
+              reasons.push(`sandbox.filesystem "${gPattern}" loosens global "${globalBaselineLabel}" ("${globalSummary}" -> "${projSummary}")`);
+              loosened = true;
               break;
             }
           }
-          if (droppedStricter) break;
-        }
-        if (droppedStricter) {
-          reasons.push(`sandbox.${kind} in "${curr}" omits delegation to global "${globalSandboxEntry}"`);
+          if (!loosened) {
+            const fallbackPair = projectFallbackPairForGlobBase(gAbs);
+            if (fallbackPair === undefined) {
+              const gBase = sandboxGlobBase(gAbs);
+              const basePair = {
+                read: projectSandbox.literalPath([gBase], false, "read"),
+                write: projectSandbox.literalPath([gBase], false, "write"),
+              };
+              if (isPairLooser(basePair, gPair)) {
+                const globalSummary = gPair.read === gPair.write ? gPair.read : `${gPair.read}/${gPair.write}`;
+                const projSummary = basePair.read === basePair.write ? basePair.read : `${basePair.read}/${basePair.write}`;
+                reasons.push(`sandbox.filesystem "${gPattern}" loosens global "${globalBaselineLabel}" ("${globalSummary}" -> "${projSummary}")`);
+                loosened = true;
+              }
+            } else if (isPairLooser(fallbackPair, gPair)) {
+              const globalSummary = gPair.read === gPair.write ? gPair.read : `${gPair.read}/${gPair.write}`;
+              const projSummary = fallbackPair.read === fallbackPair.write ? fallbackPair.read : `${fallbackPair.read}/${fallbackPair.write}`;
+              reasons.push(`sandbox.filesystem "${gPattern}" loosens global "${globalBaselineLabel}" ("${globalSummary}" -> "${projSummary}")`);
+              loosened = true;
+            }
+          }
+          if (!loosened) {
+            const gBase = sandboxGlobBase(gAbs);
+            for (const pRule of projectFsRules) {
+              if (isStrictLiteralAncestorOf(pRule.info, gBase)) continue;
+              if (!filesystemPatternsMayOverlap(cwd, pRule.info, gInfo)) continue;
+              if (isPairLooser(pRule.pair, gPair)) {
+                const globalSummary = gPair.read === gPair.write ? gPair.read : `${gPair.read}/${gPair.write}`;
+                const projSummary = pRule.pair.read === pRule.pair.write ? pRule.pair.read : `${pRule.pair.read}/${pRule.pair.write}`;
+                reasons.push(`sandbox.filesystem "${gPattern}" loosens global "${globalBaselineLabel}" ("${globalSummary}" -> "${projSummary}")`);
+                break;
+              }
+            }
+          }
+        } else {
+          const abs = resolvePath(cwd, expandHome(gResolved));
+          const gPair = globalSandbox
+            ? { read: globalSandbox.path([abs], false, "read"), write: globalSandbox.path([abs], false, "write") }
+            : pairFromTarget(gTarget);
+          const pPair = {
+            read: projectSandbox.path([abs], false, "read"),
+            write: projectSandbox.path([abs], false, "write"),
+          };
+          if (isPairLooser(pPair, gPair)) {
+            const globalSummary = gPair.read === gPair.write ? gPair.read : `${gPair.read}/${gPair.write}`;
+            const projSummary = pPair.read === pPair.write ? pPair.read : `${pPair.read}/${pPair.write}`;
+            reasons.push(`sandbox.filesystem "${gPattern}" loosens global "${globalBaselineLabel}" ("${globalSummary}" -> "${projSummary}")`);
+          }
         }
       }
     }
+  };
+
+  for (const [projSb, globBaseline, projRefGroup] of sandboxPairsToCompare) {
+    compareProjectSandboxAgainstGlobal(projSb, globBaseline, projRefGroup);
   }
 
   return { loosens: reasons.length > 0, reasons };
 }
 
-export function inspectProjectPolicyLoosening(cwd: string, trusted: boolean): ProjectPolicyLooseningInspection {
-  if (!trusted) return { status: "no_project_config" };
-  const projectFile = readConfigFileSource(projectConfigPaths(cwd));
-  if (!projectFile) return { status: "no_project_config" };
-  const globalFile = readConfigFileSource(userConfigPaths());
-  const hashes: ProjectConfigHashes = {
-    globalHash: globalFile?.hash ?? null,
-    projectHash: projectFile.hash,
-  };
-  const stored = getTrustedProjectHashes(cwd);
-  if (hashesMatch(stored, hashes)) {
-    return { status: "trusted", hashes, projectConfigPath: projectFile.path };
-  }
-
-  // Parse configs to check if the project configuration actually loosens global policies.
-  const { registryTypes, registryReviewers, baseGroupNames, baseGroups, baseReviewerChains } = compileBaseLayers();
-  const baseInherited = {
-    defaultGroup: builtinConfig.defaultGroup,
-    groupNames: baseGroupNames,
-    groups: baseGroups,
-    reviewerChains: baseReviewerChains,
-  };
-  const global = globalFile
-    ? parseConfigFromFile(globalFile, true, baseInherited, registryTypes, registryReviewers, true)
-    : undefined;
-  const globalReviewerChains = global?.reviewerChains ?? baseReviewerChains;
-  const projectInherited = global
-    ? {
-        defaultGroup: global.defaultGroup ?? builtinConfig.defaultGroup,
-        groupNames: global.groupNames,
-        groups: global.groups,
-        reviewerChains: globalReviewerChains,
-      }
-    : baseInherited;
-  const project = parseConfigFromFile(projectFile, false, projectInherited, registryTypes, registryReviewers, true);
-  const globalDefaultGroup = global?.defaultGroup ?? builtinConfig.defaultGroup!;
-  const globalPolicy = loadPolicy(cwd, false);
-  const projectPolicy = loadPolicy(cwd, true, { allowProjectLoosening: true });
-  const { loosens, reasons } = detectProjectPolicyLoosening(
-    cwd,
-    globalDefaultGroup,
-    projectInherited,
-    project,
-    globalPolicy,
-    projectPolicy,
-    registryTypes,
-    registryReviewers,
-  );
-
-  if (!loosens) {
-    if (stored !== undefined) {
-      saveTrustedProjectHashes(cwd, hashes);
-      return { status: "not_loosening", hashes, projectConfigPath: projectFile.path, hashUpdated: true };
-    }
-    return { status: "not_loosening", hashes, projectConfigPath: projectFile.path, hashUpdated: false };
-  }
-
-  const changeKind = stored === undefined
-    ? "initial"
-    : stored.globalHash !== hashes.globalHash && stored.projectHash !== hashes.projectHash
-      ? "both_changed"
-      : stored.globalHash !== hashes.globalHash
-        ? "global_changed"
-        : "project_changed";
-
-  return {
-    status: "prompt_required",
-    hashes,
-    projectConfigPath: projectFile.path,
-    reasons,
-    changeKind,
-  };
-}
-
-export function loadPolicy(
+function buildPolicy(
   cwd: string,
-  trusted: boolean,
-  options?: { allowProjectLoosening?: boolean },
+  baseGroupNames: ReadonlySet<string>,
+  baseGroups: ReadonlyMap<string, Group>,
+  baseReviewerChains: ReadonlyMap<string, CompiledReviewerChain>,
+  thirdPartyDigestEntries: readonly [string, unknown][],
+  registryTypes: ReadonlyMap<string, PolicyTypeDefinition<any, any>>,
+  registryReviewers: ReadonlyMap<string, ReviewerDefinition<any>>,
+  global: Config | undefined,
+  project: Config | undefined,
+  preferProject: boolean,
 ): Policy & { approvalTimeoutMs: number } {
-  const { registryTypes, registryReviewers, baseGroupNames, baseGroups, baseReviewerChains, thirdPartyDigestEntries } = compileBaseLayers();
-
-  const baseInherited = {
-    defaultGroup: builtinConfig.defaultGroup,
-    groupNames: baseGroupNames,
-    groups: baseGroups,
-    reviewerChains: baseReviewerChains,
-  };
-  const globalFile = readConfigFileSource(userConfigPaths());
-  const global = globalFile
-    ? parseConfigFromFile(globalFile, true, baseInherited, registryTypes, registryReviewers, true)
-    : undefined;
-  const projectFile = trusted ? readConfigFileSource(projectConfigPaths(cwd)) : undefined;
-  const preferProject = options?.allowProjectLoosening !== undefined
-    ? options.allowProjectLoosening
-    : Boolean(
-        projectFile &&
-        hashesMatch(getTrustedProjectHashes(cwd), {
-          globalHash: globalFile?.hash ?? null,
-          projectHash: projectFile.hash,
-        }),
-      );
+  for (const pattern of builtinSandboxEntry.sandbox.filesystem.keys()) {
+    if (filesystemEnvPrefixPattern.test(pattern)) {
+      resolveOptionalBuiltinFilesystemPattern(pattern);
+    }
+  }
   const globalReviewerChains = global?.reviewerChains ?? baseReviewerChains;
-  const projectInherited = global
-    ? {
-        defaultGroup: global.defaultGroup ?? builtinConfig.defaultGroup,
-        groupNames: global.groupNames,
-        groups: global.groups,
-        reviewerChains: globalReviewerChains,
-      }
-    : baseInherited;
-  const project = projectFile
-    ? parseConfigFromFile(projectFile, false, projectInherited, registryTypes, registryReviewers, preferProject)
-    : undefined;
-
   const origins = new Map<Group, Origin>();
   for (const group of baseGroups.values()) origins.set(group, builtinOrigin);
   for (const group of global?.groups.values() ?? []) if (!origins.has(group)) origins.set(group, globalOrigin);
@@ -3575,6 +6553,16 @@ export function loadPolicy(
   const reviewerChains: ReadonlyMap<string, CompiledReviewerChain> = project?.reviewerChains ?? globalReviewerChains;
 
   const globalDefaultGroup = global?.defaultGroup ?? builtinConfig.defaultGroup!;
+  const globalGroupNames = new Set<string>([
+    ...(global?.groupNames ?? []),
+    ...builtinConfig.groupNames,
+    ...baseGroupNames,
+    globalDefaultGroup,
+    defaultConfig.defaultGroup,
+    ...[...baseGroups.keys()].map(groupNameOf),
+    ...[...(global?.groups.keys() ?? [])].map(groupNameOf),
+    ...[...globalReviewerChains.keys()].map(groupNameOf),
+  ]);
   const projectGroupNames = new Set<string>(project?.definedGroupNames);
   const resolveGroupType: TypeResolver = (referencingGroup, typeName) => {
     const direct = `${referencingGroup}.${typeName}`;
@@ -3628,26 +6616,292 @@ export function loadPolicy(
       ? resolveTools(groups, reviewerChains, registryReviewers, toolEntry, tool, input, cwd, origins, preferProject, undefined, registryTypes, resolveGroupType, resolveGroupChain, defaultGroup)
       : { decision: undefined, safetyDeny: false };
 
-  function evaluateTool(tool: string, input: Record<string, unknown>, session?: SessionRules): string {
+  function evaluateToolRaw(tool: string, input: Record<string, unknown>, session?: SessionRules): { target: string; fromSession: boolean } {
     if (session?.tools.length) {
       const override = resolveTools(groups, reviewerChains, registryReviewers, sessionToolGroup(session), tool, input, cwd, origins, preferProject, session, registryTypes, resolveGroupType, resolveGroupChain, defaultGroup);
-      if (override.safetyDeny) return "deny";
-      if (override.decision) return override.decision.target;
+      if (override.safetyDeny) return { target: "deny", fromSession: true };
+      if (override.decision) return { target: override.decision.target, fromSession: true };
     }
     const { decision, safetyDeny } = select(tool, input);
-    if (safetyDeny) return "deny";
-    return decision?.target ?? defaultReviewChain;
+    if (safetyDeny) return { target: "deny", fromSession: false };
+    return { target: decision?.target ?? defaultReviewChain, fromSession: false };
   }
 
   const defaultUserShellTarget = sandboxEntry ?? "sandbox";
 
-  function evaluateUserShell(): string {
+  function evaluateUserShellRaw(): string {
     if (userShellEntry === undefined) return defaultUserShellTarget;
     const result = evaluatePolicyTarget(groups, origins, registryTypes, reviewerChains, registryReviewers, userShellEntry, {}, cwd, preferProject, undefined, resolveGroupType, resolveGroupChain, defaultGroup);
     return result?.target ?? defaultUserShellTarget;
   }
 
   const defaultSandboxRoots = sandboxEntry !== undefined ? [sandboxEntry] : [];
+
+  const rawDefaultSandbox = (session?: SessionRules, referencingGroup = defaultGroup) =>
+    sandboxPolicy(cwd, groups, origins, registryTypes, reviewerChains, registryReviewers, defaultSandboxRoots, preferProject, session, resolveGroupType, resolveGroupChain, referencingGroup);
+  const rawSandboxTarget = (targetName: string, session?: SessionRules, referencingGroup = defaultGroup) =>
+    sandboxPolicy(cwd, groups, origins, registryTypes, reviewerChains, registryReviewers, [targetName], preferProject, session, resolveGroupType, resolveGroupChain, referencingGroup);
+
+  const globalPolicy = project !== undefined && !preferProject
+    ? buildPolicy(cwd, baseGroupNames, baseGroups, baseReviewerChains, thirdPartyDigestEntries, registryTypes, registryReviewers, global, undefined, false)
+    : undefined;
+
+  const bareChainNames = bareChainNamesOf(reviewerChains);
+  const resolveGlobalChain = (dest: string, refGroup = globalDefaultGroup): string | undefined => {
+    if (dest.includes(".")) return globalReviewerChains.has(dest) ? dest : undefined;
+    const r = `${refGroup}.${dest}`;
+    if (globalReviewerChains.has(r)) return r;
+    const g = `${globalDefaultGroup}.${dest}`;
+    if (globalReviewerChains.has(g)) return g;
+    const b = `${defaultConfig.defaultGroup}.${dest}`;
+    return globalReviewerChains.has(b) ? b : undefined;
+  };
+  const resolveProjChain = (dest: string, refGroup = defaultGroup): string | undefined => resolveGroupChain(refGroup, dest);
+  const clampDecision = (
+    projDecision: string,
+    globDecision: string,
+    refGroup = defaultGroup,
+    globalRefGroup = globalDefaultGroup,
+  ): string => {
+    if (projDecision === globDecision) return projDecision;
+    return isTargetLooserThan(
+      projDecision,
+      globDecision,
+      reviewerChains,
+      bareChainNames,
+      registryReviewers,
+      (dest) => resolveProjChain(dest, refGroup),
+      (dest) => resolveGlobalChain(dest, globalRefGroup),
+      sandboxTargetNames,
+    )
+      ? globDecision
+      : projDecision;
+  };
+
+  const clampSandboxPolicy = (
+    projSp: SandboxPolicy,
+    globSp: SandboxPolicy,
+    refGroup = defaultGroup,
+    globalRefGroup = globalDefaultGroup,
+  ): SandboxPolicy => {
+    return {
+      selection: JSON.stringify([projSp.selection, globSp.selection]),
+      domain(host) {
+        return clampDecision(projSp.domain(host), globSp.domain(host), refGroup, globalRefGroup);
+      },
+      path(paths, native = false, access = "read") {
+        return clampDecision(projSp.path(paths, native, access), globSp.path(paths, native, access), refGroup, globalRefGroup);
+      },
+      literalPath(paths, native = false, access = "read") {
+        return clampDecision(projSp.literalPath(paths, native, access), globSp.literalPath(paths, native, access), refGroup, globalRefGroup);
+      },
+      hasExactLiteralReadAsk(path) {
+        const clampedRead = clampDecision(projSp.literalPath([path], true, "read"), globSp.literalPath([path], true, "read"), refGroup, globalRefGroup);
+        if (clampedRead !== "ask" && !reviewerChains.has(clampedRead)) return false;
+        const projAsk = projSp.hasExactLiteralReadAsk(path);
+        const globAsk = globSp.hasExactLiteralReadAsk(path);
+        if (projAsk && (globSp.path([path], true, "read") === "allow" || globAsk)) return true;
+        if (globAsk && projSp.path([path], true, "read") === "allow") return true;
+        return false;
+      },
+      assertUnaliasedFilesystemRules() {
+        projSp.assertUnaliasedFilesystemRules();
+        globSp.assertUnaliasedFilesystemRules();
+      },
+      filesystemRoots(exactMacOS = false) {
+        return [...new Set([...projSp.filesystemRoots(exactMacOS), ...globSp.filesystemRoots(exactMacOS)])];
+      },
+      filesystemCredentialRoots() {
+        return [...new Set([...projSp.filesystemCredentialRoots(), ...globSp.filesystemCredentialRoots()])];
+      },
+      verifiedFilesystemReadException(path, restrictions) {
+        return clampDecision(projSp.path([path], true, "read"), globSp.path([path], true, "read"), refGroup, globalRefGroup) === "allow" &&
+          (projSp.verifiedFilesystemReadException(path, restrictions) || globSp.verifiedFilesystemReadException(path, restrictions));
+      },
+      filesystemGlobRules() {
+        const resolveMissingRule = (
+          pattern: string,
+          otherRules: ReadonlyMap<string, { pattern: string; read: string; write: string }>,
+          otherSp: SandboxPolicy,
+          isProjectOther: boolean,
+        ): { read: string; write: string } => {
+          let bestRank: readonly [number, number, number] | undefined;
+          let bestRules: { pattern: string; read: string; write: string }[] = [];
+          for (const candidate of otherRules.values()) {
+            if (!sandboxGlobSubsumes(candidate.pattern, pattern)) continue;
+            const rank = globRank(candidate.pattern);
+            const cmp = bestRank === undefined ? -1 : compareSpecificity(rank, bestRank);
+            if (cmp < 0) {
+              bestRank = rank;
+              bestRules = [candidate];
+            } else if (cmp === 0) {
+              bestRules.push(candidate);
+            }
+          }
+          if (bestRules.length > 0) {
+            const resolveChain = isProjectOther
+              ? (dest: string) => resolveProjChain(dest, refGroup)
+              : (dest: string) => resolveGlobalChain(dest, globalRefGroup);
+            const pickStrictest = (a: string, b: string): string =>
+              a === b
+                ? a
+                : isTargetLooserThan(a, b, reviewerChains, bareChainNames, registryReviewers, resolveChain, resolveChain, sandboxTargetNames)
+                  ? b
+                  : a;
+            let read = bestRules[0]!.read;
+            let write = bestRules[0]!.write;
+            for (let i = 1; i < bestRules.length; i++) {
+              read = pickStrictest(read, bestRules[i]!.read);
+              write = pickStrictest(write, bestRules[i]!.write);
+            }
+            return { read, write };
+          }
+          const base = sandboxGlobBase(pattern);
+          return {
+            read: otherSp.path([base], false, "read"),
+            write: otherSp.path([base], false, "write"),
+          };
+        };
+        const projRules = new Map(projSp.filesystemGlobRules().map((r) => [r.pattern, r]));
+        const globRules = new Map(globSp.filesystemGlobRules().map((r) => [r.pattern, r]));
+        const allPatterns = new Set([...projRules.keys(), ...globRules.keys()]);
+        return [...allPatterns].map((pattern) => {
+          const pr = projRules.get(pattern) ?? resolveMissingRule(pattern, projRules, projSp, true);
+          const gr = globRules.get(pattern) ?? resolveMissingRule(pattern, globRules, globSp, false);
+          return {
+            pattern,
+            read: clampDecision(pr.read, gr.read, refGroup, globalRefGroup),
+            write: clampDecision(pr.write, gr.write, refGroup, globalRefGroup),
+          };
+        });
+      },
+      unixSocket(socketPath, defaultAction) {
+        return clampDecision(projSp.unixSocket(socketPath, defaultAction), globSp.unixSocket(socketPath, defaultAction), refGroup, globalRefGroup);
+      },
+      unixSocketPaths(optionalEnvironment) {
+        const p = projSp.unixSocketPaths(optionalEnvironment);
+        const g = globSp.unixSocketPaths(optionalEnvironment);
+        const allowAll = p.allowAll && g.allowAll;
+        const subtree = g.allowAll
+          ? [...p.subtree]
+          : p.allowAll
+            ? [...g.subtree]
+            : [...new Set([
+                ...p.subtree.filter((s) => g.subtree.some((gs) => isWithin(s, gs))),
+                ...g.subtree.filter((gs) => p.subtree.some((s) => isWithin(gs, s))),
+              ])];
+        const literal = [...new Set([
+          ...p.literal.filter((l) => g.allowAll || g.literal.includes(l) || g.subtree.some((gs) => isWithin(l, gs))),
+          ...g.literal.filter((l) => p.allowAll || p.literal.includes(l) || p.subtree.some((ps) => isWithin(l, ps))),
+        ])];
+        return { literal, subtree, allowAll };
+      },
+      unauthenticatedSocksEndpointDecision(includeShipped = true, defaultAction: string = "deny") {
+        const pEval = projSp.unauthenticatedSocksEndpointDecision(includeShipped, defaultAction);
+        const gEval = globSp.unauthenticatedSocksEndpointDecision(includeShipped, defaultAction);
+        if (!pEval && !gEval) return undefined;
+        const resolvedProjDefault = isReviewerChainRef(defaultAction, reviewerChains, bareChainNames)
+          ? (resolveGroupChain(refGroup, defaultAction, builtinOrigin) ?? defaultAction)
+          : defaultAction;
+        const resolvedGlobDefault = isReviewerChainRef(defaultAction, reviewerChains, bareChainNames)
+          ? (resolveGlobalChain(defaultAction, globalRefGroup) ?? defaultAction)
+          : defaultAction;
+        if (!gEval && resolvedGlobDefault === "deny") return undefined;
+        const fallbackDec = (action: string): SocksListenerDecision =>
+          (action === "ask" || reviewerChains.has(action))
+            ? { action, rules: "[]" }
+            : { action: action === "allow" ? "allow" : "deny" };
+        return (endpoint: string): SocksListenerDecision => {
+          const pDec = pEval ? pEval(endpoint) : fallbackDec(resolvedProjDefault);
+          const gDec = gEval ? gEval(endpoint) : fallbackDec(resolvedGlobDefault);
+          const clamped = clampDecision(pDec.action, gDec.action, refGroup, globalRefGroup);
+          return clamped === pDec.action ? pDec : gDec;
+        };
+      },
+    };
+  };
+
+  function evaluateTool(tool: string, input: Record<string, unknown>, session?: SessionRules): string {
+    const { target, fromSession } = evaluateToolRaw(tool, input, session);
+    if (fromSession || !globalPolicy) return target;
+    return clampDecision(target, globalPolicy(tool, input));
+  }
+
+  function evaluateUserShell(): string {
+    const target = evaluateUserShellRaw();
+    if (!globalPolicy) return target;
+    return clampDecision(target, globalPolicy.userShell());
+  }
+
+  function getUserShellSandbox(session?: SessionRules, targetName?: string): SandboxPolicy {
+    const rawShell = evaluateUserShellRaw();
+    const projShellSp = sandboxTargetNames.has(rawShell)
+      ? rawSandboxTarget(rawShell, session)
+      : rawDefaultSandbox(session);
+    if (!globalPolicy) {
+      return targetName !== undefined && sandboxTargetNames.has(targetName)
+        ? rawSandboxTarget(targetName, session)
+        : projShellSp;
+    }
+    const globShell = globalPolicy.userShell();
+    if (targetName !== undefined && sandboxTargetNames.has(targetName)) {
+      const hasProjectDefaultSandbox = defaultSandboxRoots.some((root) => {
+        const g = groups.get(root);
+        return g !== undefined && origins.get(g) === projectOrigin;
+      });
+      const effectiveProjSp =
+        targetName !== rawShell &&
+        rawShell !== globShell &&
+        (sandboxTargetNames.has(rawShell) || hasProjectDefaultSandbox)
+          ? clampSandboxPolicy(rawSandboxTarget(targetName, session), projShellSp, defaultGroup, defaultGroup)
+          : rawSandboxTarget(targetName, session);
+      const globSp = globalPolicy.sandboxTargets().has(targetName)
+        ? (globalPolicy.sandboxTargets().has(globShell) && globShell !== targetName
+            ? clampSandboxPolicy(globalPolicy.sandboxTarget(targetName, session), globalPolicy.sandboxTarget(globShell, session), globalDefaultGroup, globalDefaultGroup)
+            : globalPolicy.sandboxTarget(targetName, session))
+        : (globalPolicy.sandboxTargets().has(globShell)
+            ? globalPolicy.sandboxTarget(globShell, session)
+            : globalPolicy.defaultSandbox(session));
+      return clampSandboxPolicy(effectiveProjSp, globSp);
+    }
+    const globSp = globalPolicy.sandboxTargets().has(globShell)
+      ? globalPolicy.sandboxTarget(globShell, session)
+      : globalPolicy.defaultSandbox(session);
+    return clampSandboxPolicy(projShellSp, globSp);
+  }
+
+  function getDefaultSandbox(session?: SessionRules, options?: { referencingGroup?: string }): SandboxPolicy {
+    const refGroup = options?.referencingGroup ?? defaultGroup;
+    const projSp = rawDefaultSandbox(session, refGroup);
+    if (!globalPolicy) return projSp;
+    const globalOptions = options?.referencingGroup !== undefined && globalGroupNames.has(options.referencingGroup)
+      ? { referencingGroup: options.referencingGroup }
+      : undefined;
+    const globalRefGroup = globalOptions?.referencingGroup ?? globalPolicy.defaultGroup;
+    return clampSandboxPolicy(projSp, globalPolicy.defaultSandbox(session, globalOptions), refGroup, globalRefGroup);
+  }
+
+  function getSandboxTarget(targetName: string, session?: SessionRules, options?: { referencingGroup?: string }): SandboxPolicy {
+    const refGroup = options?.referencingGroup ?? defaultGroup;
+    const projSp = rawSandboxTarget(targetName, session, refGroup);
+    if (!globalPolicy) return projSp;
+    const globalOptions = options?.referencingGroup !== undefined && globalGroupNames.has(options.referencingGroup)
+      ? { referencingGroup: options.referencingGroup }
+      : undefined;
+    const globalRefGroup = globalOptions?.referencingGroup ?? globalPolicy.defaultGroup;
+    const globSp = globalPolicy.sandboxTargets().has(targetName)
+      ? globalPolicy.sandboxTarget(targetName, session, globalOptions)
+      : globalPolicy.defaultSandbox(session, globalOptions);
+    return clampSandboxPolicy(projSp, globSp, refGroup, globalRefGroup);
+  }
+
+  function getSandbox(tool: string, input: Record<string, unknown>, session?: SessionRules): SandboxPolicy {
+    const { target: rawDecision } = evaluateToolRaw(tool, input, session);
+    const targetRoots = sandboxTargetNames.has(rawDecision) ? [rawDecision] : defaultSandboxRoots;
+    const projSp = sandboxPolicy(cwd, groups, origins, registryTypes, reviewerChains, registryReviewers, targetRoots, preferProject, session, resolveGroupType, resolveGroupChain, defaultGroup);
+    if (!globalPolicy) return projSp;
+    return clampSandboxPolicy(projSp, globalPolicy.sandbox(tool, input, session));
+  }
 
   return Object.assign(
     (tool: string, input: Record<string, unknown>, session?: SessionRules): string => evaluateTool(tool, input, session),
@@ -3657,28 +6911,22 @@ export function loadPolicy(
         .update(JSON.stringify([defaultConfig, thirdPartyDigestEntries, global?.sourceDigest, project?.sourceDigest]))
         .digest("hex"),
       defaultGroup,
+      projectLooseningAllowed: preferProject,
       reviewerChains,
       resolveReviewerChain: (target: string): string | undefined => resolveGroupChain(defaultGroup, target),
       targetType: (targetName: string): string | undefined => groups.get(targetName)?.type,
       sandboxTargets: (): ReadonlySet<string> => sandboxTargetNames,
       userShell: evaluateUserShell,
-      defaultSandbox: (session?: SessionRules) => sandboxPolicy(cwd, groups, origins, registryTypes, reviewerChains, registryReviewers, defaultSandboxRoots, preferProject, session, resolveGroupType, resolveGroupChain, defaultGroup),
-      sandboxTarget: (targetName: string, session?: SessionRules) => sandboxPolicy(cwd, groups, origins, registryTypes, reviewerChains, registryReviewers, [targetName], preferProject, session, resolveGroupType, resolveGroupChain, defaultGroup),
-      sandbox(tool: string, input: Record<string, unknown>, session?: SessionRules) {
-        const decision = evaluateTool(tool, input, session);
-        const targetRoots = sandboxTargetNames.has(decision) ? [decision] : defaultSandboxRoots;
-        return sandboxPolicy(cwd, groups, origins, registryTypes, reviewerChains, registryReviewers, targetRoots, preferProject, session, resolveGroupType, resolveGroupChain, defaultGroup);
-      },
+      userShellSandbox: getUserShellSandbox,
+      defaultSandbox: getDefaultSandbox,
+      sandboxTarget: getSandboxTarget,
+      sandbox: getSandbox,
       evaluate(typeName: string, input: unknown, options?: { session?: SessionRules }): EvaluationResult | undefined {
         if (!BUILTIN_POLICY_TYPES.has(typeName) && !registryTypes.has(typeName)) {
           throw new PolicyConfigurationError(`Unknown policy type ${JSON.stringify(typeName)}.`);
         }
         const candidate = resolveGroupType(defaultGroup, typeName);
         if (typeName === "tool") {
-          if (candidate !== undefined) {
-            return evaluatePolicyTarget(groups, origins, registryTypes, reviewerChains, registryReviewers, candidate, input, cwd, preferProject, options?.session, resolveGroupType, resolveGroupChain, defaultGroup)
-              ?? { target: defaultReviewChain, isTerminal: true, specificity: [] };
-          }
           const toolInput = isRecord(input) ? input : {};
           const toolName = typeof toolInput.tool === "string" ? toolInput.tool : "";
           const args = isRecord(toolInput.input) ? toolInput.input : {};
@@ -3695,29 +6943,259 @@ export function loadPolicy(
               };
             }
           }
-          return { target: defaultReviewChain, isTerminal: true, specificity: [] };
+          const rawResult = (candidate !== undefined
+            ? evaluatePolicyTarget(groups, origins, registryTypes, reviewerChains, registryReviewers, candidate, input, cwd, preferProject, undefined, resolveGroupType, resolveGroupChain, defaultGroup)
+            : undefined) ?? { target: defaultReviewChain, isTerminal: true, specificity: [] };
+          if (!globalPolicy) return rawResult;
+          const globResult = globalPolicy.evaluate("tool", input);
+          if (globResult && clampDecision(rawResult.target, globResult.target) !== rawResult.target) {
+            return globResult;
+          }
+          return rawResult;
         }
         if (typeName === "sandbox") {
-          if (candidate !== undefined) {
-            return evaluatePolicyTarget(groups, origins, registryTypes, reviewerChains, registryReviewers, candidate, input, cwd, preferProject, options?.session, resolveGroupType, resolveGroupChain, defaultGroup);
-          }
-          return evaluateSandboxInput(cwd, sandboxPolicy(cwd, groups, origins, registryTypes, reviewerChains, registryReviewers, [], preferProject, options?.session, resolveGroupType, resolveGroupChain, defaultGroup), input, defaultReviewChain);
+          return evaluateSandboxInput(cwd, getDefaultSandbox(options?.session), input, defaultReviewChain, candidate);
         }
         if (typeName === "userShell") {
-          if (candidate !== undefined) {
-            return evaluatePolicyTarget(groups, origins, registryTypes, reviewerChains, registryReviewers, candidate, input, cwd, preferProject, options?.session, resolveGroupType, resolveGroupChain, defaultGroup)
-              ?? { target: defaultUserShellTarget, isTerminal: false, targetType: "sandbox", specificity: [] };
+          const rawResult = (candidate !== undefined
+            ? evaluatePolicyTarget(groups, origins, registryTypes, reviewerChains, registryReviewers, candidate, input, cwd, preferProject, options?.session, resolveGroupType, resolveGroupChain, defaultGroup)
+            : undefined) ?? { target: defaultUserShellTarget, isTerminal: false, targetType: "sandbox", specificity: [] };
+          if (!globalPolicy) return rawResult;
+          const globResult = globalPolicy.evaluate("userShell", input, options);
+          if (globResult && clampDecision(rawResult.target, globResult.target) !== rawResult.target) {
+            return globResult;
           }
-          return { target: defaultUserShellTarget, isTerminal: false, targetType: "sandbox", specificity: [] };
+          return rawResult;
         }
         const entryName = candidate ?? registryTypes.get(typeName)?.defaultTarget;
-        if (entryName === undefined) return { target: "ask", isTerminal: true, specificity: [] };
-        return evaluatePolicyTarget(groups, origins, registryTypes, reviewerChains, registryReviewers, entryName, input, cwd, preferProject, options?.session, resolveGroupType, resolveGroupChain, defaultGroup)
-          ?? { target: "ask", isTerminal: true, specificity: [] };
+        const rawResult = (entryName !== undefined
+          ? evaluatePolicyTarget(groups, origins, registryTypes, reviewerChains, registryReviewers, entryName, input, cwd, preferProject, options?.session, resolveGroupType, resolveGroupChain, defaultGroup)
+          : undefined) ?? { target: "ask", isTerminal: true, specificity: [] };
+        if (!globalPolicy) return rawResult;
+        const globResult = globalPolicy.evaluate(typeName, input, options);
+        if (globResult && clampDecision(rawResult.target, globResult.target, defaultGroup, globalPolicy.defaultGroup) !== rawResult.target) {
+          return globResult;
+        }
+        return rawResult;
       },
       evaluateTarget(targetName: string, input: unknown, options?: { session?: SessionRules; referencingGroup?: string }): EvaluationResult | undefined {
-        return evaluatePolicyTarget(groups, origins, registryTypes, reviewerChains, registryReviewers, targetName, input, cwd, preferProject, options?.session, resolveGroupType, resolveGroupChain, options?.referencingGroup ?? groupNameOf(targetName));
+        const refGroup = options?.referencingGroup ?? groupNameOf(targetName);
+        if (!globalPolicy) {
+          return evaluatePolicyTarget(groups, origins, registryTypes, reviewerChains, registryReviewers, targetName, input, cwd, preferProject, options?.session, resolveGroupType, resolveGroupChain, refGroup);
+        }
+        const targetGroup = groups.get(targetName);
+        const globalEvalOptions = options?.session ? { session: options.session } : undefined;
+        const globRefOptions = globalGroupNames.has(refGroup) ? { referencingGroup: refGroup } : undefined;
+        const globalTargetOptions = options?.session || globRefOptions
+          ? { ...(options?.session ? { session: options.session } : {}), ...(globRefOptions ?? {}) }
+          : undefined;
+        const isGlobalTarget = targetGroup !== undefined && globalPolicy.targetType(targetName) === targetGroup.type;
+        if (targetGroup?.type === "sandbox") {
+          const evalDefaultReview = resolveGroupChain(refGroup, "review", builtinOrigin) ?? `${defaultConfig.defaultGroup}.review`;
+          const projSp = rawSandboxTarget(targetName, options?.session, refGroup);
+          const globalRefGroup = globRefOptions?.referencingGroup ?? globalPolicy.defaultGroup;
+          const globSp = globalPolicy.sandboxTargets().has(targetName)
+            ? globalPolicy.sandboxTarget(targetName, options?.session, globRefOptions)
+            : globalPolicy.defaultSandbox(options?.session, globRefOptions);
+          return evaluateSandboxInput(cwd, clampSandboxPolicy(projSp, globSp, refGroup, globalRefGroup), input, evalDefaultReview, targetName);
+        }
+        if (targetGroup?.type === "tool") {
+          const toolInput = isRecord(input) ? input : {};
+          const toolName = typeof toolInput.tool === "string" ? toolInput.tool : "";
+          const args = isRecord(toolInput.input) ? toolInput.input : {};
+          if (options?.session?.tools.length) {
+            const override = resolveTools(groups, reviewerChains, registryReviewers, sessionToolGroup(options.session), toolName, args, cwd, origins, preferProject, options.session, registryTypes, resolveGroupType, resolveGroupChain, refGroup);
+            if (override.safetyDeny) return { target: "deny", isTerminal: true, specificity: [] };
+            if (override.decision) {
+              return {
+                target: override.decision.target,
+                isTerminal: override.decision.isTerminal,
+                ...(override.decision.targetType ? { targetType: override.decision.targetType } : {}),
+                specificity: override.decision.specificity,
+                ...(override.decision.group ? { policy: override.decision.group } : {}),
+              };
+            }
+          }
+          const rawResult = evaluatePolicyTarget(groups, origins, registryTypes, reviewerChains, registryReviewers, targetName, input, cwd, preferProject, undefined, resolveGroupType, resolveGroupChain, refGroup);
+          const globResult = isGlobalTarget
+            ? globalPolicy.evaluateTarget(targetName, input, globRefOptions)
+            : globalPolicy.evaluate("tool", input);
+          if (rawResult) {
+            if (globResult && clampDecision(rawResult.target, globResult.target, refGroup) !== rawResult.target) {
+              return globResult;
+            }
+            return rawResult;
+          }
+          if (globResult && clampDecision(defaultReviewChain, globResult.target, refGroup) !== defaultReviewChain) {
+            return globResult;
+          }
+          return undefined;
+        }
+        if (targetGroup?.type === "userShell") {
+          const rawResult = evaluatePolicyTarget(groups, origins, registryTypes, reviewerChains, registryReviewers, targetName, input, cwd, preferProject, options?.session, resolveGroupType, resolveGroupChain, refGroup);
+          const globResult = isGlobalTarget
+            ? globalPolicy.evaluateTarget(targetName, input, globalTargetOptions)
+            : globalPolicy.evaluate("userShell", input, globalEvalOptions);
+          if (rawResult) {
+            if (globResult && clampDecision(rawResult.target, globResult.target, refGroup) !== rawResult.target) {
+              return globResult;
+            }
+            return rawResult;
+          }
+          if (globResult && clampDecision(defaultUserShellTarget, globResult.target, refGroup) !== defaultUserShellTarget) {
+            return globResult;
+          }
+          return undefined;
+        }
+        const rawResult = evaluatePolicyTarget(groups, origins, registryTypes, reviewerChains, registryReviewers, targetName, input, cwd, preferProject, options?.session, resolveGroupType, resolveGroupChain, refGroup);
+        if (targetGroup && !BUILTIN_POLICY_TYPES.has(targetGroup.type)) {
+          const globalRefGroup = isGlobalTarget
+            ? (globRefOptions?.referencingGroup ?? globalPolicy.defaultGroup)
+            : globalPolicy.defaultGroup;
+          const globResult = isGlobalTarget
+            ? globalPolicy.evaluateTarget(targetName, input, globalTargetOptions)
+            : globalPolicy.evaluate(targetGroup.type, input, globalEvalOptions);
+          if (rawResult) {
+            if (globResult && clampDecision(rawResult.target, globResult.target, refGroup, globalRefGroup) !== rawResult.target) {
+              return globResult;
+            }
+            return rawResult;
+          }
+          if (globResult && clampDecision("ask", globResult.target, refGroup, globalRefGroup) !== "ask") {
+            return globResult;
+          }
+          return undefined;
+        }
+        return rawResult;
       },
     },
   );
+}
+
+export function inspectProjectPolicyLoosening(cwd: string, trusted: boolean): ProjectPolicyLooseningInspection {
+  if (!trusted) return { status: "no_project_config" };
+  const initialCanonicalCwd = normalizeProjectPath(cwd);
+  const projectFile = readConfigFileSource(projectConfigPath(cwd));
+  if (!projectFile) return { status: "no_project_config" };
+  const globalFile = readConfigFileSource(userConfigPath());
+  const hashes: ProjectConfigHashes = {
+    globalHash: globalFile?.hash ?? null,
+    projectHash: projectFile.hash,
+  };
+  const stored = getTrustedProjectHashes(cwd);
+  if (hashesMatch(stored, hashes)) {
+    return { status: "trusted", hashes, projectConfigPath: projectFile.path };
+  }
+
+  // Parse configs to check if the project configuration actually loosens global policies.
+  const { registryTypes, registryReviewers, baseGroupNames, baseGroups, baseReviewerChains, thirdPartyDigestEntries } = compileBaseLayers();
+  const baseInherited = {
+    defaultGroup: builtinConfig.defaultGroup,
+    groupNames: baseGroupNames,
+    groups: baseGroups,
+    reviewerChains: baseReviewerChains,
+  };
+  const global = globalFile
+    ? parseConfigFromFile(globalFile, true, baseInherited, registryTypes, registryReviewers, true)
+    : undefined;
+  const globalReviewerChains = global?.reviewerChains ?? baseReviewerChains;
+  const projectInherited = global
+    ? {
+        defaultGroup: global.defaultGroup ?? builtinConfig.defaultGroup,
+        groupNames: global.groupNames,
+        groups: global.groups,
+        reviewerChains: globalReviewerChains,
+      }
+    : baseInherited;
+  const project = parseConfigFromFile(projectFile, false, projectInherited, registryTypes, registryReviewers, true);
+  const globalDefaultGroup = global?.defaultGroup ?? builtinConfig.defaultGroup!;
+  const globalPolicy = buildPolicy(cwd, baseGroupNames, baseGroups, baseReviewerChains, thirdPartyDigestEntries, registryTypes, registryReviewers, global, undefined, false);
+  const projectPolicy = buildPolicy(cwd, baseGroupNames, baseGroups, baseReviewerChains, thirdPartyDigestEntries, registryTypes, registryReviewers, global, project, true);
+  const { loosens, reasons } = detectProjectPolicyLoosening(
+    cwd,
+    globalDefaultGroup,
+    projectInherited,
+    project,
+    globalPolicy,
+    projectPolicy,
+    registryTypes,
+    registryReviewers,
+  );
+
+  if (!loosens) {
+    if (stored !== undefined) {
+      const hashUpdated = saveVerifiedTrustedProjectHashes(cwd, initialCanonicalCwd, hashes);
+      return { status: "not_loosening", hashes, projectConfigPath: projectFile.path, hashUpdated };
+    }
+    return { status: "not_loosening", hashes, projectConfigPath: projectFile.path, hashUpdated: false };
+  }
+
+  const changeKind = stored === undefined
+    ? "initial"
+    : stored.globalHash !== hashes.globalHash && stored.projectHash !== hashes.projectHash
+      ? "both_changed"
+      : stored.globalHash !== hashes.globalHash
+        ? "global_changed"
+        : "project_changed";
+
+  return {
+    status: "prompt_required",
+    hashes,
+    projectConfigPath: projectFile.path,
+    reasons,
+    changeKind,
+  };
+}
+
+export function loadPolicy(
+  cwd: string,
+  trusted: boolean,
+  options?: { allowProjectLoosening?: ProjectLooseningOption },
+): Policy & { approvalTimeoutMs: number } {
+  const { registryTypes, registryReviewers, baseGroupNames, baseGroups, baseReviewerChains, thirdPartyDigestEntries } = compileBaseLayers();
+
+  const baseInherited = {
+    defaultGroup: builtinConfig.defaultGroup,
+    groupNames: baseGroupNames,
+    groups: baseGroups,
+    reviewerChains: baseReviewerChains,
+  };
+  const globalFile = readConfigFileSource(userConfigPath());
+  const global = globalFile
+    ? parseConfigFromFile(globalFile, true, baseInherited, registryTypes, registryReviewers, true)
+    : undefined;
+  const projectFile = trusted ? readConfigFileSource(projectConfigPath(cwd)) : undefined;
+  const actualHashes: ProjectConfigHashes | undefined = projectFile
+    ? { globalHash: globalFile?.hash ?? null, projectHash: projectFile.hash }
+    : undefined;
+  let preferProject: boolean;
+  const allowOpt = options?.allowProjectLoosening;
+  if (typeof allowOpt === "boolean") {
+    preferProject = allowOpt;
+  } else if (allowOpt !== undefined) {
+    const cwdMatches = allowOpt.expectedCwd === undefined || normalizeProjectPath(cwd) === allowOpt.expectedCwd;
+    preferProject = Boolean(
+      cwdMatches &&
+      actualHashes !== undefined &&
+      actualHashes.globalHash === allowOpt.expectedHashes.globalHash &&
+      actualHashes.projectHash === allowOpt.expectedHashes.projectHash &&
+      hashesMatch(getTrustedProjectHashes(cwd), actualHashes),
+    );
+  } else {
+    preferProject = Boolean(actualHashes && hashesMatch(getTrustedProjectHashes(cwd), actualHashes));
+  }
+  const globalReviewerChains = global?.reviewerChains ?? baseReviewerChains;
+  const projectInherited = global
+    ? {
+        defaultGroup: global.defaultGroup ?? builtinConfig.defaultGroup,
+        groupNames: global.groupNames,
+        groups: global.groups,
+        reviewerChains: globalReviewerChains,
+      }
+    : baseInherited;
+  const project = projectFile
+    ? parseConfigFromFile(projectFile, false, projectInherited, registryTypes, registryReviewers, preferProject)
+    : undefined;
+
+  return buildPolicy(cwd, baseGroupNames, baseGroups, baseReviewerChains, thirdPartyDigestEntries, registryTypes, registryReviewers, global, project, preferProject);
 }

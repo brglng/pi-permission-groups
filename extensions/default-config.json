@@ -3,7 +3,11 @@
   "defaultGroup": "default",
   "groups": {
     "default": {
-      "allowedEnvironmentVariables": ["SSH_AUTH_SOCK", "PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT"],
+      "allowedEnvironmentVariables": [
+        "SSH_AUTH_SOCK",
+        "PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT",
+        "PI_CODING_AGENT_DIR"
+      ],
       "reviewerChains": {
         "review": {
           "pi2.nvim": {}
@@ -31,7 +35,6 @@
           "/private/tmp": "allow",
           "./**": "allow",
           "./.pi/config/permission-groups.json": "denyWrite",
-          "./.pi/extensions/pi-permission-groups/config.json": "denyWrite",
           "./.env": "deny",
           "./.env.local": "deny",
           "./.env.development.local": "deny",
@@ -88,8 +91,9 @@
           "~/.huggingface/token": "deny",
           "~/.pi/agent/auth.json": "deny",
           "~/.pi/agent/config/permission-groups.json": "denyWrite",
-          "~/.pi/agent/extensions/pi-permission-groups/config.json": "denyWrite",
-          "~/.local/state/pi/permission-groups/trusted-projects.json": "denyWrite",
+          "~/.pi/agent/state/permission-groups/trusted-projects.json": "denyWrite",
+          "${PI_CODING_AGENT_DIR}/config/permission-groups.json": "denyWrite",
+          "${PI_CODING_AGENT_DIR}/state/permission-groups/trusted-projects.json": "denyWrite",
           "~/.claude/.credentials.json": "deny",
           "~/.claude.json": "deny",
           "~/.codex/auth.json": "deny",
