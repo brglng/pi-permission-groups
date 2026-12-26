@@ -3,6 +3,8 @@ import defaultConfig from "./default-config.json" with { type: "json" };
 
 export type Specificity = readonly number[];
 
+export type TerminalAction = "allow" | "deny" | "ask" | "allowRead" | "denyWrite";
+
 export type ValidateRulesContext = {
   location: string;
   target: string;
@@ -72,7 +74,7 @@ export type ReviewerLooseningContext = {
 export type PolicyTypeDefinition<TCompiled = unknown, TInput = unknown> = {
   name: string;
   defaultTarget?: string;
-  terminalActions?: readonly string[];
+  terminalActions?: readonly TerminalAction[];
   slashCommand?: PolicyTypeSlashCommand;
   validateRules(rules: unknown, ctx: ValidateRulesContext): ValidatedRules<TCompiled>;
   evaluate(compiledRules: TCompiled, input: TInput, ctx: EvaluateRulesContext): readonly EvaluateCandidate[];
@@ -270,12 +272,13 @@ export type PolicyRegistrationAPI = {
 };
 
 export const BUILTIN_POLICY_TYPES: ReadonlySet<string> = new Set(["tool", "userShell", "sandbox"]);
+const BUILTIN_TERMINAL_ACTIONS: ReadonlySet<string> = new Set(["allow", "deny", "ask", "allowRead", "denyWrite"]);
 export const BUILTIN_GROUPS: ReadonlySet<string> = new Set(Object.keys(defaultConfig.groups));
 export const BUILTIN_REVIEWERS: ReadonlySet<string> = new Set(["pi2.nvim", "ai-reviewer"]);
 export const BUILTIN_REVIEWER_CHAINS: ReadonlySet<string> = new Set(Object.keys(defaultConfig.groups.default.reviewerChains));
 export const BUILTIN_SLASH_COMMANDS: ReadonlySet<string> = new Set(["ai-reviewer"]);
-const RESERVED_GROUP_NAMES = new Set(["allow", "deny", "ask", "allowRead", "__proto__", "constructor", "prototype", "*", "**"]);
-const RESERVED_TYPE_KEYS = new Set(["allowedEnvironmentVariables", "reviewerChains", "allow", "deny", "ask", "allowRead", "filesystem", "network", "__proto__", "constructor", "prototype", "*", "**", "^", "$"]);
+const RESERVED_GROUP_NAMES = new Set(["allow", "deny", "ask", "allowRead", "denyWrite", "__proto__", "constructor", "prototype", "*", "**"]);
+const RESERVED_TYPE_KEYS = new Set(["allowedEnvironmentVariables", "reviewerChains", "allow", "deny", "ask", "allowRead", "denyWrite", "filesystem", "network", "__proto__", "constructor", "prototype", "*", "**", "^", "$"]);
 const RESERVED_REVIEWER_NAMES = new Set(["^", "$", "__proto__", "constructor", "prototype"]);
 const RESERVED_SLASH_COMMAND_NAMES = new Set(["tool", "sandbox", "userShell", "yolo", "enforce", "ai-reviewer", "__proto__", "constructor", "prototype"]);
 const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -528,11 +531,13 @@ function validateTypeDefinition(definition: unknown, pendingNames?: ReadonlySet<
   }
   if (terminalActions !== undefined) {
     if (!Array.isArray(terminalActions)) {
-      throw new Error(`policy type ${JSON.stringify(name)}.terminalActions: expected an array of strings`);
+      throw new Error(`policy type ${JSON.stringify(name)}.terminalActions: expected an array of built-in terminal actions`);
     }
     for (const action of terminalActions) {
-      if (typeof action !== "string" || !action.trim() || action.includes("\0")) {
-        throw new Error(`policy type ${JSON.stringify(name)}.terminalActions: expected non-empty strings without NUL characters`);
+      if (typeof action !== "string" || !BUILTIN_TERMINAL_ACTIONS.has(action)) {
+        throw new Error(
+          `policy type ${JSON.stringify(name)}.terminalActions: unsupported terminal action ${JSON.stringify(action)}; only built-in terminal actions ("allow", "deny", "ask", "allowRead", "denyWrite") are supported`,
+        );
       }
     }
   }
@@ -554,7 +559,7 @@ function validateTypeDefinition(definition: unknown, pendingNames?: ReadonlySet<
   return cloneTypeDefinition({
     name,
     ...(defaultTarget !== undefined ? { defaultTarget } : {}),
-    ...(terminalActions !== undefined ? { terminalActions: [...terminalActions] } : {}),
+    ...(terminalActions !== undefined ? { terminalActions: [...(terminalActions as readonly TerminalAction[])] } : {}),
     ...(slashCommand !== undefined ? { slashCommand: slashCommand as PolicyTypeSlashCommand } : {}),
     validateRules: validateRules as PolicyTypeDefinition["validateRules"],
     evaluate: evaluate as PolicyTypeDefinition["evaluate"],

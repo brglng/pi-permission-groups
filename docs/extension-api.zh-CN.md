@@ -56,7 +56,7 @@ export default function myExtension(_pi: ExtensionAPI) {
 }
 ```
 
-使用 `registerTypes([...])` 可原子化地批量注册多个策略类型，使用 `registerGroups({ ... })` 可原子化地批量注册多个组。已注册的定义会在注册时被深拷贝并冻结；可通过 `listTypes()` 和 `listGroups()` 读取只读快照。
+使用 `registerTypes([...])` 可原子化地批量注册多个策略类型，使用 `registerGroups({ ... })` 可原子化地批量注册多个组。已注册的定义会在注册时被深拷贝并冻结；可通过 `listTypes()` 和 `listGroups()` 读取只读快照。`terminalActions` 仅允许包含内置终结动作（`"allow"`、`"deny"`、`"ask"`、`"allowRead"`、`"denyWrite"`；默认为 `["allow", "deny", "ask"]`），不支持自定义终结动作。
 
 ## 通过 `pi.events` 注册
 

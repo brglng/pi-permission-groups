@@ -56,7 +56,7 @@ export default function myExtension(_pi: ExtensionAPI) {
 }
 ```
 
-Use `registerTypes([...])` to register multiple policy types atomically and `registerGroups({ ... })` to register multiple groups atomically. Registered definitions are cloned and frozen on registration; inspect them via `listTypes()` and `listGroups()`, which return frozen snapshots.
+Use `registerTypes([...])` to register multiple policy types atomically and `registerGroups({ ... })` to register multiple groups atomically. Registered definitions are cloned and frozen on registration; inspect them via `listTypes()` and `listGroups()`, which return frozen snapshots. `terminalActions` may only include built-in terminal actions (`"allow"`, `"deny"`, `"ask"`, `"allowRead"`, `"denyWrite"`; defaults to `["allow", "deny", "ask"]`); custom terminal actions are not supported.
 
 ## Registration via `pi.events`
 
