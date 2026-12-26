@@ -234,10 +234,12 @@ The immutable [built-in configuration](extensions/default-config.json) defines `
 
 `default.userShell` is `"sandbox"` (routing operator `!`/`!!` shells to `default.sandbox`, or back to the referencing group's `sandbox` when delegated). Sandbox aliases inherit the corresponding original tool's policy.
 
-- **Shipped filesystem baseline (`default.sandbox`):** Routing to `default.sandbox` skips tool approval, not applicable sandbox checks. When the sandbox applies, `default.sandbox`:
-  - Allows reads and writes within the project subtree and `/tmp` (`"./**": "allow"`, `"/tmp": "allow"`), and defaults to `review` outside those paths (except for explicitly denied credential paths such as `./.env`, `./.netrc`, and `~/.ssh`), unless a user or project group opts into `"/**": "allowRead"` or approves a root read grant.
+- **Shipped sandbox baseline (`default.sandbox`):** Routing to `default.sandbox` skips tool approval, not applicable sandbox checks. When the sandbox applies, `default.sandbox`:
+  - Allows reads and writes within the project subtree (`"./**": "allow"`), and defaults to `review` outside those paths—including `/tmp` (and `/private/tmp` on macOS)—except for explicitly denied credential paths such as `./.env`, `./.netrc`, and `~/.ssh`, unless a user or project group opts into `"/tmp": "allow"`, `"/**": "allowRead"`, or approves a root read grant.
+  - Sets `"network": "review"` so unmatched outbound destinations go through the configured `review` chain (falling back to interactive approval) rather than being automatically allowed.
   - Carves out only exact `denyWrite` exceptions from the home SSH denial, including `authorized_keys`, `known_hosts`, and selected public keys. Each exception requires an existing regular file at the configured path, with no symlinks or hard links. Project `.ssh` stays denied unless it is the actual home `.ssh` directory.
   - Marks this extension's own global and project configuration files (`~/.pi/agent/config/permission-groups.json` and `./.pi/config/permission-groups.json`) and `~/.pi/agent/state/permission-groups/trusted-projects.json` as `denyWrite` so they remain readable while writes are denied.
+- **Built-in `review` chain (`default.review`):** `default.review` contains only `{ "pi2.nvim": {} }` and does **not** enable `ai-reviewer`. To use `ai-reviewer`, enable it manually in your own group's `reviewerChains` (see [Built-in `ai-reviewer`](#built-in-ai-reviewer)).
 - **Credential denial limits:** This is not a recursive credential-name filter—nested credentials and differently named files (such as `./service/.env` or `./.env.staging`) need explicit rules. A broad custom grant does not replace a more specific shipped credential denial. An equally specific project rule can win only when the project's current config hashes are trusted in `trusted-projects.json`, and independent confinement checks still apply.
 
 ## Slash Command
@@ -376,7 +378,7 @@ In a group's `sandbox` entry, the value can be either an object of per-resource 
 | `sandbox.<resource>: "<group>.sandbox"` | Delegates that resource to the named visible `sandbox` policy via `""` (for example, `"network": "default.sandbox"` or `"filesystem": "default.sandbox"`). |
 | `sandbox.<resource>: { ... }` | Pattern-to-target map accepting `allow`, `deny`, `ask`, another visible `sandbox` policy target (and `allowRead` / `denyWrite` on `filesystem`). |
 
-- **No implicit fallback for omitted resources:** Any omitted resource key (`network`, `filesystem`, `unixSockets`, `unauthenticatedSocksProxy`) does **not** fall back to `"default.sandbox"` or the active global group. Unmatched lookups default to `review`, and Unix sockets or unauthenticated SOCKS are blocked unless explicitly allowed. Delegate explicitly using shorthand or `""` (for example, `"network": "default.sandbox"`, `"network": { "": "default.sandbox" }`, `"filesystem": { "": "default.sandbox", "/**": "allowRead" }`, or `"sandbox": "default.sandbox"`).
+- **No implicit fallback for omitted resources:** Any omitted resource key (`network`, `filesystem`, `unixSockets`, `unauthenticatedSocksProxy`) does **not** fall back to `"default.sandbox"` or the active global group. Unmatched lookups default to `review` across all four resources (Unix sockets are omitted from OS allowlists unless explicitly allowed; unauthenticated SOCKS requests go through `review` / approval unless explicitly allowed or denied). Delegate explicitly using shorthand or `""` (for example, `"network": "default.sandbox"`, `"network": { "": "default.sandbox" }`, `"filesystem": { "": "default.sandbox", "/**": "allowRead" }`, or `"sandbox": "default.sandbox"`).
 - **Action semantics:** Inside `sandbox` policies, `allow` grants the matching resource check (for `filesystem`, both reads and writes), `ask` prompts, and `deny` blocks. `allowRead` and `denyWrite` are reserved `filesystem`-only actions: both permit reads (`allow`), while for writes `allowRead` defers to the remaining rules (the most specific matching remaining rule wins, or `review` if none matches) and `denyWrite` denies write access directly without checking other policies. Using `allowRead` or `denyWrite` on `tool`, `userShell`, or non-`filesystem` sandbox resources is a configuration error.
 - **Selected sandbox policy:** When a `tool` rule routes directly to a `sandbox` policy, that sandbox policy is evaluated for the call; otherwise the active `defaultGroup`'s `sandbox` policy is used. Resource references act as gates; the deciding resource pattern determines specificity. Tool and sandbox approvals remain separate.
 
@@ -385,7 +387,7 @@ In a group's `sandbox` entry, the value can be either an object of per-resource 
 - **Patterns:** Use an exact hostname/address, `*.example.com` (subdomains at any depth, excluding the apex; requires at least two labels after `*.`), or `""` for fallback (group name or terminal action). In object maps and session rules, bare `"*"` is accepted **only** for `"deny"`—mirroring `@brglng/sandbox-runtime`'s `deniedDomains` vs. `allowedDomains` schema—and is rejected for `allow`, `ask`, or group names. Bare `"**"` is always rejected. Use string shorthand (`"network": "allow"`, `"ask"`, or `"deny"`) or `""` for catch-all actions.
 - **Precedence:** Exact matches beat longer suffixes, which beat the catch-all.
 - **Syntax:** Use ASCII hostnames (punycode for internationalized names). Ports, URL schemes, paths, and other wildcard syntax are not supported.
-- **Built-in:** The shipped `"network": "allow"` rule in `default.sandbox` permits otherwise-unmatched valid destinations through the runtime's proxies, not direct outbound connections.
+- **Built-in:** The shipped `"network": "review"` rule in `default.sandbox` routes otherwise-unmatched valid destinations through the configured `review` chain (falling back to interactive approval) instead of permitting them automatically.
 - **Approval:** Configured `ask` rules still require approval, and an unavailable approval route means denial. A session grant covers only the exact host.
 
 #### Filesystem (`filesystem`)
@@ -417,7 +419,7 @@ These rules match the runtime-owned host listener `127.0.0.1:<assigned-port>`, n
 - **Listener by platform:** macOS uses the host listener directly. On Linux, the workload's namespace-local listener (port 1080) forwards through a Unix socket bridge; rules still match the assigned host endpoint, not port 1080 or the bridge socket path.
 - **Shipped rule:** On capable macOS and Linux runtimes, `"${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}": "allow"` permits the managed listener. This whole-pattern variable must appear in the declaring group's `allowedEnvironmentVariables`. It resolves only from the runtime's listener, never from or into a process environment. Session rules use literal endpoints or globs, not variables.
 - **Precedence and network interaction:** For a verified no-auth CONNECT listener, one ranked endpoint decision is chosen: exact literals outrank the runtime variable, which outranks globs (ranked by more literal characters, then fewer wildcards), with the same session override and tie-breaks.
-  - A missing SOCKS decision, SOCKS `deny` or `ask`, or an unknown listener does not permit unauthenticated access.
+  - A missing SOCKS decision defaults to `review`; SOCKS `ask` or `review` invokes the reviewer chain / listener approval prompt (unless an equally or more specific `sandbox.network` rule denies `127.0.0.1`); SOCKS `deny` or an unknown listener blocks unauthenticated access.
   - A SOCKS `allow` permits the listener unless an equally or more specific configured `sandbox.network` rule for its host applies (an exact network host ties an exact SOCKS endpoint; network `*` is less specific than an endpoint rule).
   - When a `sandbox.network` rule wins, `deny` blocks the no-auth CONNECT, `allow` permits the listener, and `ask` prompts for listener approval.
 - **Approval scope:** **Allow** applies to one CONNECT. **Allow in this session** applies only to the same SOCKS selector, winning network `ask` rule, and tool policy scope—this can include a new verified managed port if the same selector still matches, but an exact port never authorizes another port. Neither choice approves the requested destination, and a live denial overrides earlier approval.
@@ -427,6 +429,58 @@ These rules match the runtime-owned host listener `127.0.0.1:<assigned-port>`, n
   - HTTP authentication and external or upstream proxies are unaffected. Authenticated SOCKS connections use ordinary destination authorization, not this listener gate.
   - Running listeners recheck policy after independent destination authorization without opening another listener prompt.
   - Requires sandbox runtime 0.0.86. Linux Git over SSH uses HTTP CONNECT rather than this optional SOCKS authentication path, and Linux cannot use the macOS SSH-agent socket grant.
+
+#### Allowing Git over SSH in Custom Configs
+
+Because omitted `sandbox` resources never implicitly fall back to `default.sandbox`, if you want to allow Git over SSH in your own config group, you must either **explicitly delegate** the corresponding resource kinds (`filesystem`, `unixSockets`, `unauthenticatedSocksProxy`, and optionally `network`) to `default.sandbox` (or another group that delegates to `default.sandbox`), **or** write the explicit rules yourself.
+
+Option 1 — Delegate the required resources to `default.sandbox` (or a base group that delegates to `default.sandbox`) and allow your Git host in `sandbox.network`:
+
+```json
+{
+  "defaultGroup": "work",
+  "groups": {
+    "work": {
+      "tool": { "": "default.tool" },
+      "sandbox": {
+        "network": { "": "default.sandbox", "github.com": "allow" },
+        "filesystem": { "": "default.sandbox", "/**": "allowRead" },
+        "unixSockets": "default.sandbox",
+        "unauthenticatedSocksProxy": "default.sandbox"
+      }
+    }
+  }
+}
+```
+
+Option 2 — Write the explicit rules yourself without delegating to `default.sandbox` (note that `${SSH_AUTH_SOCK}` is only supported in the shipped `default.sandbox` group, so self-written `unixSockets` rules on macOS must use a literal unaliased socket path or `<path>/**` subtree, and `${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}` must be listed in `allowedEnvironmentVariables`):
+
+```json
+{
+  "defaultGroup": "work",
+  "groups": {
+    "work": {
+      "allowedEnvironmentVariables": ["PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT"],
+      "tool": { "": "default.tool" },
+      "sandbox": {
+        "network": { "github.com": "allow" },
+        "filesystem": {
+          "/**": "allowRead",
+          "./**": "allow",
+          "~/.ssh": "deny",
+          "~/.ssh/known_hosts": "denyWrite"
+        },
+        "unixSockets": {
+          "/private/tmp/ssh-agent/**": "allow"
+        },
+        "unauthenticatedSocksProxy": {
+          "${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}": "allow"
+        }
+      }
+    }
+  }
+}
+```
 
 ### Platform Support and Requirements
 
@@ -459,7 +513,7 @@ OS confinement uses `@brglng/sandbox-runtime`. When the runtime reports that it 
 ### Shell Access
 
 - **Reads:** Under the shipped default policy, root read resolves to `ask` (see [Backend Limits on Grants](#backend-limits-on-grants)), so a confined shell cannot launch until you either approve `{ "path": "/", "kind": "read", ... }` via `filesystemAccess` or configure an explicit root read rule (such as `"/**": "allowRead"`). Once root read is permitted, the shell can read ordinary paths outside the project; current backends cannot enforce a general `ask` rule for all reads outside the workspace, so configure specific path restrictions instead.
-- **Writes:** The shell needs an allowed path, except for runtime scratch space (such as `/tmp/agents`) and required devices. The shipped `default.sandbox` group allows `/tmp` (including `/private/tmp` on macOS); custom sandbox groups that do not delegate to `default.sandbox` have no implicit write grant for `/tmp`. Explicit restrictions must still be enforced or execution is refused. These exceptions apply only to shell calls, not native path tools.
+- **Writes:** The shell needs an allowed path, except for runtime scratch space (such as `/tmp/agents`) and required devices. The shipped `default.sandbox` group does not grant writes to `/tmp` (or `/private/tmp` on macOS) beyond runtime scratch paths; add explicit `"/tmp": "allow"` (and `"/private/tmp": "allow"` on macOS) in your own group if you want shells to write freely in `/tmp`. Explicit restrictions must still be enforced or execution is refused. These exceptions apply only to shell calls, not native path tools.
 - **Denials and retry guidance:** OS filesystem denials do **not** synchronously open an approval dialog. On both macOS and Linux, when the sandbox executor fails or denies filesystem access (including non-zero exits with macOS `kernel-denial` or Linux `possible-blocked-write` path hints), the tool surfaces:
   - The failed path or path hint (if any)
   - The executor error code and full message
@@ -625,6 +679,29 @@ Multiple named reviewer chains are configured under each group's `"reviewerChain
 ### Built-in `ai-reviewer`
 
 `ai-reviewer` is a built-in fail-closed AI reviewer that calls a chat model or Pi decision model (`classifier`) directly without tools, using untrusted evidence extracted from the current session (latest raw user message, current-turn tool calls, and relevant tool results; agent summaries and assistant prose are excluded from authorization).
+
+> **Note:** The built-in `"review"` chain (`default.review`) contains only `{ "pi2.nvim": {} }` and does **not** enable `ai-reviewer`. You must enable `ai-reviewer` manually in your config—for example, by defining a `review` chain in your own group so bare `"review"` (including rules delegated to `default.tool`/`default.sandbox` and undeclared defaults) runs `ai-reviewer` first and falls back to `default.review`:
+
+```json
+{
+  "defaultGroup": "work",
+  "groups": {
+    "work": {
+      "reviewerChains": {
+        "review": {
+          "ai-reviewer": {
+            "model": "openai/gpt-5-mini",
+            "failureMode": "fallback"
+          },
+          "$": "default.review"
+        }
+      },
+      "tool": { "": "default.tool" },
+      "sandbox": "default.sandbox"
+    }
+  }
+}
+```
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |

@@ -22,6 +22,7 @@
     - [`sandbox.filesystem`](#sandboxfilesystem)
     - [`sandbox.unixSockets`](#sandboxunixsockets)
     - [`sandbox.unauthenticatedSocksProxy`](#sandboxunauthenticatedsocksproxy)
+    - [在自定义配置中允许通过 SSH 使用 Git](#在自定义配置中允许通过-ssh-使用-git)
   - [自定义策略类型（`groups.<groupName>.<customType>`）](#自定义策略类型groupsgroupnamecustomtype)
 - [审查器链配置项（`groups.<groupName>.reviewerChains.<chainName>`）](#审查器链配置项groupsgroupnamereviewerchainschainname)
   - [特殊组合键（`^` 与 `$`）](#特殊组合键-与-)
@@ -164,7 +165,7 @@
 ### `sandbox`
 
 - **类型：** `string`（简写）或包含 `network`、`filesystem`、`unixSockets`、`unauthenticatedSocksProxy` 任意子集的对象。
-- **未命中时的默认行为：** `network`、`filesystem`、`unixSockets` 默认 `"review"`；`unauthenticatedSocksProxy` 默认故障关闭（`"deny"`）。
+- **未命中时的默认行为：** 四类资源（`network`、`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`）均默认 `"review"`。
 - **字符串简写（`sandbox: "<value>"`）：**
   - 终结动作（`"allow"`、`"deny"`、`"ask"`；顶层 `sandbox` 不允许 `"allowRead"` 或 `"denyWrite"`）或审查器链（`"<chain>"` / `"<group>.<chain>"`，如 `"review"`）：同时作用于全部四类资源（`network: "*"`、`filesystem: "/"`、`unauthenticatedSocksProxy: "127.0.0.1:*"`、`unixSockets` 通配符）。
   - 策略目标（`"<group>.sandbox"` 或 `"sandbox"`）：四类资源统一通过 `""` 回退委托给该目标。
@@ -214,7 +215,7 @@
 #### `sandbox.unauthenticatedSocksProxy`
 
 - **类型：** `string` 简写或 `Record<string, string>` 模式映射。
-- **未命中时的默认行为：** 故障关闭（`"deny"`）。
+- **未命中时的默认行为：** `"review"`。
 - **字符串简写：**
   - `"allow"`、`"deny"`、`"ask"`、`"review"` — 作用于 `"127.0.0.1:*"`。
   - `"<group>.sandbox"` 或 `"sandbox"` — 通过 `""` 回退委托。
@@ -225,6 +226,58 @@
   - 运行时监听变量：`"${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}"`（必须列入声明组的 `allowedEnvironmentVariables`；仅从运行时托管监听器解析，不读写进程环境）。
   - `""` — 通用回退。
   - 拒绝裸 `"*"`、`"**"` 以及目标域名模式（如 `"*.example.com"`）。
+
+#### 在自定义配置中允许通过 SSH 使用 Git
+
+省略的 `sandbox` 资源绝不会隐式继承 `default.sandbox`。如需在自定义配置组中允许通过 SSH 使用 Git，必须显式将对应的资源类型（`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`，以及按需的 `network`）委托给 `default.sandbox`（或委托给转委 `default.sandbox` 的其他组），或者自行声明显式规则。
+
+委托给 `default.sandbox`：
+
+```json
+{
+  "defaultGroup": "work",
+  "groups": {
+    "work": {
+      "tool": { "": "default.tool" },
+      "sandbox": {
+        "network": { "": "default.sandbox", "github.com": "allow" },
+        "filesystem": { "": "default.sandbox", "/**": "allowRead" },
+        "unixSockets": "default.sandbox",
+        "unauthenticatedSocksProxy": "default.sandbox"
+      }
+    }
+  }
+}
+```
+
+自行编写显式规则（注意 `${SSH_AUTH_SOCK}` 仅在内置 `default.sandbox` 中受支持，因此 macOS 上自定义的 `unixSockets` 规则必须填写字面无别名路径或 `<path>/**` 子树，且使用 `${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}` 须在 `allowedEnvironmentVariables` 中显式列出 `PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT`）：
+
+```json
+{
+  "defaultGroup": "work",
+  "groups": {
+    "work": {
+      "allowedEnvironmentVariables": ["PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT"],
+      "tool": { "": "default.tool" },
+      "sandbox": {
+        "network": { "github.com": "allow" },
+        "filesystem": {
+          "/**": "allowRead",
+          "./**": "allow",
+          "~/.ssh": "deny",
+          "~/.ssh/known_hosts": "denyWrite"
+        },
+        "unixSockets": {
+          "/private/tmp/ssh-agent/**": "allow"
+        },
+        "unauthenticatedSocksProxy": {
+          "${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}": "allow"
+        }
+      }
+    }
+  }
+}
+```
 
 ### 自定义策略类型（`groups.<groupName>.<customType>`）
 
@@ -255,6 +308,29 @@
 ### 内置 `ai-reviewer`
 
 故障关闭（fail-closed）的 AI 审查器（标记为非人工审查器，`isHuman: false`），直接调用对话模型（chat）或 Pi 决策模型（`classifier`）评估工具、沙箱或 Shell 请求，不暴露任何工具调用。
+
+内置 `"review"` 链（`default.review`）仅包含 `{ "pi2.nvim": {} }`，**不会**启用 `ai-reviewer`。如需启用 `ai-reviewer`，必须在组的 `reviewerChains` 中手动配置（例如在入口组中定义 `review` 链并追加 `"default.review"` 作为回退）：
+
+```json
+{
+  "defaultGroup": "work",
+  "groups": {
+    "work": {
+      "reviewerChains": {
+        "review": {
+          "ai-reviewer": {
+            "model": "openai/gpt-5-mini",
+            "failureMode": "fallback"
+          },
+          "$": "default.review"
+        }
+      },
+      "tool": { "": "default.tool" },
+      "sandbox": "default.sandbox"
+    }
+  }
+}
+```
 
 | 配置项 | 类型 | 默认值 | 校验与约束 | 说明 |
 | --- | --- | --- | --- | --- |

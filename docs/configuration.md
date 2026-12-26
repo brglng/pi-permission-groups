@@ -22,6 +22,7 @@ This document describes every configuration item accepted in `permission-groups.
     - [`sandbox.filesystem`](#sandboxfilesystem)
     - [`sandbox.unixSockets`](#sandboxunixsockets)
     - [`sandbox.unauthenticatedSocksProxy`](#sandboxunauthenticatedsocksproxy)
+    - [Allowing Git over SSH in Custom Configs](#allowing-git-over-ssh-in-custom-configs)
   - [Custom Policy Types (`groups.<groupName>.<customType>`)](#custom-policy-types-groupsgroupnamecustomtype)
 - [Reviewer Chain Keys (`groups.<groupName>.reviewerChains.<chainName>`)](#reviewer-chain-keys-groupsgroupnamereviewerchainschainname)
   - [Special Composition Keys (`^` and `$`)](#special-composition-keys--and-)
@@ -164,7 +165,7 @@ Policy type names cannot contain `.`. Unknown policy types are rejected.
 ### `sandbox`
 
 - **Type:** `string` (shorthand) or `object` with any combination of `network`, `filesystem`, `unixSockets`, and `unauthenticatedSocksProxy`.
-- **Default when unmatched:** `"review"` for `network`, `filesystem`, and `unixSockets`; fail-closed (`"deny"`) for `unauthenticatedSocksProxy`.
+- **Default when unmatched:** `"review"` for all four resources (`network`, `filesystem`, `unixSockets`, and `unauthenticatedSocksProxy`).
 - **Shorthand string (`sandbox: "<value>"`):**
   - Terminal action (`"allow"`, `"deny"`, `"ask"` — `"allowRead"` and `"denyWrite"` are rejected at the top `sandbox` level) or reviewer chain (`"<chain>"` / `"<group>.<chain>"`, e.g. `"review"`): applies to all four resources (`network: "*"`, `filesystem: "/"`, `unauthenticatedSocksProxy: "127.0.0.1:*"`, `unixSockets` wildcard).
   - Policy target (`"<group>.sandbox"` or `"sandbox"`): delegates all four resources via `""` fallback.
@@ -214,7 +215,7 @@ Policy type names cannot contain `.`. Unknown policy types are rejected.
 #### `sandbox.unauthenticatedSocksProxy`
 
 - **Type:** `string` shorthand or `Record<string, string>` pattern map.
-- **Default when unmatched:** Fail-closed (`"deny"`).
+- **Default when unmatched:** `"review"`.
 - **String shorthand:**
   - `"allow"`, `"deny"`, `"ask"`, `"review"` — Applies to `"127.0.0.1:*"`.
   - `"<group>.sandbox"` or `"sandbox"` — Delegates via `""` fallback.
@@ -225,6 +226,58 @@ Policy type names cannot contain `.`. Unknown policy types are rejected.
   - Runtime listener variable: `"${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}"` (must be listed in the declaring group's `allowedEnvironmentVariables`; resolves only from the runtime-managed listener, never from process env).
   - `""` — Universal fallback.
   - Bare `"*"`, `"**"`, and destination domain patterns (e.g., `"*.example.com"`) are rejected.
+
+#### Allowing Git over SSH in Custom Configs
+
+Omitted `sandbox` resources never implicitly inherit from `default.sandbox`. To allow Git over SSH in your own config group, you must either explicitly delegate each required resource kind (`filesystem`, `unixSockets`, `unauthenticatedSocksProxy`, and optionally `network`) to `default.sandbox` (or another group that delegates to `default.sandbox`), or declare the explicit rules yourself.
+
+Delegating to `default.sandbox`:
+
+```json
+{
+  "defaultGroup": "work",
+  "groups": {
+    "work": {
+      "tool": { "": "default.tool" },
+      "sandbox": {
+        "network": { "": "default.sandbox", "github.com": "allow" },
+        "filesystem": { "": "default.sandbox", "/**": "allowRead" },
+        "unixSockets": "default.sandbox",
+        "unauthenticatedSocksProxy": "default.sandbox"
+      }
+    }
+  }
+}
+```
+
+Writing explicit rules yourself (note that `${SSH_AUTH_SOCK}` is only accepted in shipped `default.sandbox`, so custom `unixSockets` rules on macOS must use a literal unaliased path or `<path>/**` subtree, and `${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}` requires listing `PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT` in `allowedEnvironmentVariables`):
+
+```json
+{
+  "defaultGroup": "work",
+  "groups": {
+    "work": {
+      "allowedEnvironmentVariables": ["PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT"],
+      "tool": { "": "default.tool" },
+      "sandbox": {
+        "network": { "github.com": "allow" },
+        "filesystem": {
+          "/**": "allowRead",
+          "./**": "allow",
+          "~/.ssh": "deny",
+          "~/.ssh/known_hosts": "denyWrite"
+        },
+        "unixSockets": {
+          "/private/tmp/ssh-agent/**": "allow"
+        },
+        "unauthenticatedSocksProxy": {
+          "${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}": "allow"
+        }
+      }
+    }
+  }
+}
+```
 
 ### Custom Policy Types (`groups.<groupName>.<customType>`)
 
@@ -255,6 +308,29 @@ Configure as `{}` — no configuration keys are accepted. `pi2.nvim` is flagged 
 ### Built-in `ai-reviewer`
 
 Fail-closed AI reviewer (flagged as a non-human reviewer, `isHuman: false`) that evaluates tool/sandbox/shell requests using a chat model or Pi decision (`classifier`) model without tool access.
+
+The built-in `"review"` chain (`default.review`) contains only `{ "pi2.nvim": {} }` and does **not** enable `ai-reviewer`. To enable `ai-reviewer`, configure it manually in a group's `reviewerChains` (for example, overriding bare `"review"` in your entry group and appending `"default.review"` as a fallback):
+
+```json
+{
+  "defaultGroup": "work",
+  "groups": {
+    "work": {
+      "reviewerChains": {
+        "review": {
+          "ai-reviewer": {
+            "model": "openai/gpt-5-mini",
+            "failureMode": "fallback"
+          },
+          "$": "default.review"
+        }
+      },
+      "tool": { "": "default.tool" },
+      "sandbox": "default.sandbox"
+    }
+  }
+}
+```
 
 | Key | Type | Default | Validation / Constraints | Description |
 | --- | --- | --- | --- | --- |

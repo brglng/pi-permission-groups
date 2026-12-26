@@ -234,10 +234,12 @@
 
 `default.userShell` 为 `"sandbox"`（将手动执行的 `!` / `!!` 命令路由至 `default.sandbox`，或在被其他组委托时路由回引用方组的 `sandbox`）。沙箱别名继承对应原始工具的策略。
 
-- **内置文件系统基线（`default.sandbox`）：** 路由至 `default.sandbox` 只跳过工具审批，不跳过适用的沙箱检查。启用沙箱时，`default.sandbox` 的行为如下：
-  - 对项目子树和 `/tmp` 放行读写（`"./**": "allow"`、`"/tmp": "allow"`），其余路径默认 `review`（明确拒绝的凭据路径如 `./.env`、`./.netrc`、`~/.ssh` 除外），除非用户或项目组显式配置了 `"/**": "allowRead"`，或手动批准了根目录读取授权。
+- **内置沙箱基线（`default.sandbox`）：** 路由至 `default.sandbox` 只跳过工具审批，不跳过适用的沙箱检查。启用沙箱时，`default.sandbox` 的行为如下：
+  - 对项目子树放行读写（`"./**": "allow"`），其余路径默认 `review`——包括 `/tmp`（macOS 上含 `/private/tmp`）——明确拒绝的凭据路径（如 `./.env`、`./.netrc`、`~/.ssh`）除外，除非用户或项目组显式配置了 `"/tmp": "allow"`、`"/**": "allowRead"`，或手动批准了根目录读取授权。
+  - 将 `"network"` 设为 `"review"`，使未另行匹配的出网目标经由当前 `review` 链审批（并最终回退至交互确认），而不是自动放行。
   - 仅在主目录 `~/.ssh` 的拒绝规则中开出少数精确的 `denyWrite` 例外，包括 `authorized_keys`、`known_hosts` 和指定公钥文件。每个例外都要求配置路径上存在真实普通文件，且不能是符号链接或硬链接。项目内的 `.ssh` 仍保持拒绝，除非它本身就是主目录的 `.ssh`。
   - 将本扩展自身的全局与项目配置文件路径（`~/.pi/agent/config/permission-groups.json`、`./.pi/config/permission-groups.json`）以及 `~/.pi/agent/state/permission-groups/trusted-projects.json` 设为 `denyWrite`，允许读取同时直接禁止写入。
+- **内置 `review` 链（`default.review`）：** `default.review` 仅包含 `{ "pi2.nvim": {} }`，**不会**默认启用 `ai-reviewer`。如需使用 `ai-reviewer`，必须在自定义组的 `reviewerChains` 中手动启用（见[内置 `ai-reviewer`](#内置-ai-reviewer)）。
 - **凭据拒绝的适用范围：** 内置规则不是递归按文件名过滤凭据——嵌套目录里的凭据或变体文件名（例如 `./service/.env`、`./.env.staging`）需要另行配置规则。宽泛的自定义放行规则不会覆盖更具体的内置凭据拒绝；只有当前项目配置哈希已在 `trusted-projects.json` 中获得信任时，同等具体程度的项目规则才能胜出，且独立的沙箱校验依然生效。
 
 ## 斜杠命令
@@ -376,7 +378,7 @@ Pi 中手动执行的 `!` / `!!` 命令由独立的 `userShell` 策略类型控�
 | `sandbox.<resource>: "<group>.sandbox"` | 通过 `""` 将该项资源委托给指定可见的 `sandbox` 策略（例如 `"network": "default.sandbox"` 或 `"filesystem": "default.sandbox"`）。 |
 | `sandbox.<resource>: { ... }` | 模式到目标的映射，值可填 `allow`、`deny`、`ask`、其他可见 `sandbox` 策略目标（`filesystem` 还支持 `allowRead` 和 `denyWrite`）。 |
 
-- **省略资源不会隐式回退：** 任何省略的资源键（`network`、`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`）都**不会**自动回退到 `"default.sandbox"` 或当前全局组。未命中的查询默认回退到 `review`，Unix 套接字和无认证 SOCKS 在未明确放行时一律拦截。如需复用，请用简写或 `""` 委托（例如 `"network": "default.sandbox"`、`"network": { "": "default.sandbox" }`、`"filesystem": { "": "default.sandbox", "/**": "allowRead" }` 或 `"sandbox": "default.sandbox"`）。
+- **省略资源不会隐式回退：** 任何省略的资源键（`network`、`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`）都**不会**自动回退到 `"default.sandbox"` 或当前全局组。四类资源未命中时均默认回退到 `review`（Unix 套接字除非明确放行否则不会写入 OS 白名单；无认证 SOCKS 请求除非明确放行或拒绝否则进入 `review` / 审批）。如需复用，请用简写或 `""` 委托（例如 `"network": "default.sandbox"`、`"network": { "": "default.sandbox" }`、`"filesystem": { "": "default.sandbox", "/**": "allowRead" }` 或 `"sandbox": "default.sandbox"`）。
 - **动作语义：** 在 `sandbox` 策略内，`allow` 授予对应的资源权限（在 `filesystem` 中同时允许读和写），`ask` 弹窗审批，`deny` 拦截。`allowRead` 和 `denyWrite` 是仅限 `filesystem` 的保留动作：两者在读取时均解析为 `allow`；写入时 `allowRead` 交由其余匹配规则中最具体的规则决定（若无其余规则匹配则回退为 `review`），而 `denyWrite` 直接拒绝写访问，不再检查其他策略。在 `tool`、`userShell` 或非 `filesystem` 沙箱资源中使用 `allowRead` 或 `denyWrite` 会在加载配置时报错。
 - **生效的沙箱策略：** 当 `tool` 规则直接路由到某个 `sandbox` 策略时，本次调用评估该沙箱策略；否则使用当前 `defaultGroup` 的 `sandbox` 策略。资源引用本身只起门控作用，具体程度由最终命中的资源模式决定。工具审批与沙箱审批始终相互独立。
 
@@ -385,7 +387,7 @@ Pi 中手动执行的 `!` / `!!` 命令由独立的 `userShell` 策略类型控�
 - **模式语法：** 支持精确主机名/地址、`*.example.com`（匹配任意深度的子域名，不含根域名本身；`*.` 后至少要有两段标签），或用 `""` 做回退（组名或终结动作）。在对象映射和会话规则中，裸 `"*"` **只能**搭配 `"deny"` 使用（对应 `@brglng/sandbox-runtime` 的 `deniedDomains` 与 `allowedDomains` 架构），搭配 `allow`、`ask` 或组名均会被拒绝；裸 `"**"` 一律拒绝。如需兜底动作，请使用字符串简写（`"network": "allow"` / `"ask"` / `"deny"`）或 `""`。
 - **优先级：** 精确匹配 > 更长的后缀匹配 > 兜底规则。
 - **格式要求：** 仅支持 ASCII 主机名（国际化域名请转为 punycode），不支持端口、URL 协议头、路径或其他通配符语法。
-- **内置行为：** `default.sandbox` 中内置的 `"network": "allow"` 规则允许未另行匹配的合法目标通过运行时代理访问，但不开放直连外网。
+- **内置行为：** `default.sandbox` 中内置的 `"network": "review"` 规则会将未另行匹配的合法目标交给当前 `review` 链审批（并最终回退至交互确认），不会自动放行。
 - **审批：** 配置为 `ask` 的域名仍需审批；若审批通道不可用则直接拒绝。会话级授权只覆盖精确的主机名。
 
 #### 文件系统（`filesystem`）
@@ -417,7 +419,7 @@ Pi 中手动执行的 `!` / `!!` 命令由独立的 `userShell` 策略类型控�
 - **各平台监听方式：** macOS 直接使用宿主机监听端口；Linux 上工作负载命名空间内的本地监听（端口 1080）通过 Unix 套接字桥接转发，但规则依然匹配分配的宿主机端点，而不是端口 1080 或桥接套接字路径。
 - **内置规则：** 在支持的 macOS 和 Linux 运行时上，`"${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}": "allow"` 用于放行托管监听端点。这个整模式变量必须列入声明组的 `allowedEnvironmentVariables`；它只从运行时的监听端点解析，既不读取进程环境变量，也不写入进程环境。会话规则只接受字面端点或 glob，不支持变量。
 - **优先级与网络规则交互：** 对已验证的无认证 CONNECT 监听端点，按以下顺序选出唯一一条端点决策：精确字面量 > 运行时变量 > glob（字面字符越多越优先，其次通配符越少越优先），并沿用相同的会话覆盖与平局规则。
-  - 缺少 SOCKS 决策、SOCKS 为 `deny` 或 `ask`，或遇到未知监听端点，都不会允许无认证访问。
+  - 缺少 SOCKS 决策时默认回退为 `review`；SOCKS 为 `ask` 或 `review` 时会触发审查器链 / 监听端点审批（除非 `sandbox.network` 中针对 `127.0.0.1` 的同等或更具体规则为 `deny`）；SOCKS 为 `deny` 或遇到未知监听端点时拦截无认证访问。
   - SOCKS 为 `allow` 时放行该监听端点，除非 `sandbox.network` 中针对该主机配置了同等或更具体的规则（精确网络主机与精确 SOCKS 端点平级；网络 `*` 低于端点规则）。
   - 当 `sandbox.network` 规则胜出时：`deny` 拦截该次无认证 CONNECT，`allow` 放行监听端点，`ask` 触发监听端点审批。
 - **审批范围：** **Allow** 仅覆盖单次 CONNECT；**Allow in this session** 仅覆盖相同的 SOCKS 选择器、胜出的网络 `ask` 规则和工具策略作用域——如果同一个选择器依然命中，它可以覆盖新分配的已验证托管端口，但精确端口绝不会授权给其他端口。两种选择都不会顺带批准目标域名，且实时拒绝规则会覆盖早先的批准。
@@ -427,6 +429,58 @@ Pi 中手动执行的 `!` / `!!` 命令由独立的 `userShell` 策略类型控�
   - HTTP 认证以及外部/上游代理不受影响。已认证的 SOCKS 连接走常规目标授权，不走这条监听端点门控。
   - 运行中的监听端口在独立的目标授权完成后会重新核对策略，不会再弹一次监听端点审批框。
   - 需要 sandbox runtime 0.0.86。Linux 下 Git over SSH 走 HTTP CONNECT 而非此可选 SOCKS 认证路径，且 Linux 无法使用 macOS 的 SSH Agent 套接字授权。
+
+#### 在自定义配置中允许通过 SSH 使用 Git
+
+由于省略的 `sandbox` 资源绝不会隐式回退到 `default.sandbox`，如果你想在自己的配置组中允许通过 SSH 使用 Git，必须**显式**将对应资源类型（`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`，以及按需的 `network`）委托给 `default.sandbox`（或委托给某个会进一步委托给 `default.sandbox` 的组），**或者**自行编写显式规则。
+
+方式一——将所需资源委托给 `default.sandbox`（或委托给转委 `default.sandbox` 的基础组），并在 `sandbox.network` 中放行目标 Git 主机：
+
+```json
+{
+  "defaultGroup": "work",
+  "groups": {
+    "work": {
+      "tool": { "": "default.tool" },
+      "sandbox": {
+        "network": { "": "default.sandbox", "github.com": "allow" },
+        "filesystem": { "": "default.sandbox", "/**": "allowRead" },
+        "unixSockets": "default.sandbox",
+        "unauthenticatedSocksProxy": "default.sandbox"
+      }
+    }
+  }
+}
+```
+
+方式二——不委托给 `default.sandbox`，自行编写完整规则（注意 `${SSH_AUTH_SOCK}` 仅在内置 `default.sandbox` 中受支持，因此 macOS 上自行编写的 `unixSockets` 规则必须使用字面无别名套接字路径或 `<path>/**` 子树，且 `${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}` 必须列入 `allowedEnvironmentVariables`）：
+
+```json
+{
+  "defaultGroup": "work",
+  "groups": {
+    "work": {
+      "allowedEnvironmentVariables": ["PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT"],
+      "tool": { "": "default.tool" },
+      "sandbox": {
+        "network": { "github.com": "allow" },
+        "filesystem": {
+          "/**": "allowRead",
+          "./**": "allow",
+          "~/.ssh": "deny",
+          "~/.ssh/known_hosts": "denyWrite"
+        },
+        "unixSockets": {
+          "/private/tmp/ssh-agent/**": "allow"
+        },
+        "unauthenticatedSocksProxy": {
+          "${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}": "allow"
+        }
+      }
+    }
+  }
+}
+```
 
 ### 平台支持与运行要求
 
@@ -459,7 +513,7 @@ Pi 中手动执行的 `!` / `!!` 命令由独立的 `userShell` 策略类型控�
 ### Shell 访问行为
 
 - **读取：** 在内置默认策略下，根目录读取解析为 `ask`（见[后端对授权组合的限制](#后端对授权组合的限制)），因此在通过 `filesystemAccess` 批准 `{ "path": "/", "kind": "read", ... }` 或显式配置根目录只读规则（如 `"/**": "allowRead"`）之前，沙箱 Shell 无法启动。根目录读取获准后，Shell 可读取项目外的普通路径；当前后端无法对工作区外的所有读取统一实施 `ask`，请按需为具体路径配置限制。
-- **写入：** 除了运行时临时工作目录（如 `/tmp/agents`）和必需设备外，Shell 写入必须命中已放行路径。内置 `default.sandbox` 组默认对 `/tmp`（macOS 上含 `/private/tmp`）放行读写；未委托给 `default.sandbox` 的自定义沙箱组不会隐式获得 `/tmp` 写入授权。显式限制必须能被执行，否则拒绝运行。这些例外仅适用于 Shell 调用，不适用于原生路径工具。
+- **写入：** 除了运行时临时工作目录（如 `/tmp/agents`）和必需设备外，Shell 写入必须命中已放行路径。内置 `default.sandbox` 组不再默认授予运行时临时工作目录之外的 `/tmp`（macOS 上含 `/private/tmp`）写入权限；如需让 Shell 自由写入 `/tmp`，请在自定义组中显式添加 `"/tmp": "allow"`（macOS 上同时添加 `"/private/tmp": "allow"`）。显式限制必须能被执行，否则拒绝运行。这些例外仅适用于 Shell 调用，不适用于原生路径工具。
 - **拒绝与重试引导：** 操作系统拦截文件系统访问时**不会**同步弹出审批框。在 macOS 和 Linux 上，当沙箱执行器报错或拒绝文件系统访问（包括非零退出并附带 macOS `kernel-denial` 或 Linux `possible-blocked-write` 路径提示）时，工具会返回：
   - 失败路径或路径提示（如有）
   - 执行器错误码与完整报错信息
@@ -625,6 +679,29 @@ Pi 可能会在一批工具调用实际开始前就先把它们全部批准。
 ### 内置 `ai-reviewer`
 
 `ai-reviewer` 是内置的故障关闭（fail-closed）AI 审查器，支持直接调用普通对话模型（chat）或 Pi 决策模型（`classifier`），完全不暴露工具调用，并基于当前会话提取的不可信证据（最近一条原始用户消息、当前轮次工具调用与相关工具结果；不采信 Agent 压缩摘要和助手正文）做出裁决。
+
+> **注意：** 内置 `"review"` 链（`default.review`）仅包含 `{ "pi2.nvim": {} }`，**不会**启用 `ai-reviewer`。用户必须在配置中手动启用——例如在自己的组中定义 `review` 链，让裸 `"review"`（包括委托给 `default.tool` / `default.sandbox` 的规则以及未声明规则的默认回退）先经过 `ai-reviewer`，再回退至 `default.review`：
+
+```json
+{
+  "defaultGroup": "work",
+  "groups": {
+    "work": {
+      "reviewerChains": {
+        "review": {
+          "ai-reviewer": {
+            "model": "openai/gpt-5-mini",
+            "failureMode": "fallback"
+          },
+          "$": "default.review"
+        }
+      },
+      "tool": { "": "default.tool" },
+      "sandbox": "default.sandbox"
+    }
+  }
+}
+```
 
 | 配置项 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |

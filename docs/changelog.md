@@ -3,6 +3,17 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## [Unreleased]
+
+### Changed
+
+- Change `extensions/default-config.json` defaults: set `default.sandbox.network` to `review` (instead of `allow`) and remove `"/tmp"` and `"/private/tmp"` allow rules from `default.sandbox.filesystem`.
+- Default undeclared `sandbox.unauthenticatedSocksProxy` rules and undeclared `sandbox` policies to `review` across `unauthenticatedSocksEndpointDecision()`, clamping, and project policy loosening detection, and preserve explicit `ask`/`review` `unauthenticatedSocksProxy` rules instead of downgrading them to `deny`.
+
+### Fixed
+
+- Handle `review` chain decisions (not only `"ask"`) in `shellFilesystemRetryGuidance`, `missingWriteParents`, and confined search `readable` checks in `extensions/permission.ts`, and resolve project group `review` defaults in `detectProjectPolicyLoosening` for `sandbox.unixSockets` and wildcard `sandbox.network` fallbacks.
+
 ## [0.32.0] - 2026-12-26
 
 ### Added

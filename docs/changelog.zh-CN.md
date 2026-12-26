@@ -2,6 +2,17 @@
 
 每一条记录都汇总了对应版本的需求与设计要点。新版本添加在最上方。
 
+## [Unreleased]
+
+### 变更
+
+- 调整 `extensions/default-config.json` 内置默认策略：将 `default.sandbox.network` 从 `allow` 改为 `review`，并从 `default.sandbox.filesystem` 移除 `"/tmp"` 与 `"/private/tmp"` 的放行规则。
+- 将未声明的 `sandbox.unauthenticatedSocksProxy` 规则及配置中未声明的 `sandbox` 策略在 `unauthenticatedSocksEndpointDecision()`、运行时钳制与项目策略放宽检测中统一默认设为 `review`，并保留显式配置的 `ask` / `review` `unauthenticatedSocksProxy` 规则而不再将其降级为 `deny`。
+
+### 修复
+
+- 修复 `extensions/permission.ts` 中 `shellFilesystemRetryGuidance`、`missingWriteParents` 与受限搜索 `readable` 仅判断 `"ask"` 而遗漏审查器链（`review`）判定的问题，并在 `detectProjectPolicyLoosening` 中为 `sandbox.unixSockets` 与通配 `sandbox.network` 回退正确解析项目组的 `review` 默认链。
+
 ## [0.32.0] - 2026-12-26
 
 ### 新增
