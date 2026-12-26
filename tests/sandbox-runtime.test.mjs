@@ -441,10 +441,10 @@ test("buildSandboxFilesystem protects present and absent credential paths inside
   for (const platform of ["linux", "darwin", "android"]) {
     const filesystem = buildSandboxFilesystem(rules, cwd, [], platform);
     assert.ok(filesystem.allowRead.includes(cwd));
-    for (const path of filesystemPaths(cwd, "/tmp")) assert.ok(filesystem.allowRead.includes(path));
+    for (const path of filesystemPaths(cwd, "/tmp")) assert.ok(!filesystem.allowWrite.includes(path));
     assert.deepEqual(
       [...filesystem.allowWrite].sort(),
-      [...new Set([cwd, ...filesystemPaths(cwd, "/tmp"), "/private/tmp"])].sort(),
+      [cwd],
     );
     for (const paths of Object.values(filesystem)) assert.ok(!paths.includes("/"));
     for (const path of [".npm/_logs", ".claude/debug"]) {
@@ -598,7 +598,7 @@ test("buildSandboxFilesystem preserves explicit allowRead and compiles custom ro
   }
 });
 
-test("sandboxNetworkFilter allows unmatched valid hosts, honors explicit ask and deny, and stops on abort", async (t) => {
+test("sandboxNetworkFilter reviews unmatched valid hosts, honors explicit allow, ask and deny, and stops on abort", async (t) => {
   const { rules } = fixture(t, { custom: { sandbox: { network: {
     "*.example.test": "allow", "denied.example.test": "deny", "ask.example.test": "ask",
     "declined.test": "ask", "late.test": "ask",
@@ -614,7 +614,7 @@ test("sandboxNetworkFilter allows unmatched valid hosts, honors explicit ask and
     ["https://example.test", false], ["ask.example.test", true], ["declined.test", false], ["late.test", false], ["api.example.test", false]]) {
     assert.equal(await filter({ host }), expected, host);
   }
-  assert.deepEqual(asked, ["ask.example.test", "declined.test", "late.test"]);
+  assert.deepEqual(asked, ["unknown.test", "ask.example.test", "declined.test", "late.test"]);
 });
 
 test("sandboxedBash fails closed on unsupported or degraded backends and cancelled sessions", async (t) => {
@@ -1075,13 +1075,16 @@ test("buildSandboxNetwork treats the shipped agent socket as an optional exact e
     filesystem: { "/**": "allowRead" }, unixSockets: {}, unauthenticatedSocksProxy: {},
   } } }, false).rules;
   assert.deepEqual(noDelegation.unixSocketPaths(process.env).literal, []);
-  assert.equal(noDelegation.unauthenticatedSocksEndpointDecision(), undefined);
+  assert.equal(noDelegation.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, "default.review");
+  assert.equal(noDelegation.unauthenticatedSocksEndpointDecision(false), undefined);
   const omittedResources = fixture(t, { custom: { sandbox: { filesystem: { "/**": "allowRead" } } } }, false).rules;
   assert.deepEqual(omittedResources.unixSocketPaths(process.env).literal, []);
-  assert.equal(omittedResources.unauthenticatedSocksEndpointDecision(), undefined);
+  assert.equal(omittedResources.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, "default.review");
+  assert.equal(omittedResources.unauthenticatedSocksEndpointDecision(false), undefined);
   const omittedSandbox = fixture(t, { custom: { tool: { read: "default.sandbox" } } }, false).rules;
   assert.deepEqual(omittedSandbox.unixSocketPaths(process.env).literal, []);
-  assert.equal(omittedSandbox.unauthenticatedSocksEndpointDecision(), undefined);
+  assert.equal(omittedSandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, "default.review");
+  assert.equal(omittedSandbox.unauthenticatedSocksEndpointDecision(false), undefined);
   const delegates = fixture(t, { custom: { sandbox: {
     filesystem: { "": "default.sandbox", [endpoint]: "allowRead" }, unixSockets: { "": "default.sandbox" }, unauthenticatedSocksProxy: { "": "default.sandbox" },
   } } }, false).rules;

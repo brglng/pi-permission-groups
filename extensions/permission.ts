@@ -1214,7 +1214,8 @@ export function shellFilesystemRetryGuidance(cwd: string, rules: SandboxPolicy, 
         grants.some((grant) => grant.path === path && grant.kind === kind)) continue;
     try {
       const paths = filesystemPaths(cwd, path);
-      if (paths.some((spelling) => spelling !== path) || rules.path(paths, true, kind) !== "ask") continue;
+      const decision = rules.path(paths, true, kind);
+      if (paths.some((spelling) => spelling !== path) || decision === "allow" || decision === "deny") continue;
       const grant = shellGrantTarget(cwd, path, kind);
       buildSandboxFilesystem(rules, cwd, [...grants, grant]);
       entries.push(`- { "path": ${formatSandboxPath(path)}, "kind": "${kind}" }` +
@@ -1250,7 +1251,7 @@ function missingWriteParents(target: string, rules: SandboxPolicy | undefined, a
     if (rules) {
       const paths = filesystemPaths(dirname(target), dir);
       const decision = rules.path(paths, true, "write");
-      if (decision === "deny" || (decision === "ask" && !approved(paths))) {
+      if (decision === "deny" || (decision !== "allow" && !approved(paths))) {
         throw new Error(`Sandbox access not granted for write parent ${formatSandboxPath(dir)}.`);
       }
     }
@@ -3246,7 +3247,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     const readable = (path: string) => {
       const paths = filesystemPaths(ctx.cwd, path);
       const access = rules.path(paths, true, "read");
-      return access !== "deny" && (access !== "ask" || grants.some((grant) => paths.every((entry) =>
+      return access === "allow" || (access !== "deny" && grants.some((grant) => paths.every((entry) =>
         entry === grant.path || (grant.directory && isWithin(entry, grant.path)))));
     };
     const denialGuidance = async () => {

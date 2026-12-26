@@ -2993,9 +2993,9 @@ test("sandbox network catch-all is weakest and shipped resource defaults retain 
   const policy = loadPolicy(dirs.project, true);
   const sandbox = policy.defaultSandbox();
   assert.equal(policy.userShell(), "globalEntry.sandbox");
-  assert.equal(sandbox.domain("localhost"), "allow");
-  assert.equal(sandbox.domain("example.com"), "allow");
-  assert.equal(sandbox.domain("[::1]"), "allow");
+  assert.equal(sandbox.domain("localhost"), "default.review");
+  assert.equal(sandbox.domain("example.com"), "default.review");
+  assert.equal(sandbox.domain("[::1]"), "default.review");
   assert.equal(sandbox.domain("public.example.com"), "deny");
   assert.equal(sandbox.domain("exact.example.com"), "allow");
   assert.equal(sandbox.domain("https://example.com"), "deny");
@@ -3113,7 +3113,7 @@ test("sandbox ranks terminal rules across same-type sandbox branches and honors 
     if (process.platform === "darwin") assert.deepEqual(sandbox.unixSocketPaths(), {
       literal: [join(dirs.project, "run/fixture.sock")], subtree: [join(dirs.project, "run/local")], allowAll: false,
     });
-    assert.equal(sandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:40123").action, allowLoosening ? "allow" : "deny");
+    assert.equal(sandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:40123").action, allowLoosening ? "allow" : "ask");
   };
   check(false);
   check(true);
@@ -4190,7 +4190,8 @@ test("unauthenticatedSocksProxy ranks listener selectors independently from dest
   const matches = untrusted.defaultSandbox().unauthenticatedSocksEndpointDecision(false);
   assert.equal(matches("127.0.0.1:4500").action, "allow");
   assert.equal(matches("127.0.0.1:4503").action, "allow");
-  for (const endpoint of ["127.0.0.1:4501", "127.0.0.1:4502", "127.0.0.1:5500", "127.0.0.2:4500", "127.0.0.1", "destination.example.com"]) {
+  assert.equal(matches("127.0.0.1:4502").action, "ask");
+  for (const endpoint of ["127.0.0.1:4501", "127.0.0.1:5500", "127.0.0.2:4500", "127.0.0.1", "destination.example.com"]) {
     assert.equal(matches(endpoint).action, "deny", endpoint);
   }
   assert.equal(untrusted.defaultSandbox().domain("destination.example.com"), "ask");
@@ -4230,7 +4231,7 @@ test("unauthenticatedSocksProxy ranks one decision with session override and opt
   const action = (session) => loadPolicy(dirs.project, true).sandbox("bash", {}, session).unauthenticatedSocksEndpointDecision()(endpoint).action;
   config("project", project("allow"));
   config("global", global("ask", "allow"));
-  assert.equal(action(), "deny");
+  assert.equal(action(), "ask");
   saveTrustedProjectHashes(dirs.project, getProjectConfigHashes(dirs.project).hashes);
   assert.equal(action(), "allow");
   removeTrustedProjectHashes(dirs.project);
@@ -6249,7 +6250,7 @@ test("string-valued sandbox terminal actions apply to all four sandbox resources
     assert.equal(sandbox.domain("example.com"), action);
     assert.equal(sandbox.path([join(dirs.project, ".env")], false, "read"), action);
     assert.equal(sandbox.path([join(dirs.project, ".env")], false, "write"), action);
-    assert.equal(sandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, action === "allow" ? action : "deny");
+    assert.equal(sandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, action);
     assert.deepEqual(sandbox.unixSocketPaths(), {
       literal: [],
       subtree: [],
@@ -6277,7 +6278,7 @@ test("string-valued sandbox group references delegate all four sandbox resources
   config("global", { defaultGroup: "entry", groups: { entry: { sandbox: "default.sandbox" } } });
   policy = loadPolicy(dirs.project, false);
   sandbox = policy.defaultSandbox();
-  assert.equal(sandbox.domain("example.com"), "allow");
+  assert.equal(sandbox.domain("example.com"), "default.review");
   assert.equal(sandbox.path([join(dirs.project, ".env")], false, "read"), "deny");
   assert.equal(sandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, "allow");
   assert.equal(sandbox.unauthenticatedSocksEndpointDecision(false), undefined);
@@ -6363,7 +6364,8 @@ test("string-valued sandbox resource entries apply terminal actions per resource
     assert.equal(sandbox.domain("example.com"), action);
     assert.equal(sandbox.path([join(dirs.project, ".env")], false, "read"), "default.review");
     assert.equal(sandbox.unixSocketPaths().allowAll, false);
-    assert.equal(sandbox.unauthenticatedSocksEndpointDecision(), undefined);
+    assert.equal(sandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, "default.review");
+    assert.equal(sandbox.unauthenticatedSocksEndpointDecision(false), undefined);
     assert.equal(policy.userShell(), "entry.sandbox");
 
     config("global", { defaultGroup: "entry", groups: { entry: { sandbox: { filesystem: action } } } });
@@ -6374,7 +6376,8 @@ test("string-valued sandbox resource entries apply terminal actions per resource
     assert.deepEqual(sandbox.filesystemRoots(), ["/"]);
     assert.equal(sandbox.domain("example.com"), "default.review");
     assert.equal(sandbox.unixSocketPaths().allowAll, false);
-    assert.equal(sandbox.unauthenticatedSocksEndpointDecision(), undefined);
+    assert.equal(sandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, "default.review");
+    assert.equal(sandbox.unauthenticatedSocksEndpointDecision(false), undefined);
     assert.equal(policy.userShell(), "entry.sandbox");
 
     config("global", { defaultGroup: "entry", groups: { entry: { sandbox: { unixSockets: action } } } });
@@ -6387,14 +6390,14 @@ test("string-valued sandbox resource entries apply terminal actions per resource
     });
     assert.equal(sandbox.domain("example.com"), "default.review");
     assert.equal(sandbox.path([join(dirs.project, ".env")], false, "read"), "default.review");
-    assert.equal(sandbox.unauthenticatedSocksEndpointDecision(), undefined);
+    assert.equal(sandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, "default.review");
+    assert.equal(sandbox.unauthenticatedSocksEndpointDecision(false), undefined);
     assert.equal(policy.userShell(), "entry.sandbox");
 
     config("global", { defaultGroup: "entry", groups: { entry: { sandbox: { unauthenticatedSocksProxy: action } } } });
     policy = loadPolicy(dirs.project, false);
     sandbox = policy.defaultSandbox();
-    assert.equal(sandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action,
-      action === "allow" ? action : "deny");
+    assert.equal(sandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, action);
     assert.equal(sandbox.domain("example.com"), "default.review");
     assert.equal(sandbox.path([join(dirs.project, ".env")], false, "read"), "default.review");
     assert.equal(sandbox.unixSocketPaths().allowAll, false);
@@ -6440,7 +6443,7 @@ test("string-valued sandbox resource entries delegate to named groups without us
         } } } });
   policy = loadPolicy(dirs.project, false);
   sandbox = policy.defaultSandbox();
-  assert.equal(sandbox.domain("example.com"), "allow");
+  assert.equal(sandbox.domain("example.com"), "default.review");
   assert.equal(sandbox.path([join(dirs.project, ".env")], false, "read"), "deny");
   assert.equal(sandbox.unixSocketPaths().allowAll, false);
   assert.equal(sandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, "allow");
@@ -6534,7 +6537,8 @@ test("omitted sandbox resource keys fall back to ask without implicit default or
   assert.equal(sandbox.domain("other.example"), "default.review");
   assert.equal(sandbox.path([join(dirs.project, ".env")]), "default.review");
   assert.equal(sandbox.path([join(dirs.project, "notes.txt")]), "default.review");
-  assert.equal(sandbox.unauthenticatedSocksEndpointDecision(), undefined);
+  assert.equal(sandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, "default.review");
+  assert.equal(sandbox.unauthenticatedSocksEndpointDecision(false), undefined);
   assert.deepEqual(sandbox.unixSocketPaths(), { literal: [], subtree: [], allowAll: false });
 
   // Empty object sandbox: {} does not fall back to "default.sandbox".
@@ -6544,7 +6548,8 @@ test("omitted sandbox resource keys fall back to ask without implicit default or
   assert.equal(sandbox.domain("example.com"), "default.review");
   assert.equal(sandbox.path([join(dirs.project, ".env")]), "default.review");
   assert.equal(sandbox.path([join(dirs.project, "notes.txt")]), "default.review");
-  assert.equal(sandbox.unauthenticatedSocksEndpointDecision(), undefined);
+  assert.equal(sandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, "default.review");
+  assert.equal(sandbox.unauthenticatedSocksEndpointDecision(false), undefined);
   assert.deepEqual(sandbox.unixSocketPaths(), { literal: [], subtree: [], allowAll: false });
 
   // Explicit empty resource objects behave the same as omitting them.
@@ -6554,7 +6559,8 @@ test("omitted sandbox resource keys fall back to ask without implicit default or
   assert.equal(sandbox.domain("example.com"), "default.review");
   assert.equal(sandbox.path([join(dirs.project, ".env")]), "default.review");
   assert.equal(sandbox.path([join(dirs.project, "notes.txt")]), "default.review");
-  assert.equal(sandbox.unauthenticatedSocksEndpointDecision(), undefined);
+  assert.equal(sandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, "default.review");
+  assert.equal(sandbox.unauthenticatedSocksEndpointDecision(false), undefined);
 
   // Tool routing to an empty sandbox policy does not fall back to "default.sandbox".
   config("global", {
@@ -6570,7 +6576,8 @@ test("omitted sandbox resource keys fall back to ask without implicit default or
   assert.equal(sandbox.domain("example.com"), "default.review");
   assert.equal(sandbox.path([join(dirs.project, ".env")]), "default.review");
   assert.equal(sandbox.path([join(dirs.project, "notes.txt")]), "default.review");
-  assert.equal(sandbox.unauthenticatedSocksEndpointDecision(), undefined);
+  assert.equal(sandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, "default.review");
+  assert.equal(sandbox.unauthenticatedSocksEndpointDecision(false), undefined);
 
   // In project config, omitted resource keys in an object-valued sandbox do not fall back to the active global sandbox.
   config("global", { defaultGroup: "corpDefault", groups: { corpDefault: { sandbox: {
@@ -6592,7 +6599,8 @@ test("omitted sandbox resource keys fall back to ask without implicit default or
   assert.equal(sandbox.domain("public.example"), "default.review");
   assert.equal(sandbox.path([join(dirs.project, "extra")]), "allow");
   assert.equal(sandbox.path([join(dirs.project, "corp-secret")]), "default.review");
-  assert.equal(sandbox.unauthenticatedSocksEndpointDecision(), undefined);
+  assert.equal(sandbox.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, "default.review");
+  assert.equal(sandbox.unauthenticatedSocksEndpointDecision(false), undefined);
 
   // Explicit named target delegation is required to inherit rules from another provider.
   config("project", { defaultGroup: "projExplicit", groups: { projExplicit: { sandbox: {
@@ -7260,7 +7268,7 @@ test('"" universal group fallback works across sandbox resources, tool argument 
         } } } });
   let policy = loadPolicy(dirs.project, false);
   let sandbox = policy.defaultSandbox();
-  assert.equal(sandbox.domain("example.com"), "allow");
+  assert.equal(sandbox.domain("example.com"), "default.review");
   assert.equal(sandbox.domain("blocked.example"), "deny");
   assert.equal(sandbox.path([join(dirs.project, "notes.txt")], true, "read"), "allow");
   assert.equal(sandbox.path([join(dirs.project, "notes.txt")], true, "write"), "allow");
@@ -7610,28 +7618,28 @@ test("sandbox network, unixSockets, unauthenticatedSocksProxy, and filesystem al
   assert.ok(fsPolicy.filesystemGlobRules().some((r) => r.pattern === join(dirs.project, "src/*/**") && r.read === "deny" && r.write === "deny"));
 });
 
-test('shipped default includes "/tmp": "allow" and handles macOS symlink exemption without weakening user symlink checks', () => {
+test('shipped default routes "/tmp" to review without weakening user symlink checks', () => {
   mkdirSync(dirs.project, { recursive: true });
   config("global", {});
   config("project", {});
   const sandbox = loadPolicy(dirs.project, false).defaultSandbox();
   const tmpFile = filesystemPaths(dirs.project, "/tmp/pi-test-file.txt");
-  assert.equal(sandbox.path(tmpFile, true, "read"), "allow");
-  assert.equal(sandbox.path(tmpFile, true, "write"), "allow");
+  assert.equal(sandbox.path(tmpFile, true, "read"), "default.review");
+  assert.equal(sandbox.path(tmpFile, true, "write"), "default.review");
   assert.doesNotThrow(() => sandbox.assertUnaliasedFilesystemRules());
 
   const expectedTmp = filesystemPaths(dirs.project, "/tmp");
   for (const platform of ["linux", "darwin", "android"]) {
     const compiled = buildSandboxFilesystem(sandbox, dirs.project, [], platform);
     for (const path of expectedTmp) {
-      assert.ok(compiled.allowRead.includes(path), `${platform}: allowRead should include ${path}`);
-      assert.ok(compiled.allowWrite.includes(path), `${platform}: allowWrite should include ${path}`);
+      assert.ok(!compiled.allowRead.includes(path), `${platform}: allowRead should not include ${path}`);
+      assert.ok(!compiled.allowWrite.includes(path), `${platform}: allowWrite should not include ${path}`);
     }
   }
   if (process.platform === "darwin") {
     const exact = buildSandboxFilesystem(sandbox, dirs.project, [], "darwin", true);
-    assert.ok(exact.allowRead.includes("/private/tmp"));
-    assert.ok(exact.allowWrite.includes("/private/tmp"));
+    assert.ok(!exact.allowRead.includes("/private/tmp"));
+    assert.ok(!exact.allowWrite.includes("/private/tmp"));
     assert.ok(!exact.allowRead.includes("/tmp"));
     assert.ok(!exact.allowWrite.includes("/tmp"));
 
@@ -8778,7 +8786,8 @@ test("unapproved project loosening is clamped at runtime across tool, userShell,
   assert.equal(sb.domain("allowed.example"), "deny");
   assert.equal(sb.unixSocket("/tmp/test.sock"), "deny");
   assert.equal(sb.unixSocketPaths().allowAll, false);
-  assert.equal(sb.unauthenticatedSocksEndpointDecision(), undefined);
+  assert.equal(sb.unauthenticatedSocksEndpointDecision()("127.0.0.1:8080").action, "default.review");
+  assert.equal(sb.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, "default.review");
 
   // Session rules still win over both global and project policies.
   let session = updateSessionRules(emptySessionRules(dirs.project), ["tool", "allow", "read", "specific.txt"]);
@@ -12389,4 +12398,52 @@ test("loosening reasons display fully qualified <group>.<chain> names for review
   for (const reason of res.reasons) {
     assert.doesNotMatch(reason, /\("review" ->|-> "review"\)/);
   }
+});
+
+test("authorizeSocksListener reviews undeclared sandbox/SOCKS and shellFilesystemRetryGuidance includes review paths", async () => {
+  mkdirSync(dirs.project, { recursive: true });
+  config("global", {
+    defaultGroup: "minimal",
+    groups: {
+      minimal: {
+        tool: { bash: "sandbox" },
+      },
+    },
+  });
+  const cwd = realpathSync(dirs.project);
+  const policy = loadPolicy(cwd, false);
+  const state = { version: "v1", rules: emptySessionRules(cwd), grants: [] };
+  const reviewedTargets = [];
+  const approved = await authorizeSocksListener(
+    "127.0.0.1:45678",
+    "sandbox_bash",
+    cwd,
+    policy,
+    (s) => policy.defaultSandbox(s.rules),
+    async () => state,
+    async () => "Deny",
+    async (action) => {
+      reviewedTargets.push(action);
+      return { decision: "allow", reviewer: "test-reviewer" };
+    },
+  );
+  assert.deepEqual(reviewedTargets, ["default.review"]);
+  assert.equal(typeof approved, "function");
+  assert.equal(await approved(), true);
+
+  // shellFilesystemRetryGuidance includes undeclared paths that default to review (not only explicit "ask").
+  const reviewFile = join(cwd, "undeclared-review.txt");
+  writeFileSync(reviewFile, "fixture");
+  const baseline = policy.defaultSandbox();
+  const rules = {
+    ...baseline,
+    literalPath: (paths, native, access) =>
+      paths.length === 1 && paths[0] === "/" ? "allow" : baseline.literalPath(paths, native, access),
+  };
+  const entries = shellFilesystemRetryGuidance(cwd, rules, [], [
+    { path: reviewFile, access: "read", quality: "kernel-denial" },
+  ]);
+  assert.deepEqual(entries.map((entry) => JSON.parse(entry.slice(2))), [
+    { path: reviewFile, kind: "read" },
+  ]);
 });

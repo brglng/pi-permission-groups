@@ -5172,3 +5172,166 @@ test("reviewer chain loosening treats non-human chains as looser than human-only
   });
   assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "prompt_required");
 });
+
+test("undeclared sandbox and undeclared rules under each sandbox resource default to review", () => {
+  // 1. Undeclared sandbox in global config defaults all four resources to review (default.review or group.review).
+  config("global", {
+    defaultGroup: "minimal",
+    groups: {
+      minimal: {
+        tool: { bash: "sandbox", read: "sandbox" },
+      },
+    },
+  });
+  let policy = loadPolicy(dirs.project, false);
+  for (const sb of [policy.defaultSandbox(), policy.sandbox("bash", {}), policy.userShellSandbox()]) {
+    assert.equal(sb.domain("example.com"), "default.review");
+    assert.equal(sb.path([join(dirs.project, "notes.txt")], false, "read"), "default.review");
+    assert.equal(sb.path([join(dirs.project, "notes.txt")], false, "write"), "default.review");
+    assert.equal(sb.unixSocket("/tmp/test.sock"), "default.review");
+    assert.equal(sb.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, "default.review");
+    assert.equal(sb.unauthenticatedSocksEndpointDecision()("127.0.0.2:45678").action, "deny");
+    assert.equal(sb.unauthenticatedSocksEndpointDecision(false), undefined);
+  }
+  assert.equal(policy.evaluate("sandbox", { resource: "network", value: "example.com" })?.target, "default.review");
+  assert.equal(policy.evaluate("sandbox", { resource: "filesystem", value: "notes.txt", access: "read" })?.target, "default.review");
+  assert.equal(policy.evaluate("sandbox", { resource: "filesystem", value: "notes.txt", access: "write" })?.target, "default.review");
+  assert.equal(policy.evaluate("sandbox", { resource: "unixSockets", value: "/tmp/test.sock" })?.target, "default.review");
+  assert.equal(policy.evaluate("sandbox", { resource: "unauthenticatedSocksProxy", value: "127.0.0.1:45678" })?.target, "default.review");
+
+  // 2. Group-scoped review chain is used when sandbox or individual sandbox resources are undeclared.
+  config("global", {
+    defaultGroup: "custom",
+    groups: {
+      custom: {
+        reviewerChains: { review: { "pi2.nvim": {} } },
+        tool: { bash: "sandbox" },
+      },
+    },
+  });
+  policy = loadPolicy(dirs.project, false);
+  for (const sb of [policy.defaultSandbox(), policy.sandbox("bash", {}), policy.userShellSandbox()]) {
+    assert.equal(sb.domain("example.com"), "custom.review");
+    assert.equal(sb.path([join(dirs.project, "notes.txt")], false, "read"), "custom.review");
+    assert.equal(sb.path([join(dirs.project, "notes.txt")], false, "write"), "custom.review");
+    assert.equal(sb.unixSocket("/tmp/test.sock"), "custom.review");
+    assert.equal(sb.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, "custom.review");
+  }
+
+  // 3. Partial sandbox objects default each omitted/unmatched resource to review.
+  for (const sandboxConfig of [
+    {},
+    { network: { "allowed.example": "allow" } },
+    { filesystem: { "./allowed.txt": "allow" } },
+    { unixSockets: { "/tmp/other.sock": "deny" } },
+    { unauthenticatedSocksProxy: { "127.0.0.1:4500": "allow" } },
+  ]) {
+    config("global", {
+      defaultGroup: "partial",
+      groups: {
+        partial: {
+          reviewerChains: { review: { "pi2.nvim": {} } },
+          sandbox: sandboxConfig,
+        },
+      },
+    });
+    const sb = loadPolicy(dirs.project, false).defaultSandbox();
+    assert.equal(sb.domain("unmatched.example"), "partial.review");
+    assert.equal(sb.path([join(dirs.project, "unmatched.txt")], false, "read"), "partial.review");
+    assert.equal(sb.path([join(dirs.project, "unmatched.txt")], false, "write"), "partial.review");
+    assert.equal(sb.unixSocket("/tmp/unmatched.sock"), "partial.review");
+    assert.equal(sb.unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, "partial.review");
+  }
+
+  // 4. Explicit review/ask on unauthenticatedSocksProxy is preserved and overridden by stricter network 127.0.0.1 deny.
+  config("global", {
+    defaultGroup: "socksRev",
+    groups: {
+      socksRev: {
+        sandbox: {
+          network: { "127.0.0.1": "deny" },
+          unauthenticatedSocksProxy: "review",
+        },
+      },
+    },
+  });
+  assert.equal(loadPolicy(dirs.project, false).defaultSandbox().unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, "deny");
+
+  config("global", {
+    defaultGroup: "socksRevOnly",
+    groups: {
+      socksRevOnly: {
+        sandbox: { unauthenticatedSocksProxy: "review" },
+      },
+    },
+  });
+  assert.equal(loadPolicy(dirs.project, false).defaultSandbox().unauthenticatedSocksEndpointDecision()("127.0.0.1:45678").action, "default.review");
+
+  // 5. Loosening detection treats omitted global sandbox and omitted unauthenticatedSocksProxy as review (not deny).
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        tool: { bash: "sandbox" },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: {
+          unauthenticatedSocksProxy: "review",
+        },
+      },
+    },
+  });
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "not_loosening");
+
+  // Global explicit deny on unauthenticatedSocksProxy is caught when project omits unauthenticatedSocksProxy or omits sandbox.
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        sandbox: {
+          unauthenticatedSocksProxy: "deny",
+        },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        sandbox: {
+          network: "deny",
+        },
+      },
+    },
+  });
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "prompt_required");
+
+  // Project with looser review chain omitting unixSockets / unauthenticatedSocksProxy is caught as loosening.
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        reviewerChains: { review: { "pi2.nvim": {} } },
+        sandbox: {},
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        reviewerChains: { review: { "ai-reviewer": { model: "openai/gpt-5", failureMode: "deny" }, "pi2.nvim": {} } },
+        sandbox: {},
+      },
+    },
+  });
+  const looseReview = inspectProjectPolicyLoosening(dirs.project, true);
+  assert.equal(looseReview.status, "prompt_required");
+  assert.ok(looseReview.reasons.some((r) => r.includes("sandbox.unauthenticatedSocksProxy")));
+  assert.ok(looseReview.reasons.some((r) => r.includes("sandbox.unixSockets")));
+});

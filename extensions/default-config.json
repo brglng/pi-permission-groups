@@ -27,12 +27,10 @@
       },
       "userShell": "sandbox",
       "sandbox": {
-        "network": "allow",
+        "network": "review",
         "unauthenticatedSocksProxy": { "${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}": "allow" },
         "unixSockets": { "${SSH_AUTH_SOCK}": "allow" },
         "filesystem": {
-          "/tmp": "allow",
-          "/private/tmp": "allow",
           "./**": "allow",
           "./.pi/config/permission-groups.json": "denyWrite",
           "./.env": "deny",

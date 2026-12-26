@@ -2723,19 +2723,20 @@ function sandboxPolicy(
       if (chain !== undefined) return chain;
       return decisions[0] ?? resolvedDefault;
     },
-    unauthenticatedSocksEndpointDecision(includeShipped = true, defaultAction: string = "deny") {
+    unauthenticatedSocksEndpointDecision(includeShipped = true, defaultAction: string = defaultReview) {
       const resolvedDefault = isReviewerChainRef(defaultAction, reviewerChains, bareChainNames)
         ? (resolveChain(defaultAction, builtinOrigin) ?? defaultAction)
         : defaultAction;
       const socksKind = "unauthenticatedSocksProxy" as const;
-      if (!resourcePatterns(socksKind).some(([pattern, group]) => {
+      const hasConfiguredRules = resourcePatterns(socksKind).some(([pattern, group]) => {
         const rules = group.sandbox[socksKind];
         const dest = rules.get(pattern)!;
         const resolvedDest = isPolicyType(dest, registryTypes) ? resolveBareType(dest) : dest;
         const destGroup = resolvedDest !== undefined ? groups.get(resolvedDest) : undefined;
         const hasCustomDest = destGroup !== undefined && destGroup.type !== "sandbox";
         return (pattern !== "" || isTerminalAction(dest) || isReviewerChainRef(dest, reviewerChains, bareChainNames) || hasCustomDest) && (includeShipped || rules !== shippedSocks);
-      })) return;
+      });
+      if ((!includeShipped || resolvedDefault === "deny") && !hasConfiguredRules) return;
       return (endpoint) => {
         if (!isSocksListenerEndpoint(endpoint)) return { action: "deny" };
         const candidates: ResourceCandidates = (rules) => {
@@ -2755,7 +2756,19 @@ function sandboxPolicy(
           throw new PolicyConfigurationError(`${socks.action} is only valid in sandbox filesystem rules, not sandbox.unauthenticatedSocksProxy (${endpoint}).`);
         }
         if (!socks) return isPromptOrReview(resolvedDefault) ? { action: resolvedDefault, rules: "[]" } : { action: resolvedDefault === "allow" ? "allow" : "deny" };
-        if (isPromptOrReview(socks.action)) return isPromptOrReview(resolvedDefault) ? { action: socks.action, rules: JSON.stringify([socks.selectors ?? [], []]) } : { action: "deny" };
+        if (isPromptOrReview(socks.action)) {
+          const network = decideResource("network", hostCandidates(socksLoopback), "read", { resource: "network", value: socksLoopback });
+          if (network && compareSpecificity(network.specificity, socks.specificity) <= 0) {
+            if (isReadOnlyAction(network.action)) {
+              throw new PolicyConfigurationError(`${network.action} is only valid in sandbox filesystem rules, not sandbox.network (${socksLoopback}).`);
+            }
+            if (network.action === "deny") return { action: "deny" };
+            if (network.action === "ask" && socks.action !== "ask") {
+              return { action: "ask", rules: JSON.stringify([socks.selectors ?? [], network.selectors ?? []]) };
+            }
+          }
+          return { action: socks.action, rules: JSON.stringify([socks.selectors ?? [], []]) };
+        }
         if (socks.action !== "allow") return { action: "deny" };
         // Compare only configured decisions for the listener, never the CONNECT destination.
         const network = decideResource("network", hostCandidates(socksLoopback), "read", { resource: "network", value: socksLoopback });
@@ -5668,7 +5681,6 @@ function detectProjectPolicyLoosening(
         for (const kind of resources) {
           for (const [, gTarget] of gg.sandbox[kind]) {
             if (isSameTypeDelegation(gTarget, "sandbox", globalInherited.groups)) continue;
-            const fallbackForKind = kind === "unauthenticatedSocksProxy" ? "deny" : projectDefaultReview;
             if (kind === "filesystem") {
               const gPair = gTarget === "denyWrite" ? { read: "allow", write: "deny" }
                 : gTarget === "allowRead" ? { read: "allow", write: defaultReviewTarget }
@@ -5678,7 +5690,7 @@ function detectProjectPolicyLoosening(
                 omittedStricter = true;
                 break;
               }
-            } else if (isTargetLooserThan(fallbackForKind, gTarget, reviewerChains, bareChainNames, registryReviewers, (dest) => resolveProjChain(dest, projectDefaultGroup), resolveGlobalChain, sandboxTargetNames)) {
+            } else if (isTargetLooserThan(projectDefaultReview, gTarget, reviewerChains, bareChainNames, registryReviewers, (dest) => resolveProjChain(dest, projectDefaultGroup), resolveGlobalChain, sandboxTargetNames)) {
               omittedStricter = true;
               break;
             }
@@ -6064,7 +6076,7 @@ function detectProjectPolicyLoosening(
           }
         }
       }
-      return bestTarget ?? defaultReviewTarget;
+      return bestTarget ?? resolveChainFn("review") ?? defaultReviewTarget;
     };
 
     const networkPatterns = new Set<string>([""]);
@@ -6101,13 +6113,12 @@ function detectProjectPolicyLoosening(
     }
 
     // 5b. Unauthenticated SOCKS proxy: evaluate actual effective decisions on exact, wildcard, glob, and intersection endpoints.
-    const evalSocks = (sp: SandboxPolicy | undefined, endpoint: string): string => {
-      if (!sp) return "deny";
-      const fn = sp.unauthenticatedSocksEndpointDecision(true, defaultReviewTarget);
-      if (!fn) return "deny";
-      const res = fn(endpoint);
-      if ("rules" in res && res.rules === "[]") return "deny";
-      return res.action;
+    const projectRefReview = resolveProjChain("review", projectRefGroup) ?? defaultReviewTarget;
+    const evalSocks = (sp: SandboxPolicy | undefined, endpoint: string, fallback: string): string => {
+      if (!sp) return fallback;
+      const fn = sp.unauthenticatedSocksEndpointDecision(true);
+      if (!fn) return fallback;
+      return fn(endpoint).action;
     };
     const projSocksPatterns = new Set<string>();
     for (const pName of visitedSandboxGroups) {
@@ -6122,10 +6133,10 @@ function detectProjectPolicyLoosening(
       for (const pattern of g.sandbox.unauthenticatedSocksProxy.keys()) globSocksPatterns.add(pattern);
     }
     for (const endpoint of socksWitnessEndpoints(projSocksPatterns, globSocksPatterns)) {
-      const projDec = evalSocks(projectSandbox, endpoint);
-      let globDec = evalSocks(globalSandbox, endpoint);
+      const projDec = evalSocks(projectSandbox, endpoint, projectRefReview);
+      let globDec = evalSocks(globalSandbox, endpoint, defaultReviewTarget);
       for (const customSb of customGlobalSocksSandboxes) {
-        globDec = stricterGlobalDecision(globDec, evalSocks(customSb, endpoint));
+        globDec = stricterGlobalDecision(globDec, evalSocks(customSb, endpoint, defaultReviewTarget));
       }
       if (isTargetLooserThan(projDec, globDec, reviewerChains, bareChainNames, registryReviewers, (t) => resolveProjChain(t, projectRefGroup), resolveGlobalChain, sandboxTargetNames)) {
         reasons.push(`sandbox.unauthenticatedSocksProxy "${endpoint}" loosens global "${globalBaselineLabel}" ("${formatGlobalTarget(globDec)}" -> "${formatProjTarget(projDec, projectRefGroup)}")`);
@@ -6148,8 +6159,8 @@ function detectProjectPolicyLoosening(
     addUnixSocketPatterns(groups, visitedSandboxGroups);
     addUnixSocketPatterns(globalInherited.groups, globalSandboxTargets);
     for (const sampleSock of unixSocketSamples(unixSocketPatterns, cwd)) {
-      const projDec = projectSandbox.unixSocket(sampleSock, defaultReviewTarget);
-      const globDec = globalSandbox ? globalSandbox.unixSocket(sampleSock, defaultReviewTarget) : defaultReviewTarget;
+      const projDec = projectSandbox.unixSocket(sampleSock);
+      const globDec = globalSandbox ? globalSandbox.unixSocket(sampleSock) : defaultReviewTarget;
       if (isTargetLooserThan(projDec, globDec, reviewerChains, bareChainNames, registryReviewers, (t) => resolveProjChain(t, projectRefGroup), resolveGlobalChain, sandboxTargetNames)) {
         reasons.push(`sandbox.unixSockets "${sampleSock}" loosens global "${globalBaselineLabel}" ("${formatGlobalTarget(globDec)}" -> "${formatProjTarget(projDec, projectRefGroup)}")`);
       }
@@ -7001,22 +7012,27 @@ function buildPolicy(
         ])];
         return { literal, subtree, allowAll };
       },
-      unauthenticatedSocksEndpointDecision(includeShipped = true, defaultAction: string = "deny") {
+      unauthenticatedSocksEndpointDecision(includeShipped = true, defaultAction?: string) {
         const pEval = projSp.unauthenticatedSocksEndpointDecision(includeShipped, defaultAction);
         const gEval = globSp.unauthenticatedSocksEndpointDecision(includeShipped, defaultAction);
         if (!pEval && !gEval) return undefined;
-        const resolvedProjDefault = isReviewerChainRef(defaultAction, reviewerChains, bareChainNames)
-          ? (resolveGroupChain(refGroup, defaultAction, builtinOrigin) ?? defaultAction)
-          : defaultAction;
-        const resolvedGlobDefault = isReviewerChainRef(defaultAction, reviewerChains, bareChainNames)
-          ? (resolveGlobalChain(defaultAction, globalRefGroup) ?? defaultAction)
-          : defaultAction;
+        const resolvedProjDefault = defaultAction === undefined
+          ? (resolveGroupChain(refGroup, "review", builtinOrigin) ?? `${defaultConfig.defaultGroup}.review`)
+          : isReviewerChainRef(defaultAction, reviewerChains, bareChainNames)
+            ? (resolveGroupChain(refGroup, defaultAction, builtinOrigin) ?? defaultAction)
+            : defaultAction;
+        const resolvedGlobDefault = defaultAction === undefined
+          ? (resolveGlobalChain("review", globalRefGroup) ?? `${defaultConfig.defaultGroup}.review`)
+          : isReviewerChainRef(defaultAction, reviewerChains, bareChainNames)
+            ? (resolveGlobalChain(defaultAction, globalRefGroup) ?? defaultAction)
+            : defaultAction;
         if (!gEval && resolvedGlobDefault === "deny") return undefined;
         const fallbackDec = (action: string): SocksListenerDecision =>
           (action === "ask" || reviewerChains.has(action))
             ? { action, rules: "[]" }
             : { action: action === "allow" ? "allow" : "deny" };
         return (endpoint: string): SocksListenerDecision => {
+          if (!isSocksListenerEndpoint(endpoint)) return { action: "deny" };
           const pDec = pEval ? pEval(endpoint) : fallbackDec(resolvedProjDefault);
           const gDec = gEval ? gEval(endpoint) : fallbackDec(resolvedGlobDefault);
           const clamped = clampDecision(pDec.action, gDec.action, refGroup, globalRefGroup);
