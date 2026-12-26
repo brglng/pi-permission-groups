@@ -64,7 +64,7 @@ Unknown top-level keys are rejected.
   - Evaluating policy type `<type>` starts at `"<defaultGroup>.<type>"`.
   - When a project-defined group omits `<type>`, evaluation routes to the active global `<type>` while preserving the project group as the referencing group.
   - Omit `groups` if you only want to select an already-defined group via `defaultGroup`.
-  - In project config, changing `defaultGroup` cannot drop or loosen an active global custom policy type unless the project's current configuration hashes are trusted in `trusted-projects.json` (and the custom type implements `isLooseningGlobal`).
+  - In project config, changing `defaultGroup` cannot drop or loosen an active global custom policy type unless the project's current configuration hashes are trusted in `trusted-projects.json` (and the custom type implements `compareConfigStrictness`).
 
 ### Project Policy Loosening Trust (`trusted-projects.json`)
 
@@ -73,7 +73,7 @@ Unknown top-level keys are rejected.
 - **Behavior:**
   - On session start in a trusted Pi project, if a project configuration file exists and loosens global policies, Pi prompts the user (in TUI or via the `pi2.nvim` ask floating window) to allow or deny loosening. Approving records the project's resolved path and current `{ globalHash, projectHash }`; denying enforces global policies without loosening (falling back to global-only if project custom types fail strict checks).
   - On subsequent sessions, if both hashes match, loosening is permitted without re-prompting. If either the global or project configuration changes, the new configurations are re-checked: if they no longer loosen global policies, the stored hashes are updated silently; otherwise, the user is prompted again.
-  - When approved for the current hashes, a project terminal rule beats an equally specific non-project terminal rule even when the project rule is less strict (e.g., project `allow` beats a tied global `ask` or `deny`, or a project reviewer chain beats a tied global reviewer chain), and project configs may loosen global rules for third-party policy types that implement `isLooseningGlobal`. Does not affect global vs. built-in ties or independent confinement checks.
+  - When approved for the current hashes, a project terminal rule beats an equally specific non-project terminal rule even when the project rule is less strict (e.g., project `allow` beats a tied global `ask` or `deny`, or a project reviewer chain beats a tied global reviewer chain), and project configs may loosen global rules for third-party policy types that implement `compareConfigStrictness`. Does not affect global vs. built-in ties or independent confinement checks.
 
 ### `approvalTimeoutMs`
 
@@ -122,7 +122,7 @@ Policy type names cannot contain `.`. Unknown policy types are rejected.
   - Explicit `"<group>.<chain>"` always references that exact group's chain (e.g., `"default.review"`, `"work.review"`).
   - Bare `"<chain>"` resolves in the referencing group first (`<referencingGroup>.<chain>`), then falls back to `<globalDefaultGroup>.<chain>`, and finally to `"default.<chain>"`. When a referenced group uses bare `"<chain>"`, it resolves against the referencing group first, falling back to the global chain if the referencing group does not define it.
 - **Fallback order:** Reviewers inside a chain fall back in declaration order; the final reviewer (or an empty chain `{}`) always falls back to `"ask"`.
-- **Project tie-breaking (when project loosening is not trusted):** Project rules can target project-defined chains as long as: (1) the rule is not looser than the competing global rule (`deny` > `ask` > reviewer chain > route > `allow`), and (2) when the competing global rule targets a reviewer chain, the project chain contains the exact same reviewers in the exact same order (same count, names, and order) and each reviewer is not loosening the corresponding global reviewer via `isLooseningGlobal` (reviewers omitting `isLooseningGlobal` fail closed as loosening).
+- **Project tie-breaking (when project loosening is not trusted):** Project rules can target project-defined chains as long as: (1) the rule is not looser than the competing global rule (`deny` > `ask` > reviewer chain > route > `allow`), and (2) when the competing global rule targets a reviewer chain, a chain containing any non-human reviewer is always considered looser than a chain containing only human reviewers (so a human-only project chain is never considered looser than a global chain containing a non-human reviewer, while a project chain containing a non-human reviewer always loosens a human-only global chain); otherwise (when both chains are human-only or both contain a non-human reviewer), the project chain must contain the exact same reviewers in the exact same order (same count, names, and order) and each reviewer's `compareConfigStrictness` must return `"stricter"` or `"equal"` (reviewers omitting `compareConfigStrictness`, or returning `"looser"` / `"incomparable"`, fail closed as loosening).
 
 ### `tool`
 
@@ -230,7 +230,7 @@ Policy type names cannot contain `.`. Unknown policy types are rejected.
 
 - Registered by third-party Pi extensions via `@brglng/pi-permission-groups/api` or `pi.events`.
 - Schema and terminal actions are defined by the registering extension's `PolicyTypeDefinition`.
-- In project config, configuring a custom type requires the type to implement `isLooseningGlobal`; loosening changes require trusted hashes in `trusted-projects.json`.
+- In project config, configuring a custom type requires the type to implement `compareConfigStrictness`; loosening changes require trusted hashes in `trusted-projects.json`.
 
 ---
 
@@ -250,11 +250,11 @@ Inside a chain object, each key is either a special composition key (`"^"` / `"$
 
 Opens Neovim diff review for eligible stock `write` and `edit` tool calls when running under `pi2.nvim` interactive RPC mode; falls back to the next reviewer in the chain (or `"ask"`) otherwise.
 
-Configure as `{}` — no configuration keys are accepted. `pi2.nvim`'s `isLooseningGlobal` always returns `false`.
+Configure as `{}` — no configuration keys are accepted. `pi2.nvim` is flagged as a human reviewer (`isHuman: true`), and its `compareConfigStrictness` always returns `"equal"`.
 
 ### Built-in `ai-reviewer`
 
-Fail-closed AI reviewer that evaluates tool/sandbox/shell requests using a chat model or Pi decision (`classifier`) model without tool access.
+Fail-closed AI reviewer (flagged as a non-human reviewer, `isHuman: false`) that evaluates tool/sandbox/shell requests using a chat model or Pi decision (`classifier`) model without tool access.
 
 | Key | Type | Default | Validation / Constraints | Description |
 | --- | --- | --- | --- | --- |
@@ -276,13 +276,13 @@ Fail-closed AI reviewer that evaluates tool/sandbox/shell requests using a chat 
 
 Unknown keys under `ai-reviewer` are rejected.
 
-**Project loosening rules for `ai-reviewer` (`isLooseningGlobal`):** When comparing a project chain's `ai-reviewer` against a competing global chain's `ai-reviewer` without trusted project loosening, it is treated as loosening if it changes `model`, `modelType`, `thinkingLevel`, or `auditFile`; changes `failureMode` from `"deny"` to `"fallback"`; lowers `minConfidence`, `maxContextTokens`, or `maxContextBytes`; disables `auditEnabled`; or (when either config uses `failureMode: "fallback"`) lowers `timeoutMs`, `maxTokens`, `retries`, or raises `retryDelayMs`.
+**Config strictness rules for `ai-reviewer` (`compareConfigStrictness`):** When comparing an `ai-reviewer` config against a baseline `ai-reviewer` config, changing `model`, `modelType`, `thinkingLevel`, or `auditFile` returns `"incomparable"`. Among ordered fields (`failureMode: "deny"` > `"fallback"`, higher `minConfidence`, higher `maxContextTokens`/`maxContextBytes`, `auditEnabled: true` > `false`, and when either config uses `failureMode: "fallback"`, higher `timeoutMs`/`maxTokens`/`retries` and lower `retryDelayMs`), tightening one field while loosening another returns `"incomparable"`, only loosening returns `"looser"`, only tightening returns `"stricter"`, and otherwise `"equal"`. Both `"looser"` and `"incomparable"` are treated as loosening.
 
 ### Third-Party Reviewers
 
 - Registered via `registerReviewer` / `registerReviewers` in `@brglng/pi-permission-groups/api` or `"pi-permission-groups:register"`.
 - Accepts any configuration keys validated by the reviewer's `validateConfig`.
-- When a project chain competes against a global chain without trusted project loosening, reviewers omitting `isLooseningGlobal` fail closed as loosening (so the global chain wins).
+- When a project chain competes against a global chain without trusted project loosening, reviewers omitting `compareConfigStrictness` fail closed as loosening (so the global chain wins).
 
 ---
 

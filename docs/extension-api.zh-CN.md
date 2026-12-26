@@ -43,9 +43,11 @@ export default function myExtension(_pi: ExtensionAPI) {
         .filter(([prefix]) => prefix === "" || String(input).startsWith(prefix))
         .map(([prefix, target]) => ({ target, specificity: prefix === "" ? [2] : [1, -prefix.length] }));
     },
-    isLooseningGlobal(projectCompiled, globalCompiled, _ctx) {
-      // 判断项目配置是否放松了全局配置（允许项目配置该类型时必须实现）
-      return globalCompiled === undefined || projectCompiled.length > globalCompiled.length;
+    compareConfigStrictness(config, baseline, _ctx) {
+      // 比较两份编译后的配置：返回 "stricter"、"equal"、"looser" 或 "incomparable"
+      if (baseline === undefined) return "incomparable";
+      if (config.length > baseline.length) return "looser";
+      return config.length < baseline.length ? "stricter" : "equal";
     },
   });
 
@@ -75,13 +77,14 @@ import { registerReviewer, review } from "@brglng/pi-permission-groups/api";
 
 registerReviewer({
   name: "my-ext.reviewer",
+  isHuman: false,
   validateConfig(config, ctx) {
     // 校验审查器专属配置项
     return config;
   },
-  isLooseningGlobal(projectConfig, globalConfig, _ctx) {
-    // 当未信任项目放宽且项目规则指向的审查器链与全局链打平时调用
-    return globalConfig === undefined;
+  compareConfigStrictness(config, baseline, _ctx) {
+    // 比较两份审查器配置：返回 "stricter"、"equal"、"looser" 或 "incomparable"
+    return baseline === undefined ? "incomparable" : "equal";
   },
   async review(compiledConfig, request, ctx) {
     // 返回 { decision: "allow", reason? }、{ decision: "deny", reason? } 或 { decision: "fallback", reason? }
@@ -91,9 +94,11 @@ registerReviewer({
 ```
 
 - **`ReviewRequest` 与 `ReviewContext`：** 请求对象包含 `requestId`、`cwd`、可选 `matchedPolicy` 以及各类型字段（`tool`、`sandbox.filesystem`、`sandbox.network`、`sandbox.unixSockets`、`sandbox.unauthenticatedSocksProxy`、`userShell`、`custom`），其中沙箱请求在可用时附带 `toolCallId`、`command` 与 `toolInput`。`ReviewContext` 提供 `cwd`、`signal`、`hasUI`、`mode`、`sessionId`、`sessionManager`、`model`、`modelRegistry` 以及 `ui`（`select`、`notify`、`setWidget`、`setStatus`）。
-- **项目放松校验（`isLooseningGlobal`）：**
-- `PolicyTypeDefinition`：在加载项目配置时调用；如果未实现，项目配置**一律不能**配置或放松该策略类型——即使项目放宽已在 `trusted-projects.json` 中获得信任。
-- `ReviewerDefinition`：当未信任项目放宽且指向审查器链的项目规则与指向审查器链的全局规则在同等具体程度打平时调用；如果未实现，按故障关闭视为放宽（全局链胜出）。
+- **`isHuman`（必填布尔值）：** 声明该审查器是否为人工审查器（`true`）或非人工审查器（`false`）。内置 `pi2.nvim` 标记为 `isHuman: true`，内置 `ai-reviewer` 标记为 `isHuman: false`。在项目放宽比较中，包含任意非人工审查器的链始终视为比仅包含人工审查器的链更宽松；当两条链都仅包含人工审查器或都包含非人工审查器时，仍按原有规则要求审查器完全相同且顺序一致，并通过 `compareConfigStrictness` 校验。
+- **配置严格度比较（`compareConfigStrictness`）：**
+  - 返回 `"stricter" | "equal" | "looser" | "incomparable"`，描述第一份配置相对于第二份基线配置（`baseline`）的严格度。`"looser"` 与 `"incomparable"` 按故障关闭视为放宽，`"stricter"` 与 `"equal"` 视为未放宽。
+  - `PolicyTypeDefinition`：`compareConfigStrictness(config, baseline, ctx)` 比较两份编译后的规则配置。在加载项目配置时调用；如果未实现，项目配置**一律不能**配置或放松该策略类型——即使项目放宽已在 `trusted-projects.json` 中获得信任。
+  - `ReviewerDefinition`：`compareConfigStrictness(config, baseline, ctx)` 比较两份编译后的审查器配置。当未信任项目放宽且指向审查器链的项目规则与指向审查器链的全局规则在同等具体程度打平时调用；如果未实现，按故障关闭视为放宽（全局链胜出）。
 - **主动调用审查器链：** 第三方策略类型可通过 `await review(request, { entry?, signal? })` 调用具名审查器链（`entry` 默认为 `"review"`），返回 `{ decision: "allow" | "deny" | "ask", reviewer?, reason?, ... }`。
 
 ## 评估策略与查询运行时状态

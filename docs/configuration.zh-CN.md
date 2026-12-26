@@ -64,7 +64,7 @@
   - 评估任意策略类型 `<type>` 时，从 `"<defaultGroup>.<type>"` 开始。
   - 若项目定义的组省略了某个 `<type>`，评估会自动路由至全局的 `<type>`，同时保留该项目组作为引用方组。
   - 如果只想切换到已定义好的组，可以省略 `groups` 并仅设置 `defaultGroup`。
-  - 在项目配置中，切换 `defaultGroup` 不能丢弃或放宽全局已生效的自定义策略类型，除非当前项目配置哈希已在 `trusted-projects.json` 中获得信任（且该自定义类型实现了 `isLooseningGlobal`）。
+  - 在项目配置中，切换 `defaultGroup` 不能丢弃或放宽全局已生效的自定义策略类型，除非当前项目配置哈希已在 `trusted-projects.json` 中获得信任（且该自定义类型实现了 `compareConfigStrictness`）。
 
 ### 项目策略放宽信任（`trusted-projects.json`）
 
@@ -73,7 +73,7 @@
 - **行为：**
   - 在受信任的 Pi 项目启动会话时，若存在项目配置文件且放宽了全局策略，Pi 会在 TUI 或 `pi2.nvim` 的 `ask` 浮窗中询问用户是否允许。允许后会将项目绝对路径与当前 `{ globalHash, projectHash }` 写入状态文件；拒绝时则在不放宽全局策略的前提下生效（若项目自定义策略类型未通过严格校验，则回退至仅全局策略）。
   - 后续启动会话时，若两个哈希均一致则直接放行且不再弹窗；若全局配置或项目配置任一发生变化，会重新检查新配置：若不再放宽全局策略，则自动静默更新哈希；否则再次向用户请求确认。
-  - 在当前哈希受信任时，具体程度相同的规则打平时项目级终结规则优先于非项目级终结规则（即使项目规则更宽松），并允许项目配置放宽实现了 `isLooseningGlobal` 的第三方自定义策略类型。不会影响全局与内置之间的平局，也不影响独立的安全与沙箱校验。
+  - 在当前哈希受信任时，具体程度相同的规则打平时项目级终结规则优先于非项目级终结规则（即使项目规则更宽松），并允许项目配置放宽实现了 `compareConfigStrictness` 的第三方自定义策略类型。不会影响全局与内置之间的平局，也不影响独立的安全与沙箱校验。
 
 ### `approvalTimeoutMs`
 
@@ -122,7 +122,7 @@
   - 显式 `"<group>.<chain>"` 始终精确指向该组的审查器链（如 `"default.review"`、`"work.review"`）。
   - 裸名 `"<chain>"` 优先解析为当前引用方组下的 `<referencingGroup>.<chain>`，未定义时回退到 `<globalDefaultGroup>.<chain>`，最终回退到 `"default.<chain>"`。当被引用组中引用裸名 `"<chain>"` 时，同样优先解析为引用方组下的同名链，未定义时回退到全局链。
 - **回退顺序：** 链内审查器按配置声明顺序依次回退，最后一个审查器（或空链 `{}`）始终回退到 `"ask"`。
-- **项目平局校验（未信任项目放宽时）：** 项目规则指向项目定义的审查器链时，仅在满足以下条件时可在平局中胜出：（1）不比竞争的全局规则更宽松（`deny` > `ask` > 审查器链 > 路由 > `allow`）；（2）若竞争的全局规则也指向审查器链，项目链必须按完全相同的顺序包含完全相同的审查器（数量、名称与顺序均一致），且每个对应审查器通过 `isLooseningGlobal` 判定均未放宽全局配置（未实现 `isLooseningGlobal` 的审查器按故障关闭视为放宽）。
+- **项目平局校验（未信任项目放宽时）：** 项目规则指向项目定义的审查器链时，仅在满足以下条件时可在平局中胜出：（1）不比竞争的全局规则更宽松（`deny` > `ask` > 审查器链 > 路由 > `allow`）；（2）若竞争的全局规则也指向审查器链，包含任意非人工审查器的链始终视为比仅包含人工审查器的链更宽松（因此仅包含人工审查器的项目链不会视为放宽包含非人工审查器的全局链，而包含非人工审查器的项目链始终视为放宽仅包含人工审查器的全局链）；其余情况（两条链都仅包含人工审查器，或都包含非人工审查器）下，项目链必须按完全相同的顺序包含完全相同的审查器（数量、名称与顺序均一致），且每个对应审查器的 `compareConfigStrictness` 均返回 `"stricter"` 或 `"equal"`（未实现 `compareConfigStrictness` 或返回 `"looser"` / `"incomparable"` 的审查器按故障关闭视为放宽）。
 
 ### `tool`
 
@@ -230,7 +230,7 @@
 
 - 由第三方 Pi 扩展通过 `@brglng/pi-permission-groups/api` 或 `pi.events` 注册。
 - 规则 Schema 与终结动作集合由注册方的 `PolicyTypeDefinition` 决定。
-- 项目配置中使用自定义策略类型时，要求该类型实现了 `isLooseningGlobal`；放宽全局规则需在 `trusted-projects.json` 中获得对应配置哈希的信任。
+- 项目配置中使用自定义策略类型时，要求该类型实现了 `compareConfigStrictness`；放宽全局规则需在 `trusted-projects.json` 中获得对应配置哈希的信任。
 
 ---
 
@@ -250,11 +250,11 @@
 
 在 `pi2.nvim` 交互式 RPC 模式下，为符合条件的原生 `write` 与 `edit` 调用打开 Neovim 差异审查；其余情况回退到链中的下一个审查器（或 `"ask"`）。
 
-配置为 `{}`——不接受任何配置键。`pi2.nvim` 的 `isLooseningGlobal` 始终返回 `false`。
+配置为 `{}`——不接受任何配置键。`pi2.nvim` 标记为人工审查器（`isHuman: true`），其 `compareConfigStrictness` 始终返回 `"equal"`。
 
 ### 内置 `ai-reviewer`
 
-故障关闭（fail-closed）的 AI 审查器，直接调用对话模型（chat）或 Pi 决策模型（`classifier`）评估工具、沙箱或 Shell 请求，不暴露任何工具调用。
+故障关闭（fail-closed）的 AI 审查器（标记为非人工审查器，`isHuman: false`），直接调用对话模型（chat）或 Pi 决策模型（`classifier`）评估工具、沙箱或 Shell 请求，不暴露任何工具调用。
 
 | 配置项 | 类型 | 默认值 | 校验与约束 | 说明 |
 | --- | --- | --- | --- | --- |
@@ -276,13 +276,13 @@
 
 `ai-reviewer` 下任何未知键都会报错。
 
-**`ai-reviewer` 的项目放宽判定（`isLooseningGlobal`）：** 在未信任项目放宽时，将项目链中的 `ai-reviewer` 与竞争全局链中的 `ai-reviewer` 对比，若修改了 `model`、`modelType`、`thinkingLevel`、`auditFile`；将 `failureMode` 从 `"deny"` 改为 `"fallback"`；降低了 `minConfidence`、`maxContextTokens` 或 `maxContextBytes`；关闭了 `auditEnabled`；或在任一方使用 `failureMode: "fallback"` 时降低了 `timeoutMs`、`maxTokens`、`retries` 或增大了 `retryDelayMs`，均视为放宽全局配置。
+**`ai-reviewer` 的配置严格度比较规则（`compareConfigStrictness`）：** 将 `ai-reviewer` 配置与基线 `ai-reviewer` 配置对比时，若修改了 `model`、`modelType`、`thinkingLevel` 或 `auditFile` 则返回 `"incomparable"`；在有序字段中（`failureMode: "deny"` 严于 `"fallback"`、`minConfidence`/`maxContextTokens`/`maxContextBytes` 越高越严、`auditEnabled: true` 严于 `false`，以及任一方使用 `failureMode: "fallback"` 时更高的 `timeoutMs`/`maxTokens`/`retries` 与更低的 `retryDelayMs`），同时存在收紧与放宽返回 `"incomparable"`，仅放宽返回 `"looser"`，仅收紧返回 `"stricter"`，其余返回 `"equal"`。`"looser"` 与 `"incomparable"` 均视为放宽。
 
 ### 第三方审查器
 
 - 通过 `@brglng/pi-permission-groups/api` 的 `registerReviewer` / `registerReviewers` 或 `"pi-permission-groups:register"` 注册。
 - 接受由审查器的 `validateConfig` 校验的自定义配置键。
-- 在未信任项目放宽时项目链与全局链打平时，未实现 `isLooseningGlobal` 的审查器按故障关闭视为放宽（全局链胜出）。
+- 在未信任项目放宽时项目链与全局链打平时，未实现 `compareConfigStrictness` 的审查器按故障关闭视为放宽（全局链胜出）。
 
 ---
 

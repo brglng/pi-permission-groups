@@ -43,9 +43,11 @@ export default function myExtension(_pi: ExtensionAPI) {
         .filter(([prefix]) => prefix === "" || String(input).startsWith(prefix))
         .map(([prefix, target]) => ({ target, specificity: prefix === "" ? [2] : [1, -prefix.length] }));
     },
-    isLooseningGlobal(projectCompiled, globalCompiled, _ctx) {
-      // Return true if project rules loosen global rules (required to allow project config for this type)
-      return globalCompiled === undefined || projectCompiled.length > globalCompiled.length;
+    compareConfigStrictness(config, baseline, _ctx) {
+      // Compare two compiled configs: return "stricter", "equal", "looser", or "incomparable"
+      if (baseline === undefined) return "incomparable";
+      if (config.length > baseline.length) return "looser";
+      return config.length < baseline.length ? "stricter" : "equal";
     },
   });
 
@@ -75,13 +77,14 @@ import { registerReviewer, review } from "@brglng/pi-permission-groups/api";
 
 registerReviewer({
   name: "my-ext.reviewer",
+  isHuman: false,
   validateConfig(config, ctx) {
     // Validate reviewer-specific configuration keys
     return config;
   },
-  isLooseningGlobal(projectConfig, globalConfig, _ctx) {
-    // Used when a project rule targeting a reviewer chain ties with a global chain without trusted project loosening
-    return globalConfig === undefined;
+  compareConfigStrictness(config, baseline, _ctx) {
+    // Compare two compiled reviewer configs: return "stricter", "equal", "looser", or "incomparable"
+    return baseline === undefined ? "incomparable" : "equal";
   },
   async review(compiledConfig, request, ctx) {
     // Return { decision: "allow", reason? }, { decision: "deny", reason? }, or { decision: "fallback", reason? }
@@ -91,9 +94,11 @@ registerReviewer({
 ```
 
 - **`ReviewRequest` & `ReviewContext`:** Requests carry `requestId`, `cwd`, optional `matchedPolicy`, and kind-specific fields (`tool`, `sandbox.filesystem`, `sandbox.network`, `sandbox.unixSockets`, `sandbox.unauthenticatedSocksProxy`, `userShell`, `custom`), including `toolCallId`, `command`, and `toolInput` on sandbox requests when available. `ReviewContext` provides `cwd`, `signal`, `hasUI`, `mode`, `sessionId`, `sessionManager`, `model`, `modelRegistry`, and `ui` (`select`, `notify`, `setWidget`, `setStatus`).
-- **Project loosening checks (`isLooseningGlobal`):**
-- On `PolicyTypeDefinition`: checked during project policy loading; if omitted, project config **cannot** configure or loosen that type even when project loosening is trusted in `trusted-projects.json`.
-- On `ReviewerDefinition`: checked when a project rule targeting a reviewer chain competes at equal specificity with a global rule targeting a reviewer chain while project loosening is not trusted. If omitted, the reviewer fails closed as loosening (so the global chain wins).
+- **`isHuman` (required boolean):** Declares whether the reviewer is a human reviewer (`true`) or a non-human reviewer (`false`). Built-in `pi2.nvim` is flagged `isHuman: true` and built-in `ai-reviewer` is flagged `isHuman: false`. In project loosening comparisons, a chain containing any non-human reviewer is always considered looser than a chain containing only human reviewers; when both chains are human-only or both contain a non-human reviewer, the exact same reviewers in the exact same order and non-loosening `compareConfigStrictness` checks still apply.
+- **Config strictness comparison (`compareConfigStrictness`):**
+  - Returns `"stricter" | "equal" | "looser" | "incomparable"` describing the first config relative to the second (`baseline`). `"looser"` and `"incomparable"` fail closed as loosening; `"stricter"` and `"equal"` are non-loosening.
+  - On `PolicyTypeDefinition`: `compareConfigStrictness(config, baseline, ctx)` compares two compiled rule configs. Checked during project policy loading; if omitted, project config **cannot** configure or loosen that type even when project loosening is trusted in `trusted-projects.json`.
+  - On `ReviewerDefinition`: `compareConfigStrictness(config, baseline, ctx)` compares two compiled reviewer configs. Checked when a project rule targeting a reviewer chain competes at equal specificity with a global rule targeting a reviewer chain while project loosening is not trusted. If omitted, the reviewer fails closed as loosening (so the global chain wins).
 - **Invoking reviewer chains:** Third-party policy types can invoke a named reviewer chain via `await review(request, { entry?, signal? })` (`entry` defaults to `"review"`), which returns `{ decision: "allow" | "deny" | "ask", reviewer?, reason?, ... }`.
 
 ## Evaluating Policies and Querying Runtime State
