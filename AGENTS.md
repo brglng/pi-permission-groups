@@ -8,6 +8,7 @@ Backward compatibility is not a goal of this project. Do not consider backward c
 
 - Never hardcode permission policies in implementation code. Define all built-in policies in the `default` group of `extensions/default-config.json`. If the schema cannot express an intended policy, stop and ask the user how to proceed.
 - Never implicitly allow environment variables. Explicitly list each variable a policy uses in the declaring group's `allowedEnvironmentVariables`.
+- Never commit changes to `.pi/config/permission-groups.json` unless the user explicitly asks you to do so.
 
 ## Sandbox executor
 
