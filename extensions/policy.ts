@@ -15,7 +15,7 @@ import {
   type ReviewerDefinition,
   type Specificity,
 } from "./api.ts";
-import { isAiReviewerLooseningGlobal, validateAiReviewerConfig, type AiReviewerConfig } from "./ai-reviewer.ts";
+import { compareAiReviewerConfigStrictness, validateAiReviewerConfig, type AiReviewerConfig } from "./ai-reviewer.ts";
 import { pathGlobMatcher } from "./path-globs.ts";
 import {
   ancestorDistance,
@@ -776,21 +776,46 @@ function parseSingleReviewerStep(
   return { name, config };
 }
 
-function reviewerLooseningChecker(
+const VALID_STRICTNESS_COMPARISONS: ReadonlySet<string> = new Set([
+  "stricter",
+  "equal",
+  "looser",
+  "incomparable",
+]);
+
+function isValidStrictnessComparison(value: unknown): value is "stricter" | "equal" | "looser" | "incomparable" {
+  return typeof value === "string" && VALID_STRICTNESS_COMPARISONS.has(value);
+}
+
+function isComparisonLoosening(result: "stricter" | "equal" | "looser" | "incomparable"): boolean {
+  return result === "looser" || result === "incomparable";
+}
+
+function reviewerStrictnessComparator(
   name: string,
   registryReviewers: ReadonlyMap<string, ReviewerDefinition<any>>,
-): ((projectConfig: unknown, globalConfig: unknown, ctx: { location: string; name: string }) => boolean) | undefined {
+): ((config: unknown, baseline: unknown, ctx: { location: string; name: string }) => unknown) | undefined {
   if (name === "ai-reviewer") {
-    return (projectConfig, globalConfig) =>
-      isAiReviewerLooseningGlobal(
-        projectConfig as AiReviewerConfig,
-        globalConfig as AiReviewerConfig | undefined,
+    return (config, baseline) =>
+      compareAiReviewerConfigStrictness(
+        config as AiReviewerConfig,
+        baseline as AiReviewerConfig | undefined,
       );
   }
   if (name === "pi2.nvim") {
-    return () => false;
+    return () => "equal";
   }
-  return registryReviewers.get(name)?.isLooseningGlobal;
+  return registryReviewers.get(name)?.compareConfigStrictness;
+}
+
+function isReviewerHuman(
+  name: string,
+  registryReviewers: ReadonlyMap<string, ReviewerDefinition<any>>,
+): boolean | undefined {
+  if (name === "pi2.nvim") return true;
+  if (name === "ai-reviewer") return false;
+  const def = registryReviewers.get(name);
+  return typeof def?.isHuman === "boolean" ? def.isHuman : undefined;
 }
 
 function isReviewerChainLoosening(
@@ -805,20 +830,37 @@ function isReviewerChainLoosening(
   if (!projectChain || !globalChain) return true;
   const pSteps = projectChain.steps;
   const gSteps = globalChain.steps;
+  const reviewers = registryReviewers ?? emptyRegistryReviewers;
+
+  let pHasNonHuman = false;
+  for (const step of pSteps) {
+    const human = isReviewerHuman(step.name, reviewers);
+    if (human === undefined) return true;
+    if (!human) pHasNonHuman = true;
+  }
+  let gHasNonHuman = false;
+  for (const step of gSteps) {
+    const human = isReviewerHuman(step.name, reviewers);
+    if (human === undefined) return true;
+    if (!human) gHasNonHuman = true;
+  }
+  if (pHasNonHuman && !gHasNonHuman) return true;
+  if (!pHasNonHuman && gHasNonHuman) return false;
+
   if (pSteps.length !== gSteps.length) return true;
 
   for (let i = 0; i < pSteps.length; i++) {
     const pStep = pSteps[i]!;
     const gStep = gSteps[i]!;
     if (pStep.name !== gStep.name) return true;
-    const checker = reviewerLooseningChecker(pStep.name, registryReviewers ?? emptyRegistryReviewers);
-    if (typeof checker !== "function") return true;
+    const comparator = reviewerStrictnessComparator(pStep.name, reviewers);
+    if (typeof comparator !== "function") return true;
     try {
-      const loosens = checker(pStep.config, gStep.config, {
+      const comparison = comparator(pStep.config, gStep.config, {
         location: `reviewerChains.${projectChainName}.${pStep.name}`,
         name: pStep.name,
       });
-      if (typeof loosens !== "boolean" || loosens) return true;
+      if (!isValidStrictnessComparison(comparison) || isComparisonLoosening(comparison)) return true;
     } catch {
       return true;
     }
@@ -1205,10 +1247,10 @@ function assertProjectCustomTypesAllowed(
     const typeDef = registryTypes.get(entry.type);
     if (!typeDef) continue;
     const location = `groups.${targetId}`;
-    if (typeof typeDef.isLooseningGlobal !== "function") {
+    if (typeof typeDef.compareConfigStrictness !== "function") {
       invalid(
         location,
-        `policy type ${JSON.stringify(entry.type)} does not implement isLooseningGlobal; project config cannot configure or loosen it`,
+        `policy type ${JSON.stringify(entry.type)} does not implement compareConfigStrictness; project config cannot configure or loosen it`,
       );
     }
     let globalTarget: string | undefined;
@@ -1223,21 +1265,21 @@ function assertProjectCustomTypesAllowed(
         globalCompiled = (inherited.groups.get(typeDef.defaultTarget) as CustomGroup).compiled;
       }
     }
-    let loosens: unknown;
+    let comparison: unknown;
     try {
-      loosens = typeDef.isLooseningGlobal((entry as CustomGroup).compiled, globalCompiled, {
+      comparison = typeDef.compareConfigStrictness((entry as CustomGroup).compiled, globalCompiled, {
         location,
         type: entry.type,
-        projectTarget: targetId,
-        ...(globalTarget ? { globalTarget } : {}),
+        target: targetId,
+        ...(globalTarget ? { baselineTarget: globalTarget } : {}),
       });
     } catch (error) {
       invalid(location, error instanceof Error ? error.message : String(error));
     }
-    if (typeof loosens !== "boolean") {
-      invalid(location, `policy type ${JSON.stringify(entry.type)}.isLooseningGlobal must return a boolean`);
+    if (!isValidStrictnessComparison(comparison)) {
+      invalid(location, `policy type ${JSON.stringify(entry.type)}.compareConfigStrictness must return "stricter", "equal", "looser", or "incomparable"`);
     }
-    if (loosens && !allowLoosening) {
+    if (isComparisonLoosening(comparison) && !allowLoosening) {
       throw new ProjectPolicyLooseningError(
         `${location}: project config loosens global policy for type ${JSON.stringify(entry.type)}`,
       );
@@ -1270,10 +1312,10 @@ function assertProjectDefaultGroupCustomTypesAllowed(
           : (typeDef.defaultTarget && groups.get(typeDef.defaultTarget)?.type === typeName
               ? typeDef.defaultTarget
               : undefined));
-    if (typeof typeDef.isLooseningGlobal !== "function") {
+    if (typeof typeDef.compareConfigStrictness !== "function") {
       if (!allowLoosening && (projectTarget !== globalTarget || (projectTarget !== undefined && defaultGroup !== inherited.defaultGroup))) {
         throw new ProjectPolicyLooseningError(
-          `${location}: policy type ${JSON.stringify(typeName)} does not implement isLooseningGlobal; project defaultGroup cannot change its effective target`,
+          `${location}: policy type ${JSON.stringify(typeName)} does not implement compareConfigStrictness; project defaultGroup cannot change its effective target`,
         );
       }
       continue;
@@ -1290,21 +1332,21 @@ function assertProjectDefaultGroupCustomTypesAllowed(
     }
     const projectCompiled = (groups.get(projectTarget) as CustomGroup).compiled;
     const globalCompiled = globalTarget ? (inherited.groups.get(globalTarget) as CustomGroup).compiled : undefined;
-    let loosens: unknown;
+    let comparison: unknown;
     try {
-      loosens = typeDef.isLooseningGlobal(projectCompiled, globalCompiled, {
+      comparison = typeDef.compareConfigStrictness(projectCompiled, globalCompiled, {
         location,
         type: typeName,
-        projectTarget,
-        ...(globalTarget ? { globalTarget } : {}),
+        target: projectTarget,
+        ...(globalTarget ? { baselineTarget: globalTarget } : {}),
       });
     } catch (error) {
       invalid(location, error instanceof Error ? error.message : String(error));
     }
-    if (typeof loosens !== "boolean") {
-      invalid(location, `policy type ${JSON.stringify(typeName)}.isLooseningGlobal must return a boolean`);
+    if (!isValidStrictnessComparison(comparison)) {
+      invalid(location, `policy type ${JSON.stringify(typeName)}.compareConfigStrictness must return "stricter", "equal", "looser", or "incomparable"`);
     }
-    if (loosens && !allowLoosening) {
+    if (isComparisonLoosening(comparison) && !allowLoosening) {
       throw new ProjectPolicyLooseningError(
         `${location}: project defaultGroup ${JSON.stringify(defaultGroup)} loosens global policy for type ${JSON.stringify(typeName)}`,
       );
@@ -3708,8 +3750,8 @@ function detectProjectPolicyLoosening(
     projectDefinedCustomTypes.add(entry.type);
     const typeDef = registryTypes.get(entry.type);
     if (!typeDef) continue;
-    if (typeof typeDef.isLooseningGlobal !== "function") {
-      reasons.push(`custom policy type '${entry.type}' cannot be verified without isLooseningGlobal`);
+    if (typeof typeDef.compareConfigStrictness !== "function") {
+      reasons.push(`custom policy type '${entry.type}' cannot be verified without compareConfigStrictness`);
       continue;
     }
     let globalTarget: string | undefined;
@@ -3723,21 +3765,21 @@ function detectProjectPolicyLoosening(
       globalCompiled = (globalInherited.groups.get(typeDef.defaultTarget) as CustomGroup).compiled;
     }
     const location = `groups.${targetId}`;
-    let loosens: unknown;
+    let comparison: unknown;
     try {
-      loosens = typeDef.isLooseningGlobal((entry as CustomGroup).compiled, globalCompiled, {
+      comparison = typeDef.compareConfigStrictness((entry as CustomGroup).compiled, globalCompiled, {
         location,
         type: entry.type,
-        projectTarget: targetId,
-        ...(globalTarget ? { globalTarget } : {}),
+        target: targetId,
+        ...(globalTarget ? { baselineTarget: globalTarget } : {}),
       });
     } catch (error) {
       invalid(location, error instanceof Error ? error.message : String(error));
     }
-    if (typeof loosens !== "boolean") {
-      invalid(location, `policy type ${JSON.stringify(entry.type)}.isLooseningGlobal must return a boolean`);
+    if (!isValidStrictnessComparison(comparison)) {
+      invalid(location, `policy type ${JSON.stringify(entry.type)}.compareConfigStrictness must return "stricter", "equal", "looser", or "incomparable"`);
     }
-    if (loosens) {
+    if (isComparisonLoosening(comparison)) {
       reasons.push(`custom type "${entry.type}" in "${targetId}" loosens global policy`);
     }
   }
@@ -3765,13 +3807,13 @@ function detectProjectPolicyLoosening(
     if (BUILTIN_POLICY_TYPES.has(typeName)) continue;
     const globalTarget = resolveGlobalType(globalDefaultGroup, typeName, typeDef);
     const projectTarget = resolveProjectType(projectDefaultGroup, typeName, typeDef);
-    if (typeof typeDef.isLooseningGlobal !== "function") {
+    if (typeof typeDef.compareConfigStrictness !== "function") {
       if (projectDefinedCustomTypes.has(typeName)) continue;
       if (
         projectTarget !== globalTarget ||
         (projectTarget !== undefined && projectDefaultGroup !== globalDefaultGroup)
       ) {
-        reasons.push(`custom policy type '${typeName}' cannot be verified without isLooseningGlobal`);
+        reasons.push(`custom policy type '${typeName}' cannot be verified without compareConfigStrictness`);
       }
       continue;
     }
@@ -3785,21 +3827,21 @@ function detectProjectPolicyLoosening(
     const projectCompiled = (groups.get(projectTarget) as CustomGroup).compiled;
     const globalCompiled = globalTarget ? (globalInherited.groups.get(globalTarget) as CustomGroup).compiled : undefined;
     const location = "config.defaultGroup";
-    let loosens: unknown;
+    let comparison: unknown;
     try {
-      loosens = typeDef.isLooseningGlobal(projectCompiled, globalCompiled, {
+      comparison = typeDef.compareConfigStrictness(projectCompiled, globalCompiled, {
         location,
         type: typeName,
-        projectTarget,
-        ...(globalTarget ? { globalTarget } : {}),
+        target: projectTarget,
+        ...(globalTarget ? { baselineTarget: globalTarget } : {}),
       });
     } catch (error) {
       invalid(location, error instanceof Error ? error.message : String(error));
     }
-    if (typeof loosens !== "boolean") {
-      invalid(location, `policy type ${JSON.stringify(typeName)}.isLooseningGlobal must return a boolean`);
+    if (!isValidStrictnessComparison(comparison)) {
+      invalid(location, `policy type ${JSON.stringify(typeName)}.compareConfigStrictness must return "stricter", "equal", "looser", or "incomparable"`);
     }
-    if (loosens) {
+    if (isComparisonLoosening(comparison)) {
       reasons.push(`defaultGroup "${project.defaultGroup}" loosens global policy for type "${typeName}"`);
     }
   }

@@ -381,27 +381,47 @@ export function validateAiReviewerConfig(
   });
 }
 
-export function isAiReviewerLooseningGlobal(
-  projectConfig: AiReviewerConfig,
-  globalConfig: AiReviewerConfig | undefined,
-): boolean {
-  if (!globalConfig) return true;
-  if (projectConfig.model !== globalConfig.model) return true;
-  if (projectConfig.modelType !== globalConfig.modelType) return true;
-  if (projectConfig.thinkingLevel !== globalConfig.thinkingLevel) return true;
-  if (projectConfig.failureMode === "fallback" && globalConfig.failureMode === "deny") return true;
-  if ((projectConfig.minConfidence ?? 0) < (globalConfig.minConfidence ?? 0)) return true;
-  if (projectConfig.maxContextTokens < globalConfig.maxContextTokens) return true;
-  if (projectConfig.maxContextBytes < globalConfig.maxContextBytes) return true;
-  if (projectConfig.failureMode === "fallback" || globalConfig.failureMode === "fallback") {
-    if (projectConfig.timeoutMs < globalConfig.timeoutMs) return true;
-    if (projectConfig.maxTokens < globalConfig.maxTokens) return true;
-    if (projectConfig.retries < globalConfig.retries) return true;
-    if (projectConfig.retryDelayMs > globalConfig.retryDelayMs) return true;
+export function compareAiReviewerConfigStrictness(
+  config: AiReviewerConfig,
+  baseline: AiReviewerConfig | undefined,
+): "stricter" | "equal" | "looser" | "incomparable" {
+  if (!baseline) return "incomparable";
+  if (
+    config.model !== baseline.model ||
+    config.modelType !== baseline.modelType ||
+    config.thinkingLevel !== baseline.thinkingLevel ||
+    config.auditFile !== baseline.auditFile
+  ) {
+    return "incomparable";
   }
-  if (!projectConfig.auditEnabled && globalConfig.auditEnabled) return true;
-  if (projectConfig.auditFile !== globalConfig.auditFile) return true;
-  return false;
+
+  let hasStricter = false;
+  let hasLooser = false;
+  const note = (cmp: number) => {
+    if (cmp > 0) hasStricter = true;
+    else if (cmp < 0) hasLooser = true;
+  };
+
+  if (config.failureMode !== baseline.failureMode) {
+    note(config.failureMode === "deny" ? 1 : -1);
+  }
+  note((config.minConfidence ?? 0) - (baseline.minConfidence ?? 0));
+  note(config.maxContextTokens - baseline.maxContextTokens);
+  note(config.maxContextBytes - baseline.maxContextBytes);
+  if (config.failureMode === "fallback" || baseline.failureMode === "fallback") {
+    note(config.timeoutMs - baseline.timeoutMs);
+    note(config.maxTokens - baseline.maxTokens);
+    note(config.retries - baseline.retries);
+    note(baseline.retryDelayMs - config.retryDelayMs);
+  }
+  if (config.auditEnabled !== baseline.auditEnabled) {
+    note(config.auditEnabled ? 1 : -1);
+  }
+
+  if (hasStricter && hasLooser) return "incomparable";
+  if (hasLooser) return "looser";
+  if (hasStricter) return "stricter";
+  return "equal";
 }
 
 // ---------------------------------------------------------------------------
@@ -2529,9 +2549,10 @@ export function createAiReviewer(
 
   return {
     name: "ai-reviewer",
+    isHuman: false,
     lastAuditPath: () => lastConfiguredAuditPath ?? defaultAiReviewerAuditPath(),
     validateConfig: validateAiReviewerConfig,
-    isLooseningGlobal: isAiReviewerLooseningGlobal,
+    compareConfigStrictness: compareAiReviewerConfigStrictness,
     async review(config, request, ctx): Promise<ReviewOutcome> {
       const started = now();
       const auditPath = config.auditFile ?? defaultAiReviewerAuditPath();

@@ -979,6 +979,7 @@ test("reviewer registration supports multiple reviewers per extension, snapshots
   registerReviewers([
     {
       name: "ext.rev1",
+       isHuman: true,
       validateConfig(cfg, ctx) {
         if (cfg.mode !== undefined && typeof cfg.mode !== "string") {
           throw new Error(`${ctx.location}.mode: expected string`);
@@ -989,22 +990,29 @@ test("reviewer registration supports multiple reviewers per extension, snapshots
     },
     {
       name: "ext.rev2",
+      isHuman: false,
       review: () => ({ decision: "allow" }),
     },
   ]);
   const snapshot = listReviewers();
   assert.deepEqual([...snapshot.keys()], ["ext.rev1", "ext.rev2"]);
   assert.ok(Object.isFrozen(snapshot.get("ext.rev1")));
+  assert.equal(snapshot.get("ext.rev1")?.isHuman, true);
+  assert.equal(snapshot.get("ext.rev2")?.isHuman, false);
+
+  // Must provide boolean isHuman.
+  assert.throws(() => registerReviewer({ name: "ext.missingHuman", review: () => ({ decision: "allow" }) }), /isHuman: expected a boolean/);
+  assert.throws(() => registerReviewer({ name: "ext.badHuman", isHuman: "yes", review: () => ({ decision: "allow" }) }), /isHuman: expected a boolean/);
 
   // Cannot redefine built-in or already-registered reviewers, or use reserved reviewer names (^ / $ / prototype).
-  assert.throws(() => registerReviewer({ name: "pi2.nvim", review: () => ({ decision: "allow" }) }), /cannot redefine reviewer/);
-  assert.throws(() => registerReviewer({ name: "ext.rev1", review: () => ({ decision: "allow" }) }), /cannot redefine reviewer/);
+  assert.throws(() => registerReviewer({ name: "pi2.nvim", isHuman: true, review: () => ({ decision: "allow" }) }), /cannot redefine reviewer/);
+  assert.throws(() => registerReviewer({ name: "ext.rev1", isHuman: true, review: () => ({ decision: "allow" }) }), /cannot redefine reviewer/);
   for (const reserved of ["^", "$", "__proto__", "constructor", "prototype"]) {
-    assert.throws(() => registerReviewer({ name: reserved, review: () => ({ decision: "allow" }) }), /reserved name/);
+    assert.throws(() => registerReviewer({ name: reserved, isHuman: true, review: () => ({ decision: "allow" }) }), /reserved name/);
   }
 
   // Reviewers occupy a separate namespace from targets (<group>.<type>, <type>, builtin actions, and reviewer chains).
-  registerReviewer({ name: "default.tool", review: () => ({ decision: "allow" }) });
+  registerReviewer({ name: "default.tool", isHuman: false, review: () => ({ decision: "allow" }) });
   registerType(createPrefixType("nvim"));
   registerGroup("pi2", { nvim: { "": "ask" } });
   registerType(createPrefixType("rev1"));
@@ -1037,16 +1045,18 @@ test("reviewerChains config schema, defaults, immutability, ^/$ composition, cyc
   registerReviewers([
     {
       name: "r1",
+      isHuman: true,
       validateConfig(cfg, ctx) {
         if (typeof cfg.tag !== "string") throw new Error(`${ctx.location}.tag: expected string`);
         return { tag: cfg.tag };
       },
-      isLooseningGlobal: (projectCfg, globalCfg) => !globalCfg || projectCfg.tag !== globalCfg.tag,
+      compareConfigStrictness: (cfg, baseline) => (!baseline ? "incomparable" : cfg.tag === baseline.tag ? "equal" : "incomparable"),
       review: () => ({ decision: "fallback" }),
     },
     {
       name: "r2",
-      isLooseningGlobal: (projectCfg, globalCfg) => !globalCfg || Boolean(projectCfg.loose),
+      isHuman: true,
+      compareConfigStrictness: (cfg, baseline) => (!baseline ? "incomparable" : Boolean(cfg.loose) ? "looser" : "equal"),
       review: () => ({ decision: "fallback" }),
     },
   ]);
@@ -1223,7 +1233,7 @@ test("reviewerChains config schema, defaults, immutability, ^/$ composition, cyc
   assert.throws(() => loadPolicy(dirs.project, false), /duplicate key "r2"/);
 });
 
-test("type and reviewer isLooseningGlobal APIs enforce strict fail-closed project rules and chain tie-breaks", () => {
+test("type and reviewer compareConfigStrictness APIs enforce strict fail-closed project rules and chain tie-breaks", () => {
   const seenTypeChecks = [];
   const seenReviewerChecks = [];
 
@@ -1235,7 +1245,7 @@ test("type and reviewer isLooseningGlobal APIs enforce strict fail-closed projec
         return { compiled: rules };
       },
       evaluate: () => [],
-      // Intentionally omits isLooseningGlobal.
+      // Intentionally omits compareConfigStrictness.
     },
     {
       name: "checkedType",
@@ -1244,9 +1254,11 @@ test("type and reviewer isLooseningGlobal APIs enforce strict fail-closed projec
         return { compiled: rules };
       },
       evaluate: () => [],
-      isLooseningGlobal(projectCompiled, globalCompiled, ctx) {
-        seenTypeChecks.push({ projectCompiled, globalCompiled, ctx });
-        return projectCompiled?.level > (globalCompiled?.level ?? 0);
+      compareConfigStrictness(compiled, baseline, ctx) {
+        seenTypeChecks.push({ compiled, baseline, ctx });
+        if (!baseline) return "incomparable";
+        if (compiled?.level > baseline.level) return "looser";
+        return compiled?.level < baseline.level ? "stricter" : "equal";
       },
     },
   ]);
@@ -1254,27 +1266,31 @@ test("type and reviewer isLooseningGlobal APIs enforce strict fail-closed projec
   registerReviewers([
     {
       name: "revNoCheck",
+      isHuman: true,
       review: () => ({ decision: "fallback" }),
-      // Intentionally omits isLooseningGlobal.
+      // Intentionally omits compareConfigStrictness.
     },
     {
       name: "revChecked",
+      isHuman: true,
       validateConfig: (cfg) => ({ threshold: cfg.threshold ?? 0.5 }),
-      isLooseningGlobal(projectCfg, globalCfg, ctx) {
-        seenReviewerChecks.push({ projectCfg, globalCfg, ctx });
-        if (!globalCfg) return true;
-        return projectCfg.threshold < globalCfg.threshold;
+      compareConfigStrictness(cfg, baseline, ctx) {
+        seenReviewerChecks.push({ cfg, baseline, ctx });
+        if (!baseline) return "incomparable";
+        if (cfg.threshold < baseline.threshold) return "looser";
+        return cfg.threshold > baseline.threshold ? "stricter" : "equal";
       },
       review: () => ({ decision: "fallback" }),
     },
     {
       name: "revExtra",
-      isLooseningGlobal: () => false,
+      isHuman: true,
+      compareConfigStrictness: () => "equal",
       review: () => ({ decision: "fallback" }),
     },
   ]);
 
-  // Type without isLooseningGlobal is ALWAYS rejected in project config, even when project loosening is trusted.
+  // Type without compareConfigStrictness is ALWAYS rejected in project config, even when project loosening is trusted.
   config("global", {
     defaultGroup: "g",
     groups: { g: { strictType: { level: 1 } } },
@@ -1284,10 +1300,10 @@ test("type and reviewer isLooseningGlobal APIs enforce strict fail-closed projec
     groups: { p: { strictType: { level: 0 } } },
   });
   saveTrustedProjectHashes(dirs.project, getProjectConfigHashes(dirs.project).hashes);
-  assert.throws(() => loadPolicy(dirs.project, true), /does not implement isLooseningGlobal/);
+  assert.throws(() => loadPolicy(dirs.project, true), /does not implement compareConfigStrictness/);
   removeTrustedProjectHashes(dirs.project);
 
-  // Type WITH isLooseningGlobal: tightening is allowed without loosening trust; loosening requires trusted hashes.
+  // Type WITH compareConfigStrictness: tightening is allowed without loosening trust; loosening requires trusted hashes.
   config("global", {
     defaultGroup: "g",
     groups: { g: { checkedType: { level: 2 } } },
@@ -1298,10 +1314,10 @@ test("type and reviewer isLooseningGlobal APIs enforce strict fail-closed projec
   });
   loadPolicy(dirs.project, true);
   assert.equal(seenTypeChecks.length, 1);
-  assert.deepEqual(seenTypeChecks[0].globalCompiled, { level: 2 });
-  assert.deepEqual(seenTypeChecks[0].projectCompiled, { level: 1 });
-  assert.equal(seenTypeChecks[0].ctx.globalTarget, "g.checkedType");
-  assert.equal(seenTypeChecks[0].ctx.projectTarget, "p.checkedType");
+  assert.deepEqual(seenTypeChecks[0].baseline, { level: 2 });
+  assert.deepEqual(seenTypeChecks[0].compiled, { level: 1 });
+  assert.equal(seenTypeChecks[0].ctx.baselineTarget, "g.checkedType");
+  assert.equal(seenTypeChecks[0].ctx.target, "p.checkedType");
 
   config("project", {
     defaultGroup: "p",
@@ -1448,12 +1464,12 @@ test("type and reviewer isLooseningGlobal APIs enforce strict fail-closed projec
 
 test("reviewerChains support ^ and $ chain composition in global and project configs", () => {
   registerReviewers([
-    { name: "p1", isLooseningGlobal: () => false, review: () => ({ decision: "fallback" }) },
-    { name: "p2", isLooseningGlobal: () => false, review: () => ({ decision: "fallback" }) },
-    { name: "mid1", isLooseningGlobal: () => false, review: () => ({ decision: "fallback" }) },
-    { name: "mid2", isLooseningGlobal: () => false, review: () => ({ decision: "fallback" }) },
-    { name: "a1", isLooseningGlobal: () => false, review: () => ({ decision: "fallback" }) },
-    { name: "a2", isLooseningGlobal: () => false, review: () => ({ decision: "fallback" }) },
+    { name: "p1", isHuman: false, compareConfigStrictness: () => "equal", review: () => ({ decision: "fallback" }) },
+    { name: "p2", isHuman: false, compareConfigStrictness: () => "equal", review: () => ({ decision: "fallback" }) },
+    { name: "mid1", isHuman: false, compareConfigStrictness: () => "equal", review: () => ({ decision: "fallback" }) },
+    { name: "mid2", isHuman: false, compareConfigStrictness: () => "equal", review: () => ({ decision: "fallback" }) },
+    { name: "a1", isHuman: false, compareConfigStrictness: () => "equal", review: () => ({ decision: "fallback" }) },
+    { name: "a2", isHuman: false, compareConfigStrictness: () => "equal", review: () => ({ decision: "fallback" }) },
   ]);
 
   config("global", {
@@ -1519,6 +1535,7 @@ test("reviewerChains preserve source declaration order for numeric reviewer name
     reviewers: [
       {
         name: "10",
+        isHuman: false,
         review() {
           invoked.push("10");
           return { decision: "deny", reason: "denied by 10" };
@@ -1526,6 +1543,7 @@ test("reviewerChains preserve source declaration order for numeric reviewer name
       },
       {
         name: "2",
+        isHuman: false,
         review() {
           invoked.push("2");
           return { decision: "allow" };
@@ -1603,6 +1621,7 @@ test("reviewer runtime separates review from ask, chains fallbacks, approves onc
     reviewers: [
       {
         name: "audit.allowOnce",
+        isHuman: false,
         review(cfg, req) {
           calls.push({ reviewer: "audit.allowOnce", cfg, req });
           if (req.kind === "tool" && req.tool === "once_tool") return { decision: "allow" };
@@ -1614,6 +1633,7 @@ test("reviewer runtime separates review from ask, chains fallbacks, approves onc
       },
       {
         name: "audit.second",
+        isHuman: false,
         review(cfg, req) {
           calls.push({ reviewer: "audit.second", cfg, req });
           if (req.kind === "tool" && req.tool === "second_tool") return { decision: "allow" };
@@ -1623,6 +1643,7 @@ test("reviewer runtime separates review from ask, chains fallbacks, approves onc
       },
       {
         name: "audit.toSandbox",
+        isHuman: false,
         review(_cfg, req) {
           calls.push({ reviewer: "audit.toSandbox", req });
           return { decision: "fallback" };
@@ -1771,6 +1792,7 @@ test("reviewer context, request metadata, fallback reason propagation, and termi
   registerReviewers([
     {
       name: "model.first",
+      isHuman: false,
       review(_cfg, req, ctx) {
         captured.push({ reviewer: "model.first", req, ctx });
         ctx.ui?.setWidget?.("model-review", ["reviewing"]);
@@ -1795,6 +1817,7 @@ test("reviewer context, request metadata, fallback reason propagation, and termi
     },
     {
       name: "model.second",
+      isHuman: false,
       review(_cfg, req, ctx) {
         captured.push({ reviewer: "model.second", req, ctx });
         return { decision: "fallback" };
@@ -1981,7 +2004,8 @@ test("reviewer context, request metadata, fallback reason propagation, and termi
 test("sandbox delegation through a custom type rejects bare reviewer names and supports reviewer chains", () => {
   registerReviewer({
     name: "net.rev",
-    isLooseningGlobal: () => false,
+    isHuman: false,
+    compareConfigStrictness: () => "equal",
     review: () => ({ decision: "allow" }),
   });
   registerType({
@@ -2086,7 +2110,8 @@ test("late reviewer registration restores both policy enforcement and review() r
     extensionId: "late-ext",
     reviewers: [{
       name: "late.rev",
-      isLooseningGlobal: () => false,
+      isHuman: false,
+      compareConfigStrictness: () => "equal",
       review: () => ({ decision: "allow", reason: "late ok" }),
     }],
   });
@@ -2101,7 +2126,8 @@ test("in-flight reviewer cancellation and operator shell state revocation fail c
   let reviewerStarted = new Promise((r) => { notifyStarted = r; });
   registerReviewer({
     name: "slow.rev",
-    isLooseningGlobal: () => false,
+    isHuman: false,
+    compareConfigStrictness: () => "equal",
     review: () => new Promise((resolve) => {
       resolvePending = () => resolve({ decision: "allow", reason: "late allow" });
       notifyStarted();
@@ -2175,7 +2201,8 @@ test("public review() without caller signal denies stale allow on session_shutdo
   let reviewerStarted = new Promise((r) => { notifyStarted = r; });
   registerReviewer({
     name: "slow.public.rev",
-    isLooseningGlobal: () => false,
+    isHuman: false,
+    compareConfigStrictness: () => "equal",
     review: () => new Promise((resolve) => {
       resolvePending = () => resolve({ decision: "allow", reason: "stale allow" });
       notifyStarted();
@@ -2269,7 +2296,7 @@ test("bare <type> routes back to referencing group while <group>.<type> routes t
         .filter(([prefix]) => prefix === "" || value.startsWith(prefix))
         .map(([prefix, target]) => ({ target, specificity: prefix === "" ? [2] : [1, -prefix.length] }));
     },
-    isLooseningGlobal: () => false,
+    compareConfigStrictness: () => "equal",
   });
   config("global", {
     defaultGroup: "global",
@@ -2375,6 +2402,7 @@ test("omitted project <type> routes to global <type>, while declared project too
 test("userShell defaults to referencing group's sandbox when omitted and supports review, reviewers, and routing", () => {
   registerReviewer({
     name: "shell-rev",
+    isHuman: false,
     review: () => ({ decision: "allow" }),
   });
 
@@ -2492,7 +2520,7 @@ test("userShell defaults to referencing group's sandbox when omitted and support
 });
 
 test("sandbox rejects routing to tool, userShell, <group>.tool, and <group>.userShell directly and indirectly", () => {
-  registerType({ ...createPrefixType("sbBridge"), isLooseningGlobal: () => false });
+  registerType({ ...createPrefixType("sbBridge"), compareConfigStrictness: () => "equal" });
 
   // Direct sandbox -> bare tool / userShell and explicit <group>.tool / <group>.userShell (both shorthand and resource map).
   for (const [target, expected] of [
@@ -2543,8 +2571,9 @@ test("sandboxTarget preserves project referencingGroup when handing off inherite
     evaluate(compiled) {
       return [{ target: compiled.target, specificity: [0] }];
     },
-    isLooseningGlobal(projectCompiled, globalCompiled) {
-      return projectCompiled.target === "allow" && globalCompiled?.target === "deny";
+    compareConfigStrictness(compiled, baseline) {
+      if (compiled.target === "allow" && baseline?.target === "deny") return "looser";
+      return compiled.target === baseline?.target ? "equal" : "stricter";
     },
   });
   config("global", {
@@ -2572,7 +2601,7 @@ test("sandboxTarget preserves project referencingGroup when handing off inherite
 });
 
 test("cycle validation detects cross-group bare-type cycles matching runtime routing", () => {
-  registerType({ ...createPrefixType("gate"), isLooseningGlobal: () => false });
+  registerType({ ...createPrefixType("gate"), compareConfigStrictness: () => "equal" });
 
   // Global cross-group bare-type cycle: g.sandbox -> h.gate -> bare "sandbox" (resolves to g.sandbox).
   config("global", {
@@ -2608,7 +2637,7 @@ test("cycle validation detects cross-group bare-type cycles matching runtime rou
 test("userShell can route to bare and explicit custom policy types while rejecting transitive tool routes", () => {
   const makeCmdFilterType = (name) => ({
     name,
-    isLooseningGlobal: () => false,
+    compareConfigStrictness: () => "equal",
     validateRules(rules, ctx) {
       const entries = Object.entries(rules);
       const refs = [];
@@ -2760,7 +2789,8 @@ test("user_bash routes through custom policy type to allow, deny, review, sandbo
   const reviewerCalls = [];
   registerReviewer({
     name: "shell.rev",
-    isLooseningGlobal: () => false,
+    isHuman: false,
+    compareConfigStrictness: () => "equal",
     review(_cfg, request) {
       reviewerCalls.push(request);
       return { decision: "allow", reason: "approved by shell.rev" };
@@ -2866,9 +2896,9 @@ test("user_bash routes through custom policy type to allow, deny, review, sandbo
 test("omitted defaultGroup selects the first declared group and still enforces project loosening checks", () => {
   registerType({
     ...createPrefixType("guarded"),
-    isLooseningGlobal: (projectCompiled, globalCompiled) => {
-      if (!globalCompiled) return false;
-      return !projectCompiled.some(([k, v]) => k === "secret" && v === "deny");
+    compareConfigStrictness: (compiled, baseline) => {
+      if (!baseline) return "equal";
+      return !compiled.some(([k, v]) => k === "secret" && v === "deny") ? "looser" : "equal";
     },
   });
 
@@ -2931,7 +2961,8 @@ test("omitted defaultGroup selects the first declared group and still enforces p
 test("universal fallback key targeting same-type <group>.<type> behaves like inline rules", () => {
   registerReviewer({
     name: "fb.rev",
-    isLooseningGlobal: () => false,
+    isHuman: false,
+    compareConfigStrictness: () => "equal",
     review: () => ({ decision: "fallback" }),
   });
 
@@ -3015,7 +3046,7 @@ test("sandbox non-filesystem custom type returning denyWrite fails closed with P
     evaluate(compiled) {
       return [{ target: compiled.action, specificity: [0] }];
     },
-    isLooseningGlobal: () => false,
+    compareConfigStrictness: () => "equal",
   });
 
   config("global", {
@@ -3045,7 +3076,7 @@ test("different custom routes on userShell and sandbox.network fail closed in lo
     evaluate(compiled) {
       return [{ target: compiled.action, specificity: [0] }];
     },
-    isLooseningGlobal: () => false,
+    compareConfigStrictness: () => "equal",
   });
 
   config("global", {
@@ -3117,6 +3148,7 @@ test("different custom routes on userShell and sandbox.network fail closed in lo
 test("evaluateTarget on explicit sandbox preserves referencingGroup namespace even when project config is present", () => {
   registerReviewer({
     name: "alt-rev",
+    isHuman: false,
     validateConfig() { return {}; },
     async review() { return { decision: "allow" }; },
   });
@@ -3201,7 +3233,7 @@ test("detectProjectPolicyLoosening traverses declared custom-type references to 
       if (compiled.onlyHost && input?.value !== compiled.onlyHost) return [];
       return [{ target: "restricted.sandbox", specificity: [0] }];
     },
-    isLooseningGlobal: () => false,
+    compareConfigStrictness: () => "equal",
   });
 
   config("global", {
@@ -3294,7 +3326,7 @@ test("detectProjectPolicyLoosening requires preserving the guarded custom route 
       if (input?.value !== compiled.onlyHost) return [];
       return [{ target: compiled.target, specificity: [0] }];
     },
-    isLooseningGlobal: () => false,
+    compareConfigStrictness: () => "equal",
   });
 
   config("global", {
@@ -3364,7 +3396,7 @@ test("detectProjectPolicyLoosening resolves bare custom types in the baseline gl
       if (compiled.onlyHost && input?.value !== compiled.onlyHost) return [];
       return [{ target: compiled.target, specificity: [0] }];
     },
-    isLooseningGlobal: () => false,
+    compareConfigStrictness: () => "equal",
   });
 
   config("global", {
@@ -3433,7 +3465,7 @@ test("detectProjectPolicyLoosening catches superseding project rule alongside pr
       }
       return [];
     },
-    isLooseningGlobal: () => false,
+    compareConfigStrictness: () => "equal",
   });
 
   // Case 1: global has { "": "Gate", "*.example.com": "allow" }, restricted denies *.example.com.
@@ -3555,7 +3587,7 @@ test("clamped explicit sandbox evaluation resolves global baseline in global nam
     evaluate() {
       return [{ target: "deny", specificity: [0] }];
     },
-    isLooseningGlobal: () => false,
+    compareConfigStrictness: () => "equal",
   });
 
   config("global", {
@@ -3600,7 +3632,7 @@ test("detectProjectPolicyLoosening catches superseding rules over custom termina
       }
       return [{ target: "allow", specificity: [0] }];
     },
-    isLooseningGlobal: () => false,
+    compareConfigStrictness: () => "equal",
   });
   registerType({
     name: "SocksGate",
@@ -3613,7 +3645,7 @@ test("detectProjectPolicyLoosening catches superseding rules over custom termina
       }
       return [{ target: "allow", specificity: [0] }];
     },
-    isLooseningGlobal: () => false,
+    compareConfigStrictness: () => "equal",
   });
 
   // Exact R9 P1-1 reproduction on network: Gate has no references and returns terminal deny for special.example.com.
@@ -3779,6 +3811,7 @@ test("detectProjectPolicyLoosening catches superseding rules over custom termina
 test("defaultSandbox and sandboxTarget preserve valid global referencingGroup when clamped", () => {
   registerReviewer({
     name: "rejector",
+    isHuman: false,
     validateConfig() { return {}; },
     async review() { return { decision: "deny", reason: "rejected" }; },
   });
@@ -3822,6 +3855,7 @@ test("defaultSandbox and sandboxTarget preserve valid global referencingGroup wh
 test("reviewer-chain-only registered group stays in global namespace without global config", () => {
   registerReviewer({
     name: "chainsOnlyRejector",
+    isHuman: false,
     validateConfig() { return {}; },
     async review() { return { decision: "deny", reason: "rejected" }; },
   });
@@ -3871,7 +3905,7 @@ test("custom-route preservation catches specificity loss against inherited sandb
       }
       return [{ target: "allow", specificity: [0] }];
     },
-    isLooseningGlobal: () => false,
+    compareConfigStrictness: () => "equal",
   });
   registerType({
     name: "SocksGate",
@@ -3884,7 +3918,7 @@ test("custom-route preservation catches specificity loss against inherited sandb
       }
       return [{ target: "allow", specificity: [0] }];
     },
-    isLooseningGlobal: () => false,
+    compareConfigStrictness: () => "equal",
   });
 
   // Network reproduction: g routes *.example.com -> Gate and "" -> h.sandbox; h allows *.example.com.
@@ -4038,7 +4072,7 @@ test("evaluateTarget clamps inherited tool, userShell, and custom targets agains
     evaluate(compiled) {
       return [{ target: compiled.action, specificity: [0] }];
     },
-    isLooseningGlobal: () => false,
+    compareConfigStrictness: () => "equal",
   });
 
   config("global", {
@@ -4094,12 +4128,14 @@ test("evaluateTarget clamps inherited tool, userShell, and custom targets agains
 test("evaluate clamps default custom-type results against globalPolicy including looser reviewer chains and absent project entry", () => {
   registerReviewer({
     name: "gateRev",
+    isHuman: false,
     validateConfig(cfg) {
       return { level: cfg.level ?? 1 };
     },
-    isLooseningGlobal(projectCfg, globalCfg) {
-      if (!globalCfg) return true;
-      return projectCfg.level > globalCfg.level;
+    compareConfigStrictness(cfg, baseline) {
+      if (!baseline) return "incomparable";
+      if (cfg.level > baseline.level) return "looser";
+      return cfg.level < baseline.level ? "stricter" : "equal";
     },
     review: () => ({ decision: "fallback" }),
   });
@@ -4113,8 +4149,8 @@ test("evaluate clamps default custom-type results against globalPolicy including
     evaluate(compiled) {
       return [{ target: compiled.target, specificity: [0] }];
     },
-    isLooseningGlobal(projectCompiled, globalCompiled) {
-      return projectCompiled?.target !== globalCompiled?.target;
+    compareConfigStrictness(compiled, baseline) {
+      return compiled?.target !== baseline?.target ? "incomparable" : "equal";
     },
   });
 
@@ -4161,7 +4197,7 @@ test("evaluate clamps default custom-type results against globalPolicy including
     evaluate(compiled) {
       return compiled.action ? [{ target: compiled.action, specificity: [0] }] : [];
     },
-    isLooseningGlobal: () => false,
+    compareConfigStrictness: () => "equal",
   });
 
   config("global", {
@@ -4206,7 +4242,7 @@ test("evaluate clamps default custom-type results against globalPolicy including
   assert.equal(loadPolicy(dirs.project, true, { allowProjectLoosening: true }).evaluate("Gate", {})?.target, "ask");
 });
 
-test("trust refresh fails closed when switching defaultGroup for custom policy types without isLooseningGlobal", () => {
+test("trust refresh fails closed when switching defaultGroup for custom policy types without compareConfigStrictness", () => {
   registerType({
     name: "OpaqueGate",
     terminalActions: ["allow", "deny", "ask"],
@@ -4216,7 +4252,7 @@ test("trust refresh fails closed when switching defaultGroup for custom policy t
     evaluate(compiled) {
       return [{ target: compiled.action, specificity: [0] }];
     },
-    // Intentionally omits isLooseningGlobal.
+    // Intentionally omits compareConfigStrictness.
   });
 
   config("global", {
@@ -4256,16 +4292,16 @@ test("trust refresh fails closed when switching defaultGroup for custom policy t
   assert.equal(kept.hashUpdated, true);
   const trustedAfterKeep = getTrustedProjectHashes(dirs.project);
 
-  // Switching defaultGroup to "alt" changes OpaqueGate from deny to allow without isLooseningGlobal -> fail closed.
+  // Switching defaultGroup to "alt" changes OpaqueGate from deny to allow without compareConfigStrictness -> fail closed.
   config("project", { defaultGroup: "alt" });
   const switched = inspectProjectPolicyLoosening(dirs.project, true);
   assert.equal(switched.status, "prompt_required");
   assert.notEqual(switched.hashUpdated, true);
-  assert.ok(switched.reasons.some((r) => r.includes("OpaqueGate") && r.includes("isLooseningGlobal")));
+  assert.ok(switched.reasons.some((r) => r.includes("OpaqueGate") && r.includes("compareConfigStrictness")));
   assert.deepEqual(getTrustedProjectHashes(dirs.project), trustedAfterKeep);
   assert.throws(
     () => loadPolicy(dirs.project, true, { allowProjectLoosening: false }),
-    (err) => err instanceof ProjectPolicyLooseningError && /does not implement isLooseningGlobal/.test(err.message),
+    (err) => err instanceof ProjectPolicyLooseningError && /does not implement compareConfigStrictness/.test(err.message),
   );
   // Explicit approval still allows loading the switched defaultGroup.
   assert.equal(loadPolicy(dirs.project, true, { allowProjectLoosening: true }).evaluate("OpaqueGate", {})?.target, "allow");
@@ -4278,7 +4314,7 @@ test("trust refresh fails closed when switching defaultGroup for custom policy t
   assert.deepEqual(getTrustedProjectHashes(dirs.project), trustedAfterKeep);
   assert.throws(
     () => loadPolicy(dirs.project, true, { allowProjectLoosening: false }),
-    (err) => err instanceof ProjectPolicyLooseningError && /does not implement isLooseningGlobal/.test(err.message),
+    (err) => err instanceof ProjectPolicyLooseningError && /does not implement compareConfigStrictness/.test(err.message),
   );
 
   // Switching defaultGroup to a project-owned group while global defines OpaqueGate fails closed (bare refs could differ).
@@ -4292,7 +4328,7 @@ test("trust refresh fails closed when switching defaultGroup for custom policy t
   assert.deepEqual(getTrustedProjectHashes(dirs.project), trustedAfterKeep);
   assert.throws(
     () => loadPolicy(dirs.project, true, { allowProjectLoosening: false }),
-    (err) => err instanceof ProjectPolicyLooseningError && /does not implement isLooseningGlobal/.test(err.message),
+    (err) => err instanceof ProjectPolicyLooseningError && /does not implement compareConfigStrictness/.test(err.message),
   );
 
   // When neither global nor project configures OpaqueGate, unrelated project changes are NOT flagged.
@@ -4318,7 +4354,7 @@ test("custom-routed operator shells preserve project sandbox tightening in userS
     evaluate(compiled) {
       return [{ target: compiled.target, specificity: [0] }];
     },
-    isLooseningGlobal: () => false,
+    compareConfigStrictness: () => "equal",
   });
 
   config("global", {
@@ -4429,7 +4465,7 @@ test("custom-route descendants directly reachable in project are not exempted fr
       }
       return [{ target: compiled.target, specificity: [0] }];
     },
-    isLooseningGlobal: () => false,
+    compareConfigStrictness: () => "equal",
   });
   registerType({
     name: "SocksGate",
@@ -4442,7 +4478,7 @@ test("custom-route descendants directly reachable in project are not exempted fr
       }
       return [{ target: compiled.target, specificity: [0] }];
     },
-    isLooseningGlobal: () => false,
+    compareConfigStrictness: () => "equal",
   });
 
   // Network: Gate returns deny for special.example.com and h.sandbox otherwise; h.sandbox allows *.example.com.
@@ -4599,11 +4635,12 @@ test("registerType rejects custom terminal actions and supports built-in allowRe
     evaluate(compiled) {
       return compiled.actions.map((action) => ({ target: action, specificity: [0] }));
     },
-    isLooseningGlobal(projectCompiled, globalCompiled) {
-      if (!globalCompiled) return true;
-      const projRank = Math.min(...projectCompiled.actions.map(rank));
-      const globRank = Math.min(...globalCompiled.actions.map(rank));
-      return projRank > globRank;
+    compareConfigStrictness(compiled, baseline) {
+      if (!baseline) return "incomparable";
+      const projRank = Math.min(...compiled.actions.map(rank));
+      const globRank = Math.min(...baseline.actions.map(rank));
+      if (projRank > globRank) return "looser";
+      return projRank < globRank ? "stricter" : "equal";
     },
   });
 
@@ -4692,7 +4729,7 @@ test("registerType rejects custom terminal actions and supports built-in allowRe
   assert.equal(loadPolicy(dirs.project, false).evaluate("AccessMode", {})?.target, "denyWrite");
   assert.equal(loadPolicy(dirs.project, true, { allowProjectLoosening: true }).evaluate("AccessMode", {})?.target, "allowRead");
 
-  // Runtime clamping also clamps denyWrite/allowRead against a stricter global deny even if isLooseningGlobal returns false.
+  // Runtime clamping also clamps denyWrite/allowRead against a stricter global deny even if compareConfigStrictness returns false.
   registerType({
     name: "ClampedAccess",
     terminalActions: ["allow", "deny", "ask", "allowRead", "denyWrite"],
@@ -4702,7 +4739,7 @@ test("registerType rejects custom terminal actions and supports built-in allowRe
     evaluate(compiled) {
       return [{ target: compiled.action, specificity: [0] }];
     },
-    isLooseningGlobal: () => false,
+    compareConfigStrictness: () => "equal",
   });
   config("global", {
     defaultGroup: "g",
@@ -4734,9 +4771,12 @@ test("valid late registrations succeed after startup global-only fallback on una
     evaluate(compiled) {
       return [{ target: compiled.mode, specificity: [0] }];
     },
-    isLooseningGlobal(projectCompiled, globalCompiled) {
-      if (!globalCompiled) return true;
-      return rank(projectCompiled.mode) > rank(globalCompiled.mode);
+    compareConfigStrictness(compiled, baseline) {
+      if (!baseline) return "incomparable";
+      const r1 = rank(compiled.mode);
+      const r2 = rank(baseline.mode);
+      if (r1 > r2) return "looser";
+      return r1 < r2 ? "stricter" : "equal";
     },
   });
 
@@ -4837,7 +4877,7 @@ test("empty project config preserves inherited custom-routed userShell sandbox c
     evaluate(compiled) {
       return [{ target: compiled.target, specificity: [0] }];
     },
-    isLooseningGlobal: () => false,
+    compareConfigStrictness: () => "equal",
   });
 
   config("global", {
@@ -4892,7 +4932,7 @@ test("registerGroup, registerGroups, and registerType reject reserved denyWrite 
   assert.equal(policy.defaultGroup, "default");
 });
 
-test("non-boolean isLooseningGlobal return value fails closed during inspection without refreshing trust", () => {
+test("invalid compareConfigStrictness return value fails closed during inspection without refreshing trust", () => {
   registerType({
     name: "probe",
     terminalActions: ["allow", "deny", "ask"],
@@ -4902,7 +4942,7 @@ test("non-boolean isLooseningGlobal return value fails closed during inspection 
     evaluate(compiled) {
       return [{ target: compiled.action, specificity: [0] }];
     },
-    isLooseningGlobal() {
+    compareConfigStrictness() {
       return undefined;
     },
   });
@@ -4928,23 +4968,23 @@ test("non-boolean isLooseningGlobal return value fails closed during inspection 
   const trustedBefore = getTrustedProjectHashes(dirs.project);
   assert.ok(trustedBefore);
 
-  // Switching defaultGroup to "alt" invokes probe.isLooseningGlobal -> undefined must NOT refresh trust or allow loading.
+  // Switching defaultGroup to "alt" invokes probe.compareConfigStrictness -> undefined must NOT refresh trust or allow loading.
   config("project", { defaultGroup: "alt" });
   assert.throws(
     () => inspectProjectPolicyLoosening(dirs.project, true),
-    /policy type "probe"\.isLooseningGlobal must return a boolean/,
+    /policy type "probe"\.compareConfigStrictness must return "stricter", "equal", "looser", or "incomparable"/,
   );
   assert.deepEqual(getTrustedProjectHashes(dirs.project), trustedBefore);
   assert.throws(
     () => loadPolicy(dirs.project, true, { allowProjectLoosening: false }),
-    /policy type "probe"\.isLooseningGlobal must return a boolean/,
+    /policy type "probe"\.compareConfigStrictness must return "stricter", "equal", "looser", or "incomparable"/,
   );
   assert.throws(
     () => loadPolicy(dirs.project, true, { allowProjectLoosening: true }),
-    /policy type "probe"\.isLooseningGlobal must return a boolean/,
+    /policy type "probe"\.compareConfigStrictness must return "stricter", "equal", "looser", or "incomparable"/,
   );
 
-  // Defining probe in a project group also fails closed on non-boolean isLooseningGlobal.
+  // Defining probe in a project group also fails closed on invalid compareConfigStrictness.
   config("project", {
     defaultGroup: "p",
     groups: {
@@ -4955,7 +4995,180 @@ test("non-boolean isLooseningGlobal return value fails closed during inspection 
   });
   assert.throws(
     () => inspectProjectPolicyLoosening(dirs.project, true),
-    /policy type "probe"\.isLooseningGlobal must return a boolean/,
+    /policy type "probe"\.compareConfigStrictness must return "stricter", "equal", "looser", or "incomparable"/,
   );
   assert.deepEqual(getTrustedProjectHashes(dirs.project), trustedBefore);
+});
+
+test("reviewer chain loosening treats non-human chains as looser than human-only chains", () => {
+  registerReviewers([
+    {
+      name: "human.a",
+      isHuman: true,
+      review: () => ({ decision: "fallback" }),
+      // Intentionally omits compareConfigStrictness to verify human-only beats non-human without needing it,
+      // while still failing closed against another human-only chain.
+    },
+    {
+      name: "human.b",
+      isHuman: true,
+      compareConfigStrictness: () => "equal",
+      review: () => ({ decision: "fallback" }),
+    },
+    {
+      name: "bot.a",
+      isHuman: false,
+      validateConfig: (cfg) => ({ threshold: cfg.threshold ?? 0.5 }),
+      compareConfigStrictness: (p, g) => (!g ? "incomparable" : p.threshold < g.threshold ? "looser" : p.threshold > g.threshold ? "stricter" : "equal"),
+      review: () => ({ decision: "fallback" }),
+    },
+    {
+      name: "bot.b",
+      isHuman: false,
+      compareConfigStrictness: () => "equal",
+      review: () => ({ decision: "fallback" }),
+    },
+  ]);
+
+  // 1. Global chain with non-human reviewer (ai-reviewer or custom bot) vs human-only project chains:
+  //    human-only project chains are ALWAYS stricter (not loosening), regardless of reviewer count/names/compareConfigStrictness.
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        reviewerChains: {
+          review: { "ai-reviewer": { model: "openai/gpt-5", failureMode: "deny" }, "pi2.nvim": {} },
+          aiChain: { "ai-reviewer": { model: "openai/gpt-5", failureMode: "deny" }, "pi2.nvim": {} },
+          botChain: { "bot.a": { threshold: 0.7 }, "pi2.nvim": {} },
+          humanGlobal: { "pi2.nvim": {} },
+          humanPair: { "human.b": {}, "pi2.nvim": {} },
+          emptyGlobal: {},
+        },
+        tool: {
+          bareReviewAiToPi2: "review",
+          aiToPi2: "aiChain",
+          aiToEmpty: "aiChain",
+          aiToCustomHuman: "aiChain",
+          botToHuman: "botChain",
+          botToSameBotTight: "botChain",
+          botToSameBotLoose: "botChain",
+          botToOtherBot: "botChain",
+          humanToAi: "humanGlobal",
+          humanToBot: "humanGlobal",
+          humanToMixed: "humanGlobal",
+          emptyToAi: "emptyGlobal",
+          humanPairToDifferentHuman: "humanPair",
+          humanPairToSameHuman: "humanPair",
+        },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        reviewerChains: {
+          review: { "pi2.nvim": {} },
+          pEmpty: {},
+          pHumanNoCheck: { "human.a": {} },
+          pHumanSame: { "human.b": {}, "pi2.nvim": {} },
+          pHumanDiff: { "pi2.nvim": {} },
+          pBotTight: { "bot.a": { threshold: 0.9 }, "pi2.nvim": {} },
+          pBotLoose: { "bot.a": { threshold: 0.4 }, "pi2.nvim": {} },
+          pBotOther: { "bot.b": {}, "pi2.nvim": {} },
+          pAi: { "ai-reviewer": { model: "openai/gpt-5", failureMode: "deny" } },
+          pMixed: { "pi2.nvim": {}, "bot.b": {} },
+        },
+        tool: {
+          "": "g.tool",
+          aiToPi2: "review",
+          aiToEmpty: "pEmpty",
+          aiToCustomHuman: "pHumanNoCheck",
+          botToHuman: "pHumanNoCheck",
+          botToSameBotTight: "pBotTight",
+          botToSameBotLoose: "pBotLoose",
+          botToOtherBot: "pBotOther",
+          humanToAi: "pAi",
+          humanToBot: "pBotTight",
+          humanToMixed: "pMixed",
+          emptyToAi: "pAi",
+          humanPairToDifferentHuman: "pHumanDiff",
+          humanPairToSameHuman: "pHumanSame",
+        },
+      },
+    },
+  });
+
+  const strict = loadPolicy(dirs.project, true);
+  // Human-only project chains beat global chains containing ai-reviewer or custom non-human reviewer.
+  assert.equal(strict("bareReviewAiToPi2", {}), "p.review");
+  assert.equal(strict("aiToPi2", {}), "p.review");
+  assert.equal(strict("aiToEmpty", {}), "p.pEmpty");
+  assert.equal(strict("aiToCustomHuman", {}), "p.pHumanNoCheck");
+  assert.equal(strict("botToHuman", {}), "p.pHumanNoCheck");
+
+  // Both chains contain non-human reviewers: existing conventions still apply.
+  assert.equal(strict("botToSameBotTight", {}), "p.pBotTight");
+  assert.equal(strict("botToSameBotLoose", {}), "g.botChain");
+  assert.equal(strict("botToOtherBot", {}), "g.botChain");
+
+  // Non-human project chains always loosen human-only global chains (including empty chain {}).
+  assert.equal(strict("humanToAi", {}), "g.humanGlobal");
+  assert.equal(strict("humanToBot", {}), "g.humanGlobal");
+  assert.equal(strict("humanToMixed", {}), "g.humanGlobal");
+  assert.equal(strict("emptyToAi", {}), "g.emptyGlobal");
+
+  // Both chains are human-only: existing conventions still apply.
+  assert.equal(strict("humanPairToDifferentHuman", {}), "g.humanPair");
+  assert.equal(strict("humanPairToSameHuman", {}), "p.pHumanSame");
+
+  // 2. inspectProjectPolicyLoosening reports non-loosening when project replaces global ai-reviewer chain
+  //    with a human-only chain, and reports loosening in the reverse direction.
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        reviewerChains: {
+          review: { "ai-reviewer": { model: "openai/gpt-5", failureMode: "deny" }, "pi2.nvim": {} },
+        },
+        tool: { read: "review" },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        reviewerChains: {
+          review: { "pi2.nvim": {} },
+        },
+        tool: { read: "review" },
+      },
+    },
+  });
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "not_loosening");
+
+  config("global", {
+    defaultGroup: "g",
+    groups: {
+      g: {
+        reviewerChains: {
+          review: { "pi2.nvim": {} },
+        },
+        tool: { read: "review" },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "p",
+    groups: {
+      p: {
+        reviewerChains: {
+          review: { "ai-reviewer": { model: "openai/gpt-5", failureMode: "deny" }, "pi2.nvim": {} },
+        },
+        tool: { read: "review" },
+      },
+    },
+  });
+  assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "prompt_required");
 });

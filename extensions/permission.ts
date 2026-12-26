@@ -1431,6 +1431,7 @@ const aiReviewer = createAiReviewer(aiReviewerWidget, {
 
 const pi2NvimReviewer: ReviewerDefinition<Record<string, unknown>> = {
   name: "pi2.nvim",
+  isHuman: true,
   async review(_config, request, ctx): Promise<ReviewOutcome> {
     const isPi2 = ctx.mode === "rpc" && Boolean(process.env.PI_NVIM_SCOPE_FILE);
     if (!isPi2 || !ctx.hasUI || request.kind !== "tool" || (request.tool !== "write" && request.tool !== "edit")) {

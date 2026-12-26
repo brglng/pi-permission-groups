@@ -24,7 +24,7 @@ import {
   estimateReviewerTokens,
   extractAiReviewerRecords,
   formatAiReviewerNotification,
-  isAiReviewerLooseningGlobal,
+  compareAiReviewerConfigStrictness,
   AI_REVIEWER_DETAILS_KEY,
   AiReviewerWidgetController,
   parseClassifierDecision,
@@ -140,6 +140,7 @@ test("ai-reviewer config defaults (timeoutMs=300000, retries=10) and validation 
   assert.equal(DEFAULT_AI_REVIEWER_CONFIG.widgetAutoHide, false);
   assert.equal(DEFAULT_AI_REVIEWER_CONFIG.widgetIdleDelayMs, 8_000);
 
+  assert.equal(createAiReviewer().isHuman, false);
   const cfg = validateAiReviewerConfig({}, { location: "reviewers.ai-reviewer", name: "ai-reviewer" });
   assert.deepEqual(cfg, DEFAULT_AI_REVIEWER_CONFIG);
 
@@ -1466,25 +1467,36 @@ test("blocked ai-reviewer tool calls persist details in message_end for renderer
   assert.equal(persisted[0].toolCallId, toolCallId);
 });
 
-test("isAiReviewerLooseningGlobal rejects fallback-mode budget/retry weakening", () => {
+test("compareAiReviewerConfigStrictness classifies equal, stricter, looser, and incomparable configs", () => {
   const baseDeny = { ...DEFAULT_AI_REVIEWER_CONFIG, failureMode: "deny" };
-  assert.equal(isAiReviewerLooseningGlobal({ ...baseDeny }, baseDeny), false);
+  assert.equal(compareAiReviewerConfigStrictness({ ...baseDeny }, baseDeny), "equal");
+  assert.equal(compareAiReviewerConfigStrictness({ ...baseDeny }, undefined), "incomparable");
+  assert.equal(compareAiReviewerConfigStrictness({ ...baseDeny, model: "openai/gpt-5" }, baseDeny), "incomparable");
+  assert.equal(compareAiReviewerConfigStrictness({ ...baseDeny, auditFile: "/tmp/other.jsonl" }, baseDeny), "incomparable");
 
   const baseFallback = { ...DEFAULT_AI_REVIEWER_CONFIG, failureMode: "fallback", timeoutMs: 30_000, maxTokens: 1024, maxContextTokens: 100_000, retries: 5, retryDelayMs: 500 };
-  assert.equal(isAiReviewerLooseningGlobal({ ...baseFallback }, baseFallback), false);
-  assert.equal(isAiReviewerLooseningGlobal({ ...baseFallback, timeoutMs: 10_000 }, baseFallback), true);
-  assert.equal(isAiReviewerLooseningGlobal({ ...baseFallback, maxTokens: 512 }, baseFallback), true);
-  assert.equal(isAiReviewerLooseningGlobal({ ...baseFallback, maxContextTokens: 50_000 }, baseFallback), true);
-  assert.equal(isAiReviewerLooseningGlobal({ ...baseFallback, maxContextBytes: 100_000 }, baseFallback), true);
-  assert.equal(isAiReviewerLooseningGlobal({ ...baseFallback, retries: 2 }, baseFallback), true);
-  assert.equal(isAiReviewerLooseningGlobal({ ...baseFallback, retryDelayMs: 2_000 }, baseFallback), true);
-  // Equal or stricter values under fallback are not loosening.
+  assert.equal(compareAiReviewerConfigStrictness({ ...baseFallback }, baseFallback), "equal");
+  assert.equal(compareAiReviewerConfigStrictness({ ...baseFallback, timeoutMs: 10_000 }, baseFallback), "looser");
+  assert.equal(compareAiReviewerConfigStrictness({ ...baseFallback, maxTokens: 512 }, baseFallback), "looser");
+  assert.equal(compareAiReviewerConfigStrictness({ ...baseFallback, maxContextTokens: 50_000 }, baseFallback), "looser");
+  assert.equal(compareAiReviewerConfigStrictness({ ...baseFallback, maxContextBytes: 100_000 }, baseFallback), "looser");
+  assert.equal(compareAiReviewerConfigStrictness({ ...baseFallback, retries: 2 }, baseFallback), "looser");
+  assert.equal(compareAiReviewerConfigStrictness({ ...baseFallback, retryDelayMs: 2_000 }, baseFallback), "looser");
+  // Stricter values under fallback return "stricter".
   assert.equal(
-    isAiReviewerLooseningGlobal(
+    compareAiReviewerConfigStrictness(
       { ...baseFallback, timeoutMs: 60_000, maxTokens: 2048, maxContextTokens: 200_000, maxContextBytes: 300_000, retries: 8, retryDelayMs: 250 },
       baseFallback,
     ),
-    false,
+    "stricter",
+  );
+  // Tightening one field while loosening another is "incomparable".
+  assert.equal(
+    compareAiReviewerConfigStrictness(
+      { ...baseFallback, timeoutMs: 60_000, retries: 2 },
+      baseFallback,
+    ),
+    "incomparable",
   );
 });
 

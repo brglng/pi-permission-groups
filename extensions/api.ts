@@ -59,14 +59,16 @@ export type SlashCommandDefinition = {
   execute(words: readonly string[], ctx: SlashCommandContext): string | void | Promise<string | void>;
 };
 
-export type PolicyTypeLooseningContext = {
+export type ConfigStrictnessComparison = "stricter" | "equal" | "looser" | "incomparable";
+
+export type PolicyTypeStrictnessContext = {
   location: string;
   type: string;
-  projectTarget: string;
-  globalTarget?: string;
+  target: string;
+  baselineTarget?: string;
 };
 
-export type ReviewerLooseningContext = {
+export type ReviewerStrictnessContext = {
   location: string;
   name: string;
 };
@@ -78,11 +80,11 @@ export type PolicyTypeDefinition<TCompiled = unknown, TInput = unknown> = {
   slashCommand?: PolicyTypeSlashCommand;
   validateRules(rules: unknown, ctx: ValidateRulesContext): ValidatedRules<TCompiled>;
   evaluate(compiledRules: TCompiled, input: TInput, ctx: EvaluateRulesContext): readonly EvaluateCandidate[];
-  isLooseningGlobal?(
-    projectCompiled: TCompiled,
-    globalCompiled: TCompiled | undefined,
-    ctx: PolicyTypeLooseningContext,
-  ): boolean;
+  compareConfigStrictness?(
+    config: TCompiled,
+    baseline: TCompiled | undefined,
+    ctx: PolicyTypeStrictnessContext,
+  ): ConfigStrictnessComparison;
 };
 
 export type PolicyGroupInput = {
@@ -235,12 +237,13 @@ export type PermissionDecisionEvent = {
 
 export type ReviewerDefinition<TConfig = unknown> = {
   name: string;
+  isHuman: boolean;
   validateConfig?(config: Record<string, unknown>, ctx: ValidateReviewerConfigContext): TConfig;
-  isLooseningGlobal?(
-    projectConfig: TConfig,
-    globalConfig: TConfig | undefined,
-    ctx: ReviewerLooseningContext,
-  ): boolean;
+  compareConfigStrictness?(
+    config: TConfig,
+    baseline: TConfig | undefined,
+    ctx: ReviewerStrictnessContext,
+  ): ConfigStrictnessComparison;
   review(
     compiledConfig: TConfig,
     request: ReviewRequest,
@@ -342,8 +345,9 @@ function getMutableRegistry(): MutableRegistry {
 function cloneReviewerDefinition(def: ReviewerDefinition<any>): ReviewerDefinition<any> {
   return Object.freeze({
     name: def.name,
+    isHuman: def.isHuman,
     ...(def.validateConfig !== undefined ? { validateConfig: def.validateConfig } : {}),
-    ...(def.isLooseningGlobal !== undefined ? { isLooseningGlobal: def.isLooseningGlobal } : {}),
+    ...(def.compareConfigStrictness !== undefined ? { compareConfigStrictness: def.compareConfigStrictness } : {}),
     review: def.review,
   });
 }
@@ -356,7 +360,7 @@ function cloneTypeDefinition(def: PolicyTypeDefinition<any, any>): PolicyTypeDef
     ...(def.slashCommand !== undefined ? { slashCommand: Object.freeze({ ...def.slashCommand }) } : {}),
     validateRules: def.validateRules,
     evaluate: def.evaluate,
-    ...(def.isLooseningGlobal !== undefined ? { isLooseningGlobal: def.isLooseningGlobal } : {}),
+    ...(def.compareConfigStrictness !== undefined ? { compareConfigStrictness: def.compareConfigStrictness } : {}),
   });
 }
 
@@ -482,7 +486,7 @@ function validateReviewerDefinition(definition: unknown, pendingNames?: Readonly
   if (!isPlainObject(definition)) {
     throw new Error("reviewer definition: expected an object");
   }
-  const { name, validateConfig, isLooseningGlobal, review } = definition;
+  const { name, isHuman, validateConfig, compareConfigStrictness, review } = definition;
   if (typeof name !== "string" || !name.trim() || name.trim() !== name || name.includes("\0")) {
     throw new Error("reviewer name: expected a non-empty string without leading/trailing whitespace or NUL characters");
   }
@@ -493,19 +497,23 @@ function validateReviewerDefinition(definition: unknown, pendingNames?: Readonly
   if (BUILTIN_REVIEWERS.has(name) || registry.reviewers.has(name) || pendingNames?.has(name)) {
     throw new Error(`cannot redefine reviewer ${JSON.stringify(name)}`);
   }
+  if (typeof isHuman !== "boolean") {
+    throw new Error(`reviewer ${JSON.stringify(name)}.isHuman: expected a boolean`);
+  }
   if (validateConfig !== undefined && typeof validateConfig !== "function") {
     throw new Error(`reviewer ${JSON.stringify(name)}.validateConfig: expected a function`);
   }
-  if (isLooseningGlobal !== undefined && typeof isLooseningGlobal !== "function") {
-    throw new Error(`reviewer ${JSON.stringify(name)}.isLooseningGlobal: expected a function`);
+  if (compareConfigStrictness !== undefined && typeof compareConfigStrictness !== "function") {
+    throw new Error(`reviewer ${JSON.stringify(name)}.compareConfigStrictness: expected a function`);
   }
   if (typeof review !== "function") {
     throw new Error(`reviewer ${JSON.stringify(name)}.review: expected a function`);
   }
   return cloneReviewerDefinition({
     name,
+    isHuman,
     ...(validateConfig !== undefined ? { validateConfig: validateConfig as ReviewerDefinition<any>["validateConfig"] } : {}),
-    ...(isLooseningGlobal !== undefined ? { isLooseningGlobal: isLooseningGlobal as ReviewerDefinition<any>["isLooseningGlobal"] } : {}),
+    ...(compareConfigStrictness !== undefined ? { compareConfigStrictness: compareConfigStrictness as ReviewerDefinition<any>["compareConfigStrictness"] } : {}),
     review: review as ReviewerDefinition<any>["review"],
   });
 }
@@ -514,7 +522,7 @@ function validateTypeDefinition(definition: unknown, pendingNames?: ReadonlySet<
   if (!isPlainObject(definition)) {
     throw new Error("policy type definition: expected an object");
   }
-  const { name, defaultTarget, terminalActions, slashCommand, validateRules, evaluate, isLooseningGlobal } = definition;
+  const { name, defaultTarget, terminalActions, slashCommand, validateRules, evaluate, compareConfigStrictness } = definition;
   assertValidSegment(name, "policy type name");
   if (RESERVED_TYPE_KEYS.has(name)) {
     throw new Error(`policy type ${JSON.stringify(name)}: reserved key cannot be a policy type name`);
@@ -553,8 +561,8 @@ function validateTypeDefinition(definition: unknown, pendingNames?: ReadonlySet<
   if (typeof evaluate !== "function") {
     throw new Error(`policy type ${JSON.stringify(name)}.evaluate: expected a function`);
   }
-  if (isLooseningGlobal !== undefined && typeof isLooseningGlobal !== "function") {
-    throw new Error(`policy type ${JSON.stringify(name)}.isLooseningGlobal: expected a function`);
+  if (compareConfigStrictness !== undefined && typeof compareConfigStrictness !== "function") {
+    throw new Error(`policy type ${JSON.stringify(name)}.compareConfigStrictness: expected a function`);
   }
   return cloneTypeDefinition({
     name,
@@ -563,7 +571,7 @@ function validateTypeDefinition(definition: unknown, pendingNames?: ReadonlySet<
     ...(slashCommand !== undefined ? { slashCommand: slashCommand as PolicyTypeSlashCommand } : {}),
     validateRules: validateRules as PolicyTypeDefinition["validateRules"],
     evaluate: evaluate as PolicyTypeDefinition["evaluate"],
-    ...(isLooseningGlobal !== undefined ? { isLooseningGlobal: isLooseningGlobal as PolicyTypeDefinition["isLooseningGlobal"] } : {}),
+    ...(compareConfigStrictness !== undefined ? { compareConfigStrictness: compareConfigStrictness as PolicyTypeDefinition["compareConfigStrictness"] } : {}),
   });
 }
 
