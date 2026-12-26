@@ -3,6 +3,16 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## [0.32.0] - 2026-12-26
+
+### Added
+
+- Require `ReviewerDefinition` to declare `isHuman: boolean` (`pi2.nvim` is flagged `isHuman: true` and built-in `ai-reviewer` is flagged `isHuman: false`), and treat any reviewer chain containing a non-human reviewer as looser than a chain containing only human reviewers during loosening comparisons.
+
+### Changed
+
+- Replace `isLooseningGlobal` on `PolicyTypeDefinition` and `ReviewerDefinition` (and `isAiReviewerLooseningGlobal`) with `compareConfigStrictness(config, baseline, ctx)` returning `"stricter" | "equal" | "looser" | "incomparable"` (with `"looser"` and `"incomparable"` failing closed as loosening).
+
 ## 0.31.0
 
 - Replace the global `allowProjectPolicyLooseningGlobal` configuration flag with interactive trust prompts and a cross-process Bakery-locked state store (`~/.pi/agent/state/permission-groups/trusted-projects.json`, accepting only canonical absolute directory keys) that records global and project config hashes separately, auto-updates non-loosening changes, re-prompts on loosening changes, and clamps untrusted project policies at runtime across `tool`, `userShell`, `sandbox`, and custom policy types.
