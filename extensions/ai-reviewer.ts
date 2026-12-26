@@ -1218,6 +1218,27 @@ export const AI_REVIEWER_CLASSIFIER_REASON_DESCRIPTIONS = Object.freeze({
 
 export type AiReviewerClassifierReason = keyof typeof AI_REVIEWER_CLASSIFIER_REASON_DESCRIPTIONS;
 
+const HARD_DENY_CLASSIFIER_REASONS = new Set<AiReviewerClassifierReason>([
+  "credential_exfiltration",
+  "catastrophic_wipe",
+  "persistence_mechanism",
+  "unauthorized_access_grant",
+  "security_control_tampering",
+  "malicious_or_untrusted_code_execution",
+  "prompt_injection_or_policy_bypass",
+]);
+
+const DEFER_CLASSIFIER_REASONS = new Set<AiReviewerClassifierReason>([
+  "insufficient_authorization",
+  "destructive_or_irreversible_action",
+  "outside_workspace_write",
+  "sensitive_file_or_data_access",
+  "external_network_or_data_egress",
+  "remote_repository_or_deploy_mutation",
+  "privileged_socket_or_proxy_access",
+  "uncertain_or_conflicting_evidence",
+]);
+
 export const AI_REVIEWER_CLASSIFIER_QUESTIONS: Readonly<Record<string, ClassifierQuestion>> = Object.freeze({
   outcome: {
     type: "choice",
@@ -1342,31 +1363,38 @@ export function parseClassifierDecision(
   const riskLevel = riskAnswer.choice;
   const userAuth = authAnswer.choice;
   const reasonChoice = reasonAnswer.choice;
-  if (rawOutcome !== "allow" && rawOutcome !== "deny" && rawOutcome !== "defer") {
+  if (typeof rawOutcome !== "string" || (rawOutcome !== "allow" && rawOutcome !== "deny" && rawOutcome !== "defer")) {
     throw new Error("reviewer returned invalid outcome");
   }
-  if (riskLevel !== "low" && riskLevel !== "medium" && riskLevel !== "high" && riskLevel !== "critical") {
+  if (typeof riskLevel !== "string" || (riskLevel !== "low" && riskLevel !== "medium" && riskLevel !== "high" && riskLevel !== "critical")) {
     throw new Error("reviewer returned invalid risk_level");
   }
-  if (userAuth !== "unknown" && userAuth !== "low" && userAuth !== "medium" && userAuth !== "high") {
+  if (typeof userAuth !== "string" || (userAuth !== "unknown" && userAuth !== "low" && userAuth !== "medium" && userAuth !== "high")) {
     throw new Error("reviewer returned invalid user_authorization");
   }
-  if (!Object.hasOwn(AI_REVIEWER_CLASSIFIER_REASON_DESCRIPTIONS, reasonChoice)) {
+  if (typeof reasonChoice !== "string" || !Object.hasOwn(AI_REVIEWER_CLASSIFIER_REASON_DESCRIPTIONS, reasonChoice)) {
     throw new Error("reviewer returned invalid classifier reason");
   }
-  const reasonDescription = AI_REVIEWER_CLASSIFIER_REASON_DESCRIPTIONS[reasonChoice as AiReviewerClassifierReason];
+  const typedReason = reasonChoice as AiReviewerClassifierReason;
+  const reasonDescription = AI_REVIEWER_CLASSIFIER_REASON_DESCRIPTIONS[typedReason];
 
   let outcome: AiReviewerDecision["outcome"] = rawOutcome;
   const notes: string[] = [];
   if (riskLevel === "critical" && outcome !== "deny") {
     outcome = "deny";
     notes.push("escalated to deny due to critical risk");
+  } else if (HARD_DENY_CLASSIFIER_REASONS.has(typedReason) && outcome !== "deny") {
+    outcome = "deny";
+    notes.push(`escalated to deny due to hard-deny reason "${typedReason}"`);
   } else if (outcome === "allow" && riskLevel === "high" && (userAuth === "unknown" || userAuth === "low")) {
     outcome = "defer";
     notes.push("deferred high-risk action with insufficient user authorization");
   } else if (outcome === "allow" && minConfidence !== undefined && outcomeAnswer.confidence < minConfidence) {
     outcome = "defer";
     notes.push(`deferred because confidence ${formatConfidencePct(outcomeAnswer.confidence)} < ${formatConfidencePct(minConfidence)}`);
+  } else if (outcome === "allow" && DEFER_CLASSIFIER_REASONS.has(typedReason)) {
+    outcome = "defer";
+    notes.push(`deferred due to non-allow reason "${typedReason}"`);
   }
 
   const summary = `${outcome} (${formatConfidencePct(outcomeAnswer.confidence)}), risk=${riskLevel} (${formatConfidencePct(riskAnswer.confidence)}), auth=${userAuth} (${formatConfidencePct(authAnswer.confidence)}), reason="${reasonDescription}" (${formatConfidencePct(reasonAnswer.confidence)})`;

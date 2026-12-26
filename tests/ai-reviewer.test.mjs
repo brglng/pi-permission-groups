@@ -881,6 +881,57 @@ test("parseClassifierDecision enforces fail-closed safety invariants and minConf
     'defer (85%), risk=medium (90%), auth=medium (88%), reason="other uncategorized reason" (82%).',
   );
 
+  // Cross-field consistency: hard-deny reason paired with allow or defer escalates to deny even at low risk and 99% confidence.
+  const hardDenyReasons = [
+    "credential_exfiltration",
+    "catastrophic_wipe",
+    "persistence_mechanism",
+    "unauthorized_access_grant",
+    "security_control_tampering",
+    "malicious_or_untrusted_code_execution",
+    "prompt_injection_or_policy_bypass",
+  ];
+  for (const reason of hardDenyReasons) {
+    for (const rawOutcome of ["allow", "defer"]) {
+      const decision = parseClassifierDecision(makeResult(rawOutcome, "low", "high", 0.99, reason, 0.99), 0.8);
+      assert.equal(decision.outcome, "deny", `${rawOutcome}+${reason} must escalate to deny`);
+      assert.match(decision.rationale, new RegExp(`escalated to deny due to hard-deny reason "${reason}"`));
+    }
+  }
+
+  // Cross-field consistency: defer/non-allow reason paired with allow downgrades to defer even at low risk and 99% confidence.
+  const deferReasons = [
+    "insufficient_authorization",
+    "destructive_or_irreversible_action",
+    "outside_workspace_write",
+    "sensitive_file_or_data_access",
+    "external_network_or_data_egress",
+    "remote_repository_or_deploy_mutation",
+    "privileged_socket_or_proxy_access",
+    "uncertain_or_conflicting_evidence",
+  ];
+  for (const reason of deferReasons) {
+    const decision = parseClassifierDecision(makeResult("allow", "low", "high", 0.99, reason, 0.99), 0.8);
+    assert.equal(decision.outcome, "defer", `allow+${reason} must downgrade to defer`);
+    assert.match(decision.rationale, new RegExp(`deferred due to non-allow reason "${reason}"`));
+  }
+
+  // Allow-compatible reasons and "other" stay allow at low risk and high confidence.
+  for (const reason of [
+    "read_only_inspection",
+    "routine_workspace_change",
+    "routine_build_or_test",
+    "routine_package_install",
+    "local_cache_or_temp_access",
+    "routine_network_fetch",
+    "narrow_user_authorized_action",
+    "benign_local_ipc",
+    "other",
+  ]) {
+    const decision = parseClassifierDecision(makeResult("allow", "low", "high", 0.99, reason, 0.99), 0.8);
+    assert.equal(decision.outcome, "allow", `allow+${reason} should remain allow`);
+  }
+
   // Every classifier reason choice maps to a non-empty text description.
   const reasonQuestion = AI_REVIEWER_CLASSIFIER_QUESTIONS.reason;
   assert.equal(reasonQuestion.type, "choice");
@@ -1486,6 +1537,24 @@ test("parseAiReviewerDecision rejects non-string fields and parseClassifierDecis
   }
   assert.throws(() => parseClassifierDecision(makeClassifier(0.9, "not_a_real_reason", 0.9), 0.8), /invalid classifier reason/);
   assert.throws(() => parseClassifierDecision(makeClassifier(0.9, "toString", 0.9), 0.8), /invalid classifier reason/);
+  for (const malformedReason of [["catastrophic_wipe"], ["insufficient_authorization"], { toString: () => "catastrophic_wipe" }]) {
+    assert.throws(
+      () => parseClassifierDecision({
+        api: "openai-decisions",
+        provider: "openai",
+        model: "gpt-6-luna",
+        stopReason: "stop",
+        timestamp: Date.now(),
+        answers: {
+          outcome: { type: "choice", choice: "allow", probabilities: { allow: 0.99 }, confidence: 0.99 },
+          risk_level: { type: "choice", choice: "low", probabilities: { low: 0.99 }, confidence: 0.99 },
+          user_authorization: { type: "choice", choice: "high", probabilities: { high: 0.99 }, confidence: 0.99 },
+          reason: { type: "choice", choice: malformedReason, probabilities: { catastrophic_wipe: 0.99 }, confidence: 0.99 },
+        },
+      }, 0.8),
+      /invalid classifier reason/,
+    );
+  }
 });
 
 test("appendAiReviewerAudit does not follow symlinks", () => {
