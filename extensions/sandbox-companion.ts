@@ -5,7 +5,7 @@ import type { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { getAgentDir, type ToolInfo } from "@earendil-works/pi-coding-agent";
 import { isRecord, type SandboxPolicy } from "./policy.ts";
-import { filesystemPattern, isWithin, unaliasedPath, unaliasedRegularFile } from "./sandbox-policy.ts";
+import { isSandboxGlob, isWithin, literalFilesystemPath, unaliasedPath, unaliasedRegularFile } from "./sandbox-policy.ts";
 import { buildSandboxFilesystem, sandboxedBash, SandboxBackendError, SandboxExecutorError, SandboxFilesystemGrantError, SandboxFilesystemPolicyError, type ExactMacOSFilesystem, type FilesystemGrant } from "./sandbox-runtime.ts";
 
 export const fffTools = ["fffind", "ffgrep", "fff-multi-grep"] as const;
@@ -218,7 +218,7 @@ export function compileCompanionFilesystem(policy: SandboxPolicy, cwd: string, g
   if (!macOSExactFilesystem) throw new SandboxFilesystemPolicyError("Confined search filesystem snapshot is unavailable.");
   for (const path of [...filesystem.denyRead, ...filesystem.denyWrite, ...(filesystem.allowRead ?? []),
     ...filesystem.allowWrite, ...macOSExactFilesystem.allowReadFiles]) {
-    if (!isAbsolute(path) || resolve(path) !== path || filesystemPattern(path) !== path || !unaliasedPath(path)) {
+    if (!isAbsolute(path) || resolve(path) !== path || literalFilesystemPath(path) !== path || isSandboxGlob(path, "darwin") || !unaliasedPath(path)) {
       throw new SandboxFilesystemPolicyError(`Confined search requires a canonical literal filesystem path: ${JSON.stringify(path)}.`, path);
     }
   }

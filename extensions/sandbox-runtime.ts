@@ -7,7 +7,7 @@ import * as runtime from "@brglng/sandbox-runtime";
 import type { SandboxRuntimeConfig } from "@brglng/sandbox-runtime";
 import { getShellConfig, type BashOperations } from "@earendil-works/pi-coding-agent";
 import { socksListenerEndpoint, type SandboxPolicy } from "./policy.ts";
-import { filesystemPaths, filesystemPattern, isWithin, sandboxFilesystemPattern } from "./sandbox-policy.ts";
+import { filesystemPaths, filesystemPattern, isSandboxGlob, isWithin, literalFilesystemPath, sandboxFilesystemPattern } from "./sandbox-policy.ts";
 
 const { createSandboxManager, FilesystemConfigSchema, getDefaultWritePaths, NetworkConfigSchema } = runtime;
 
@@ -36,16 +36,27 @@ export function matchesShellGrant(grant: ShellGrant, selection: string, command?
   return grant.selection === selection && (grant.command === undefined || grant.command === command);
 }
 type Filesystem = SandboxRuntimeConfig["filesystem"];
+export type FilesystemPathEntry = Filesystem["denyWrite"][number];
 type CompiledFilesystem = Omit<Filesystem, "denyRead" | "denyWrite" | "allowRead" | "allowWrite"> & {
+  denyRead: FilesystemPathEntry[];
+  denyWrite: FilesystemPathEntry[];
+  allowRead: FilesystemPathEntry[];
+  allowWrite: FilesystemPathEntry[];
+};
+export type ExactMacOSFilesystem = Omit<Filesystem, "denyRead" | "denyWrite" | "allowRead" | "allowWrite"> & {
   denyRead: string[];
   denyWrite: string[];
   allowRead: string[];
   allowWrite: string[];
+  macOSExactFilesystem: { allowReadFiles: string[]; regularFileReadGrants?: string[] };
 };
-export type ExactMacOSFilesystem = CompiledFilesystem & { macOSExactFilesystem: { allowReadFiles: string[]; regularFileReadGrants?: string[] } };
 
 const needsApproval = (action: string) => action !== "allow" && action !== "deny";
 
+export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grants: FilesystemGrant[], platform: NodeJS.Platform,
+  exactMacOS: true, runtimePaths?: readonly string[]): ExactMacOSFilesystem;
+export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grants: FilesystemGrant[], platform?: NodeJS.Platform,
+  exactMacOS?: boolean, runtimePaths?: readonly string[]): CompiledFilesystem & Partial<Pick<ExactMacOSFilesystem, "macOSExactFilesystem">>;
 export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grants: FilesystemGrant[], platform = process.platform,
   exactMacOS = false, runtimePaths: readonly string[] = getDefaultWritePaths()): CompiledFilesystem & Partial<Pick<ExactMacOSFilesystem, "macOSExactFilesystem">> {
   const rootRead = policy.literalPath(["/"], true, "read");
@@ -60,13 +71,17 @@ export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grant
   const linuxHost = process.platform === "linux" || process.platform === "android";
   const requiredWrites = runtimePaths.filter((path) => !optionalLogs.has(path))
     .map((path) => linuxHost && isWithin(path, "/dev") ? path : canonical(path));
-  const denyRead = new Set<string>();
-  const denyWrite = new Set<string>();
-  const allowRead = new Set<string>();
-  const allowWrite = new Set<string>(exactMacOS ? requiredWrites : []);
+  const literalDenyRead = new Set<string>();
+  const literalDenyWrite = new Set<string>();
+  const literalAllowRead = new Set<string>();
+  const literalAllowWrite = new Set<string>(exactMacOS ? requiredWrites : []);
+  const globDenyRead = new Set<string>();
+  const globDenyWrite = new Set<string>();
+  const globAllowRead = new Set<string>();
+  const globAllowWrite = new Set<string>();
   const allowReadFiles: string[] = [];
   if (rootRead === "deny" || (needsApproval(rootRead) && !rootReadGranted)) {
-    denyRead.add("/");
+    literalDenyRead.add("/");
   }
   const permission = (path: string, withGrants = true) => {
     const paths = filesystemPaths(cwd, path);
@@ -86,8 +101,10 @@ export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grant
     const message = `Cannot enforce sandbox filesystem policy: ${reason} (${JSON.stringify(path)}).`;
     throw grant ? new SandboxFilesystemGrantError(message, grant) : new SandboxFilesystemPolicyError(message, path);
   };
+  const isValidLiteralPath = (path: string) =>
+    literalFilesystemPath(path) !== undefined && (!exactMacOS || !isSandboxGlob(path, "darwin"));
   for (const path of [...roots.keys(), ...requiredWrites, ...optionalWrites]) {
-    if (!filesystemPattern(path)) cannotCompile("unsupported characters in resolved path", path);
+    if (!isValidLiteralPath(path)) cannotCompile("unsupported characters in resolved path", path);
   }
   for (const grant of grants) {
     const { path, directory } = grant;
@@ -100,22 +117,22 @@ export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grant
     }
   }
   for (const path of restrict) {
-    denyRead.add(path);
-    if (path !== "/") denyWrite.add(path);
+    literalDenyRead.add(path);
+    if (path !== "/") literalDenyWrite.add(path);
   }
   for (const path of readOnly) {
     // A read approval for a target inside a writable tree must not restore writes.
-    denyWrite.add(path);
+    literalDenyWrite.add(path);
   }
   for (const path of optionalWrites) {
     const resolved = canonical(path);
-    if (!filesystemPattern(resolved)) cannotCompile("unsupported characters in runtime log path", resolved);
+    if (!isValidLiteralPath(resolved)) cannotCompile("unsupported characters in runtime log path", resolved);
     if (permission(path) === "write") {
-      if (exactMacOS) allowWrite.add(resolved);
+      if (exactMacOS) literalAllowWrite.add(resolved);
       continue;
     }
-    denyWrite.add(path);
-    denyWrite.add(resolved);
+    literalDenyWrite.add(path);
+    literalDenyWrite.add(resolved);
   }
   for (const [path, mode] of roots) {
     if (mode === "ask" || mode === "deny") continue;
@@ -124,27 +141,30 @@ export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grant
     // Seatbelt's literal-config paths are subpath filters. The singleton
     // class forces an anchored runtime regex for this exact file only.
     if (verifiedReadException && exactMacOS) allowReadFiles.push(path);
-    else allowRead.add(verifiedReadException && platform === "darwin" ? `${path.slice(0, -1)}[${path.at(-1)}]` : path);
-    if (mode === "write") allowWrite.add(path);
+    else if (verifiedReadException && platform === "darwin") globAllowRead.add(`${path.slice(0, -1)}[${path.at(-1)}]`);
+    else literalAllowRead.add(path);
+    if (mode === "write") literalAllowWrite.add(path);
   }
   for (const { pattern, read, write } of policy.filesystemGlobRules()) {
     if (sandboxFilesystemPattern(pattern, platform) === undefined) {
       cannotCompile("unsupported glob syntax for backend", pattern);
     }
     if (read === "deny" || needsApproval(read)) {
-      denyRead.add(pattern);
-      denyWrite.add(pattern);
+      globDenyRead.add(pattern);
+      globDenyWrite.add(pattern);
     } else {
-      allowRead.add(pattern);
-      if (write === "allow") allowWrite.add(pattern);
-      else denyWrite.add(pattern);
+      globAllowRead.add(pattern);
+      if (write === "allow") globAllowWrite.add(pattern);
+      else globDenyWrite.add(pattern);
     }
   }
+  const formatLiteral = (path: string): FilesystemPathEntry =>
+    !exactMacOS && isSandboxGlob(path, "linux") ? { path, literal: true } : path;
   const compiled = {
-    denyRead: [...denyRead],
-    denyWrite: [...denyWrite],
-    allowRead: [...allowRead],
-    allowWrite: [...allowWrite],
+    denyRead: [...[...literalDenyRead].map(formatLiteral), ...globDenyRead],
+    denyWrite: [...[...literalDenyWrite].map(formatLiteral), ...globDenyWrite],
+    allowRead: [...[...literalAllowRead].map(formatLiteral), ...globAllowRead],
+    allowWrite: [...[...literalAllowWrite].map(formatLiteral), ...globAllowWrite],
     ...(exactMacOS && { macOSExactFilesystem: { allowReadFiles } }),
   };
   const parsed = FilesystemConfigSchema.safeParse(compiled);

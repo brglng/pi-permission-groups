@@ -39,6 +39,12 @@ export function filesystemPattern(pattern: string): string | undefined {
   return normalized === "/" ? normalized : normalized.replace(/\/$/, "");
 }
 
+export function literalFilesystemPath(path: string): string | undefined {
+  if (!path || /[\x00-\x1f\x7f\\]|(?:^|\/)\.\.(?:\/|$)/.test(path)) return;
+  const normalized = posix.normalize(path);
+  return normalized === "/" ? normalized : normalized.replace(/\/$/, "");
+}
+
 const posixGlobMagic = /[*?\[\]]/;
 const winGlobMagic = /[*?]/;
 
@@ -67,6 +73,378 @@ export function sandboxFilesystemPattern(pattern: string, platform: NodeJS.Platf
 export function sandboxGlobBase(pattern: string, platform: NodeJS.Platform = process.platform): string {
   const prefix = pattern.split(globMagicForPlatform(platform))[0];
   return prefix.endsWith("/") && prefix !== "/" ? prefix.slice(0, -1) : dirname(prefix);
+}
+
+function pickCharFromClass(classBody: string, variant: 0 | 1): string | undefined {
+  if (!classBody) return undefined;
+  const negated = classBody[0] === "!" || classBody[0] === "^";
+  const body = negated ? classBody.slice(1) : classBody;
+  const included = new Set<string>();
+  for (let i = 0; i < body.length; i++) {
+    if (body[i + 1] === "-" && i + 2 < body.length) {
+      const from = body.charCodeAt(i);
+      const to = body.charCodeAt(i + 2);
+      for (let code = from; code <= Math.min(to, from + 128); code++) {
+        const ch = String.fromCharCode(code);
+        if (ch !== "/" && ch !== "\0") included.add(ch);
+      }
+      i += 2;
+    } else {
+      const ch = body[i]!;
+      if (ch !== "/" && ch !== "\0") included.add(ch);
+    }
+  }
+  if (!negated) {
+    const list = [...included];
+    if (!list.length) return undefined;
+    return variant === 0 ? list[0] : list[list.length - 1];
+  }
+  const candidates = variant === 0 ? ["a", "b", "0", "x", "z", "_"] : ["z", "y", "9", "q", "a", "_"];
+  return candidates.find((ch) => !included.has(ch));
+}
+
+export function samplesFromGlob(
+  pattern: string,
+  options?: { isPath?: boolean; matcher?: (candidate: string) => boolean },
+): string[] {
+  const isPath = options?.isPath === true;
+  const matcher = options?.matcher ?? ((candidate: string) => posix.matchesGlob(candidate, pattern));
+  const maxSamples = 64;
+  const expandVariant = (src: string, variant: 0 | 1, limit: number): string[] => {
+    let partials: string[] = [""];
+    let i = 0;
+    const appendLiteral = (text: string) => {
+      for (let k = 0; k < partials.length; k++) partials[k] += text;
+    };
+    while (i < src.length) {
+      const ch = src[i]!;
+      if (ch === "\\" && i + 1 < src.length) {
+        appendLiteral(src[i + 1]!);
+        i += 2;
+        continue;
+      }
+      if (ch === "{") {
+        let depth = 1;
+        let j = i + 1;
+        const parts: string[] = [];
+        let start = j;
+        while (j < src.length && depth > 0) {
+          if (src[j] === "\\" && j + 1 < src.length) {
+            j += 2;
+            continue;
+          }
+          if (src[j] === "{") depth++;
+          else if (src[j] === "}") {
+            depth--;
+            if (depth === 0) parts.push(src.slice(start, j));
+          } else if (src[j] === "," && depth === 1) {
+            parts.push(src.slice(start, j));
+            start = j + 1;
+          }
+          j++;
+        }
+        if (depth === 0 && parts.length > 0) {
+          const expandedParts = parts.map((part) => expandVariant(part, variant, limit));
+          const nextPartials: string[] = [];
+          for (const prefix of partials) {
+            for (const branchList of expandedParts) {
+              for (const branch of branchList) {
+                nextPartials.push(prefix + branch);
+                if (nextPartials.length >= limit) break;
+              }
+              if (nextPartials.length >= limit) break;
+            }
+            if (nextPartials.length >= limit) break;
+          }
+          if (nextPartials.length >= limit && parts.length > 1) {
+            const lastBranches = expandedParts[expandedParts.length - 1]!;
+            const tail = partials[partials.length - 1]! + lastBranches[lastBranches.length - 1]!;
+            if (!nextPartials.includes(tail)) nextPartials[nextPartials.length - 1] = tail;
+          }
+          partials = nextPartials;
+          i = j;
+          continue;
+        }
+      }
+      if (ch === "*" && src[i + 1] === "*") {
+        while (src[i + 1] === "*") i++;
+        appendLiteral(isPath
+          ? (variant === 0 ? "pg_probe_a" : "pg_sub/pg_probe_b")
+          : (variant === 0 ? "pg_probe_a" : "pg_probe_b"));
+        i++;
+        continue;
+      }
+      if (ch === "*") {
+        appendLiteral(variant === 0 ? "pg_probe_a" : "pg_probe_b");
+        i++;
+        continue;
+      }
+      if (ch === "?") {
+        appendLiteral(variant === 0 ? "a" : "z");
+        i++;
+        continue;
+      }
+      if (ch === "[") {
+        let close = i + 1;
+        if (close < src.length && (src[close] === "!" || src[close] === "^")) close++;
+        if (close < src.length && src[close] === "]") close++;
+        close = src.indexOf("]", close);
+        if (close !== -1) {
+          const picked = pickCharFromClass(src.slice(i + 1, close), variant);
+          if (picked !== undefined) {
+            appendLiteral(picked);
+            i = close + 1;
+            continue;
+          }
+        }
+      }
+      appendLiteral(ch);
+      i++;
+    }
+    return partials;
+  };
+  const results: string[] = [];
+  const seen = new Set<string>();
+  for (const variant of [0, 1] as const) {
+    for (const candidate of expandVariant(pattern, variant, maxSamples)) {
+      if (candidate && !seen.has(candidate) && matcher(candidate)) {
+        seen.add(candidate);
+        results.push(candidate);
+        if (results.length >= maxSamples) return results;
+      }
+    }
+  }
+  return results;
+}
+
+function* candidateDomainLabels(maxLen: number): Generator<string> {
+  const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
+  for (let len = 1; len <= maxLen; len++) {
+    const digits = new Array<number>(len).fill(0);
+    for (let hasNext = true; hasNext;) {
+      let label = "";
+      for (let i = 0; i < len; i++) label += alphabet[digits[i]!];
+      yield label;
+      let pos = len - 1;
+      while (pos >= 0 && ++digits[pos]! === alphabet.length) {
+        digits[pos] = 0;
+        pos--;
+      }
+      if (pos < 0) hasNext = false;
+    }
+  }
+}
+
+export function networkProbeHosts(
+  patterns: Iterable<string>,
+): Array<{ pattern: string; host: string; unprobeable?: false } | { pattern: string; host?: undefined; unprobeable: true }> {
+  const uniquePatterns = [...new Set(patterns)];
+  const exactHosts = new Set<string>();
+  const wildcardPatterns: string[] = [];
+  for (const p of uniquePatterns) {
+    if (p === "" || p === "*") continue;
+    if (p.startsWith("*.")) wildcardPatterns.push(p);
+    else exactHosts.add(p);
+  }
+
+  const collidesWithNarrower = (candidate: string, currentPattern: string): boolean => {
+    if (exactHosts.has(candidate)) return true;
+    for (const w of wildcardPatterns) {
+      if (w === currentPattern) continue;
+      if (currentPattern === "" || currentPattern === "*") {
+        if (matchesDomain(candidate, w)) return true;
+      } else if (w.length > currentPattern.length && matchesDomain(candidate, w)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const results: Array<{ pattern: string; host: string; unprobeable?: false } | { pattern: string; host?: undefined; unprobeable: true }> = [];
+  const emittedHosts = new Set<string>();
+  const emit = (pattern: string, host: string) => {
+    if (emittedHosts.has(host)) return;
+    emittedHosts.add(host);
+    results.push({ pattern, host });
+  };
+
+  const maxRootAttempts = exactHosts.size + wildcardPatterns.length + 64;
+  const maxSingleAttempts = exactHosts.size + wildcardPatterns.length + 64;
+  const maxNestedAttempts = Math.max(256, (exactHosts.size + wildcardPatterns.length + 1) * 4);
+
+  for (const pattern of uniquePatterns) {
+    if (pattern === "" || pattern === "*") {
+      let emittedRoot = false;
+      for (let n = 0; n < maxRootAttempts; n++) {
+        const candidate = n === 0 ? "pg-probe-0.invalid" : `pg-probe-${n}.pg-tld-${n}`;
+        if (!collidesWithNarrower(candidate, pattern)) {
+          emit(pattern, candidate);
+          emittedRoot = true;
+          break;
+        }
+      }
+      if (!emittedRoot) {
+        results.push({ pattern, unprobeable: true });
+      }
+      continue;
+    }
+    if (pattern.startsWith("*.")) {
+      const suffix = pattern.slice(2);
+      const maxHostLen = suffix.length <= 251 ? 253 : 255;
+      const maxSingleLabelLen = Math.min(63, maxHostLen - suffix.length - 1);
+      if (maxSingleLabelLen < 1) continue;
+
+      let emittedSingle = false;
+      let singleAttempts = 0;
+      for (const label of candidateDomainLabels(maxSingleLabelLen)) {
+        if (++singleAttempts > maxSingleAttempts) break;
+        const candidate = `${label}.${suffix}`;
+        if (candidate.length > maxHostLen) break;
+        if (!collidesWithNarrower(candidate, pattern) && domainHost(candidate) !== undefined) {
+          emit(pattern, candidate);
+          emittedSingle = true;
+          break;
+        }
+      }
+
+      let emittedNested = false;
+      let nestedAttempts = 0;
+      const nestedBudget = maxHostLen - suffix.length - 2;
+      if (nestedBudget >= 2) {
+        const maxInnerLen = Math.min(63, nestedBudget - 1);
+        outer: for (const inner of candidateDomainLabels(maxInnerLen)) {
+          if (++nestedAttempts > maxNestedAttempts) break;
+          const innerSuffix = `${inner}.${suffix}`;
+          const innerWildcard = `*.${innerSuffix}`;
+          if (wildcardPatterns.some((w) => w.length > pattern.length && (w === innerWildcard || matchesDomain(`a.${innerSuffix}`, w)))) {
+            continue;
+          }
+          const maxOuterLen = Math.min(63, nestedBudget - inner.length);
+          for (const outerLabel of candidateDomainLabels(maxOuterLen)) {
+            if (++nestedAttempts > maxNestedAttempts) break outer;
+            const nested = `${outerLabel}.${innerSuffix}`;
+            if (nested.length > maxHostLen) break;
+            if (!collidesWithNarrower(nested, pattern) && domainHost(nested) !== undefined) {
+              emit(pattern, nested);
+              emittedNested = true;
+              break outer;
+            }
+          }
+        }
+      }
+
+      if (!emittedSingle && !emittedNested) {
+        results.push({ pattern, unprobeable: true });
+      }
+      continue;
+    }
+    emit(pattern, pattern);
+  }
+
+  return results;
+}
+
+export function unixSocketSamples(patterns: Iterable<string>, cwd = process.cwd()): string[] {
+  const uniquePatterns = [...new Set(patterns)];
+  const exactPaths = new Set<string>();
+  const subtreeBases = new Set<string>();
+  const resolveAll = (raw: string): string[] => {
+    try {
+      return filesystemPaths(cwd, raw);
+    } catch {
+      return [resolve(cwd, expandHome(raw))];
+    }
+  };
+
+  for (const p of uniquePatterns) {
+    if (p === "" || p === "*") continue;
+    if (p.endsWith("/**")) {
+      const base = p.slice(0, -3) || "/";
+      for (const resolved of resolveAll(base)) subtreeBases.add(resolved);
+    } else {
+      for (const resolved of resolveAll(p)) exactPaths.add(resolved);
+    }
+  }
+
+  const collidesWithNarrower = (candidatePaths: readonly string[], currentBasePaths?: ReadonlySet<string>): boolean => {
+    for (const c of candidatePaths) {
+      if (exactPaths.has(c)) return true;
+    }
+    for (const subBase of subtreeBases) {
+      if (currentBasePaths === undefined) {
+        if (candidatePaths.some((c) => isWithin(c, subBase))) return true;
+      } else {
+        if (currentBasePaths.has(subBase)) continue;
+        let strictlyNarrower = false;
+        for (const b of currentBasePaths) {
+          if (subBase !== b && isWithin(subBase, b)) {
+            strictlyNarrower = true;
+            break;
+          }
+        }
+        if (strictlyNarrower && candidatePaths.some((c) => isWithin(c, subBase))) return true;
+      }
+    }
+    return false;
+  };
+
+  const results: string[] = [];
+  const emitted = new Set<string>();
+  const emit = (path: string) => {
+    if (emitted.has(path)) return;
+    emitted.add(path);
+    results.push(path);
+  };
+
+  const maxAttempts = exactPaths.size + subtreeBases.size + 64;
+  for (const pattern of uniquePatterns) {
+    if (pattern === "" || pattern === "*") {
+      for (let n = 0; n < maxAttempts; n++) {
+        const candidate = `/__pg_sock_root_${n}__`;
+        if (!collidesWithNarrower(resolveAll(candidate))) {
+          emit(candidate);
+          break;
+        }
+      }
+      continue;
+    }
+    if (pattern.endsWith("/**")) {
+      const base = pattern.slice(0, -3) || "/";
+      const basePaths = new Set(resolveAll(base));
+      emit(base);
+      for (let n = 0; n < maxAttempts; n++) {
+        const child = posix.join(base, `__pg_sock_${n}__`);
+        if (!collidesWithNarrower(resolveAll(child), basePaths)) {
+          emit(child);
+          break;
+        }
+      }
+      for (let n = 0; n < maxAttempts; n++) {
+        const nested = posix.join(base, `__pg_sock_d_${n}__`, `__pg_sock_${n}__`);
+        if (!collidesWithNarrower(resolveAll(nested), basePaths)) {
+          emit(nested);
+          break;
+        }
+      }
+      continue;
+    }
+    emit(pattern);
+  }
+
+  return results;
+}
+
+export function globMayMatchPathOrDescendant(globAbs: string, globBase: string, literalPath: string): boolean {
+  if (sandboxGlobMatcher(globAbs).test(literalPath)) return true;
+  if (globAbs.includes("**")) return true;
+  const relGlob = relative(globBase, globAbs);
+  const relLit = relative(globBase, literalPath);
+  if (!relLit) return true;
+  const globSegs = relGlob.split(sep).filter(Boolean);
+  const litSegs = relLit.split(sep).filter(Boolean);
+  if (globSegs.length <= litSegs.length) return false;
+  const prefixGlob = resolve(globBase, ...globSegs.slice(0, litSegs.length));
+  return sandboxGlobMatcher(prefixGlob).test(literalPath);
 }
 
 type GlobToken =
