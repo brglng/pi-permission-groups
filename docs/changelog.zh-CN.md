@@ -2,6 +2,16 @@
 
 每一条记录都汇总了对应版本的需求与设计要点。新版本添加在最上方。
 
+## 0.31.0
+
+- 移除全局 `allowProjectPolicyLooseningGlobal` 配置项，改为交互式信任提示与基于跨进程 Bakery 锁的持久化状态文件（`~/.pi/agent/state/permission-groups/trusted-projects.json`，仅接受规范化绝对路径键），分别记录全局与项目配置哈希，非放宽变更自动刷新、放宽变更重新提示，并对未获信任的项目放宽在运行时按 `tool`、`userShell`、`sandbox` 及自定义策略类型自动钳制。
+- 在 `detectProjectPolicyLoosening` 中直接比较最终生效的项目策略与全局基线（对齐运行时 `globalOrigin > builtinOrigin` 与终结动作/路由优先级覆盖语义，将同类 `<group>.<type>` 委托追溯至最终终结规则，并在 loosening 提示信息中始终输出完整的 `<group>.<chain>` 审查器链名称）。
+- 为 `sandbox.filesystem` 新增 `denyWrite` 终结动作（允许读取并直接拒绝写入、不再回退到其他规则），将 `denyWrite` 加入组名与策略类型保留字，并更新内置默认配置改用 `denyWrite`（同时通过 `${PI_CODING_AGENT_DIR}` 保护迁移后的配置与状态路径）。
+- 将 `@brglng/pi-permission-groups/api` 中的 `PolicyTypeDefinition.terminalActions` 限制为内置 `TerminalAction`（`allow`、`deny`、`ask`、`allowRead`、`denyWrite`），移除自定义终结动作支持；移除旧版 `extensions/pi-permission-groups/config.json` 回退加载路径。
+- 在非精确 Linux 沙箱后端上，为包含 glob 元字符的字面路径输出 `{ path, literal: true }` 条目，并新增有界 glob 探测与包含关系辅助函数。
+- 改进 `ai-reviewer` 决策模型（`classifier`）处理：扩展带引号的原因说明、补充通知遥测、强化字符串类型校验，并强制执行硬拒绝与回退原因一致性规则。
+- 将 `pi2.nvim` 浮窗提示宽度上限翻倍，并新增基于 `.pi2-subsessions.json` 的父中继发现机制，使 `pi2.nvim` 子会话可继承实时 YOLO / enforce 状态。
+
 ## 0.30.0
 
 - 在 `buildSandboxFilesystem` 中，当根目录读取被拒绝或未获批时不再向 `denyWrite` 添加 `"/"`，避免 `@brglng/sandbox-runtime` 中 `denyWrite` 优先于 `allowWrite` 的规则覆盖获批的项目外 `filesystemAccess` 写入授权（及已允许的项目/临时目录写入）。

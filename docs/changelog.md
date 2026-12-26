@@ -3,6 +3,16 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## 0.31.0
+
+- Replace the global `allowProjectPolicyLooseningGlobal` configuration flag with interactive trust prompts and a cross-process Bakery-locked state store (`~/.pi/agent/state/permission-groups/trusted-projects.json`, accepting only canonical absolute directory keys) that records global and project config hashes separately, auto-updates non-loosening changes, re-prompts on loosening changes, and clamps untrusted project policies at runtime across `tool`, `userShell`, `sandbox`, and custom policy types.
+- Compare final effective project policies against global baselines in `detectProjectPolicyLoosening` (respecting runtime `globalOrigin > builtinOrigin` and terminal-vs-route priority shadowing, resolving same-type `<group>.<type>` delegations down to terminal rules, and displaying fully qualified `<group>.<chain>` names for reviewer chains in loosening reasons).
+- Add the `denyWrite` terminal action for `sandbox.filesystem` (allowing reads while directly denying writes without falling through to other rules), reserve `denyWrite` in group names and policy type keys, and update built-in defaults to use `denyWrite` (including protecting relocated config/state paths via `${PI_CODING_AGENT_DIR}`).
+- Restrict `PolicyTypeDefinition.terminalActions` in `@brglng/pi-permission-groups/api` to built-in `TerminalAction` values (`allow`, `deny`, `ask`, `allowRead`, `denyWrite`), removing custom terminal action support, and remove legacy `extensions/pi-permission-groups/config.json` fallback loading.
+- Emit `{ path, literal: true }` filesystem entries on non-exact Linux sandbox backends when literal paths contain glob metacharacters, and add bounded glob probe / containment helpers.
+- Improve `ai-reviewer` decision-model (`classifier`) handling with expanded quoted reason descriptions, notification telemetry, strict string validation, and hard-deny / defer reason consistency enforcement.
+- Double `pi2.nvim` ask float prompt width limits and add `.pi2-subsessions.json` parent-relay discovery so `pi2.nvim` sub-sessions inherit live YOLO / enforce state.
+
 ## 0.30.0
 
 - Stop emitting `"/"` in `denyWrite` inside `buildSandboxFilesystem` when root read is denied or ungranted, so approved out-of-project `filesystemAccess` write grants (and allowed project/temp writes) are not overridden by `denyWrite` precedence in `@brglng/sandbox-runtime`.
