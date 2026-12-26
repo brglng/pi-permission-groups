@@ -2,6 +2,16 @@
 
 每一条记录都汇总了对应版本的需求与设计要点。新版本添加在最上方。
 
+## [0.32.0] - 2026-12-26
+
+### 新增
+
+- 要求 `ReviewerDefinition` 显式声明 `isHuman: boolean`（内置 `pi2.nvim` 标记为 `isHuman: true`，内置 `ai-reviewer` 标记为 `isHuman: false`），并在审查器链放宽比较中始终将包含非人工审查器的链视为比仅包含人工审查器的链更宽松。
+
+### 变更
+
+- 将 `PolicyTypeDefinition` 与 `ReviewerDefinition` 上的 `isLooseningGlobal`（以及 `isAiReviewerLooseningGlobal`）替换为通用的 `compareConfigStrictness(config, baseline, ctx)`，返回 `"stricter" | "equal" | "looser" | "incomparable"`（`"looser"` 与 `"incomparable"` 按故障关闭视为放宽）。
+
 ## 0.31.0
 
 - 移除全局 `allowProjectPolicyLooseningGlobal` 配置项，改为交互式信任提示与基于跨进程 Bakery 锁的持久化状态文件（`~/.pi/agent/state/permission-groups/trusted-projects.json`，仅接受规范化绝对路径键），分别记录全局与项目配置哈希，非放宽变更自动刷新、放宽变更重新提示，并对未获信任的项目放宽在运行时按 `tool`、`userShell`、`sandbox` 及自定义策略类型自动钳制。

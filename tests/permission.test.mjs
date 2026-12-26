@@ -12101,14 +12101,18 @@ test("equal-specificity globalOrigin shadowing preserves soundness when builtin 
   });
   assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "prompt_required");
 
-  // Soundness 2: no global.tool.write override -> default.tool.write (resolving to 2-step global.review) remains active.
+  // Soundness 2: no global.tool.write override -> default.tool.write (resolving to global.review with failureMode: deny) remains active.
   config("global", {
     defaultGroup: "global",
     groups: {
       global: {
         reviewerChains: {
           review: {
-            "ai-reviewer": {},
+            "ai-reviewer": { failureMode: "deny" },
+            $: "default.review",
+          },
+          aiLoose: {
+            "ai-reviewer": { failureMode: "fallback" },
             $: "default.review",
           },
         },
@@ -12123,7 +12127,7 @@ test("equal-specificity globalOrigin shadowing preserves soundness when builtin 
     groups: {
       proj: {
         tool: {
-          write: "default.review",
+          write: "global.aiLoose",
           "": "global.tool",
         },
       },
@@ -12138,12 +12142,16 @@ test("equal-specificity globalOrigin shadowing preserves soundness when builtin 
       global: {
         reviewerChains: {
           review: {
-            "ai-reviewer": {},
+            "ai-reviewer": { failureMode: "deny" },
+            $: "default.review",
+          },
+          aiLoose: {
+            "ai-reviewer": { failureMode: "fallback" },
             $: "default.review",
           },
         },
         tool: {
-          "wr*": "default.review",
+          "wr*": "aiLoose",
           "**": "default.tool",
         },
       },
@@ -12154,7 +12162,7 @@ test("equal-specificity globalOrigin shadowing preserves soundness when builtin 
     groups: {
       proj: {
         tool: {
-          write: "default.review",
+          write: "global.aiLoose",
           "": "global.tool",
         },
       },
@@ -12164,20 +12172,24 @@ test("equal-specificity globalOrigin shadowing preserves soundness when builtin 
 });
 
 test("loosening comparison follows same-type tool delegations to terminal rules instead of stopping at delegation specificity", () => {
-  // Global delegates write -> sub.tool, which only has glob "**": default.review.
+  // Global delegates write -> sub.tool, which only has glob "**": global.aiLoose.
   // Terminal specificity of sub.tool["**"] is glob, so default.tool["write"] (exact) wins at runtime -> prompt_required.
   config("global", {
     defaultGroup: "global",
     groups: {
       sub: {
         tool: {
-          "**": "default.review",
+          "**": "global.aiLoose",
         },
       },
       global: {
         reviewerChains: {
           review: {
-            "ai-reviewer": {},
+            "ai-reviewer": { failureMode: "deny" },
+            $: "default.review",
+          },
+          aiLoose: {
+            "ai-reviewer": { failureMode: "fallback" },
             $: "default.review",
           },
         },
@@ -12193,7 +12205,7 @@ test("loosening comparison follows same-type tool delegations to terminal rules 
     groups: {
       proj: {
         tool: {
-          write: "default.review",
+          write: "global.aiLoose",
           "": "global.tool",
         },
       },
@@ -12201,19 +12213,23 @@ test("loosening comparison follows same-type tool delegations to terminal rules 
   });
   assert.equal(inspectProjectPolicyLoosening(dirs.project, true).status, "prompt_required");
 
-  // When sub.tool has exact write: default.review (globalOrigin exact), it strictly shadows default.tool["write"] -> not_loosening.
+  // When sub.tool has exact write: global.aiLoose (globalOrigin exact), it strictly shadows default.tool["write"] -> not_loosening.
   config("global", {
     defaultGroup: "global",
     groups: {
       sub: {
         tool: {
-          write: "default.review",
+          write: "global.aiLoose",
         },
       },
       global: {
         reviewerChains: {
           review: {
-            "ai-reviewer": {},
+            "ai-reviewer": { failureMode: "deny" },
+            $: "default.review",
+          },
+          aiLoose: {
+            "ai-reviewer": { failureMode: "fallback" },
             $: "default.review",
           },
         },
@@ -12229,7 +12245,7 @@ test("loosening comparison follows same-type tool delegations to terminal rules 
     groups: {
       proj: {
         tool: {
-          write: "default.review",
+          write: "global.aiLoose",
           "": "global.tool",
         },
       },
@@ -12315,8 +12331,7 @@ test("loosening reasons display fully qualified <group>.<chain> names for review
       global: {
         reviewerChains: {
           review: {
-            "ai-reviewer": {},
-            $: "default.review",
+            "pi2.nvim": {},
           },
         },
         tool: {
@@ -12343,7 +12358,8 @@ test("loosening reasons display fully qualified <group>.<chain> names for review
       proj: {
         reviewerChains: {
           review: {
-            "pi2.nvim": {},
+            "ai-reviewer": {},
+            $: "default.review",
           },
         },
         tool: {
