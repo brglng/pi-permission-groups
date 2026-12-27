@@ -136,7 +136,9 @@ export function buildSandboxFilesystem(policy: SandboxPolicy, cwd: string, grant
   }
   for (const [path, mode] of roots) {
     if (mode === "ask" || mode === "deny") continue;
-    const restrictions = restrict.filter((root) => isWithin(path, root));
+    // Exact Seatbelt rules use denyRead's root entry as the read allowlist
+    // default, not as an overlapping subtree denial. Keep it in denyRead.
+    const restrictions = restrict.filter((root) => !(exactMacOS && root === "/") && isWithin(path, root));
     const verifiedReadException = mode === "read" && policy.verifiedFilesystemReadException(path, restrictions);
     // Seatbelt's literal-config paths are subpath filters. The singleton
     // class forces an anchored runtime regex for this exact file only.
