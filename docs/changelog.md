@@ -3,6 +3,12 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## [0.33.1] - 2026-12-27
+
+### Fixed
+
+- Keep verified SSH read exceptions exact in macOS confined searches when `/` requires approval, while preserving the root read restriction and more specific denials.
+
 ## [0.33.0] - 2026-12-27
 
 ### Changed

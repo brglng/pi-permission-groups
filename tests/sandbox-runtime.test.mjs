@@ -819,6 +819,44 @@ test("buildSandboxFilesystem only restores verified public SSH files under the h
     const exact = buildSandboxFilesystem(rules, project, [], "darwin", true);
     assert.deepEqual(exact.macOSExactFilesystem.allowReadFiles, [key]);
   }
+  const config = join(process.env.PI_CODING_AGENT_DIR, "config");
+  mkdirSync(config, { recursive: true });
+  const withRootRule = (rootAction, extra = {}) => {
+    writeFileSync(join(config, "permission-groups.json"), JSON.stringify({ defaultGroup: "custom", groups: {
+      custom: { sandbox: { filesystem: {
+        "": "default.sandbox", "/**": rootAction, "~/.ssh": "deny", "~/.ssh/id_ed25519.pub": "allowRead", ...extra,
+      } } },
+    } }));
+    return loadPolicy(cwd, false).sandbox("bash", {});
+  };
+  for (const rootAction of ["review", "deny"]) {
+    const rules = withRootRule(rootAction);
+    assert.ok(rules.filesystemRoots(true).includes("/"));
+    assert.notEqual(rules.literalPath(["/"], true, "read"), "allow");
+    assert.equal(rules.verifiedFilesystemReadException(key, [ssh]), true);
+    const exact = buildSandboxFilesystem(rules, cwd, [], "darwin", true, []);
+    assert.ok(exact.denyRead.includes("/"));
+    assert.ok(exact.denyRead.includes(ssh));
+    assert.ok(exact.denyWrite.includes(key));
+    assert.ok(!exact.denyWrite.includes("/"));
+    assert.ok(!exact.allowRead.includes(key));
+    assert.deepEqual(exact.macOSExactFilesystem.allowReadFiles, [key]);
+    for (const platform of ["darwin", "linux"]) {
+      const legacy = buildSandboxFilesystem(rules, cwd, [], platform, false, []);
+      assert.ok(legacy.denyRead.includes("/"));
+      assert.ok(legacy.denyRead.includes(ssh));
+      assert.ok(legacy.allowRead.includes(key));
+      assert.ok(!legacy.allowRead.includes(`${key.slice(0, -1)}[b]`));
+      assert.equal(legacy.macOSExactFilesystem, undefined);
+    }
+  }
+  const nested = buildSandboxFilesystem(withRootRule("review", { [home]: "deny" }), cwd, [], "darwin", true, []);
+  assert.ok(nested.denyRead.includes("/"));
+  assert.ok(nested.denyRead.includes(home));
+  assert.ok(nested.denyRead.includes(ssh));
+  assert.ok(nested.allowRead.includes(key));
+  assert.deepEqual(nested.macOSExactFilesystem.allowReadFiles, []);
+  rmSync(config, { recursive: true });
   const workspaceSsh = join(cwd, ".ssh");
   for (const [target, aliasPath] of [[ssh, join(workspaceSsh, "id_ed25519.pub")], [home, join(workspaceSsh, ".ssh", "id_ed25519.pub")]]) {
     symlinkSync(target, workspaceSsh, "dir");
