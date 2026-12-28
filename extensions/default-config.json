@@ -23,6 +23,7 @@
         "ffgrep": "sandbox",
         "fffind": "sandbox",
         "codemode": "allow",
+        "tool_search": "review",
         "**": "review"
       },
       "userShell": "sandbox",
