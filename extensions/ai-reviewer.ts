@@ -140,6 +140,8 @@ export type AiReviewerUsage = {
 };
 
 export type CompletionMessage = {
+  provider?: string;
+  model?: string;
   stopReason?: string;
   responseModel?: string;
   errorMessage?: string;
@@ -154,6 +156,16 @@ export type CompletionMessage = {
   };
 };
 
+type RegistryStreamSimpleFunction = (
+  model: Parameters<typeof completeSimple>[0],
+  context: Parameters<typeof completeSimple>[1],
+  options?: Parameters<typeof completeSimple>[2],
+) => { result: () => Promise<CompletionMessage> };
+
+type ProviderStreamSimpleCapable = {
+  streamSimple?: ApiStreamSimpleFunction;
+};
+
 export type AiReviewerRuntime = {
   model: Parameters<typeof completeSimple>[0];
   auth: {
@@ -163,6 +175,7 @@ export type AiReviewerRuntime = {
     env?: Record<string, string>;
   };
   streamSimple?: ApiStreamSimpleFunction;
+  registryStreamSimple?: RegistryStreamSimpleFunction;
   sessionId: string;
 };
 
@@ -171,6 +184,7 @@ export type AiReviewerMeta =
       kind: "chat";
       model: Parameters<typeof completeSimple>[0];
       streamSimple?: ApiStreamSimpleFunction;
+      registryStreamSimple?: RegistryStreamSimpleFunction;
     }
   | {
       kind: "classifier";
@@ -1486,8 +1500,17 @@ type ClassifierCapableRegistry = NonNullable<ReviewContext["modelRegistry"]> & {
       onResponse?: (response: { status: number; headers: Record<string, string> }) => void;
     },
   ) => Promise<ClassifierResult>;
+  getProvider?: (name: string) => ProviderStreamSimpleCapable | undefined;
+  getRegisteredNativeProvider?: (name: string) => ProviderStreamSimpleCapable | undefined;
   getRegisteredProviderConfig?: (name: string) => { api?: string; streamSimple?: ApiStreamSimpleFunction } | undefined;
+  streamSimple?: RegistryStreamSimpleFunction;
 };
+
+const VIRTUAL_MODEL_API = "pi-virtual";
+
+function isVirtualChatModel(model: Parameters<typeof completeSimple>[0]): boolean {
+  return model.api === VIRTUAL_MODEL_API;
+}
 
 async function findClassifierModel(
   registry: ClassifierCapableRegistry,
@@ -1515,6 +1538,32 @@ function buildChatMeta(
   registry: ClassifierCapableRegistry | undefined,
   model: Parameters<typeof completeSimple>[0],
 ): AiReviewerMeta {
+  if (isVirtualChatModel(model)) {
+    if (typeof registry?.streamSimple === "function") {
+      return {
+        kind: "chat",
+        model,
+        registryStreamSimple: registry.streamSimple.bind(registry),
+      };
+    }
+    return { kind: "chat", model };
+  }
+  const provider = registry?.getProvider?.(model.provider);
+  if (provider && typeof provider.streamSimple === "function") {
+    return {
+      kind: "chat",
+      model,
+      streamSimple: provider.streamSimple.bind(provider),
+    };
+  }
+  const nativeProvider = registry?.getRegisteredNativeProvider?.(model.provider);
+  if (nativeProvider && typeof nativeProvider.streamSimple === "function") {
+    return {
+      kind: "chat",
+      model,
+      streamSimple: nativeProvider.streamSimple.bind(nativeProvider),
+    };
+  }
   const registered = registry?.getRegisteredProviderConfig?.(model.provider);
   return {
     kind: "chat",
@@ -1562,7 +1611,9 @@ async function resolveReviewerMeta(ctx: ReviewContext, config: AiReviewerConfig)
     }
   }
 
-  const providerFallback = provider ? available.find((candidate) => candidate.provider === provider) : undefined;
+  const providerFallback = provider
+    ? available.find((candidate) => candidate.provider === provider && !isVirtualChatModel(candidate))
+    : undefined;
   if (providerFallback) {
     return buildChatMeta(registry, { ...providerFallback, id: modelId, name: modelId });
   }
@@ -1770,7 +1821,7 @@ function classifyProviderFailure(
   }
 
   const detail = message?.errorMessage ?? (error instanceof Error ? error.message : "");
-  if (/\b(?:401|403)\b|unauthori[sz]ed|forbidden|invalid[_ -]?(?:api[_ -]?)?key|authentication/i.test(detail)) {
+  if (/\b(?:401|403)\b|unauthori[sz]ed|forbidden|invalid[_ -]?(?:api[_ -]?)?key|authentication|provider is not configured|has no credentials|no api key found|oauth (?:refresh|auth) failed|api key auth failed/i.test(detail)) {
     return "authentication";
   }
   if (/\b429\b|rate.?limit|too many requests/i.test(detail)) return "rate_limit";
@@ -1778,7 +1829,7 @@ function classifyProviderFailure(
     return "transient_server";
   }
   if (/^Provider stopped with: error$/i.test(detail.trim())) return "transient_server";
-  if (/unknown model|model not found|invalid model|unsupported model/i.test(detail)) return "model_resolution";
+  if (/unknown model|model not found|invalid model|unsupported model|virtual model .* is not registered|not a physical model/i.test(detail)) return "model_resolution";
   if (/timed? out|timeout/i.test(detail)) return "timeout";
   if (/\b(?:400|404|405|409|413|415|422)\b|invalid request|configuration|context length|input (?:is )?too long/i.test(detail)) {
     return "request_configuration";
@@ -1888,6 +1939,10 @@ async function defaultModelCall(
     },
   };
   // Call the provider directly with no tools, completely outside Pi's agent/tool loop.
+  if (runtime.registryStreamSimple) {
+    const { apiKey: _apiKey, headers: _headers, env: _env, ...registryOptions } = options;
+    return (await runtime.registryStreamSimple(runtime.model, context, registryOptions).result()) as CompletionMessage;
+  }
   return (runtime.streamSimple
     ? await runtime.streamSimple(runtime.model, normalizeContext(context), options).result()
     : await completeSimple(runtime.model, context, options)) as CompletionMessage;
@@ -2696,29 +2751,40 @@ export function createAiReviewer(
         for (let attempt = 1; attempt <= maxAttempts; attempt++) {
           let runtime: AiReviewerRuntime | undefined;
           if (meta.kind === "chat") {
-            try {
-              const auth = await abortableOperation(resolveApiKeyAndHeaders(ctx, meta.model), controller.signal);
-              const model = requestModelForAuth(meta.model, auth);
-              endpointSource = auth.baseUrl ? "credential" : "catalog";
+            if (meta.registryStreamSimple) {
+              const auth: AiReviewerRuntime["auth"] = {};
+              endpointSource = undefined;
               runtime = {
-                model,
-                streamSimple: meta.streamSimple,
+                model: meta.model,
+                registryStreamSimple: meta.registryStreamSimple,
                 auth,
-                sessionId: buildReviewerSessionId(ctx, config, model, auth),
+                sessionId: buildReviewerSessionId(ctx, config, meta.model, auth),
               };
-            } catch {
-              const errClass = controller.signal.aborted
-                ? timeoutFired
-                  ? "timeout"
-                  : "abort"
-                : "authentication";
-              const safeDetail =
-                errClass === "timeout"
-                  ? "credential resolution timed out"
-                  : errClass === "abort"
-                    ? "credential resolution aborted"
-                    : "credential resolution failed";
-              return finishWithFailure(errClass, "credential_resolution", safeDetail);
+            } else {
+              try {
+                const auth = await abortableOperation(resolveApiKeyAndHeaders(ctx, meta.model), controller.signal);
+                const model = requestModelForAuth(meta.model, auth);
+                endpointSource = auth.baseUrl ? "credential" : "catalog";
+                runtime = {
+                  model,
+                  streamSimple: meta.streamSimple,
+                  auth,
+                  sessionId: buildReviewerSessionId(ctx, config, model, auth),
+                };
+              } catch {
+                const errClass = controller.signal.aborted
+                  ? timeoutFired
+                    ? "timeout"
+                    : "abort"
+                  : "authentication";
+                const safeDetail =
+                  errClass === "timeout"
+                    ? "credential resolution timed out"
+                    : errClass === "abort"
+                      ? "credential resolution aborted"
+                      : "credential resolution failed";
+                return finishWithFailure(errClass, "credential_resolution", safeDetail);
+              }
             }
           }
 
@@ -2763,11 +2829,17 @@ export function createAiReviewer(
               );
               totalUsage = mergeUsage(totalUsage, extractUsage(message));
               if (message.responseModel) {
-                const providerPrefix = `${meta.model.provider}/`;
+                const responseProvider = message.provider || meta.model.provider;
+                const providerPrefix = `${responseProvider}/`;
                 const responseModelWithProvider = message.responseModel.startsWith(providerPrefix)
                   ? message.responseModel
                   : `${providerPrefix}${message.responseModel}`;
                 resolvedModelLabel = formatAiReviewerDisplayModel(config, responseModelWithProvider, {
+                  kind: "chat",
+                  reasoning: (meta.model as { reasoning?: boolean }).reasoning,
+                });
+              } else if (meta.registryStreamSimple && message.provider && message.model && message.model !== meta.model.id) {
+                resolvedModelLabel = formatAiReviewerDisplayModel(config, `${message.provider}/${message.model}`, {
                   kind: "chat",
                   reasoning: (meta.model as { reasoning?: boolean }).reasoning,
                 });

@@ -6,6 +6,8 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import { stripVTControlCharacters } from "node:util";
+import { fauxAssistantMessage, fauxProvider, getCurrentSystemMessage, getCurrentTools } from "@earendil-works/pi-ai";
+import { createAgentSession, DefaultResourceLoader, SessionManager } from "@earendil-works/pi-coding-agent";
 import {
   BUILTIN_REVIEWERS,
   BUILTIN_SLASH_COMMANDS,
@@ -15,6 +17,7 @@ import {
 import {
   AI_REVIEWER_CLASSIFIER_QUESTIONS,
   AI_REVIEWER_CLASSIFIER_REASON_DESCRIPTIONS,
+  AI_REVIEWER_SYSTEM_PROMPT,
   appendAiReviewerAudit,
   buildAiReviewerClassifierContext,
   buildAiReviewerPayload,
@@ -2042,4 +2045,461 @@ test("ai-reviewer preserves outer provider prefix for slash-containing responseM
   const entries = readAiReviewerAuditEntries(auditFile);
   assert.equal(entries[0].model, "openrouter/anthropic/claude-sonnet-4.5:low");
   widget.reset(ctx.ui);
+});
+
+test("ai-reviewer invokes third-party native Provider (custom api and built-in api override) with a fresh isolated context", async (t) => {
+  const customFaux = fauxProvider({
+    provider: "ext-native",
+    api: "ext-custom-wire-api",
+    models: [{ id: "ext-reviewer-1", name: "Ext Reviewer 1", reasoning: true }],
+  });
+  const builtinApiFaux = fauxProvider({
+    provider: "ext-openai-native",
+    api: "openai-completions",
+    models: [{ id: "ext-oai-1", name: "Ext OpenAI 1", reasoning: false }],
+  });
+
+  const observedCustom = [];
+  const customNativeProvider = {
+    ...customFaux.provider,
+    auth: {
+      apiKey: {
+        name: "Ext Native Key",
+        resolve: async () => ({
+          auth: {
+            apiKey: "sk-native-secret",
+            headers: { "X-Native-Header": "native-ok" },
+            baseUrl: "https://native.proxy.example/v1",
+          },
+          env: { EXT_NATIVE_ENV: "1" },
+          source: "test",
+        }),
+      },
+    },
+    streamSimple: (model, context, options) => {
+      observedCustom.push({ model, context, options });
+      return customFaux.provider.streamSimple(model, context, options);
+    },
+  };
+
+  let builtinOverrideCalls = 0;
+  const builtinApiNativeProvider = {
+    ...builtinApiFaux.provider,
+    auth: {
+      apiKey: {
+        name: "Ext OAI Key",
+        resolve: async () => ({
+          auth: { apiKey: "sk-oai-override" },
+          source: "test",
+        }),
+      },
+    },
+    streamSimple: (model, context, options) => {
+      builtinOverrideCalls++;
+      return builtinApiFaux.provider.streamSimple(model, context, options);
+    },
+  };
+
+  const resourceLoader = new DefaultResourceLoader({
+    cwd: dirs.project,
+    agentDir: dirs.agent,
+    noExtensions: true,
+    extensionFactories: [
+      (pi) => {
+        pi.registerProvider(customNativeProvider);
+        pi.registerProvider(builtinApiNativeProvider);
+      },
+    ],
+  });
+  await resourceLoader.reload();
+  assert.deepEqual(resourceLoader.getExtensions().errors, []);
+
+  const { session } = await createAgentSession({
+    cwd: dirs.project,
+    agentDir: dirs.agent,
+    model: customFaux.getModel(),
+    resourceLoader,
+    sessionManager: SessionManager.inMemory(),
+  });
+  t.after(() => session.dispose());
+  const sessionErrors = [];
+  await session.bindExtensions({ mode: "rpc", onError: (error) => sessionErrors.push(error) });
+
+  // Seed main session with an assistant conversation turn and tools to verify ai-reviewer uses a fresh context.
+  customFaux.setResponses([
+    fauxAssistantMessage("Main session reply that must not appear as assistant context"),
+    fauxAssistantMessage(
+      JSON.stringify({
+        outcome: "allow",
+        risk_level: "low",
+        user_authorization: "high",
+        rationale: "Read-only ls requested by user",
+      }),
+    ),
+  ]);
+  await session.prompt("Please run ls in the project");
+
+  const auditFile = join(dirs.agent, "native-provider-audit.jsonl");
+  const widget = new AiReviewerWidgetController();
+  const reviewer = createAiReviewer(widget);
+  const extCtx = session.extensionRunner.createCommandContext();
+  const reviewCtx = {
+    cwd: dirs.project,
+    hasUI: false,
+    mode: "tui",
+    sessionId: "sess-native-1",
+    model: extCtx.model,
+    modelRegistry: extCtx.modelRegistry,
+    sessionManager: extCtx.sessionManager,
+  };
+  const req = {
+    requestId: "req-native-1",
+    kind: "tool",
+    toolCallId: "tc-native-1",
+    cwd: dirs.project,
+    tool: "bash",
+    input: { command: "ls" },
+  };
+
+  // 1. Native Provider with custom api + custom streamSimple
+  const cfgCustom = validateAiReviewerConfig(
+    { model: "ext-native/ext-reviewer-1", auditFile },
+    { location: "reviewers.ai-reviewer", name: "ai-reviewer" },
+  );
+  const customOutcome = await reviewer.review(cfgCustom, req, reviewCtx);
+  assert.equal(customOutcome.decision, "allow", customOutcome.reason);
+  assert.equal(observedCustom.length, 2); // 1 from session.prompt, 1 from ai-reviewer
+
+  const reviewerCall = observedCustom[1];
+  assert.equal(reviewerCall.model.baseUrl, "https://native.proxy.example/v1");
+  assert.equal(reviewerCall.options.apiKey, "sk-native-secret");
+  assert.equal(reviewerCall.options.headers?.["X-Native-Header"], "native-ok");
+  assert.equal(reviewerCall.options.env?.EXT_NATIVE_ENV, "1");
+  assert.equal(reviewerCall.options.maxRetries, 0);
+  assert.equal(reviewerCall.options.reasoning, "low");
+  assert.ok(reviewerCall.options.sessionId.startsWith("ai-reviewer-"));
+
+  // Fresh isolated context: AI_REVIEWER_SYSTEM_PROMPT, zero tools, single user message, no assistant turns.
+  const sysMsg = getCurrentSystemMessage(reviewerCall.context.messages);
+  assert.equal(sysMsg?.content, AI_REVIEWER_SYSTEM_PROMPT);
+  assert.deepEqual(getCurrentTools(reviewerCall.context.messages), []);
+  const nonSystemMessages = reviewerCall.context.messages.filter((m) => m.role !== "system");
+  assert.equal(nonSystemMessages.length, 1);
+  assert.equal(nonSystemMessages[0].role, "user");
+  assert.equal(
+    reviewerCall.context.messages.some((m) => m.role === "assistant"),
+    false,
+  );
+
+  const entries = readAiReviewerAuditEntries(auditFile);
+  assert.equal(entries[0].endpointSource, "credential");
+  assert.equal(entries[0].model, "ext-native/ext-reviewer-1:low");
+
+  // 2. Native Provider reusing built-in api ("openai-completions") must invoke provider.streamSimple, not bypass to compat.
+  builtinApiFaux.setResponses([
+    fauxAssistantMessage(
+      JSON.stringify({
+        outcome: "deny",
+        risk_level: "critical",
+        user_authorization: "low",
+        rationale: "Blocked by native openai-completions override",
+      }),
+    ),
+  ]);
+  const cfgBuiltinApi = validateAiReviewerConfig(
+    { model: "ext-openai-native/ext-oai-1", auditEnabled: false },
+    { location: "reviewers.ai-reviewer", name: "ai-reviewer" },
+  );
+  const builtinOverrideOutcome = await reviewer.review(cfgBuiltinApi, req, reviewCtx);
+  assert.equal(builtinOverrideOutcome.decision, "deny", builtinOverrideOutcome.reason);
+  assert.equal(builtinOverrideCalls, 1);
+  assert.deepEqual(sessionErrors, []);
+  widget.reset();
+});
+
+test("ai-reviewer invokes legacy ProviderConfig, virtual models, and skips virtual models in provider fallback", async (t) => {
+  const legacyFaux = fauxProvider({
+    provider: "ext-legacy",
+    api: "ext-legacy-api",
+    models: [{ id: "legacy-chat", name: "Legacy Chat", reasoning: false }],
+  });
+  const targetFaux = fauxProvider({
+    provider: "ext-target",
+    api: "ext-target-api",
+    models: [{ id: "target-chat", name: "Target Chat", reasoning: false }],
+  });
+
+  const legacyCalls = [];
+  const targetCalls = [];
+  const targetProvider = {
+    ...targetFaux.provider,
+    auth: {
+      apiKey: {
+        name: "Target Key",
+        resolve: async () => ({ auth: { apiKey: "sk-target-key" }, source: "test" }),
+      },
+    },
+    streamSimple: (model, context, options) => {
+      targetCalls.push({ model, context, options });
+      return targetFaux.provider.streamSimple(model, context, options);
+    },
+  };
+
+  const resourceLoader = new DefaultResourceLoader({
+    cwd: dirs.project,
+    agentDir: dirs.agent,
+    noExtensions: true,
+    extensionFactories: [
+      (pi) => {
+        pi.registerProvider(targetProvider);
+        pi.registerProvider("ext-legacy", {
+          name: "Legacy Ext",
+          baseUrl: "https://legacy.example/v1",
+          apiKey: "sk-legacy-key",
+          headers: { "X-Legacy-Ext": "yes" },
+          api: "ext-legacy-api",
+          models: [
+            {
+              type: "chat",
+              id: "legacy-chat",
+              name: "Legacy Chat",
+              reasoning: false,
+              input: ["text"],
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+              contextWindow: 64_000,
+              maxTokens: 4_096,
+            },
+          ],
+          streamSimple: (model, context, options) => {
+            legacyCalls.push({ model, context, options });
+            return legacyFaux.provider.streamSimple(model, context, options);
+          },
+        });
+        pi.registerVirtualModel({
+          provider: "ext-router",
+          id: "auto-review",
+          name: "Auto Review Router",
+          thinkingLevels: ["off", "low"],
+          route: async () => ({
+            model: { provider: "ext-target", id: "target-chat" },
+            thinkingLevel: "off",
+          }),
+        });
+        // Also register a virtual model alongside a physical model on ext-target to test providerFallback skipping it.
+        pi.registerVirtualModel({
+          provider: "ext-target",
+          id: "virtual-first",
+          name: "Virtual First",
+          route: async () => ({
+            model: { provider: "ext-target", id: "target-chat" },
+            thinkingLevel: "off",
+          }),
+        });
+      },
+    ],
+  });
+  await resourceLoader.reload();
+  assert.deepEqual(resourceLoader.getExtensions().errors, []);
+
+  const { session } = await createAgentSession({
+    cwd: dirs.project,
+    agentDir: dirs.agent,
+    model: targetFaux.getModel(),
+    resourceLoader,
+    sessionManager: SessionManager.inMemory(),
+  });
+  t.after(() => session.dispose());
+  const sessionErrors = [];
+  await session.bindExtensions({ mode: "rpc", onError: (error) => sessionErrors.push(error) });
+
+  const auditFile = join(dirs.agent, "virtual-and-legacy-audit.jsonl");
+  const widget = new AiReviewerWidgetController();
+  const reviewer = createAiReviewer(widget);
+  const extCtx = session.extensionRunner.createCommandContext();
+  await extCtx.modelRegistry.refresh({ allowNetwork: false });
+  const reviewCtx = {
+    cwd: dirs.project,
+    hasUI: false,
+    mode: "tui",
+    sessionId: "sess-mixed-1",
+    model: extCtx.model,
+    modelRegistry: extCtx.modelRegistry,
+    sessionManager: extCtx.sessionManager,
+  };
+  const req = {
+    requestId: "req-mixed-1",
+    kind: "tool",
+    toolCallId: "tc-mixed-1",
+    cwd: dirs.project,
+    tool: "bash",
+    input: { command: "pwd" },
+  };
+
+  // 1. Legacy ProviderConfig with custom api + streamSimple
+  legacyFaux.setResponses([
+    fauxAssistantMessage(
+      JSON.stringify({
+        outcome: "allow",
+        risk_level: "low",
+        user_authorization: "high",
+        rationale: "Legacy provider allowed",
+      }),
+    ),
+  ]);
+  const legacyCfg = validateAiReviewerConfig(
+    { model: "ext-legacy/legacy-chat", auditEnabled: false },
+    { location: "reviewers.ai-reviewer", name: "ai-reviewer" },
+  );
+  const legacyOutcome = await reviewer.review(legacyCfg, req, reviewCtx);
+  assert.equal(legacyOutcome.decision, "allow", legacyOutcome.reason);
+  assert.equal(legacyCalls.length, 1);
+  assert.equal(legacyCalls[0].options.apiKey, "sk-legacy-key");
+  assert.equal(legacyCalls[0].options.headers?.["X-Legacy-Ext"], "yes");
+  assert.equal(getCurrentSystemMessage(legacyCalls[0].context.messages)?.content, AI_REVIEWER_SYSTEM_PROMPT);
+  assert.deepEqual(getCurrentTools(legacyCalls[0].context.messages), []);
+
+  // 2. Virtual model routing cross-provider via ModelRegistry.streamSimple with fresh context
+  targetFaux.setResponses([
+    fauxAssistantMessage(
+      JSON.stringify({
+        outcome: "allow",
+        risk_level: "low",
+        user_authorization: "high",
+        rationale: "Routed virtual model allowed",
+      }),
+    ),
+  ]);
+  const virtualCfg = validateAiReviewerConfig(
+    { model: "ext-router/auto-review", auditFile },
+    { location: "reviewers.ai-reviewer", name: "ai-reviewer" },
+  );
+  const virtualOutcome = await reviewer.review(virtualCfg, req, reviewCtx);
+  assert.equal(virtualOutcome.decision, "allow", virtualOutcome.reason);
+  assert.equal(targetCalls.length, 1);
+  assert.equal(targetCalls[0].model.provider, "ext-target");
+  assert.equal(targetCalls[0].model.id, "target-chat");
+  assert.equal(targetCalls[0].options.apiKey, "sk-target-key");
+  assert.equal(getCurrentSystemMessage(targetCalls[0].context.messages)?.content, AI_REVIEWER_SYSTEM_PROMPT);
+  assert.deepEqual(getCurrentTools(targetCalls[0].context.messages), []);
+  const entries = readAiReviewerAuditEntries(auditFile);
+  assert.equal(entries[0].model, "ext-target/target-chat:low");
+
+  // 3. Unlisted custom model under ext-target falls back to physical target-chat, NOT virtual-first
+  targetFaux.setResponses([
+    fauxAssistantMessage(
+      JSON.stringify({
+        outcome: "allow",
+        risk_level: "low",
+        user_authorization: "high",
+        rationale: "Provider fallback picked physical model",
+      }),
+    ),
+  ]);
+  const fallbackCfg = validateAiReviewerConfig(
+    { model: "ext-target/unlisted-physical-id", auditEnabled: false },
+    { location: "reviewers.ai-reviewer", name: "ai-reviewer" },
+  );
+  const fallbackOutcome = await reviewer.review(fallbackCfg, req, reviewCtx);
+  assert.equal(fallbackOutcome.decision, "allow", fallbackOutcome.reason);
+  assert.equal(targetCalls.length, 2);
+  assert.equal(targetCalls[1].model.id, "unlisted-physical-id");
+  assert.equal(targetCalls[1].model.api, "ext-target-api");
+  assert.deepEqual(sessionErrors, []);
+  widget.reset();
+});
+
+test("ai-reviewer preserves unconfigured-auth local compatibility and classifies virtual model auth failures without retrying", async () => {
+  const localFaux = fauxProvider({
+    provider: "local-compat",
+    api: "local-compat-api",
+    models: [{ id: "local-llm", name: "Local LLM", reasoning: false }],
+  });
+  let localCalls = 0;
+  localFaux.setResponses([
+    fauxAssistantMessage(
+      JSON.stringify({
+        outcome: "allow",
+        risk_level: "low",
+        user_authorization: "high",
+        rationale: "Local compat allowed without apiKey",
+      }),
+    ),
+  ]);
+  const localModel = localFaux.getModel();
+  const { ctx: localCtx } = makeCtx({
+    model: localModel,
+    availableModels: [localModel],
+    ctxExtra: {
+      modelRegistry: {
+        getAvailable: () => [localModel],
+        find: (provider, id) => (provider === localModel.provider && id === localModel.id ? localModel : undefined),
+        getApiKeyAndHeaders: async () => ({ ok: true, headers: { "X-Local": "1" } }),
+        getProvider: (name) =>
+          name === "local-compat"
+            ? {
+                streamSimple: (model, context, options) => {
+                  localCalls++;
+                  assert.equal(options.apiKey, undefined);
+                  assert.equal(options.headers?.["X-Local"], "1");
+                  return localFaux.provider.streamSimple(model, context, options);
+                },
+              }
+            : undefined,
+      },
+    },
+  });
+  const reviewer = createAiReviewer(new AiReviewerWidgetController());
+  const req = {
+    requestId: "req-local-1",
+    kind: "tool",
+    toolCallId: "tc-local-1",
+    cwd: dirs.project,
+    tool: "bash",
+    input: { command: "ls" },
+  };
+  const localOutcome = await reviewer.review(
+    validateAiReviewerConfig({ model: "local-compat/local-llm", auditEnabled: false }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }),
+    req,
+    localCtx,
+  );
+  assert.equal(localOutcome.decision, "allow");
+  assert.equal(localCalls, 1);
+
+  // Virtual model routing auth error is classified as non-retryable authentication failure.
+  const auditFile = join(dirs.agent, "virtual-auth-fail.jsonl");
+  const virtualModel = { provider: "v-router", id: "auto", name: "Auto", api: "pi-virtual", baseUrl: "" };
+  let virtualAttempts = 0;
+  const { ctx: virtualCtx } = makeCtx({
+    model: virtualModel,
+    availableModels: [virtualModel],
+    ctxExtra: {
+      modelRegistry: {
+        getAvailable: () => [virtualModel],
+        find: (provider, id) => (provider === "v-router" && id === "auto" ? virtualModel : undefined),
+        getApiKeyAndHeaders: async () => {
+          throw new Error("should not call getApiKeyAndHeaders directly for virtual models");
+        },
+        streamSimple: () => ({
+          result: async () => {
+            virtualAttempts++;
+            return {
+              stopReason: "error",
+              errorMessage: "Virtual model v-router/auto routed to openai/gpt-5, which has no credentials.",
+              content: [],
+            };
+          },
+        }),
+      },
+    },
+  });
+  const failOutcome = await reviewer.review(
+    validateAiReviewerConfig({ model: "v-router/auto", retries: 5, auditFile }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }),
+    req,
+    virtualCtx,
+  );
+  assert.equal(failOutcome.decision, "deny");
+  assert.equal(virtualAttempts, 1);
+  const entries = readAiReviewerAuditEntries(auditFile);
+  assert.equal(entries[0].errorClass, "authentication");
+  assert.equal(entries[0].attempts, 1);
 });
