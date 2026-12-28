@@ -3,6 +3,16 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## [0.34.0] - 2026-12-28
+
+### Added
+
+- Support all third-party Pi providers and virtual models in `ai-reviewer`, including native `Provider` implementations (`pi.registerProvider(provider)`), legacy `ProviderConfig` registrations (`pi.registerProvider(name, config)`), composed providers, and virtual models (`pi.registerVirtualModel(...)`, `api: "pi-virtual"`) routed through `modelRegistry.streamSimple` with a fresh isolated context.
+
+### Changed
+
+- Rename `ai-reviewer`'s `failureMode` configuration value from `"fallback"` to `"defer"` (`"deny" | "defer"`, default `"deny"`).
+
 ## [0.33.1] - 2026-12-27
 
 ### Fixed
