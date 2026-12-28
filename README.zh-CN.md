@@ -691,7 +691,7 @@ Pi 可能会在一批工具调用实际开始前就先把它们全部批准。
         "review": {
           "ai-reviewer": {
             "model": "openai/gpt-5-mini",
-            "failureMode": "fallback"
+            "failureMode": "defer"
           },
           "$": "default.review"
         }
@@ -714,7 +714,7 @@ Pi 可能会在一批工具调用实际开始前就先把它们全部批准。
 | `maxContextBytes` | `number` | `240000` | 审查证据上下文的 UTF-8 字节上限（超限时与 `maxContextTokens` 沿同一优先级确定性裁剪）。 |
 | `retries` | `number` | `10` | 在 `timeoutMs` 内对可重试瞬时错误 / 格式错误的重试次数。 |
 | `retryDelayMs` | `number` | `1000` | 重试基础间隔（毫秒）。 |
-| `failureMode` | `"deny" \| "fallback"` | `"deny"` | 模型不可用或重试耗尽时的处理方式。 |
+| `failureMode` | `"deny" \| "defer"` | `"deny"` | 模型不可用或重试耗尽时的处理方式。 |
 | `minConfidence` | `number`（`0`–`1`） | 未设置 | 对决策（`classifier`）模型生效：当 `allow` 裁决的 `outcome` 置信度低于该阈值时自动降级为 `fallback`。 |
 | `widgetAutoHide` | `boolean` | `false` | 空闲时是否自动隐藏编辑器上方 Widget；默认 `false`（保持显示为 `idle`）。 |
 | `widgetIdleDelayMs` | `number` | `8000` | 审批完成后延迟多少毫秒回到 `idle` 状态（当 `widgetAutoHide` 为 `true` 时改为隐藏）；`0` 表示保持显示上次审批结果。 |

@@ -12121,7 +12121,7 @@ test("equal-specificity globalOrigin shadowing preserves soundness when builtin 
             $: "default.review",
           },
           aiLoose: {
-            "ai-reviewer": { failureMode: "fallback" },
+            "ai-reviewer": { failureMode: "defer" },
             $: "default.review",
           },
         },
@@ -12155,7 +12155,7 @@ test("equal-specificity globalOrigin shadowing preserves soundness when builtin 
             $: "default.review",
           },
           aiLoose: {
-            "ai-reviewer": { failureMode: "fallback" },
+            "ai-reviewer": { failureMode: "defer" },
             $: "default.review",
           },
         },
@@ -12198,7 +12198,7 @@ test("loosening comparison follows same-type tool delegations to terminal rules 
             $: "default.review",
           },
           aiLoose: {
-            "ai-reviewer": { failureMode: "fallback" },
+            "ai-reviewer": { failureMode: "defer" },
             $: "default.review",
           },
         },
@@ -12238,7 +12238,7 @@ test("loosening comparison follows same-type tool delegations to terminal rules 
             $: "default.review",
           },
           aiLoose: {
-            "ai-reviewer": { failureMode: "fallback" },
+            "ai-reviewer": { failureMode: "defer" },
             $: "default.review",
           },
         },

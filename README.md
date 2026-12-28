@@ -691,7 +691,7 @@ Multiple named reviewer chains are configured under each group's `"reviewerChain
         "review": {
           "ai-reviewer": {
             "model": "openai/gpt-5-mini",
-            "failureMode": "fallback"
+            "failureMode": "defer"
           },
           "$": "default.review"
         }
@@ -714,7 +714,7 @@ Multiple named reviewer chains are configured under each group's `"reviewerChain
 | `maxContextBytes` | `number` | `240000` | UTF-8 byte budget for reviewer evidence payload (pruned using the same deterministic stages as `maxContextTokens`). |
 | `retries` | `number` | `10` | Retry count for retryable transient / format errors within `timeoutMs`. |
 | `retryDelayMs` | `number` | `1000` | Base delay in milliseconds between retries. |
-| `failureMode` | `"deny" \| "fallback"` | `"deny"` | Outcome when the reviewer is unavailable or fails after retries. |
+| `failureMode` | `"deny" \| "defer"` | `"deny"` | Outcome when the reviewer is unavailable or fails after retries. |
 | `minConfidence` | `number` (`0`–`1`) | unset | For decision (`classifier`) models, downgrades `allow` to `fallback` when `outcome` confidence is below this threshold. |
 | `widgetAutoHide` | `boolean` | `false` | Whether to automatically hide the above-editor widget when idle. When `false` (default), the widget stays visible and shows `idle` when no review is active. |
 | `widgetIdleDelayMs` | `number` | `8000` | Delay in milliseconds after a review finishes before returning the widget to `idle` (or hiding it when `widgetAutoHide` is `true`). `0` keeps the last review visible until the next review. |

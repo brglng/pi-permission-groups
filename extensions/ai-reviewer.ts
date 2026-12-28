@@ -29,7 +29,7 @@ export type AiReviewerConfig = {
   maxContextBytes: number;
   retries: number;
   retryDelayMs: number;
-  failureMode: "deny" | "fallback";
+  failureMode: "deny" | "defer";
   minConfidence?: number;
   widgetAutoHide: boolean;
   widgetIdleDelayMs: number;
@@ -334,10 +334,10 @@ export function validateAiReviewerConfig(
     }
     retryDelayMs = raw.retryDelayMs;
   }
-  let failureMode: "deny" | "fallback" = DEFAULT_AI_REVIEWER_CONFIG.failureMode;
+  let failureMode: "deny" | "defer" = DEFAULT_AI_REVIEWER_CONFIG.failureMode;
   if (raw.failureMode !== undefined) {
-    if (raw.failureMode !== "deny" && raw.failureMode !== "fallback") {
-      throw new Error(`${ctx.location}.failureMode: expected "deny" or "fallback"`);
+    if (raw.failureMode !== "deny" && raw.failureMode !== "defer") {
+      throw new Error(`${ctx.location}.failureMode: expected "deny" or "defer"`);
     }
     failureMode = raw.failureMode;
   }
@@ -422,7 +422,7 @@ export function compareAiReviewerConfigStrictness(
   note((config.minConfidence ?? 0) - (baseline.minConfidence ?? 0));
   note(config.maxContextTokens - baseline.maxContextTokens);
   note(config.maxContextBytes - baseline.maxContextBytes);
-  if (config.failureMode === "fallback" || baseline.failureMode === "fallback") {
+  if (config.failureMode === "defer" || baseline.failureMode === "defer") {
     note(config.timeoutMs - baseline.timeoutMs);
     note(config.maxTokens - baseline.maxTokens);
     note(config.retries - baseline.retries);
@@ -2651,7 +2651,7 @@ export function createAiReviewer(
       ): ReviewOutcome => {
         const durationMs = now() - started;
         const rationale = `Model reviewer unavailable (${errorClass}).`;
-        const outcomeKind = config.failureMode === "fallback" ? "fallback" : "error";
+        const outcomeKind = config.failureMode === "defer" ? "fallback" : "error";
         const finishPayload = {
           outcome: outcomeKind,
           kind: widgetKind,
@@ -2701,7 +2701,7 @@ export function createAiReviewer(
             ...(Object.keys(totalUsage).length > 0 ? { usage: totalUsage } : {}),
           });
         }
-        if (config.failureMode === "fallback") {
+        if (config.failureMode === "defer") {
           return { decision: "fallback", reason: rationale };
         }
         return { decision: "deny", reason: rationale };

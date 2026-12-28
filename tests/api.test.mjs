@@ -1377,7 +1377,7 @@ test("type and reviewer compareConfigStrictness APIs enforce strict fail-closed 
           pWrongOrder: { "pi2.nvim": {}, revChecked: { threshold: 0.9 } },
           pNoCheck: { revNoCheck: {} },
           pModelTight: { "ai-reviewer": { model: "openai/gpt-5", failureMode: "deny", minConfidence: 0.9 } },
-          pModelLoose: { "ai-reviewer": { model: "openai/gpt-5", failureMode: "fallback", minConfidence: 0.7 } },
+          pModelLoose: { "ai-reviewer": { model: "openai/gpt-5", failureMode: "defer", minConfidence: 0.7 } },
         },
         tool: {
           "": "g.tool",
@@ -1442,7 +1442,7 @@ test("type and reviewer compareConfigStrictness APIs enforce strict fail-closed 
         reviewerChains: {
           pLoose: { revChecked: { threshold: 0.4 }, "pi2.nvim": {} },
           pExtra: { revExtra: {}, revChecked: { threshold: 0.9 }, "pi2.nvim": {} },
-          pModelLoose: { "ai-reviewer": { model: "openai/gpt-5", failureMode: "fallback", minConfidence: 0.7 } },
+          pModelLoose: { "ai-reviewer": { model: "openai/gpt-5", failureMode: "defer", minConfidence: 0.7 } },
         },
         tool: {
           "": "g.tool",

@@ -320,7 +320,7 @@
         "review": {
           "ai-reviewer": {
             "model": "openai/gpt-5-mini",
-            "failureMode": "fallback"
+            "failureMode": "defer"
           },
           "$": "default.review"
         }
@@ -343,7 +343,7 @@
 | `maxContextBytes` | `integer` | `240000` | `>= 1` | 审查证据上下文的 UTF-8 字节上限（沿同一优先级确定性裁剪）。 |
 | `retries` | `integer` | `10` | `>= 0` | 在 `timeoutMs` 内对可重试瞬时错误 / 格式错误的重试次数。 |
 | `retryDelayMs` | `integer` | `1000` | `0`–`2147483647` | 重试基础间隔（毫秒）。 |
-| `failureMode` | `"deny" \| "fallback"` | `"deny"` | 须为 `"deny"` 或 `"fallback"` | 模型不可用或重试耗尽时的处理方式。 |
+| `failureMode` | `"deny" \| "defer"` | `"deny"` | 须为 `"deny"` 或 `"defer"` | 模型不可用或重试耗尽时的处理方式。 |
 | `minConfidence` | `number` | 未设置 | `[0, 1]` 内的有限数字 | 仅对 `classifier` 模型生效：当 `allow` 裁决的 `outcome` 置信度低于该阈值时降级为 `fallback`。 |
 | `widgetAutoHide` | `boolean` | `false` | 布尔值 | 空闲时是否自动隐藏编辑器上方 TUI Widget（`false` 保持显示 `idle`）。 |
 | `widgetIdleDelayMs` | `integer` | `8000` | `0`–`2147483647` | 审批完成后延迟多少毫秒回到 `idle`（`widgetAutoHide` 为 `true` 时改为隐藏）；`0` 表示保持显示上次审批结果。 |
@@ -352,7 +352,7 @@
 
 `ai-reviewer` 下任何未知键都会报错。
 
-**`ai-reviewer` 的配置严格度比较规则（`compareConfigStrictness`）：** 将 `ai-reviewer` 配置与基线 `ai-reviewer` 配置对比时，若修改了 `model`、`modelType`、`thinkingLevel` 或 `auditFile` 则返回 `"incomparable"`；在有序字段中（`failureMode: "deny"` 严于 `"fallback"`、`minConfidence`/`maxContextTokens`/`maxContextBytes` 越高越严、`auditEnabled: true` 严于 `false`，以及任一方使用 `failureMode: "fallback"` 时更高的 `timeoutMs`/`maxTokens`/`retries` 与更低的 `retryDelayMs`），同时存在收紧与放宽返回 `"incomparable"`，仅放宽返回 `"looser"`，仅收紧返回 `"stricter"`，其余返回 `"equal"`。`"looser"` 与 `"incomparable"` 均视为放宽。
+**`ai-reviewer` 的配置严格度比较规则（`compareConfigStrictness`）：** 将 `ai-reviewer` 配置与基线 `ai-reviewer` 配置对比时，若修改了 `model`、`modelType`、`thinkingLevel` 或 `auditFile` 则返回 `"incomparable"`；在有序字段中（`failureMode: "deny"` 严于 `"defer"`、`minConfidence`/`maxContextTokens`/`maxContextBytes` 越高越严、`auditEnabled: true` 严于 `false`，以及任一方使用 `failureMode: "defer"` 时更高的 `timeoutMs`/`maxTokens`/`retries` 与更低的 `retryDelayMs`），同时存在收紧与放宽返回 `"incomparable"`，仅放宽返回 `"looser"`，仅收紧返回 `"stricter"`，其余返回 `"equal"`。`"looser"` 与 `"incomparable"` 均视为放宽。
 
 ### 第三方审查器
 

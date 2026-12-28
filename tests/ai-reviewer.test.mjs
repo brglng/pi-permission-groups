@@ -148,7 +148,7 @@ test("ai-reviewer config defaults (timeoutMs=300000, retries=10) and validation 
   assert.deepEqual(cfg, DEFAULT_AI_REVIEWER_CONFIG);
 
   const custom = validateAiReviewerConfig(
-    { model: "openai/gpt-5", thinkingLevel: "high", retries: 15, retryDelayMs: 250, timeoutMs: 30000, failureMode: "fallback", auditFile: "/tmp/a.jsonl" },
+    { model: "openai/gpt-5", thinkingLevel: "high", retries: 15, retryDelayMs: 250, timeoutMs: 30000, failureMode: "defer", auditFile: "/tmp/a.jsonl" },
     { location: "reviewers.ai-reviewer", name: "ai-reviewer" },
   );
   assert.equal(custom.model, "openai/gpt-5");
@@ -156,7 +156,7 @@ test("ai-reviewer config defaults (timeoutMs=300000, retries=10) and validation 
   assert.equal(custom.retries, 15);
   assert.equal(custom.retryDelayMs, 250);
   assert.equal(custom.timeoutMs, 30000);
-  assert.equal(custom.failureMode, "fallback");
+  assert.equal(custom.failureMode, "defer");
 
   assert.throws(
     () => validateAiReviewerConfig({ reviewFileEdits: true }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }),
@@ -232,7 +232,8 @@ test("ai-reviewer config defaults (timeoutMs=300000, retries=10) and validation 
     () => validateAiReviewerConfig({ widgetIdleDelayMs: 2_147_483_648 }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }),
     /widgetIdleDelayMs: expected a non-negative integer <= 2147483647/,
   );
-  assert.throws(() => validateAiReviewerConfig({ failureMode: "ask" }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }), /"deny" or "fallback"/);
+  assert.throws(() => validateAiReviewerConfig({ failureMode: "ask" }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }), /"deny" or "defer"/);
+  assert.throws(() => validateAiReviewerConfig({ failureMode: "fallback" }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }), /"deny" or "defer"/);
 
   const configPath = join(dirs.agent, "config", "permission-groups.json");
   mkdirSync(dirname(configPath), { recursive: true });
@@ -446,7 +447,7 @@ test("ai-reviewer maps defer to fallback, records failure history, and respects 
   assert.equal(authAttempts, 1);
 
   const fallbackRes = await failReviewer.review(
-    validateAiReviewerConfig({ retries: 5, retryDelayMs: 1, failureMode: "fallback", auditFile }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }),
+    validateAiReviewerConfig({ retries: 5, retryDelayMs: 1, failureMode: "defer", auditFile }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }),
     { requestId: "req-fail-fb", kind: "tool", toolCallId: "tc-fail-fb", cwd: dirs.project, tool: "bash", input: { command: "ls" } },
     ctx,
   );
@@ -1477,27 +1478,27 @@ test("compareAiReviewerConfigStrictness classifies equal, stricter, looser, and 
   assert.equal(compareAiReviewerConfigStrictness({ ...baseDeny, model: "openai/gpt-5" }, baseDeny), "incomparable");
   assert.equal(compareAiReviewerConfigStrictness({ ...baseDeny, auditFile: "/tmp/other.jsonl" }, baseDeny), "incomparable");
 
-  const baseFallback = { ...DEFAULT_AI_REVIEWER_CONFIG, failureMode: "fallback", timeoutMs: 30_000, maxTokens: 1024, maxContextTokens: 100_000, retries: 5, retryDelayMs: 500 };
-  assert.equal(compareAiReviewerConfigStrictness({ ...baseFallback }, baseFallback), "equal");
-  assert.equal(compareAiReviewerConfigStrictness({ ...baseFallback, timeoutMs: 10_000 }, baseFallback), "looser");
-  assert.equal(compareAiReviewerConfigStrictness({ ...baseFallback, maxTokens: 512 }, baseFallback), "looser");
-  assert.equal(compareAiReviewerConfigStrictness({ ...baseFallback, maxContextTokens: 50_000 }, baseFallback), "looser");
-  assert.equal(compareAiReviewerConfigStrictness({ ...baseFallback, maxContextBytes: 100_000 }, baseFallback), "looser");
-  assert.equal(compareAiReviewerConfigStrictness({ ...baseFallback, retries: 2 }, baseFallback), "looser");
-  assert.equal(compareAiReviewerConfigStrictness({ ...baseFallback, retryDelayMs: 2_000 }, baseFallback), "looser");
-  // Stricter values under fallback return "stricter".
+  const baseDefer = { ...DEFAULT_AI_REVIEWER_CONFIG, failureMode: "defer", timeoutMs: 30_000, maxTokens: 1024, maxContextTokens: 100_000, retries: 5, retryDelayMs: 500 };
+  assert.equal(compareAiReviewerConfigStrictness({ ...baseDefer }, baseDefer), "equal");
+  assert.equal(compareAiReviewerConfigStrictness({ ...baseDefer, timeoutMs: 10_000 }, baseDefer), "looser");
+  assert.equal(compareAiReviewerConfigStrictness({ ...baseDefer, maxTokens: 512 }, baseDefer), "looser");
+  assert.equal(compareAiReviewerConfigStrictness({ ...baseDefer, maxContextTokens: 50_000 }, baseDefer), "looser");
+  assert.equal(compareAiReviewerConfigStrictness({ ...baseDefer, maxContextBytes: 100_000 }, baseDefer), "looser");
+  assert.equal(compareAiReviewerConfigStrictness({ ...baseDefer, retries: 2 }, baseDefer), "looser");
+  assert.equal(compareAiReviewerConfigStrictness({ ...baseDefer, retryDelayMs: 2_000 }, baseDefer), "looser");
+  // Stricter values under defer return "stricter".
   assert.equal(
     compareAiReviewerConfigStrictness(
-      { ...baseFallback, timeoutMs: 60_000, maxTokens: 2048, maxContextTokens: 200_000, maxContextBytes: 300_000, retries: 8, retryDelayMs: 250 },
-      baseFallback,
+      { ...baseDefer, timeoutMs: 60_000, maxTokens: 2048, maxContextTokens: 200_000, maxContextBytes: 300_000, retries: 8, retryDelayMs: 250 },
+      baseDefer,
     ),
     "stricter",
   );
   // Tightening one field while loosening another is "incomparable".
   assert.equal(
     compareAiReviewerConfigStrictness(
-      { ...baseFallback, timeoutMs: 60_000, retries: 2 },
-      baseFallback,
+      { ...baseDefer, timeoutMs: 60_000, retries: 2 },
+      baseDefer,
     ),
     "incomparable",
   );

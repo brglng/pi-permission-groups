@@ -320,7 +320,7 @@ The built-in `"review"` chain (`default.review`) contains only `{ "pi2.nvim": {}
         "review": {
           "ai-reviewer": {
             "model": "openai/gpt-5-mini",
-            "failureMode": "fallback"
+            "failureMode": "defer"
           },
           "$": "default.review"
         }
@@ -343,7 +343,7 @@ The built-in `"review"` chain (`default.review`) contains only `{ "pi2.nvim": {}
 | `maxContextBytes` | `integer` | `240000` | `>= 1` | UTF-8 byte budget for the evidence payload (uses the same deterministic pruning stages). |
 | `retries` | `integer` | `10` | `>= 0` | Retry count for retryable transient / format errors within `timeoutMs`. |
 | `retryDelayMs` | `integer` | `1000` | `0`–`2147483647` | Base delay in milliseconds between retries. |
-| `failureMode` | `"deny" \| "fallback"` | `"deny"` | Must be `"deny"` or `"fallback"` | Outcome when the reviewer is unavailable or fails after retries. |
+| `failureMode` | `"deny" \| "defer"` | `"deny"` | Must be `"deny"` or `"defer"` | Outcome when the reviewer is unavailable or fails after retries. |
 | `minConfidence` | `number` | unset | Finite number in `[0, 1]` | For `classifier` models, downgrades `allow` to `fallback` when `outcome` confidence is below this threshold. |
 | `widgetAutoHide` | `boolean` | `false` | Boolean | Automatically hide the above-editor TUI widget when idle (`false` keeps it visible showing `idle`). |
 | `widgetIdleDelayMs` | `integer` | `8000` | `0`–`2147483647` | Delay in ms after a review completes before returning the widget to `idle` (or hiding when `widgetAutoHide` is `true`). `0` keeps the last result visible until the next review. |
@@ -352,7 +352,7 @@ The built-in `"review"` chain (`default.review`) contains only `{ "pi2.nvim": {}
 
 Unknown keys under `ai-reviewer` are rejected.
 
-**Config strictness rules for `ai-reviewer` (`compareConfigStrictness`):** When comparing an `ai-reviewer` config against a baseline `ai-reviewer` config, changing `model`, `modelType`, `thinkingLevel`, or `auditFile` returns `"incomparable"`. Among ordered fields (`failureMode: "deny"` > `"fallback"`, higher `minConfidence`, higher `maxContextTokens`/`maxContextBytes`, `auditEnabled: true` > `false`, and when either config uses `failureMode: "fallback"`, higher `timeoutMs`/`maxTokens`/`retries` and lower `retryDelayMs`), tightening one field while loosening another returns `"incomparable"`, only loosening returns `"looser"`, only tightening returns `"stricter"`, and otherwise `"equal"`. Both `"looser"` and `"incomparable"` are treated as loosening.
+**Config strictness rules for `ai-reviewer` (`compareConfigStrictness`):** When comparing an `ai-reviewer` config against a baseline `ai-reviewer` config, changing `model`, `modelType`, `thinkingLevel`, or `auditFile` returns `"incomparable"`. Among ordered fields (`failureMode: "deny"` > `"defer"`, higher `minConfidence`, higher `maxContextTokens`/`maxContextBytes`, `auditEnabled: true` > `false`, and when either config uses `failureMode: "defer"`, higher `timeoutMs`/`maxTokens`/`retries` and lower `retryDelayMs`), tightening one field while loosening another returns `"incomparable"`, only loosening returns `"looser"`, only tightening returns `"stricter"`, and otherwise `"equal"`. Both `"looser"` and `"incomparable"` are treated as loosening.
 
 ### Third-Party Reviewers
 
