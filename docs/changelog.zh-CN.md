@@ -2,6 +2,16 @@
 
 每一条记录都汇总了对应版本的需求与设计要点。新版本添加在最上方。
 
+## [0.34.0] - 2026-12-28
+
+### 新增
+
+- 在 `ai-reviewer` 中支持所有第三方 Pi provider 与虚拟模型，包括原生 `Provider`（`pi.registerProvider(provider)`）、传统 `ProviderConfig`（`pi.registerProvider(name, config)`）、组合 provider，以及通过 `modelRegistry.streamSimple` 以全新独立上下文路由调用的虚拟模型（`pi.registerVirtualModel(...)`、`api: "pi-virtual"`）。
+
+### 变更
+
+- 将 `ai-reviewer` 配置项 `failureMode` 的取值 `"fallback"` 重命名为 `"defer"`（允许 `"deny" | "defer"`，默认为 `"deny"`）。
+
 ## [0.33.1] - 2026-12-27
 
 ### 修复
