@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import type { PolicyTypeDefinition, SlashCommandDefinition } from "./api.ts";
-import { isRecord, isSessionRules, isSocksListenerEndpoint, type SessionRules } from "./policy.ts";
+import { isRecord, isSessionRules, isSocksListenerEndpoint, supportsArgumentSelector, supportsSandboxRouteSelector, type SessionRuleOptions, type SessionRules } from "./policy.ts";
 import { ancestorDistance, domainHost, filesystemPaths, isWithin, nativeFilesystemPaths } from "./sandbox-policy.ts";
 
 export type ToolGrant = { tool: string; subject: string | null; cwd?: string; glob?: "*" | "**" };
@@ -11,79 +11,286 @@ export type Enforcement = { tool: boolean; filesystem: boolean; network: boolean
 export type SessionState = { enforcement: Enforcement; epoch: string; version: string; rules: SessionRules; grants: SessionGrant[];
   canonicalAuthority?: string; canonicalAdmissionClosed?: true; approvalUnavailable?: true };
 
-const enforcementScopes = {
-  "": ["tool", "filesystem", "network"],
+const setEnforcementScopes = {
   tool: ["tool"],
   sandbox: ["filesystem", "network"],
-  "sandbox filesystem": ["filesystem"],
-  "sandbox network": ["network"],
+  "sandbox.filesystem": ["filesystem"],
+  "sandbox.network": ["network"],
   userShell: ["userShell"],
 } as const satisfies Record<string, readonly (keyof Enforcement)[]>;
 
-export function updateEnforcement(current: Enforcement, words: string[], customTypes?: ReadonlySet<string>): Enforcement | undefined {
-  const mode = words.at(-1);
-  if (mode !== "yolo" && mode !== "enforce") return;
-  const scope = words.slice(0, -1);
-  if (scope.some((word) => !word || /\s/u.test(word))) return;
-  const prefix = scope.join(" ");
-  if (Object.hasOwn(enforcementScopes, prefix)) {
-    const next = { ...current };
-    for (const layer of enforcementScopes[prefix as keyof typeof enforcementScopes]) next[layer] = mode === "enforce";
-    return next;
+export function updateEnforcement(current: Enforcement, words: readonly string[], customTypes?: ReadonlySet<string>): Enforcement | undefined {
+  if (words.length === 1 && (words[0] === "yolo" || words[0] === "enforce")) {
+    const enabled = words[0] === "enforce";
+    return { ...current, tool: enabled, filesystem: enabled, network: enabled };
   }
-  if (scope.length === 1 && customTypes?.has(scope[0])) {
-    return { ...current, custom: { ...current.custom, [scope[0]]: mode === "enforce" } };
+  if (words.length === 3 && words[0] === "set") {
+    const [, scope, mode] = words;
+    if (mode !== "yolo" && mode !== "enforce") return;
+    if (!scope || /\s/u.test(scope)) return;
+    if (Object.hasOwn(setEnforcementScopes, scope)) {
+      const next = { ...current };
+      for (const layer of setEnforcementScopes[scope as keyof typeof setEnforcementScopes]) next[layer] = mode === "enforce";
+      return next;
+    }
+    if (customTypes?.has(scope)) {
+      return { ...current, custom: { ...current.custom, [scope]: mode === "enforce" } };
+    }
   }
+}
+
+function splitCompletionPrefix(prefix: string): { completed: string[]; partial: string; basePrefix: string; inQuote: boolean } {
+  const trimmed = prefix.trimStart();
+  const completed: string[] = [];
+  let text = "";
+  let started = false;
+  let quote: string | undefined;
+  let tokenStart = 0;
+  for (let i = 0; i < trimmed.length; i++) {
+    const char = trimmed[i]!;
+    if (char === quote) {
+      quote = undefined;
+    } else if (!quote && (char === "'" || char === '"')) {
+      if (!started) tokenStart = i;
+      quote = char;
+      started = true;
+    } else if (!quote && /\s/u.test(char)) {
+      if (started) {
+        completed.push(text);
+        text = "";
+        started = false;
+      }
+      tokenStart = i + 1;
+    } else if (char === "\\" && i + 1 < trimmed.length &&
+      ((!quote && /[\s'"]/u.test(trimmed[i + 1]!)) || (quote === '"' && trimmed[i + 1] === quote))) {
+      if (!started) tokenStart = i;
+      text += trimmed[++i]!;
+      started = true;
+    } else {
+      if (!started) tokenStart = i;
+      text += char;
+      started = true;
+    }
+  }
+  const basePrefix = trimmed.slice(0, tokenStart);
+  return { completed, partial: started ? text : "", basePrefix, inQuote: quote !== undefined };
+}
+
+function uniqueStrings(items: Iterable<string>): string[] {
+  return [...new Set(items)];
 }
 
 export function permissionCommandCompletions(
   prefix: string,
-  sandboxGroups?: Iterable<string>,
+  ruleOptions?: SessionRuleOptions | Iterable<string>,
   customTypes?: ReadonlyMap<string, PolicyTypeDefinition<any, any>>,
   subcommands?: ReadonlyMap<string, SlashCommandDefinition>,
 ): { value: string; label: string }[] | null {
-  const parts = prefix.trimStart().split(/\s+/u);
-  const partial = parts.pop()!;
-  const scope = parts.join(" ");
-  if (parts.length >= 1 && customTypes?.has(parts[0])) {
-    const typeName = parts[0];
-    const typeDef = customTypes.get(typeName)!;
-    const subPrefix = prefix.trimStart().slice(typeName.length).trimStart();
-    const customChoices = typeDef.slashCommand?.completions?.(subPrefix) ?? [];
-    const normalized = customChoices.map((item) => typeof item === "string"
-      ? { value: scope ? `${scope} ${item}` : `${typeName} ${item}`, label: item }
-      : { value: item.value.startsWith(`${typeName} `) ? item.value : `${typeName} ${item.value}`, label: item.label });
-    if (parts.length === 1) {
-      for (const word of ["yolo", "enforce"]) {
-        if (word.startsWith(partial) && !normalized.some((item) => item.label === word)) {
-          normalized.push({ value: `${typeName} ${word}`, label: word });
-        }
-      }
-    }
-    const filtered = normalized.filter((item) => item.label.startsWith(partial));
-    return filtered.length ? filtered : null;
-  }
-  if (parts.length >= 1 && subcommands?.has(parts[0])) {
-    const cmdName = parts[0];
+  const opts: SessionRuleOptions | undefined = ruleOptions === undefined
+    ? undefined
+    : Symbol.iterator in ruleOptions
+      ? { sandboxTargets: new Set(ruleOptions as Iterable<string>) }
+      : ruleOptions;
+  const { completed, partial, basePrefix, inQuote } = splitCompletionPrefix(prefix);
+  if (inQuote) return null;
+
+  if (completed.length >= 1 && subcommands?.has(completed[0]!)) {
+    const cmdName = completed[0]!;
     const cmdDef = subcommands.get(cmdName)!;
     const subPrefix = prefix.trimStart().slice(cmdName.length).trimStart();
     const rawChoices = cmdDef.completions?.(subPrefix) ?? [];
     const normalized = rawChoices.map((item) => typeof item === "string"
-      ? { value: scope ? `${scope} ${item}` : `${cmdName} ${item}`, label: item }
+      ? { value: `${basePrefix}${item}`, label: item }
       : { value: item.value.startsWith(`${cmdName} `) ? item.value : `${cmdName} ${item.value}`, label: item.label });
     const filtered = normalized.filter((item) => item.label.startsWith(partial));
     return filtered.length ? filtered : null;
   }
-  const choices = scope === "" ? ["tool", "sandbox", "userShell", ...(customTypes ? [...customTypes.keys()] : []), ...(subcommands ? [...subcommands.keys()] : []), "yolo", "enforce"]
-    : scope === "tool" ? ["allow", "deny", ...(sandboxGroups ? [...sandboxGroups] : []), "yolo", "enforce"]
-    : scope === "userShell" ? ["yolo", "enforce"]
-    : scope === "sandbox" ? ["filesystem", "network", "unixSockets", "unauthenticatedSocksProxy", "yolo", "enforce"]
-    : scope === "sandbox filesystem" ? ["allow", "allowRead", "denyWrite", "deny", "yolo", "enforce"]
-    : scope === "sandbox unixSockets" ? process.platform === "darwin" ? ["allow", "deny"] : ["deny"]
-    : scope === "sandbox unauthenticatedSocksProxy" ? ["allow", "deny"]
-    : scope === "sandbox network" ? ["allow", "deny", "yolo", "enforce"] : [];
+
+  const builtinScopes = [
+    "tool",
+    "userShell",
+    "sandbox",
+    "sandbox.filesystem",
+    "sandbox.network",
+    "sandbox.unixSockets",
+    "sandbox.unauthenticatedSocksProxy",
+  ];
+  const customTypeNames = customTypes ? [...customTypes.keys()] : (opts?.customTypes ? [...opts.customTypes] : []);
+  const allScopes = uniqueStrings([...builtinScopes, ...customTypeNames]);
+  const chainChoices = uniqueStrings([
+    ...(opts?.bareReviewerChains ?? (opts?.resolveReviewerChain ? [] : ["review"])),
+    ...(opts?.reviewerChains ?? ["default.review"]),
+  ]);
+  const sandboxTargetChoices = uniqueStrings([
+    ...(opts?.resolveBareType ? (opts.resolveBareType("sandbox") ? ["sandbox"] : []) : ["sandbox"]),
+    ...(opts?.sandboxTargets ?? []),
+  ]);
+  const toolTargetChoices = uniqueStrings([
+    ...(opts?.resolveBareType ? (opts.resolveBareType("tool") ? ["tool"] : []) : ["tool"]),
+    ...(opts?.toolTargets ?? []),
+  ]);
+  const userShellTargetChoices = uniqueStrings([
+    "userShell",
+    ...(opts?.userShellTargets ?? []),
+  ]);
+  const customTargetsFor = (forbidUserShell: boolean): string[] => {
+    const result: string[] = [];
+    for (const typeName of customTypeNames) {
+      if (opts?.resolveBareType?.(typeName) !== undefined &&
+          !opts.canRouteToTool?.(typeName) &&
+          (!forbidUserShell || !opts.canRouteToUserShell?.(typeName))) {
+        result.push(typeName);
+      }
+    }
+    if (opts?.customTargets) {
+      for (const targetId of opts.customTargets.keys()) {
+        if (!opts.canRouteToTool?.(targetId) &&
+            (!forbidUserShell || !opts.canRouteToUserShell?.(targetId))) {
+          result.push(targetId);
+        }
+      }
+    }
+    return uniqueStrings(result);
+  };
+
+  let choices: string[] = [];
+  if (completed.length === 0) {
+    choices = uniqueStrings(["get", "set", "yolo", "enforce", ...(subcommands ? [...subcommands.keys()] : [])]);
+  } else if (completed[0] === "get") {
+    if (completed.length === 1) {
+      choices = allScopes;
+    }
+  } else if (completed[0] === "set") {
+    if (completed.length === 1) {
+      choices = allScopes;
+    } else {
+      const scope = completed[1]!;
+      const argCount = completed.length - 2;
+      if (scope === "tool") {
+        if (argCount === 0) {
+          choices = ["yolo", "enforce"];
+        } else if (argCount === 1 || (argCount === 2 && supportsArgumentSelector(completed[2]!))) {
+          const toolPattern = completed[2]!;
+          choices = uniqueStrings([
+            "allow",
+            "deny",
+            "ask",
+            ...chainChoices,
+            ...toolTargetChoices,
+            ...(supportsSandboxRouteSelector(toolPattern) ? sandboxTargetChoices : []),
+          ]);
+        }
+      } else if (scope === "userShell") {
+        if (argCount === 0) {
+          choices = uniqueStrings([
+            "yolo",
+            "enforce",
+            "allow",
+            "deny",
+            "ask",
+            ...chainChoices,
+            ...sandboxTargetChoices,
+            ...userShellTargetChoices,
+            ...customTargetsFor(false),
+          ]);
+        }
+      } else if (scope === "sandbox") {
+        if (argCount === 0) {
+          choices = uniqueStrings([
+            "yolo",
+            "enforce",
+            "allow",
+            "deny",
+            "ask",
+            ...chainChoices,
+            ...sandboxTargetChoices,
+          ]);
+        }
+      } else if (scope === "sandbox.filesystem") {
+        if (argCount === 0) {
+          choices = uniqueStrings([
+            "yolo",
+            "enforce",
+            "allow",
+            "allowRead",
+            "denyWrite",
+            "deny",
+            "ask",
+            ...chainChoices,
+            ...sandboxTargetChoices,
+          ]);
+        } else if (argCount === 1) {
+          choices = uniqueStrings([
+            "allow",
+            "allowRead",
+            "denyWrite",
+            "deny",
+            "ask",
+            ...chainChoices,
+            ...sandboxTargetChoices,
+          ]);
+        }
+      } else if (scope === "sandbox.network") {
+        if (argCount === 0) {
+          choices = uniqueStrings([
+            "yolo",
+            "enforce",
+            "allow",
+            "deny",
+            "ask",
+            ...chainChoices,
+            ...sandboxTargetChoices,
+            ...customTargetsFor(true),
+          ]);
+        } else if (argCount === 1) {
+          choices = uniqueStrings([
+            "allow",
+            "deny",
+            "ask",
+            ...chainChoices,
+            ...sandboxTargetChoices,
+            ...customTargetsFor(true),
+          ]);
+        }
+      } else if (scope === "sandbox.unixSockets") {
+        if (argCount === 0) {
+          choices = uniqueStrings([
+            "allow",
+            "deny",
+            "ask",
+            ...chainChoices,
+            ...sandboxTargetChoices,
+          ]);
+        } else if (argCount === 1) {
+          choices = uniqueStrings([
+            ...(process.platform === "darwin" ? ["allow"] : []),
+            "deny",
+            "ask",
+            ...chainChoices,
+            ...sandboxTargetChoices,
+          ]);
+        }
+      } else if (scope === "sandbox.unauthenticatedSocksProxy") {
+        if (argCount === 0 || argCount === 1) {
+          choices = uniqueStrings([
+            "allow",
+            "deny",
+            "ask",
+            ...chainChoices,
+            ...sandboxTargetChoices,
+            ...customTargetsFor(true),
+          ]);
+        }
+      } else if (customTypeNames.includes(scope)) {
+        if (argCount === 0) {
+          choices = ["yolo", "enforce"];
+        }
+      }
+    }
+  }
+
   const matches = choices.filter((choice) => choice.startsWith(partial))
-    .map((choice) => ({ value: scope ? `${scope} ${choice}` : choice, label: choice }));
+    .map((choice) => ({ value: `${basePrefix}${choice}`, label: choice }));
   return matches.length ? matches : null;
 }
 export type FilesystemApprovalScope = { kind: "filesystem"; tool: string; path: string; selection: string; policy: string;

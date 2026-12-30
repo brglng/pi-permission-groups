@@ -34,17 +34,6 @@ export type EvaluateRulesContext = {
   origin: number;
 };
 
-export type PolicySlashCommandContext = {
-  cwd: string;
-  enforcement: Readonly<Record<string, boolean | undefined>>;
-  notify(message: string, level?: "info" | "warning" | "error"): void;
-};
-
-export type PolicyTypeSlashCommand = {
-  completions?(prefix: string): readonly (string | { value: string; label: string })[] | null;
-  execute(words: readonly string[], ctx: PolicySlashCommandContext): string | void | Promise<string | void>;
-};
-
 export type SlashCommandContext = {
   cwd: string;
   enforcement: Readonly<Record<string, boolean | undefined>>;
@@ -77,7 +66,6 @@ export type PolicyTypeDefinition<TCompiled = unknown, TInput = unknown> = {
   name: string;
   defaultTarget?: string;
   terminalActions?: readonly TerminalAction[];
-  slashCommand?: PolicyTypeSlashCommand;
   validateRules(rules: unknown, ctx: ValidateRulesContext): ValidatedRules<TCompiled>;
   evaluate(compiledRules: TCompiled, input: TInput, ctx: EvaluateRulesContext): readonly EvaluateCandidate[];
   compareConfigStrictness?(
@@ -283,7 +271,7 @@ export const BUILTIN_SLASH_COMMANDS: ReadonlySet<string> = new Set(["ai-reviewer
 const RESERVED_GROUP_NAMES = new Set(["allow", "deny", "ask", "allowRead", "denyWrite", "__proto__", "constructor", "prototype", "*", "**"]);
 const RESERVED_TYPE_KEYS = new Set(["allowedEnvironmentVariables", "reviewerChains", "allow", "deny", "ask", "allowRead", "denyWrite", "filesystem", "network", "__proto__", "constructor", "prototype", "*", "**", "^", "$"]);
 const RESERVED_REVIEWER_NAMES = new Set(["^", "$", "__proto__", "constructor", "prototype"]);
-const RESERVED_SLASH_COMMAND_NAMES = new Set(["tool", "sandbox", "userShell", "yolo", "enforce", "ai-reviewer", "__proto__", "constructor", "prototype"]);
+const RESERVED_SLASH_COMMAND_NAMES = new Set(["get", "set", "yolo", "enforce", "tool", "sandbox", "userShell", "ai-reviewer", "__proto__", "constructor", "prototype"]);
 const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 const REGISTRY_SYMBOL = Symbol.for("@brglng/pi-permission-groups:registry");
@@ -357,7 +345,6 @@ function cloneTypeDefinition(def: PolicyTypeDefinition<any, any>): PolicyTypeDef
     name: def.name,
     ...(def.defaultTarget !== undefined ? { defaultTarget: def.defaultTarget } : {}),
     ...(def.terminalActions !== undefined ? { terminalActions: Object.freeze([...def.terminalActions]) } : {}),
-    ...(def.slashCommand !== undefined ? { slashCommand: Object.freeze({ ...def.slashCommand }) } : {}),
     validateRules: def.validateRules,
     evaluate: def.evaluate,
     ...(def.compareConfigStrictness !== undefined ? { compareConfigStrictness: def.compareConfigStrictness } : {}),
@@ -522,7 +509,7 @@ function validateTypeDefinition(definition: unknown, pendingNames?: ReadonlySet<
   if (!isPlainObject(definition)) {
     throw new Error("policy type definition: expected an object");
   }
-  const { name, defaultTarget, terminalActions, slashCommand, validateRules, evaluate, compareConfigStrictness } = definition;
+  const { name, defaultTarget, terminalActions, validateRules, evaluate, compareConfigStrictness } = definition;
   assertValidSegment(name, "policy type name");
   if (RESERVED_TYPE_KEYS.has(name)) {
     throw new Error(`policy type ${JSON.stringify(name)}: reserved key cannot be a policy type name`);
@@ -549,12 +536,6 @@ function validateTypeDefinition(definition: unknown, pendingNames?: ReadonlySet<
       }
     }
   }
-  if (slashCommand !== undefined) {
-    if (!isPlainObject(slashCommand) || typeof slashCommand.execute !== "function" ||
-      (slashCommand.completions !== undefined && typeof slashCommand.completions !== "function")) {
-      throw new Error(`policy type ${JSON.stringify(name)}.slashCommand: expected { execute, completions? }`);
-    }
-  }
   if (typeof validateRules !== "function") {
     throw new Error(`policy type ${JSON.stringify(name)}.validateRules: expected a function`);
   }
@@ -568,7 +549,6 @@ function validateTypeDefinition(definition: unknown, pendingNames?: ReadonlySet<
     name,
     ...(defaultTarget !== undefined ? { defaultTarget } : {}),
     ...(terminalActions !== undefined ? { terminalActions: [...(terminalActions as readonly TerminalAction[])] } : {}),
-    ...(slashCommand !== undefined ? { slashCommand: slashCommand as PolicyTypeSlashCommand } : {}),
     validateRules: validateRules as PolicyTypeDefinition["validateRules"],
     evaluate: evaluate as PolicyTypeDefinition["evaluate"],
     ...(compareConfigStrictness !== undefined ? { compareConfigStrictness: compareConfigStrictness as PolicyTypeDefinition["compareConfigStrictness"] } : {}),

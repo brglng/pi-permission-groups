@@ -2700,7 +2700,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     if ((!filesystem && !network) || userShell === false) return;
     if (!current) throw new Error(policyError ?? "Permission policy is unavailable.");
     const shellRequestId = randomUUID();
-    let shellTarget = current.userShell();
+    let shellTarget = current.userShell(state.rules);
     const initialShellTarget = shellTarget;
     const shellSignal = AbortSignal.any([sandboxSession.signal, ...(ctx.signal ? [ctx.signal] : [])]);
     const cwd = canonicalCwd(event.cwd);
@@ -2760,7 +2760,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
       if (targetType === "userShell") {
         if (seenShellRoutes.has(shellTarget)) throw shellError(shellTarget);
         seenShellRoutes.add(shellTarget);
-        const next = current.evaluateTarget(shellTarget, {}, { referencingGroup: current.defaultGroup });
+        const next = current.evaluateTarget(shellTarget, {}, { referencingGroup: current.defaultGroup, session: state.rules });
         if (!next) throw shellError(shellTarget);
         shellTarget = next.target;
         continue;
@@ -2770,7 +2770,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
         seenShellRoutes.add(shellTarget);
         let next;
         try {
-          next = current.evaluateTarget(shellTarget, { command: event.command, cwd: event.cwd }, { referencingGroup: current.defaultGroup });
+          next = current.evaluateTarget(shellTarget, { command: event.command, cwd: event.cwd }, { referencingGroup: current.defaultGroup, session: state.rules });
         } catch {
           throw shellError(shellTarget);
         }
@@ -2902,7 +2902,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
       return granted;
     }, signal, settings.getShellPath(), process.platform, {
       filesystem, network, beforeLaunch, authorizeSocksListener: authorizeLiveSocksListener(ctx, current, "operator shell", cwd, launchCwdUnchanged, select, (latest) => {
-        const next = current.userShell();
+        const next = current.userShell(latest.rules);
         return latest.enforcement.userShell !== false && next !== "deny";
       }, { command: event.command }),
     }) };
@@ -3373,51 +3373,39 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     () => createFindToolDefinition(ctx.cwd).execute(id, params, signal, update, ctx)) });
 
   pi.registerCommand("permission-groups", {
-    description: "Manage tool and sandbox permissions for this session",
-    getArgumentCompletions: (prefix) => permissionCommandCompletions(prefix, policy?.sandboxTargets(), listTypes(), activeSlashCommands()),
+    description: "Inspect and manage tool and sandbox permissions for this session",
+    getArgumentCompletions: (prefix) => permissionCommandCompletions(prefix, policy?.sessionRuleOptions(), listTypes(), activeSlashCommands()),
     handler: async (args, ctx) => {
       if (isChild) {
         ctx.ui.notify("Manage permissions from the parent session.", "warning");
-        return;
-      }
-      if (canonicalAuthority.leases.size) {
-        ctx.ui.notify(pendingCanonical, "warning");
         return;
       }
       try {
         const words = sessionCommandWords(args);
         const customTypes = listTypes();
         const subcommands = activeSlashCommands();
-        const enforcement = updateEnforcement(sessionState.enforcement, words, new Set(customTypes.keys()));
-        if (enforcement) {
-          sessionState = { ...sessionState, enforcement, version: randomUUID() };
-          closeFffWorkers();
-          syncCanonicalVersion();
-          const scope = words.slice(0, -1).join(" ") || "tool and sandbox";
-          if (words.at(-1) === "enforce") ctx.ui.notify(`Enforcing ${scope} permissions for this session.`, "info");
-          else ctx.ui.notify(`YOLO mode: ${scope} enforcement is off for this session.`, "warning");
-        } else if (words.length >= 1 && customTypes.has(words[0])) {
-          const typeName = words[0];
-          const typeDef = customTypes.get(typeName)!;
-          if (!typeDef.slashCommand) {
-            throw new Error(`expected ${typeName} yolo|enforce`);
+        if (words.length >= 1 && words[0] === "get") {
+          if (!policy) {
+            if (words.length === 1) {
+              const modes = [
+                `tool=${sessionState.enforcement.tool ? "enforce" : "yolo"}`,
+                `sandbox.filesystem=${sessionState.enforcement.filesystem ? "enforce" : "yolo"}`,
+                `sandbox.network=${sessionState.enforcement.network ? "enforce" : "yolo"}`,
+                `userShell=${sessionState.enforcement.userShell !== false ? "enforce" : "yolo"}`,
+                ...[...customTypes.keys()].map((name) => `${name}=${sessionState.enforcement.custom?.[name] !== false ? "enforce" : "yolo"}`),
+              ];
+              ctx.ui.notify(`Policy unavailable (${policyError ?? "not loaded"}).\nenforcement: ${modes.join(", ")}`, "warning");
+              return;
+            }
+            ctx.ui.notify(policyError ?? "Permission policy is unavailable.", "warning");
+            return;
           }
-          const message = await typeDef.slashCommand.execute(words.slice(1), {
-            cwd: ctx.cwd,
-            enforcement: {
-              tool: sessionState.enforcement.tool,
-              filesystem: sessionState.enforcement.filesystem,
-              network: sessionState.enforcement.network,
-              userShell: sessionState.enforcement.userShell,
-              ...sessionState.enforcement.custom,
-            },
-            notify: (msg, level = "info") => ctx.ui.notify(msg, level),
-          });
-          sessionState = { ...sessionState, version: randomUUID() };
-          syncCanonicalVersion();
-          if (typeof message === "string" && message) ctx.ui.notify(message, "info");
-        } else if (words.length >= 1 && subcommands.has(words[0])) {
-          const cmdDef = subcommands.get(words[0])!;
+          const { text } = policy.inspectCommand(words, { session: sessionState.rules, enforcement: sessionState.enforcement });
+          ctx.ui.notify(text, "info");
+          return;
+        }
+        if (words.length >= 1 && subcommands.has(words[0]!)) {
+          const cmdDef = subcommands.get(words[0]!)!;
           const message = await cmdDef.execute(words.slice(1), {
             cwd: ctx.cwd,
             enforcement: {
@@ -3431,15 +3419,38 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
             notify: (msg, level = "info") => ctx.ui.notify(msg, level),
           });
           if (typeof message === "string" && message) ctx.ui.notify(message, "info");
-        } else {
-          const { rules, message } = applySessionRuleUpdate(sessionState.rules, words, { sandboxTargets: policy?.sandboxTargets() });
+          return;
+        }
+        const enforcement = updateEnforcement(sessionState.enforcement, words, new Set(customTypes.keys()));
+        if (enforcement) {
+          if (canonicalAuthority.leases.size) {
+            ctx.ui.notify(pendingCanonical, "warning");
+            return;
+          }
+          sessionState = { ...sessionState, enforcement, version: randomUUID() };
+          closeFffWorkers();
+          syncCanonicalVersion();
+          const scope = words.length === 1 ? "tool and sandbox" : words[1]!;
+          if (words.at(-1) === "enforce") ctx.ui.notify(`Enforcing ${scope} permissions for this session.`, "info");
+          else ctx.ui.notify(`YOLO mode: ${scope} enforcement is off for this session.`, "warning");
+          return;
+        }
+        if (words.length >= 1 && words[0] === "set") {
+          if (canonicalAuthority.leases.size) {
+            ctx.ui.notify(pendingCanonical, "warning");
+            return;
+          }
+          const ruleOptions = policy?.sessionRuleOptions() ?? { customTypes: new Set(customTypes.keys()) };
+          const { rules, message } = applySessionRuleUpdate(sessionState.rules, words, ruleOptions);
           sessionState = { ...sessionState, rules, grants: sessionState.grants.filter(({ kind }) => kind !== "filesystem" && kind !== "socksListener"), version: randomUUID() };
           closeFffWorkers();
           syncCanonicalVersion();
           ctx.ui.notify(message, "info");
+          return;
         }
+        throw new Error("expected get, set, yolo, enforce, or a registered subcommand");
       } catch (error) {
-        ctx.ui.notify(`Usage: /permission-groups [tool|sandbox [filesystem|network]|userShell|<type>] yolo|enforce, or ${error instanceof Error ? error.message : String(error)}`, "warning");
+        ctx.ui.notify(`Usage: /permission-groups get [<type>[.<subtype>] [<pattern> [<param-pattern>]]], /permission-groups set <type>[.<subtype>] [<pattern> [<param-pattern>]] <yolo|enforce|target>, /permission-groups yolo|enforce (${error instanceof Error ? error.message : String(error)})`, "warning");
       }
     },
   });
