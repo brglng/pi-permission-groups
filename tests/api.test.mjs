@@ -21,6 +21,7 @@ import {
   registerGroups,
   registerReviewer,
   registerReviewers,
+  registerSlashCommand,
   registerType,
   registerTypes,
   review,
@@ -395,12 +396,13 @@ test("equal-specificity competing cross-type routes preserve first reached targe
   assert.equal(policy.sandbox("read", { path: "file.txt" }).domain("example.com"), "allow");
 });
 
-test("session tool rules do not shadow __session__ group and fail closed on non-sandbox or unknown targets", () => {
+test("session tool rules do not shadow __session__ group, support tool/sandbox delegation, and fail closed on unsupported or unknown targets", () => {
   config("global", {
     defaultGroup: "__session__",
     groups: {
       __session__: {
-        tool: { read: "default.sandbox" },
+        tool: { read: "default.sandbox", write: "allow" },
+        userShell: "allow",
         sandbox: { network: "deny", filesystem: { "./**": "allow" } },
       },
     },
@@ -412,17 +414,17 @@ test("session tool rules do not shadow __session__ group and fail closed on non-
     ...emptySessionRules(dirs.project),
     tools: [
       ["read", "missing.sandbox"],
-      ["bash", "__session__.tool"],
+      ["bash", "__session__.userShell"],
+      ["write", "__session__.tool"],
       ["grep", "__session__.sandbox"],
     ],
   };
   assert.equal(policy("read", { path: "a.txt" }, badSession), "deny");
   assert.equal(policy("bash", { command: "echo hi" }, badSession), "deny");
+  assert.equal(policy("write", { path: "a.txt", content: "x" }, badSession), "allow");
   assert.equal(policy("grep", { path: "." }, badSession), "__session__.sandbox");
 
-  const updated = updateSessionRules(emptySessionRules(dirs.project), ["tool", "__session__.sandbox", "read"], {
-    sandboxTargets: policy.sandboxTargets(),
-  });
+  const updated = updateSessionRules(emptySessionRules(dirs.project), ["set", "tool", "read", "__session__.sandbox"], policy.sessionRuleOptions());
   assert.equal(policy("read", { path: "a.txt" }, updated), "__session__.sandbox");
 });
 
@@ -449,12 +451,14 @@ test("policy.evaluate and policy.evaluateTarget support built-in and custom type
   const policy = loadPolicy(dirs.project, false);
 
   assert.equal(policy.evaluate("tool", { tool: "read", input: { path: "a.txt" } })?.target, "custom.sandbox");
-  const session = updateSessionRules(emptySessionRules(dirs.project), ["tool", "deny", "read"]);
+  const session = updateSessionRules(emptySessionRules(dirs.project), ["set", "tool", "read", "deny"], policy.sessionRuleOptions());
   assert.equal(policy.evaluate("tool", { tool: "read", input: { path: "a.txt" } }, { session })?.target, "deny");
   assert.equal(policy.evaluate("userShell", {})?.target, "custom.sandbox");
+  const shellSession = updateSessionRules(emptySessionRules(dirs.project), ["set", "userShell", "allow"], policy.sessionRuleOptions());
+  assert.equal(policy.evaluate("userShell", {}, { session: shellSession })?.target, "allow");
   assert.equal(policy.evaluate("sandbox", { resource: "network", value: "example.com" })?.target, "allow");
   assert.equal(policy.evaluate("sandbox", { resource: "network", value: "other.com" })?.target, "deny");
-  const netSession = updateSessionRules(emptySessionRules(dirs.project), ["sandbox", "network", "allow", "other.com"]);
+  const netSession = updateSessionRules(emptySessionRules(dirs.project), ["set", "sandbox.network", "other.com", "allow"], policy.sessionRuleOptions());
   assert.equal(policy.evaluate("sandbox", { resource: "network", value: "other.com" }, { session: netSession })?.target, "allow");
 
   assert.equal(policy.evaluate("http", "https://project.example/api")?.target, "allow");
@@ -673,21 +677,20 @@ test("bare <type> action shorthand expands to <group>.<type> within the same gro
   assert.equal(policy.evaluateTarget("workspace.audit", "x")?.target, "ask");
 });
 
-test("/permission-groups slash command supports extension-registered types for completions, yolo/enforce, and custom subcommands", async () => {
+test("/permission-groups slash command supports extension-registered types under get/set and custom subcommands via registerSlashCommand", async () => {
   const executed = [];
-  registerType({
-    ...createPrefixType("mcp", "ext.mcp"),
-    slashCommand: {
-      completions(prefix) {
-        return ["allow", "deny"].filter((c) => c.startsWith(prefix));
-      },
-      execute(words, ctx) {
-        executed.push({ words: [...words], cwd: ctx.cwd, mcpEnforced: ctx.enforcement.mcp });
-        return `MCP rule updated: ${words.join(" ")}`;
-      },
+  registerType(createPrefixType("mcp", "ext.mcp"));
+  registerGroup("ext", { mcp: { "github:": "allow", "": "ask" } });
+  registerSlashCommand({
+    name: "mcp-admin",
+    completions(prefix) {
+      return ["status", "clear"].filter((c) => c.startsWith(prefix));
+    },
+    execute(words, ctx) {
+      executed.push({ words: [...words], cwd: ctx.cwd, mcpEnforced: ctx.enforcement.mcp });
+      return `MCP admin: ${words.join(" ")}`;
     },
   });
-  registerGroup("ext", { mcp: { "": "ask" } });
 
   const commands = new Map();
   const hooks = new Map();
@@ -708,9 +711,16 @@ test("/permission-groups slash command supports extension-registered types for c
 
   const cmd = commands.get("permission-groups");
   const topCompletions = cmd.getArgumentCompletions("");
-  assert.ok(topCompletions.some((c) => c.label === "mcp"));
-  const mcpCompletions = cmd.getArgumentCompletions("mcp ");
-  assert.deepEqual(mcpCompletions.map((c) => c.label), ["allow", "deny", "yolo", "enforce"]);
+  assert.ok(topCompletions.some((c) => c.label === "get"));
+  assert.ok(topCompletions.some((c) => c.label === "set"));
+  assert.ok(topCompletions.some((c) => c.label === "mcp-admin"));
+  assert.ok(!topCompletions.some((c) => c.label === "mcp"));
+  const setScopeCompletions = cmd.getArgumentCompletions("set ");
+  assert.ok(setScopeCompletions.some((c) => c.label === "mcp"));
+  const getScopeCompletions = cmd.getArgumentCompletions("get ");
+  assert.ok(getScopeCompletions.some((c) => c.label === "mcp"));
+  const mcpSetCompletions = cmd.getArgumentCompletions("set mcp ");
+  assert.deepEqual(mcpSetCompletions.map((c) => c.label), ["yolo", "enforce"]);
 
   const notifications = [];
   const ctx = {
@@ -721,30 +731,35 @@ test("/permission-groups slash command supports extension-registered types for c
   };
   for (const fn of hooks.get("session_start") ?? []) fn({ reason: "startup" }, ctx);
 
-  await cmd.handler("mcp yolo", ctx);
+  await cmd.handler("set mcp yolo", ctx);
   assert.match(notifications.at(-1)[0], /YOLO mode: mcp enforcement is off/);
   assert.equal(isTypeEnforced("mcp"), false);
   assert.equal(getEnforcement().mcp, false);
-  await cmd.handler("mcp allow github:*", ctx);
-  assert.equal(executed.length, 1);
-  assert.deepEqual(executed[0].words, ["allow", "github:*"]);
-  assert.equal(executed[0].mcpEnforced, false);
-  assert.equal(notifications.at(-1)[0], "MCP rule updated: allow github:*");
+  await cmd.handler("get mcp", ctx);
+  assert.match(notifications.at(-1)[0], /mcp \(yolo\) -> ext\.mcp/);
+  await cmd.handler("get mcp github:issues", ctx);
+  assert.match(notifications.at(-1)[0], /mcp github:issues \(yolo\) -> allow/);
 
-  await cmd.handler("mcp enforce", ctx);
+  await cmd.handler("mcp-admin status", ctx);
+  assert.equal(executed.length, 1);
+  assert.deepEqual(executed[0].words, ["status"]);
+  assert.equal(executed[0].mcpEnforced, false);
+  assert.equal(notifications.at(-1)[0], "MCP admin: status");
+
+  await cmd.handler("set mcp enforce", ctx);
   assert.match(notifications.at(-1)[0], /Enforcing mcp permissions/);
   assert.equal(isTypeEnforced("mcp"), true);
   assert.equal(getEnforcement().mcp, true);
-  await cmd.handler("mcp deny evil:*", ctx);
+  await cmd.handler("mcp-admin clear", ctx);
   assert.equal(executed[1].mcpEnforced, true);
 
-  // Aggregate sandbox enforcement reflects sandbox yolo / enforce (both sync snapshot and live async query).
+  // Aggregate sandbox enforcement reflects set sandbox yolo / enforce (both sync snapshot and live async query).
   assert.equal(isTypeEnforced("sandbox"), true);
-  await cmd.handler("sandbox yolo", ctx);
+  await cmd.handler("set sandbox yolo", ctx);
   assert.equal(isTypeEnforced("sandbox"), false);
   assert.equal(getEnforcement().sandbox, false);
   assert.equal((await getLiveEnforcement()).sandbox, false);
-  await cmd.handler("sandbox enforce", ctx);
+  await cmd.handler("set sandbox enforce", ctx);
   assert.equal(isTypeEnforced("sandbox"), true);
   assert.equal((await getLiveEnforcement()).sandbox, true);
 });
@@ -926,8 +941,8 @@ test("getLiveEnforcement fails closed to all-enforced defaults when signal is ab
   });
 
   const cmd = commands.get("permission-groups");
-  await cmd.handler("sandbox yolo", ctx);
-  await cmd.handler("mcp yolo", ctx);
+  await cmd.handler("set sandbox yolo", ctx);
+  await cmd.handler("set mcp yolo", ctx);
 
   const live = await getLiveEnforcement();
   assert.equal(live.sandbox, false);
