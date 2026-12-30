@@ -107,11 +107,11 @@ registerReviewer({
 
 - `getActivePolicy()` — 返回当前已加载的策略对象（含 `defaultGroup`、`evaluate` 和 `evaluateTarget`）；加载前或配置错误时返回 `undefined`。
 - `getLiveEnforcement(signal?)` — 异步、故障关闭（fail-closed）查询，在子会话中会向父会话拉取实时强制执行状态（用于实际权限裁决）。
-- `getEnforcement()` / `isTypeEnforced(typeName)` — 返回最近一次已知强制执行状态的同步快照（含通过 `/permission-groups <type> yolo|enforce` 切换的自定义策略类型）。
+- `getEnforcement()` / `isTypeEnforced(typeName)` — 返回最近一次已知强制执行状态的同步快照（含通过 `/permission-groups set <type> yolo|enforce` 切换的自定义策略类型）。
 
 - `policy.evaluate(typeName, input, options?)` — 评估 `"<defaultGroup>.<typeName>"`（若项目定义的组省略了 `<typeName>` 则路由至全局 `<typeName>`，自定义类型则可回退到注册的 `defaultTarget`），返回 `{ target, isTerminal, targetType?, specificity, policy?, metadata? }`。未命中的 `tool` 与 `sandbox` 规则默认返回 `{ target: "review", isTerminal: true, specificity: [] }`，省略的 `userShell` 默认返回 `{ target: "<defaultGroup>.sandbox" | "sandbox", isTerminal: false, targetType: "sandbox", specificity: [] }`，未配置 `defaultTarget` 的自定义类型默认返回 `{ target: "ask", isTerminal: true, specificity: [] }`。可在 `options` 中传入 `{ session }`，为内置策略类型（`tool`、`sandbox`）叠加会话覆盖规则。
 - `policy.evaluateTarget(target, input, options?)` — 直接评估指定的 `"<group>.<type>"` 策略目标。
 - 评估 `sandbox` 策略时，`input` 格式为 `{ resource: "network" | "filesystem" | "unixSockets" | "unauthenticatedSocksProxy", value: string | string[], access?: "read" | "write", native?: boolean }`。
 - **斜杠命令对扩展的支持：**
-  - 任何已注册的策略类型 `<type>` 都会自动出现在 `/permission-groups` 补全中，并支持 `/permission-groups <type> yolo|enforce`。也可在 `PolicyTypeDefinition` 中可选提供 `slashCommand: { completions?(prefix), execute(words, ctx) }` 以支持自定义子命令。
-  - 扩展也可通过 `registerSlashCommand(definition)` / `registerSlashCommands(definitions)` 注册独立的 `/permission-groups <name> ...` 子命令（可通过 `listSlashCommands()` 查询），传入 `{ name, description?, completions?(prefix), execute(words, ctx) }`。
+  - 任何已注册的策略类型 `<type>` 都会自动出现在 `/permission-groups get` 与 `/permission-groups set` 补全中，并支持 `/permission-groups set <type> yolo|enforce` 以及 `/permission-groups get <type> [<pattern> [<param-pattern>]]`。
+  - 如需提供自定义的 `/permission-groups <name> ...` 子命令，请通过 `registerSlashCommand(definition)` / `registerSlashCommands(definitions)` 注册（可通过 `listSlashCommands()` 查询），传入 `{ name, description?, completions?(prefix), execute(words, ctx) }`。内置命令名（`get`、`set`、`yolo`、`enforce`、`tool`、`sandbox`、`userShell`、`ai-reviewer`）为保留字。

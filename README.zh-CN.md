@@ -113,7 +113,7 @@
 | `deny` | 在执行前直接拦截。 |
 
 - **沙箱别名（`sandbox_*`）：** 调用 `sandbox_*` 别名本身即显式要求受限执行，因此原始工具上的 `allow` 只会跳过别名的工具审批提示，而不会绕过其沙箱检查。
-- **受支持的沙箱路由：** 将工具选择器路由到 `sandbox` 组（在配置文件或 `/permission-groups tool <sandbox-group>` 中）仅对支持沙箱路由的精确工具名有效（`read`、`write`、`edit`、`bash`、`powershell`、`grep`、`find`、`ls`、`fffind`、`ffgrep`、`fff-multi-grep`）——对 `codemode`、任意扩展工具、别名名称或 `*` / `**` 等 glob 指向 `sandbox` 组属于配置错误。如果路由到 `sandbox` 组的工具在调用时没有启用的沙箱路由（例如执行了 `/permission-groups sandbox filesystem yolo` 之后），调用会直接报错，绝不会退回到无沙箱执行。
+- **受支持的沙箱路由：** 将工具选择器路由到 `sandbox` 组（在配置文件或 `/permission-groups set tool <tool-pattern> <sandbox-group>` 中）仅对支持沙箱路由的精确工具名有效（`read`、`write`、`edit`、`bash`、`powershell`、`grep`、`find`、`ls`、`fffind`、`ffgrep`、`fff-multi-grep`）——对 `codemode`、任意扩展工具、别名名称或 `*` / `**` 等 glob 指向 `sandbox` 组属于配置错误。如果路由到 `sandbox` 组的工具在调用时没有启用的沙箱路由（例如执行了 `/permission-groups set sandbox.filesystem yolo` 之后），调用会直接报错，绝不会退回到无沙箱执行。
 
 ### 参数匹配
 
@@ -244,16 +244,28 @@
 
 ## 斜杠命令
 
-用 `/permission-groups` 可以临时关闭（`yolo`）或恢复（`enforce`）任意层的强制执行：
+`/permission-groups` 斜杠命令用于动态查询生效规则、添加临时会话覆盖、切换强制执行模式以及调用扩展注册的子命令：
+
+```text
+/permission-groups get [<type>[.<subtype>] [<pattern> [<param-pattern>]]]
+/permission-groups set <type>[.<subtype>] [<pattern> [<param-pattern>]] <yolo|enforce|allow|deny|ask|allowRead|denyWrite|<chain>|<group>.<chain>|<type>|<group>.<type>|...>
+/permission-groups <yolo|enforce>
+/permission-groups ai-reviewer [audit]
+```
+
+### 强制执行开关
+
+可通过顶层命令或 `set <type>[.<subtype>]` 临时关闭（`yolo`）或恢复（`enforce`）任意层的强制执行（`yolo` 与 `enforce` 仅允许用于不带 `<pattern>` 的 `<type>[.<subtype>]` 或顶层命令）：
 
 | 命令参数 | `yolo` 的效果 |
 | --- | --- |
-| `tool yolo\|enforce` | 跳过工具规则判定、工具审批和 pi2.nvim 差异审查。 |
-| `sandbox filesystem yolo\|enforce` | 跳过沙箱路径检查和文件系统审批提示。 |
-| `sandbox network yolo\|enforce` | 对沙箱内的 Shell 调用停用域名检查、Unix 套接字限制和内置代理。 |
-| `userShell yolo\|enforce` | 让手动执行的 `!` / `!!` 命令在沙箱外运行。 |
-| `sandbox yolo\|enforce` | 同时关闭文件系统和网络两层沙箱。 |
-| `yolo\|enforce` | 同时关闭全部三层。 |
+| `set tool yolo\|enforce` | 跳过工具规则判定、工具审批和 pi2.nvim 差异审查。 |
+| `set sandbox.filesystem yolo\|enforce` | 跳过沙箱路径检查和文件系统审批提示。 |
+| `set sandbox.network yolo\|enforce` | 对沙箱内的 Shell 调用停用域名检查、Unix 套接字限制和内置代理。 |
+| `set userShell yolo\|enforce` | 让手动执行的 `!` / `!!` 命令在沙箱外运行。 |
+| `set sandbox yolo\|enforce` | 同时关闭文件系统和网络两层沙箱。 |
+| `set <custom-type> yolo\|enforce` | 关闭扩展注册的自定义策略类型的强制执行。 |
+| `yolo\|enforce` | 同时关闭全部三层内置强制执行（`tool`、`sandbox.filesystem`、`sandbox.network`）。 |
 | `ai-reviewer [audit]` | 打开脱敏后的 `ai-reviewer` 审计日志（TUI 中为可滚动浮层，`pi2.nvim` 下在 Neovim 中打开）。 |
 
 切回 `enforce` 会恢复对应层的强制执行，并保留已有的会话规则和会话授权。
@@ -261,34 +273,59 @@
 - **仅工具层开启 YOLO：** 沙箱工具仍会在所选沙箱中运行，这不等同于配置中的 `allow` 绕过。
 - **只关闭一个沙箱资源层：** 另一层若仍启用，就会继续约束沙箱内的 Shell 调用，且仍需要可用的操作系统后端；Shell 调用绝不会退回到无沙箱执行。文件系统层处于 YOLO 时，工具参数中的内联文件系统权限申请无法生效。
 - **关闭两个沙箱资源层：** 原始 Shell 和搜索工具回归普通工具策略，沙箱别名则停止运行。即便三层全部关闭，Pi 自身的工具校验以及其他扩展仍然照常生效。
-- **用户 Shell 开关：** `userShell yolo` 会跳过配置中的 `userShell` 规则，让手动执行的 `!` / `!!` 命令在沙箱外运行；`userShell enforce` 会恢复按配置执行 `userShell` 规则（按原样遵循配置中的 `allow`、`deny` 或 `sandbox` 组路由）。`userShell` 的两种切换都不影响 Agent 的 `bash` 或 `powershell`，全局切换或 `sandbox` 联合切换也不会重置它。如果两层沙箱都已关闭，无论此开关如何设置，用户 Shell 都会在沙箱外运行。启动或重新加载会话后，`userShell` 恢复为强制执行。
+- **用户 Shell 开关：** `set userShell yolo` 会跳过配置中的 `userShell` 规则，让手动执行的 `!` / `!!` 命令在沙箱外运行；`set userShell enforce` 会恢复按配置执行 `userShell` 规则（按原样遵循配置中的 `allow`、`deny`、`ask`、审查器链或 `sandbox` 组路由）。`userShell` 的两种切换都不影响 Agent 的 `bash` 或 `powershell`，全局切换或 `sandbox` 联合切换也不会重置它。如果两层沙箱都已关闭，无论此开关如何设置，用户 Shell 都会在沙箱外运行。启动或重新加载会话后，`userShell` 恢复为强制执行。
 
-### 会话规则
+### 查询生效规则（`get`）
 
-不用改策略文件，就能给当前会话添加临时规则：
+基于当前生效配置（含会话覆盖层、组委托链与未信任项目钳制）动态计算匹配结果，不修改任何状态：
 
 ```text
-/permission-groups tool allow|deny|<sandbox-group> <tool-pattern> [<argument-pattern> ...]
-/permission-groups sandbox filesystem allow|allowRead|denyWrite|deny <path-pattern> ...
-/permission-groups sandbox network allow|deny <domain-pattern> ...
-/permission-groups sandbox unixSockets allow|deny <path-pattern> ...
-/permission-groups sandbox unauthenticatedSocksProxy allow|deny <listener-endpoint-glob> ...
+/permission-groups get
+/permission-groups get <type>[.<subtype>]
+/permission-groups get tool <tool-pattern> [<param-pattern>]
+/permission-groups get sandbox.filesystem <path-pattern>
+/permission-groups get sandbox.network <domain-pattern>
+/permission-groups get sandbox.unixSockets <path-pattern>
+/permission-groups get sandbox.unauthenticatedSocksProxy <listener-endpoint-pattern>
+/permission-groups get <custom-type> [<pattern> [<param-pattern>]]
+```
+
+- **概览查询：** 裸 `get` 展示当前 `defaultGroup` 与各层强制执行状态；`get tool`、`get sandbox`、`get userShell` 和 `get <custom-type>` 展示该作用域的强制执行模式与生效目标及定义位置。
+- **同时支持具体输入与通配模式：** `<pattern>` 和 `<param-pattern>` 既可传具体运行时值（如 `get tool bash "git push origin main"`、`get sandbox.filesystem ./.env`、`get sandbox.network api.example.com`），也可传 glob / 通配符模式（如 `get tool bash "git status *"`、`get sandbox.filesystem "./src/*.secret"`、`get sandbox.network "*.sub.example.com"`）。
+- **精确溯源：** 输出解析后的最终目标、命中的规则键与原始目标、所属组名，以及定义所在文件路径与精确行号（1-based，或标记 `in session`、`extension-registered`、`built-in default`）；若经过委托或被未信任项目策略钳制，还会列出 `via:` 委托链与 `clamped from:` 原始规则。对于 `sandbox.filesystem`，当读写结果不同（如 `allowRead` 或 `denyWrite`）时会分别展示 `read` 与 `write` 的命中来源。
+
+### 会话规则（`set`）
+
+不用改策略文件，就能给当前会话添加临时规则。`set` 支持配置文件中的全部目标与路由语法，且语义完全一致：
+
+```text
+/permission-groups set tool <tool-pattern> [<param-pattern>] <target>
+/permission-groups set userShell <target>
+/permission-groups set sandbox <target>
+/permission-groups set sandbox.filesystem [<path-pattern>] <target>
+/permission-groups set sandbox.network [<domain-pattern>] <target>
+/permission-groups set sandbox.unixSockets [<path-pattern>] <target>
+/permission-groups set sandbox.unauthenticatedSocksProxy [<listener-endpoint-glob>] <target>
 ```
 
 示例：
 
 ```text
-/permission-groups tool default.sandbox read "release notes/**" docs/**
-/permission-groups tool deny bash 'git push *'
-/permission-groups sandbox filesystem allowRead "release notes/**" docs
-/permission-groups sandbox network allow '*.example.com' api.example.net
+/permission-groups set tool read "release notes/**" default.sandbox
+/permission-groups set tool bash 'git push *' deny
+/permission-groups set tool bash review
+/permission-groups set tool bash tool
+/permission-groups set userShell default.sandbox
+/permission-groups set sandbox.filesystem "release notes/**" allowRead
+/permission-groups set sandbox.network '*.example.com' allow
+/permission-groups set sandbox deny
 ```
 
-- **引号用法：** 模式包含空白字符时，用单引号或双引号括起来。引号只用来分组，匹配前会去掉外层引号，里面的 glob 通配符原样保留。
-- **工具选择器：** 每条命令只写一个工具选择器。后面附带的多个参数模式按「任一匹配」处理，匹配与校验逻辑与配置文件的参数映射完全一致（包括 `codemode` 的精确源码匹配）。
-- **更新已有规则：** 重复使用同一个键会就地更新规则。对同一个工具选择器补充参数会新增或替换对应条目；在整工具规则和参数映射之间切换时，新写法会替换旧写法。相同的工具键和资源键就地覆盖，其余情况仍按配置的具体程度排序和稳定平局顺序处理。
+- **与配置完全对齐的路由能力：** `<target>` 支持终结动作（`allow`、`deny`、`ask`，以及 `sandbox.filesystem` 专属的 `allowRead` 和 `denyWrite`）、裸或带组前缀的审查器链（`review`、`default.review`、`<group>.<chain>`）、跨类型路由（受支持工具与 `userShell` 上的 `sandbox` / `<group>.sandbox`，以及 `userShell`、`sandbox.network`、`sandbox.unauthenticatedSocksProxy` 上合法的自定义策略类型），以及同类型委托（`<group>.<type>`，或直接写裸 `<type>` 如 `set tool bash tool`、`set userShell userShell`、`set sandbox sandbox` 以委托到 `<defaultGroup>.<type>`）。
+- **引号与模式：** 每条命令指定一个模式（`tool` 可选附带 `<param-pattern>`）。模式包含空白字符时，用单引号或双引号括起来；匹配前会去掉外层引号并原样保留 glob 通配符。传入 `""` 可设置通用回退键；在 `sandbox` 或 `sandbox.<subtype>` 上省略 `<pattern>` 等同于配置中的字符串简写（如 `set sandbox allow` 或 `set sandbox.filesystem allowRead`）。
+- **更新已有规则：** 重复使用同一个键会就地更新规则。对同一个工具选择器补充 `<param-pattern>` 会新增或替换对应参数条目；在整工具规则和参数映射之间切换时，新写法会替换旧写法。在会话层内部，更具体的会话模式始终优先于更宽泛的会话模式（包括 `""` 通用回退）。
 
-会话规则优先级高于所有配置文件中的规则，**包括受保护的全局拒绝规则**，但有以下几个边界：
+会话规则优先级高于所有配置文件中的规则，**包括受保护的全局拒绝规则与未信任项目钳制**，但有以下几个边界：
 
 - 工具层的 `allow` 会在工具规则处终止判定并让原名工具绕过沙箱，而在 `sandbox_*` 别名上只跳过工具审批提示，不会关闭沙箱限制。
 - 沙箱规则只影响对应的沙箱资源，绝不会跳过工具审批提示。
@@ -506,7 +543,7 @@ Pi 中手动执行的 `!` / `!!` 命令由独立的 `userShell` 策略类型控�
 
 - **macOS：** 需要可用的 `sandbox-exec`，以及配备受信任绝对路径引导程序的运行时。
 - **Linux：** 需要运行时静态校验并使用系统 `bwrap`，配合 `/usr/bin` 或 `/bin` 下的绝对路径系统辅助工具及内置 seccomp 辅助程序。即使在仅文件系统模式下也需要 `socat`。启用网络隔离时，桥接进程会用固定 Shell 和环境启动；只有在套接字过滤器安装完成后，才会引入工作负载的 Shell 及其环境（包括 `PATH`）。
-- **Linux 仅文件系统模式（`sandbox network yolo`）：** 运行时必须支持在不放弃文件系统隔离的前提下关闭 Unix 套接字拦截。
+- **Linux 仅文件系统模式（`set sandbox.network yolo`）：** 运行时必须支持在不放弃文件系统隔离的前提下关闭 Unix 套接字拦截。
 - **Android / Termux：** 沙箱启动依赖受信任的 Linux 引导机制，没有单独的 Termux 信任配置。
 - **在 Linux 上使用本仓库项目策略：** 两个可写代码库目录必须同时存在：`~/github/brglng/pi-permission-groups` 和 `~/github/brglng/sandbox-runtime`。
 

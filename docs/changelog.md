@@ -3,6 +3,22 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## [Unreleased]
+
+### Added
+
+- Add `/permission-groups get [<type>[.<subtype>] [<pattern> [<param-pattern>]]]` to dynamically inspect the active configuration (including the session layer, delegation chains, and untrusted project clamping) for both concrete inputs and glob/wildcard patterns, reporting the exact matched rule, declaring group, source file path, and 1-based line number (with separate `read`/`write` reporting for `sandbox.filesystem`).
+- Support full configuration routing parity in `/permission-groups set` (including `ask`, bare and `<group>.<chain>` reviewer chains, `<group>.<type>` and bare `<type>` delegations to `<defaultGroup>.<type>`, `userShell` session rules, custom policy targets on supported scopes, and `sandbox` / `sandbox.<subtype>` shorthands).
+
+### Changed
+
+- Overhaul `/permission-groups` slash command syntax and completions to `/permission-groups get ...`, `/permission-groups set <type>[.<subtype>] [<pattern> [<param-pattern>]] <target>`, and `/permission-groups <yolo|enforce>`, restricting `yolo` and `enforce` to bare `<type>[.<subtype>]` (and bare `/permission-groups yolo|enforce`).
+- Reserve `get` and `set` in `registerSlashCommand`.
+
+### Removed
+
+- Remove `PolicyTypeDefinition.slashCommand` (`PolicyTypeSlashCommand`, `PolicySlashCommandContext`) from `@brglng/pi-permission-groups/api`; custom slash subcommands now use `registerSlashCommand` / `registerSlashCommands`.
+
 ## [0.34.0] - 2026-12-28
 
 ### Added

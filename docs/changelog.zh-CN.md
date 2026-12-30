@@ -2,6 +2,22 @@
 
 每一条记录都汇总了对应版本的需求与设计要点。新版本添加在最上方。
 
+## [Unreleased]
+
+### 新增
+
+- 新增 `/permission-groups get [<type>[.<subtype>] [<pattern> [<param-pattern>]]]`，可对照当前生效配置（含会话覆盖层、组委托链与未信任项目钳制）动态查询具体运行时输入或 glob / 通配符模式，并输出命中的精确规则、所属组名、配置文件路径与 1-based 行号（`sandbox.filesystem` 在读写裁决不同时分别展示 `read` 与 `write`）。
+- 在 `/permission-groups set` 中实现与配置文件完全对齐的路由支持，包括 `ask`、裸与 `<group>.<chain>` 审查器链、`<group>.<type>` 与指向 `<defaultGroup>.<type>` 的裸 `<type>` 委托、`userShell` 会话规则、受支持作用域上的自定义策略目标以及 `sandbox` / `sandbox.<subtype>` 简写。
+
+### 变更
+
+- 重构 `/permission-groups` 斜杠命令语法与 Tab 补全为 `/permission-groups get ...`、`/permission-groups set <type>[.<subtype>] [<pattern> [<param-pattern>]] <target>` 与 `/permission-groups <yolo|enforce>`，并限制 `yolo` 与 `enforce` 仅可用于不带 `<pattern>` 的 `<type>[.<subtype>]`（及顶层 `/permission-groups yolo|enforce`）。
+- 在 `registerSlashCommand` 中将 `get` 与 `set` 列为保留子命令名。
+
+### 移除
+
+- 从 `@brglng/pi-permission-groups/api` 移除 `PolicyTypeDefinition.slashCommand`（`PolicyTypeSlashCommand`、`PolicySlashCommandContext`）；自定义斜杠子命令统一改用 `registerSlashCommand` / `registerSlashCommands`。
+
 ## [0.34.0] - 2026-12-28
 
 ### 新增

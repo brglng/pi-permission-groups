@@ -113,7 +113,7 @@ Tool rules resolve to a terminal action (`allow`, `ask`, `deny`), a [reviewer ch
 | `deny` | Block immediately before execution. |
 
 - **Confined aliases (`sandbox_*`):** Calling a `sandbox_*` alias explicitly requests confined execution, so `allow` on the original tool skips the alias's tool prompt without bypassing its sandbox checks.
-- **Supported sandbox routes:** Routing a tool selector to a `sandbox` group (in policy files or `/permission-groups tool <sandbox-group>`) is valid only for exact tool names with a supported sandbox route (`read`, `write`, `edit`, `bash`, `powershell`, `grep`, `find`, `ls`, `fffind`, `ffgrep`, `fff-multi-grep`)—targeting a `sandbox` group from `codemode`, arbitrary extension tools, alias names, or globs (`*`/`**`) is a configuration error. If a tool routed to a `sandbox` group is called when no sandbox route is active (for example, after `/permission-groups sandbox filesystem yolo`), the call fails with an error and never runs unconfined.
+- **Supported sandbox routes:** Routing a tool selector to a `sandbox` group (in policy files or `/permission-groups set tool <tool-pattern> <sandbox-group>`) is valid only for exact tool names with a supported sandbox route (`read`, `write`, `edit`, `bash`, `powershell`, `grep`, `find`, `ls`, `fffind`, `ffgrep`, `fff-multi-grep`)—targeting a `sandbox` group from `codemode`, arbitrary extension tools, alias names, or globs (`*`/`**`) is a configuration error. If a tool routed to a `sandbox` group is called when no sandbox route is active (for example, after `/permission-groups set sandbox.filesystem yolo`), the call fails with an error and never runs unconfined.
 
 ### Parameter Matching
 
@@ -244,16 +244,28 @@ The immutable [built-in configuration](extensions/default-config.json) defines `
 
 ## Slash Command
 
-Use `/permission-groups` to temporarily turn enforcement off (`yolo`) or back on (`enforce`) for any scope:
+The `/permission-groups` slash command inspects active rules, adds temporary session overrides, toggles enforcement modes, and dispatches registered subcommands:
+
+```text
+/permission-groups get [<type>[.<subtype>] [<pattern> [<param-pattern>]]]
+/permission-groups set <type>[.<subtype>] [<pattern> [<param-pattern>]] <yolo|enforce|allow|deny|ask|allowRead|denyWrite|<chain>|<group>.<chain>|<type>|<group>.<type>|...>
+/permission-groups <yolo|enforce>
+/permission-groups ai-reviewer [audit]
+```
+
+### Enforcement Toggles
+
+Use `yolo` (enforcement off) or `enforce` (enforcement back on) either globally or on a bare `<type>[.<subtype>]` via `set` (`yolo` and `enforce` are not accepted when a `<pattern>` is supplied):
 
 | Command arguments | Effect of `yolo` |
 | --- | --- |
-| `tool yolo\|enforce` | Skip tool rule decisions, tool approvals, and pi2.nvim diff review. |
-| `sandbox filesystem yolo\|enforce` | Skip sandbox path checks and filesystem prompts. |
-| `sandbox network yolo\|enforce` | Disable domain checks, Unix socket restrictions, and the built-in proxy for confined shell calls. |
-| `userShell yolo\|enforce` | Run operator `!`/`!!` outside the sandbox. |
-| `sandbox yolo\|enforce` | Turn off both sandbox resource layers together. |
-| `yolo\|enforce` | Turn off all three layers together. |
+| `set tool yolo\|enforce` | Skip tool rule decisions, tool approvals, and pi2.nvim diff review. |
+| `set sandbox.filesystem yolo\|enforce` | Skip sandbox path checks and filesystem prompts. |
+| `set sandbox.network yolo\|enforce` | Disable domain checks, Unix socket restrictions, and the built-in proxy for confined shell calls. |
+| `set userShell yolo\|enforce` | Run operator `!`/`!!` outside the sandbox. |
+| `set sandbox yolo\|enforce` | Turn off both sandbox resource layers together. |
+| `set <custom-type> yolo\|enforce` | Turn off enforcement for an extension-registered policy type. |
+| `yolo\|enforce` | Turn off all three built-in layers (`tool`, `sandbox.filesystem`, `sandbox.network`) together. |
 | `ai-reviewer [audit]` | Open the redacted `ai-reviewer` audit log (scrollable TUI overlay, or opened in Neovim under `pi2.nvim`). |
 
 `enforce` resumes the selected layers while keeping their existing session rules and grants.
@@ -261,34 +273,59 @@ Use `/permission-groups` to temporarily turn enforcement off (`yolo`) or back on
 - **Tool-only YOLO:** Sandboxed tools still run under the selected sandbox. This is not equivalent to a configured `allow` bypass.
 - **One resource layer off:** The remaining layer still applies to confined shell calls if enabled and still requires a working OS backend. Shell calls never fall back to unwrapped execution. With filesystem YOLO active, inline filesystem requests cannot grant access.
 - **Both resource layers off:** Original shell and search tools follow ordinary tool policy, and confined aliases do not run. Even with all three layers off, Pi's own tool validation and other extensions still apply.
-- **Operator shell toggle:** `userShell yolo` skips configured `userShell` rules so operator `!`/`!!` shells run outside the sandbox, and `userShell enforce` restores configured `userShell` enforcement (honoring configured `allow`, `deny`, or a `sandbox` group). Neither `userShell` mode affects agent `bash` or `powershell`, and global or `sandbox` aggregate toggles do not reset it. With both sandbox resource layers off, operator shells run unwrapped regardless of `userShell`. Starting or reloading the session restores `userShell` enforcement.
+- **Operator shell toggle:** `set userShell yolo` skips configured `userShell` rules so operator `!`/`!!` shells run outside the sandbox, and `set userShell enforce` restores configured `userShell` enforcement (honoring configured `allow`, `deny`, `ask`, reviewer chains, or a `sandbox` group). Neither `userShell` mode affects agent `bash` or `powershell`, and global or `sandbox` aggregate toggles do not reset it. With both sandbox resource layers off, operator shells run unwrapped regardless of `userShell`. Starting or reloading the session restores `userShell` enforcement.
 
-### Session Rules
+### Inspecting Rules (`get`)
 
-Add temporary rules for the current session without editing policy files:
+Query the active policy dynamically (including the current session layer, group delegations, and untrusted project clamping) without changing state:
 
 ```text
-/permission-groups tool allow|deny|<sandbox-group> <tool-pattern> [<argument-pattern> ...]
-/permission-groups sandbox filesystem allow|allowRead|denyWrite|deny <path-pattern> ...
-/permission-groups sandbox network allow|deny <domain-pattern> ...
-/permission-groups sandbox unixSockets allow|deny <path-pattern> ...
-/permission-groups sandbox unauthenticatedSocksProxy allow|deny <listener-endpoint-glob> ...
+/permission-groups get
+/permission-groups get <type>[.<subtype>]
+/permission-groups get tool <tool-pattern> [<param-pattern>]
+/permission-groups get sandbox.filesystem <path-pattern>
+/permission-groups get sandbox.network <domain-pattern>
+/permission-groups get sandbox.unixSockets <path-pattern>
+/permission-groups get sandbox.unauthenticatedSocksProxy <listener-endpoint-pattern>
+/permission-groups get <custom-type> [<pattern> [<param-pattern>]]
+```
+
+- **Bare `get` and `get <type>[.<subtype>]`:** Bare `get` shows the active `defaultGroup` and all enforcement modes; `get tool`, `get sandbox`, `get userShell`, and `get <custom-type>` show that scope's enforcement mode and effective target/definition.
+- **Concrete inputs and glob patterns:** `<pattern>` and `<param-pattern>` accept both concrete runtime values (e.g. `get tool bash "git push origin main"`, `get sandbox.filesystem ./.env`, `get sandbox.network api.example.com`) and glob/wildcard patterns (e.g. `get tool bash "git status *"`, `get sandbox.filesystem "./src/*.secret"`, `get sandbox.network "*.sub.example.com"`).
+- **Exact provenance:** Output reports the resolved target, the exact matched rule key and raw target, the declaring group, and the source file path with 1-based line number (or `in session` / `extension-registered` / `built-in default`), plus any `via:` delegation hops and `clamped from:` notices when untrusted project loosening was clamped. For `sandbox.filesystem`, both `read` and `write` outcomes are displayed whenever they resolve differently (e.g. `allowRead` or `denyWrite`).
+
+### Session Rules (`set`)
+
+Add temporary rules for the current session without editing policy files. `set` supports every target and routing form accepted in `permission-groups.json` with the exact same semantics:
+
+```text
+/permission-groups set tool <tool-pattern> [<param-pattern>] <target>
+/permission-groups set userShell <target>
+/permission-groups set sandbox <target>
+/permission-groups set sandbox.filesystem [<path-pattern>] <target>
+/permission-groups set sandbox.network [<domain-pattern>] <target>
+/permission-groups set sandbox.unixSockets [<path-pattern>] <target>
+/permission-groups set sandbox.unauthenticatedSocksProxy [<listener-endpoint-glob>] <target>
 ```
 
 Examples:
 
 ```text
-/permission-groups tool default.sandbox read "release notes/**" docs/**
-/permission-groups tool deny bash 'git push *'
-/permission-groups sandbox filesystem allowRead "release notes/**" docs
-/permission-groups sandbox network allow '*.example.com' api.example.net
+/permission-groups set tool read "release notes/**" default.sandbox
+/permission-groups set tool bash 'git push *' deny
+/permission-groups set tool bash review
+/permission-groups set tool bash tool
+/permission-groups set userShell default.sandbox
+/permission-groups set sandbox.filesystem "release notes/**" allowRead
+/permission-groups set sandbox.network '*.example.com' allow
+/permission-groups set sandbox deny
 ```
 
-- **Quoting:** Wrap patterns containing whitespace in single or double quotes. Quotes group words and are stripped before matching, leaving any glob characters intact.
-- **Tool selectors:** Supply one tool selector per command. Optional argument patterns act as alternatives and follow the same matching and validation rules as configuration argument maps, including exact source strings for `codemode`.
-- **Updating rules:** Reuse the same key to update an existing rule in place. For a tool selector, supplying arguments adds or replaces those entries; switching between a whole-tool rule and an argument map replaces the previous form. Identical tool and resource keys update in place; otherwise, configuration specificity and stable tie ordering apply.
+- **Full configuration routing parity:** `<target>` accepts terminal actions (`allow`, `deny`, `ask`, plus `allowRead` and `denyWrite` on `sandbox.filesystem`), bare or group-qualified reviewer chains (`review`, `default.review`, `<group>.<chain>`), cross-type routes (`sandbox` / `<group>.sandbox` on supported tools and `userShell`; valid custom policy types on `userShell`, `sandbox.network`, and `sandbox.unauthenticatedSocksProxy`), and same-type delegations (`<group>.<type>`, as well as bare `<type>` such as `set tool bash tool`, `set userShell userShell`, or `set sandbox sandbox` routing to `<defaultGroup>.<type>`).
+- **Quoting and patterns:** Supply one pattern (and optional `<param-pattern>` for `tool`) per command. Wrap patterns containing whitespace in single or double quotes; quotes are stripped before matching while preserving glob characters. Passing `""` targets the universal fallback key; omitting `<pattern>` on `sandbox` or `sandbox.<subtype>` applies the configuration string shorthand (e.g. `set sandbox allow` or `set sandbox.filesystem allowRead`).
+- **Updating rules:** Reusing the same key updates that session rule in place. For a tool selector, supplying `<param-pattern>` adds or updates that argument entry; switching between a whole-tool rule and an argument map replaces the previous form. Within the session layer, more specific session patterns win over less specific session patterns (including `""` fallbacks).
 
-Session rules win over configured rules, **including protected global denies**, with these limits:
+Session rules win over configured rules, **including protected global denies and untrusted project clamping**, with these limits:
 
 - Tool `allow` stops evaluation at the tool rule and bypasses the sandbox for canonical tools, while on a `sandbox_*` alias it skips only the tool prompt without disabling sandbox enforcement.
 - Sandbox rules affect only their own resource and never skip a tool prompt.
@@ -506,7 +543,7 @@ OS confinement uses `@brglng/sandbox-runtime`. When the runtime reports that it 
 
 - **macOS:** Requires a functioning `sandbox-exec` and a runtime with trusted absolute bootstrap executables.
 - **Linux:** Requires a runtime that statically verifies the system `bwrap` and uses it at launch, absolute system helpers from `/usr/bin` or `/bin`, and its bundled seccomp helper. `socat` is required even in filesystem-only mode. With network enforcement active, bridges start with a fixed shell and environment; the workload shell and its environment (including `PATH`) are introduced only after the socket filter is installed.
-- **Linux filesystem-only mode (`sandbox network yolo`):** The runtime must support turning off Unix socket blocking without dropping filesystem confinement.
+- **Linux filesystem-only mode (`set sandbox.network yolo`):** The runtime must support turning off Unix socket blocking without dropping filesystem confinement.
 - **Android / Termux:** Confined launches require the trusted Linux bootstrap; there is no alternate Termux trust configuration.
 - **Repository project policy on Linux:** When using this repository's project policy on Linux, both writable checkout roots must exist: `~/github/brglng/pi-permission-groups` and `~/github/brglng/sandbox-runtime`.
 
