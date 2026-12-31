@@ -786,7 +786,7 @@ Pi 可能会在一批工具调用实际开始前就先把它们全部批准。
 
 ## 更新日志与许可证
 
-发布要求与设计演变请参阅[更新日志](docs/changelog.zh-CN.md)。本项目基于 [MITNC-1.0](LICENSE)（MIT + NO CLAUDE License）许可证发布。
+发布要求与设计演变请参阅[更新日志](CHANGELOG.zh-CN.md)。本项目基于 [MITNC-1.0](LICENSE)（MIT + NO CLAUDE License）许可证发布。
 
 ## 致谢
 

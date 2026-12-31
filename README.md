@@ -786,7 +786,7 @@ Third-party Pi extensions can register custom policy types, immutable groups, cu
 
 ## Changelog and License
 
-See the [changelog](docs/changelog.md) for release requirements and design. Licensed under [MITNC-1.0](LICENSE) (MIT + NO CLAUDE License).
+See the [changelog](CHANGELOG.md) for release requirements and design. Licensed under [MITNC-1.0](LICENSE) (MIT + NO CLAUDE License).
 
 ## Credits
 

@@ -11,6 +11,7 @@
 
 ### 变更
 
+- 在加载权限配置与执行 `/permission-groups set` 会话规则更新时，提前校验沙箱后端对已配置策略的可表达性与支持情况（包括文件系统规则编译、Unix socket 白名单/重叠与平台支持，以及 `unauthenticatedSocksProxy` 运行时支持），无法表达或支持时立即以 `PolicyConfigurationError` 向用户报错，而不再延迟到工具调用阶段才报错给模型。
 - 重构 `/permission-groups` 斜杠命令语法与 Tab 补全为 `/permission-groups get ...`、`/permission-groups set <type>[.<subtype>] [<pattern> [<param-pattern>]] <target>` 与 `/permission-groups <yolo|enforce>`，并限制 `yolo` 与 `enforce` 仅可用于不带 `<pattern>` 的 `<type>[.<subtype>]`（及顶层 `/permission-groups yolo|enforce`）。
 - 在 `registerSlashCommand` 中将 `get` 与 `set` 列为保留子命令名。
 

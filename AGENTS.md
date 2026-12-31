@@ -24,7 +24,7 @@ When the local machine's name is `zpan-mba2022`:
 
 ## Changelog
 
-For future versions in `docs/changelog.md` and `docs/changelog.zh-CN.md`:
+For future versions in `CHANGELOG.md` and `CHANGELOG.zh-CN.md`:
 
 - Format each version section title as `## [<version_number>] - <YYYY-MM-DD>`.
 - Categorize entries under `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, and `Security` (omitting empty categories).
