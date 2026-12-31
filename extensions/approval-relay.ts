@@ -42,13 +42,35 @@ export type ApprovalRequest = { cwd: string; tool: string; input: Record<string,
 export type ApprovalReply = "Allow" | "Allow read/write" | "Allow in this session" | { denialReason: string } | undefined;
 export type ScopedApprovalReply = ApprovalReply | { commit: () => Promise<boolean>; readWrite?: true };
 export type CanonicalLeaseRequest = { type: "canonical-acquire" | "canonical-release"; token: string; version: string };
+export type RequestSessionStateOptions = { timeoutMs?: number; retryDelaysMs?: readonly number[] };
 const leaseToken = /^[0-9a-f-]{36}$/;
 const maxBytes = 1024 * 1024;
-const stateTimeoutMs = 1500;
+const stateTimeoutMs = 5000;
+const serverInitialTimeoutMs = 10000;
 const commitTimeoutMs = 5000;
+const maxActiveSockets = 128;
+const maxPendingApprovals = 64;
+const stateRetryDelaysMs = [50, 150] as const;
+const nonRetryableConnectErrors = new Set(["ENOENT", "ECONNREFUSED", "ENOTSOCK", "EACCES", "EPERM", "ENAMETOOLONG"]);
 
 function startTimer(callback: () => void, timeoutMs: number) {
   return timeoutMs > 0 ? setTimeout(callback, timeoutMs).unref() : undefined;
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  if (ms <= 0) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = startTimer(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function address(parent: string) {
@@ -65,20 +87,20 @@ function address(parent: string) {
   } catch { return; }
 }
 
-function frames(socket: Socket, onFrame: (value: unknown) => void) {
+function frames(socket: Socket, onFrame: (value: unknown) => void, onInvalid?: () => void) {
   let chunks: Buffer[] = [];
   let size = 0;
   socket.on("data", (chunk: Buffer) => {
     size += chunk.length;
-    if (size > maxBytes) { socket.destroy(); return; }
+    if (size > maxBytes) { onInvalid?.(); socket.destroy(); return; }
     const newline = chunk.indexOf(10);
     if (newline < 0) { chunks.push(chunk); return; }
-    if (newline !== chunk.length - 1) { socket.destroy(); return; }
+    if (newline !== chunk.length - 1) { onInvalid?.(); socket.destroy(); return; }
     chunks.push(chunk.subarray(0, newline));
     const text = Buffer.concat(chunks).toString("utf8");
     chunks = [];
     size = 0;
-    try { onFrame(JSON.parse(text)); } catch { socket.destroy(); }
+    try { onFrame(JSON.parse(text)); } catch { onInvalid?.(); socket.destroy(); }
   });
 }
 
@@ -284,13 +306,19 @@ export function serveApprovals(aliases: string[], timeoutMs: number,
     const path = address(alias);
     if (!path) return [];
     const active = new Set<Socket>();
+    const activeApprovals = new Set<Socket>();
     const server = createServer((socket) => {
-      if (active.size >= 16) { socket.destroy(); return; }
+      if (active.size >= maxActiveSockets) { socket.destroy(); return; }
       active.add(socket);
       const controller = new AbortController();
       socket.on("error", () => socket.destroy());
-      let timer = startTimer(() => socket.destroy(), stateTimeoutMs);
-      socket.once("close", () => { clearTimeout(timer); active.delete(socket); controller.abort(); });
+      let timer = startTimer(() => socket.destroy(), serverInitialTimeoutMs);
+      socket.once("close", () => {
+        clearTimeout(timer);
+        active.delete(socket);
+        activeApprovals.delete(socket);
+        controller.abort();
+      });
       const finish = (reply: unknown) => {
         const line = payload(reply);
         if (!line) socket.destroy();
@@ -333,6 +361,8 @@ export function serveApprovals(aliases: string[], timeoutMs: number,
           return;
         }
         if (!validApproval(value, aliases)) { socket.destroy(); return; }
+        if (activeApprovals.size >= maxPendingApprovals) { socket.destroy(); return; }
+        activeApprovals.add(socket);
         clearTimeout(timer);
         timer = startTimer(() => socket.destroy(), timeoutMs);
         void approve(value, controller.signal).then((reply) => {
@@ -454,34 +484,97 @@ export function serveApprovals(aliases: string[], timeoutMs: number,
   };
 }
 
-function connect(parent: string, value: unknown, timeoutMs: number, signal?: AbortSignal) {
+function connect(
+  parent: string,
+  value: unknown,
+  timeoutMs: number,
+  signal?: AbortSignal,
+  hooks?: { onError?: (error: NodeJS.ErrnoException) => void; onTimeout?: () => void },
+) {
   const path = address(parent);
   const line = payload(value);
   if (!path || !line || signal?.aborted) return;
   const socket = createConnection(path);
   const abort = () => socket.destroy();
-  let timer = startTimer(abort, timeoutMs);
+  const onTimeout = () => {
+    hooks?.onTimeout?.();
+    abort();
+  };
+  let timer = startTimer(onTimeout, timeoutMs);
   signal?.addEventListener("abort", abort, { once: true });
   socket.once("connect", () => socket.write(line));
-  socket.on("error", abort);
+  socket.on("error", (error: NodeJS.ErrnoException) => {
+    hooks?.onError?.(error);
+    abort();
+  });
   socket.once("close", () => {
     clearTimeout(timer);
     signal?.removeEventListener("abort", abort);
   });
-  return { socket, resetTimer() { clearTimeout(timer); timer = startTimer(abort, commitTimeoutMs); } };
+  return { socket, resetTimer() { clearTimeout(timer); timer = startTimer(onTimeout, commitTimeoutMs); } };
 }
 
-export function requestSessionState(parent: string, route: string[], signal?: AbortSignal): Promise<SessionState | undefined> {
-  const connection = connect(parent, { type: "state", route }, stateTimeoutMs, signal);
-  if (!connection) return Promise.resolve(undefined);
+function requestSessionStateOnce(
+  parent: string,
+  route: string[],
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<{ state?: SessionState; retryable: boolean; timedOut: boolean }> {
+  let errorCode: string | undefined;
+  let timedOut = false;
+  const connection = connect(parent, { type: "state", route }, timeoutMs, signal, {
+    onError(error) {
+      if (errorCode === undefined) errorCode = error.code;
+    },
+    onTimeout() {
+      timedOut = true;
+    },
+  });
+  if (!connection) return Promise.resolve({ retryable: false, timedOut: false });
   const { socket } = connection;
   return new Promise((resolve) => {
-    socket.once("close", () => resolve(undefined));
+    let settled = false;
+    let receivedFrame = false;
+    const finish = (result: { state?: SessionState; retryable: boolean; timedOut: boolean }) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+    socket.once("close", () => {
+      const retryable = !signal?.aborted && !receivedFrame &&
+        (timedOut || !errorCode || !nonRetryableConnectErrors.has(errorCode));
+      finish({ retryable, timedOut });
+    });
     frames(socket, (value) => {
-      resolve(!signal?.aborted && isSessionState(value) ? value : undefined);
+      receivedFrame = true;
+      finish({ state: !signal?.aborted && isSessionState(value) ? value : undefined, retryable: false, timedOut: false });
       socket.destroy();
+    }, () => {
+      receivedFrame = true;
     });
   });
+}
+
+export async function requestSessionState(
+  parent: string,
+  route: string[],
+  signal?: AbortSignal,
+  options?: RequestSessionStateOptions,
+): Promise<SessionState | undefined> {
+  const timeoutMs = options?.timeoutMs ?? stateTimeoutMs;
+  const retryDelays = options?.retryDelaysMs ?? stateRetryDelaysMs;
+  let timedOutAttempts = 0;
+  for (let attempt = 0; ; attempt++) {
+    const result = await requestSessionStateOnce(parent, route, timeoutMs, signal);
+    if (result.state) return result.state;
+    if (!result.retryable || signal?.aborted) return undefined;
+    if (result.timedOut) {
+      timedOutAttempts++;
+      if (timedOutAttempts >= 2) return undefined;
+    }
+    if (attempt >= retryDelays.length) return undefined;
+    if (!await sleepWithAbort(retryDelays[attempt]!, signal)) return undefined;
+  }
 }
 
 export function requestCanonicalLease(authority: string, request: CanonicalLeaseRequest): Promise<boolean | undefined> {
