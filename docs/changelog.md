@@ -19,6 +19,12 @@ at the top.
 
 - Remove `PolicyTypeDefinition.slashCommand` (`PolicyTypeSlashCommand`, `PolicySlashCommandContext`) from `@brglng/pi-permission-groups/api`; custom slash subcommands now use `registerSlashCommand` / `registerSlashCommands`.
 
+### Fixed
+
+- Harden subagent permission state relay against transient `Live parent permission state is unavailable.` failures under parent/child load: raise `stateTimeoutMs` from `1500ms` to `5000ms` (`10000ms` initial server frame timeout), add bounded retry with backoff on transient timeouts/disconnects while keeping fast-fail on `ENOENT`/`ECONNREFUSED` and explicit `null` responses, and raise `serveApprovals` connection caps (`128` active sockets with a dedicated `64`-connection cap for pending approvals so approval dialogs cannot starve `state` lookups).
+- Eliminate O(N) per-entry parent state round-trips in `executeLs` (preventing both `ls` latency amplification and `ls.js` silently swallowing per-entry stat errors to drop directory entries), and reuse freshly fetched state across immediate back-to-back guard checks in `decide()`, `takeNativeGuard()`, `executeRead()`, `executeWrite()`, `executeEdit()`, `executeSearch()`, and `executeCompanion()` while keeping fresh revocation checks before writes and post-`ls` return.
+- Stop `discoverPi2SubsessionParents()` once the local session directory's `.pi2-subsessions.json` matches instead of synchronously parsing all sibling project manifests, and preserve `Live parent permission state is unavailable.` / `Permission state changed` messages in `decide()` instead of rewriting them as `Permission dialog failed`.
+
 ## [0.34.0] - 2026-12-28
 
 ### Added

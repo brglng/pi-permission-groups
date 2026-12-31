@@ -18,6 +18,12 @@
 
 - 从 `@brglng/pi-permission-groups/api` 移除 `PolicyTypeDefinition.slashCommand`（`PolicyTypeSlashCommand`、`PolicySlashCommandContext`）；自定义斜杠子命令统一改用 `registerSlashCommand` / `registerSlashCommands`。
 
+### 修复
+
+- 加固子代理权限状态中继以解决高负载下的瞬时 `Live parent permission state is unavailable.` 报错：将 `stateTimeoutMs` 从 `1500ms` 提高至 `5000ms`（服务端首帧超时 `10000ms`），对瞬时超时与意外断连增加有界退避重试（对 `ENOENT`/`ECONNREFUSED` 及父端显式返回 `null` 仍立即快速失败），并将 `serveApprovals` 并发上限从 `16` 提升至 `128`、为待审批连接单独设置 `64` 上限以避免阻塞 `state` 查询。
+- 消除 `executeLs` 按目录条目逐项查询父状态的 O(N) 往返放大（同时避免 `ls.js` 吞掉单项 `stat` 异常导致静默漏掉目录项），并在 `decide()`、`takeNativeGuard()`、`executeRead()`、`executeWrite()`、`executeEdit()`、`executeSearch()` 与 `executeCompanion()` 中复用刚获取的新鲜状态以减少紧邻重复往返，同时保留写文件前与 `ls` 返回前的实时撤销校验。
+- 优化 `discoverPi2SubsessionParents()` 在命中当前会话目录 `.pi2-subsessions.json` 后立即返回，避免同步扫描所有其他项目的 manifest；并在 `decide()` 审批异常捕获中保留 `Live parent permission state is unavailable.` 与 `Permission state changed` 原文，不再误报为 `Permission dialog failed`。
+
 ## [0.34.0] - 2026-12-28
 
 ### 新增
