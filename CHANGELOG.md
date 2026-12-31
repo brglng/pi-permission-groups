@@ -3,7 +3,7 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
-## [Unreleased]
+## [0.35.0] - 2026-12-31
 
 ### Added
 
@@ -13,6 +13,7 @@ at the top.
 ### Changed
 
 - Validate sandbox backend expressibility and runtime support (compiled filesystem rules, Unix socket allowlists/overlaps/platform support, and `unauthenticatedSocksProxy` runtime support) during policy loading and `/permission-groups set` session updates, reporting `PolicyConfigurationError` directly to the user instead of failing at tool execution time to the model.
+- Add `"tool_search": "review"` to the built-in `default.tool` policy in `extensions/default-config.json`.
 - Overhaul `/permission-groups` slash command syntax and completions to `/permission-groups get ...`, `/permission-groups set <type>[.<subtype>] [<pattern> [<param-pattern>]] <target>`, and `/permission-groups <yolo|enforce>`, restricting `yolo` and `enforce` to bare `<type>[.<subtype>]` (and bare `/permission-groups yolo|enforce`).
 - Reserve `get` and `set` in `registerSlashCommand`.
 

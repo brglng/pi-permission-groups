@@ -289,13 +289,13 @@ test('compileFffFilesystem requires literal ask provenance across config layers 
   global({ './notes.txt': 'ask' });
   assert.throws(() => compile(true), refused); // A universal nonliteral gate is not exact provenance.
 
-  const session = updateSessionRules(emptySessionRules(cwd), ['sandbox', 'filesystem', 'deny', 'notes.txt/**']);
+  const session = updateSessionRules(emptySessionRules(cwd), ['set', 'sandbox.filesystem', 'notes.txt/**', 'deny']);
   assert.deepEqual(session.filesystem, [['notes.txt', 'deny']]);
   assert.deepEqual(session.filesystemSubtrees, ['notes.txt']);
   assert.equal(isSessionRules(JSON.parse(JSON.stringify(session))), true);
   assert.equal(isSessionRules({ ...session, filesystemSubtrees: ['unrelated'] }), false);
   assert.throws(() => compile(false, session), refused);
-  const overwritten = updateSessionRules(session, ['sandbox', 'filesystem', 'deny', 'notes.txt']);
+  const overwritten = updateSessionRules(session, ['set', 'sandbox.filesystem', 'notes.txt', 'deny']);
   assert.deepEqual(overwritten.filesystemSubtrees, []);
   assert.throws(() => compile(false, overwritten), refused);
 });

@@ -3450,7 +3450,15 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
           }
           const ruleOptions = policy?.sessionRuleOptions() ?? { customTypes: new Set(customTypes.keys()) };
           const { rules, message } = applySessionRuleUpdate(sessionState.rules, words, ruleOptions);
-          if (policy) validatePolicySandboxBackend(policy, ctx.cwd, { session: rules });
+          if (policy && (words[1] === "sandbox" || words[1]?.startsWith("sandbox."))) {
+            validatePolicySandboxBackend(policy, ctx.cwd, {
+              session: rules,
+              scopes: {
+                filesystem: words[1] === "sandbox" || words[1] === "sandbox.filesystem",
+                network: words[1] !== "sandbox.filesystem",
+              },
+            });
+          }
           sessionState = { ...sessionState, rules, grants: sessionState.grants.filter(({ kind }) => kind !== "filesystem" && kind !== "socksListener"), version: randomUUID() };
           closeFffWorkers();
           syncCanonicalVersion();

@@ -12475,6 +12475,9 @@ test("/permission-groups get dynamically calculates matching rule, group, file, 
 
   const globalConfigPath = join(dirs.agent, "config", "permission-groups.json");
   mkdirSync(dirname(globalConfigPath), { recursive: true });
+  const socketDir = join(realpathSync(dirs.project), "allowed-sockets");
+  const socketSubtree = `${socketDir}/**`;
+  const socketPath = join(socketDir, "test.sock");
   const globalJson = [
     "{",
     '  "defaultGroup": "work",',
@@ -12505,7 +12508,7 @@ test("/permission-groups get dynamically calculates matching rule, group, file, 
     '        },', // line 27
     '        "unixSockets": {', // line 28
     '          "": "default.sandbox",', // line 29
-    '          "/tmp/allowed/**": "deny"', // line 30
+    `          ${JSON.stringify(socketSubtree)}: "deny"`, // line 30
     '        },', // line 31
     '        "unauthenticatedSocksProxy": {', // line 32
     '          "": "default.sandbox",', // line 33
@@ -12622,9 +12625,9 @@ test("/permission-groups get dynamically calculates matching rule, group, file, 
   assert.ok(notifications.at(-1)[0].includes(`"*.example.com": "allow" in group "work" (${globalConfigPath}:25)`));
 
   // 12. sandbox.unixSockets subtree and env rule queries.
-  await command("get sandbox.unixSockets /tmp/allowed/test.sock");
-  assert.match(notifications.at(-1)[0], /sandbox\.unixSockets \/tmp\/allowed\/test\.sock -> deny/);
-  assert.ok(notifications.at(-1)[0].includes(`"/tmp/allowed/**": "deny" in group "work" (${globalConfigPath}:30)`));
+  await command(`get sandbox.unixSockets ${socketPath}`);
+  assert.ok(notifications.at(-1)[0].includes(`sandbox.unixSockets ${socketPath} -> deny`));
+  assert.ok(notifications.at(-1)[0].includes(`${JSON.stringify(socketSubtree)}: "deny" in group "work" (${globalConfigPath}:30)`));
   await command('get sandbox.unixSockets "${SSH_AUTH_SOCK}"');
   assert.match(notifications.at(-1)[0], /-> allow/);
   assert.ok(notifications.at(-1)[0].includes('"${SSH_AUTH_SOCK}": "allow" in group "default" (' + defaultConfigFile + ':' + defaultLineOf('"${SSH_AUTH_SOCK}"') + ')'));
