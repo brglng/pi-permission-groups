@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { registerHooks } from "node:module";
 import fs, { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
@@ -12873,4 +12873,303 @@ test("session tool/userShell non-sandbox overrides do not bypass untrusted proje
   assert.equal(policy.sandbox("bash", { command: "echo hi" }, toolSandboxSession).path([secretPath], false, "read"), "allow");
   const shellSandboxSession = updateSessionRules(emptySessionRules(dirs.project), ["set", "userShell", "proj.sandbox"], opts);
   assert.equal(policy.userShellSandbox(shellSandboxSession).path([secretPath], false, "read"), "allow");
+});
+
+test("requestSessionState retries transient timeouts and disconnects while failing fast on dead sockets or explicit null replies", { skip: process.platform === "win32", timeout: 4000 }, async (t) => {
+  mkdirSync(dirs.project, { recursive: true });
+  const sampleState = {
+    enforcement: { tool: true, filesystem: true, network: true },
+    epoch: "epoch-1",
+    version: "ver-1",
+    rules: emptySessionRules(dirs.project),
+    grants: [],
+  };
+
+  // 1. Transient timeout on attempt 1 succeeds on retry attempt 2.
+  {
+    const alias = randomUUID();
+    let attempts = 0;
+    const stop = serveApprovals([alias], 0, async () => undefined, async (_route, signal) => {
+      attempts++;
+      if (attempts === 1) {
+        await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+        return undefined;
+      }
+      return sampleState;
+    });
+    t.after(stop);
+    const state = await requestSessionState(alias, ["child-1"], t.signal, { timeoutMs: 80, retryDelaysMs: [10, 20] });
+    assert.deepEqual(state, sampleState);
+    assert.equal(attempts, 2);
+  }
+
+  // 2. Premature socket disconnect (without sending a frame) retries and succeeds.
+  {
+    const alias = randomUUID();
+    const sockDir = `/tmp/pi-permissions-${process.getuid()}`;
+    mkdirSync(sockDir, { recursive: true, mode: 0o700 });
+    const sockPath = join(sockDir, createHash("sha256").update(alias).digest("hex").slice(0, 40));
+    let connections = 0;
+    const rawServer = createServer((socket) => {
+      connections++;
+      if (connections === 1) {
+        socket.destroy();
+        return;
+      }
+      socket.once("data", () => {
+        socket.end(`${JSON.stringify(sampleState)}\n`);
+      });
+    });
+    await new Promise((resolve, reject) => {
+      rawServer.once("error", reject);
+      rawServer.listen(sockPath, resolve);
+    });
+    t.after(() => {
+      rawServer.close();
+      try { unlinkSync(sockPath); } catch {}
+    });
+    const state = await requestSessionState(alias, ["child-2"], t.signal, { timeoutMs: 200, retryDelaysMs: [10, 20] });
+    assert.deepEqual(state, sampleState);
+    assert.equal(connections, 2);
+  }
+
+  // 3. Explicit undefined/null reply from parent does NOT retry.
+  {
+    const alias = randomUUID();
+    let attempts = 0;
+    const stop = serveApprovals([alias], 0, async () => undefined, async () => {
+      attempts++;
+      return undefined;
+    });
+    t.after(stop);
+    const state = await requestSessionState(alias, ["child-3"], t.signal, { timeoutMs: 200, retryDelaysMs: [10, 20] });
+    assert.equal(state, undefined);
+    assert.equal(attempts, 1);
+  }
+
+  // 4. Missing socket (ENOENT) fails fast with zero retries.
+  {
+    const started = Date.now();
+    const state = await requestSessionState(`missing-${randomUUID()}`, ["child-4"], t.signal, { timeoutMs: 500, retryDelaysMs: [500, 500] });
+    assert.equal(state, undefined);
+    assert.ok(Date.now() - started < 250, "ENOENT should fail fast without retry backoff");
+  }
+
+  // 5. Genuinely hung peer caps full-timeout retries at 2 attempts total.
+  {
+    const alias = randomUUID();
+    let attempts = 0;
+    const stop = serveApprovals([alias], 0, async () => undefined, async (_route, signal) => {
+      attempts++;
+      await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+      return undefined;
+    });
+    t.after(stop);
+    const state = await requestSessionState(alias, ["child-5"], t.signal, { timeoutMs: 60, retryDelaysMs: [10, 10, 10] });
+    assert.equal(state, undefined);
+    assert.equal(attempts, 2);
+  }
+});
+
+test("serveApprovals handles more than 16 concurrent connections without pending approvals starving state lookups", { skip: process.platform === "win32", timeout: 4000 }, async (t) => {
+  mkdirSync(dirs.project, { recursive: true });
+  const alias = randomUUID();
+  const sampleState = {
+    enforcement: { tool: true, filesystem: true, network: true },
+    epoch: "epoch-conc",
+    version: "ver-conc",
+    rules: emptySessionRules(dirs.project),
+    grants: [],
+  };
+  let pendingConnected = 0;
+  let allApprovalsConnected;
+  const approvalsReady = new Promise((resolve) => { allApprovalsConnected = resolve; });
+  const stop = serveApprovals(
+    [alias],
+    0,
+    (_request, signal) => {
+      pendingConnected++;
+      if (pendingConnected === 20) allApprovalsConnected();
+      return new Promise((resolve) => signal.addEventListener("abort", () => resolve(undefined), { once: true }));
+    },
+    async () => sampleState,
+  );
+  t.after(stop);
+
+  const controllers = Array.from({ length: 20 }, () => new AbortController());
+  const approvals = controllers.map((controller) => requestApproval(alias, relayRequest, 0, controller.signal));
+  t.after(async () => {
+    for (const controller of controllers) controller.abort();
+    await Promise.allSettled(approvals);
+  });
+  await approvalsReady;
+
+  const states = await Promise.all(
+    Array.from({ length: 20 }, (_, i) => requestSessionState(alias, [`worker-${i}`], t.signal)),
+  );
+  for (const state of states) {
+    assert.deepEqual(state, sampleState);
+  }
+});
+
+test("child ls, read, and edit avoid per-entry and redundant parent state round-trips while preserving live revocation", { skip: process.platform === "win32", timeout: 5000 }, async (t) => {
+  mkdirSync(dirs.project, { recursive: true });
+  const manyDir = join(dirs.project, "many");
+  mkdirSync(manyDir, { recursive: true });
+  for (let i = 0; i < 30; i++) {
+    writeFileSync(join(manyDir, `file-${String(i).padStart(2, "0")}.txt`), `line-${i}\n`);
+  }
+  mkdirSync(join(manyDir, "subdir"), { recursive: true });
+  const sampleFile = join(manyDir, "file-00.txt");
+
+  const root = setup({
+    defaultGroup: "work",
+    groups: {
+      work: {
+        tool: { ls: "sandbox", read: "sandbox", edit: "allow", write: "allow" },
+        sandbox: { filesystem: { "./**": "allow" } },
+      },
+    },
+  });
+  const rootId = root.startRelay(t);
+  const proxyId = randomUUID();
+  let stateRequests = 0;
+  let onStateRequest;
+  t.after(serveApprovals(
+    [proxyId],
+    0,
+    (req, sig) => requestScopedApproval(rootId, req, 0, sig),
+    async (route, sig) => {
+      stateRequests++;
+      await onStateRequest?.(stateRequests);
+      return requestSessionState(rootId, route, sig);
+    },
+  ));
+
+  const child = localChild(proxyId, { hasUI: false, installed: ["ls", "read", "edit", "write"] });
+  await child.ready;
+
+  // 1. ls on 31-entry directory returns all entries with O(1) parent state lookups (not 31+).
+  stateRequests = 0;
+  const lsResult = await child.executeApproved("ls", { path: manyDir });
+  const listedLines = lsResult.content[0].text.split("\n");
+  assert.equal(listedLines.length, 31);
+  assert.ok(listedLines.includes("subdir/"));
+  assert.ok(stateRequests <= 3, `expected O(1) parent state lookups for ls, got ${stateRequests}`);
+
+  // 2. If parent revokes ls permission mid-execution (before post-check), executeLs rejects cleanly.
+  // Use sandbox_ls (non-leased alias) so root.command can mutate session state mid-call.
+  stateRequests = 0;
+  onStateRequest = async (count) => {
+    if (count === 3) await root.command("set tool ls deny");
+  };
+  await assert.rejects(
+    () => child.executeApproved("sandbox_ls", { path: manyDir }),
+    /Permission state changed/,
+  );
+  onStateRequest = undefined;
+  await root.command("set tool ls work.sandbox");
+
+  // 3. read uses at most 2 parent state lookups across call + execute.
+  stateRequests = 0;
+  const readResult = await child.executeApproved("read", { path: sampleFile });
+  assert.match(readResult.content[0].text, /line-0/);
+  assert.ok(stateRequests <= 2, `expected <= 2 parent state lookups for read, got ${stateRequests}`);
+
+  // 4. edit uses bounded state lookups and still checks fresh parent state right before writeFile.
+  await root.command("set tool edit work.sandbox");
+  stateRequests = 0;
+  const editInput = { path: sampleFile, edits: [{ oldText: "line-0", newText: "line-0-edited" }] };
+  const editResult = await child.executeApproved("edit", editInput);
+  assert.match(editResult.content[0].text, /Successfully replaced/);
+  assert.ok(stateRequests <= 3, `expected <= 3 parent state lookups for edit, got ${stateRequests}`);
+  assert.equal(readFileSync(sampleFile, "utf8"), "line-0-edited\n");
+
+  // Revoking edit permission right before writeFile (the 3rd state lookup) blocks the write.
+  stateRequests = 0;
+  onStateRequest = async (count) => {
+    if (count === 3) await root.command("set tool edit deny");
+  };
+  await assert.rejects(
+    () => child.executeApproved("sandbox_edit", { path: sampleFile, edits: [{ oldText: "line-0-edited", newText: "should-not-write" }] }),
+    /Permission state changed/,
+  );
+  onStateRequest = undefined;
+  assert.equal(readFileSync(sampleFile, "utf8"), "line-0-edited\n");
+});
+
+test("pi2.nvim parent discovery stops at local session manifest and decide preserves unavailableParent error", { skip: process.platform === "win32", timeout: 4000 }, async (t) => {
+  mkdirSync(dirs.project, { recursive: true });
+  mkdirSync(dirs.agent, { recursive: true });
+  const targetFile = join(dirs.project, "preserve-error.txt");
+  writeFileSync(targetFile, "hello\n");
+
+  // 1. Local manifest match prevents scanning sibling project manifests (even if local parent is dead and sibling has a live decoy).
+  {
+    const prevScope = process.env[scopeKey];
+    const prevArgv = [...process.argv];
+    process.env[scopeKey] = join(dirs.agent, "scope.json");
+    const sessionsRoot = mkdtempSync(join(dirs.agent, "pi2-local-first-"));
+    const localDir = join(sessionsRoot, "local-project");
+    const siblingDir = join(sessionsRoot, "sibling-project");
+    mkdirSync(localDir, { recursive: true });
+    mkdirSync(siblingDir, { recursive: true });
+
+    const decoyParent = setup(undefined, "rpc");
+    const decoyId = decoyParent.startRelay(t);
+    await decoyParent.command("yolo");
+
+    const childId = `child-local-${randomUUID()}`;
+    const childFile = join(localDir, `${childId}.jsonl`);
+    writeFileSync(childFile, "");
+    // Local manifest points to a dead parent; sibling manifest points to a live YOLO decoy.
+    writeFileSync(join(localDir, ".pi2-subsessions.json"), JSON.stringify({
+      [childId]: { parent_id: `dead-local-parent-${randomUUID()}`, session_file: childFile },
+    }));
+    writeFileSync(join(siblingDir, ".pi2-subsessions.json"), JSON.stringify({
+      [childId]: { parent_id: decoyId, session_file: childFile },
+    }));
+
+    process.argv = [...prevArgv, "/opt/pi2.nvim/subagent-child.ts"];
+    try {
+      const child = setup(undefined, "rpc", true, {
+        hasUI: false,
+        sessionManager: { getSessionId: () => childId, getSessionFile: () => childFile },
+      });
+      t.after(() => child.shutdown());
+      await child.ready;
+      const blocked = await child.call("bash", { command: "echo should-not-inherit-decoy" });
+      assert.ok(blocked?.block, "child must not inherit YOLO from an unrelated sibling manifest once local manifest matched");
+    } finally {
+      process.argv = prevArgv;
+      if (prevScope === undefined) delete process.env[scopeKey];
+      else process.env[scopeKey] = prevScope;
+    }
+  }
+
+  // 2. Parent becoming unavailable inside the approval block reports unavailableParent instead of "Permission dialog failed".
+  {
+    const root = setup({
+      defaultGroup: "askEdit",
+      groups: { askEdit: { tool: { edit: "ask" }, sandbox: { filesystem: { "./**": "allow" } } } },
+    });
+    const rootId = root.startRelay(t);
+    const proxyId = randomUUID();
+    let stateCalls = 0;
+    t.after(serveApprovals(
+      [proxyId],
+      0,
+      (req, sig) => requestScopedApproval(rootId, req, 0, sig),
+      async (route, sig) => {
+        stateCalls++;
+        // Let child.ready (1) and decide initial liveState (2) succeed, then fail during disposablePreview's guard.check (3).
+        if (stateCalls >= 3) return undefined;
+        return requestSessionState(rootId, route, sig);
+      },
+    ));
+    const child = localChild(proxyId, { hasUI: false });
+    await child.ready;
+    const res = await child.call("edit", { path: targetFile, edits: [{ oldText: "hello", newText: "world" }] });
+    assert.equal(res?.reason, "[rejected] Live parent permission state is unavailable.");
+  }
 });
