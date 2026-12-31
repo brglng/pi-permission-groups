@@ -323,24 +323,91 @@ export function buildSandboxNetwork(policy: SandboxPolicy, platform = process.pl
   return network;
 }
 
+function validateSandboxFilesystem(
+  policy: SandboxPolicy,
+  cwd: string,
+  platform: NodeJS.Platform = process.platform,
+  runtimePaths: readonly string[] = getDefaultWritePaths(),
+): void {
+  policy.literalPath(["/"], true, "read");
+  const canonical = (path: string) => filesystemPaths(cwd, path).at(-1)!;
+  const optionalLogs = new Set([join(homedir(), ".npm/_logs"), join(homedir(), ".claude/debug")]);
+  const optionalWrites = runtimePaths.filter((path) => optionalLogs.has(path));
+  const linuxHost = process.platform === "linux" || process.platform === "android";
+  const requiredWrites = runtimePaths.filter((path) => !optionalLogs.has(path))
+    .map((path) => linuxHost && isWithin(path, "/dev") ? path : canonical(path));
+  const cannotCompile = (reason: string, path: string): never => {
+    throw new SandboxFilesystemPolicyError(`Cannot enforce sandbox filesystem policy: ${reason} (${JSON.stringify(path)}).`, path);
+  };
+  const literals = new Set<string>(["/"]);
+  for (const path of [...policy.filesystemRoots(false), ...requiredWrites, ...optionalWrites]) {
+    if (literalFilesystemPath(path) === undefined) cannotCompile("unsupported characters in resolved path", path);
+    literals.add(path);
+  }
+  for (const path of optionalWrites) {
+    const resolved = canonical(path);
+    if (literalFilesystemPath(resolved) === undefined) cannotCompile("unsupported characters in runtime log path", resolved);
+    literals.add(resolved);
+  }
+  const globs: string[] = [];
+  for (const { pattern } of policy.filesystemGlobRules()) {
+    if (sandboxFilesystemPattern(pattern, platform) === undefined) {
+      cannotCompile("unsupported glob syntax for backend", pattern);
+    }
+    globs.push(pattern);
+  }
+  const entries: FilesystemPathEntry[] = [
+    ...[...literals].map((path): FilesystemPathEntry => isSandboxGlob(path, "linux") ? { path, literal: true } : path),
+    ...globs,
+  ];
+  const parsed = FilesystemConfigSchema.safeParse({
+    denyRead: entries,
+    denyWrite: entries,
+    allowRead: entries,
+    allowWrite: entries,
+  });
+  if (!parsed.success) {
+    throw new SandboxFilesystemPolicyError(`Cannot compile sandbox filesystem policy for backend: ${parsed.error.issues[0]?.message ?? "invalid filesystem config"}.`);
+  }
+}
+
 export function validateSandboxBackendPolicy(
   policy: SandboxPolicy,
   cwd: string,
   platform: NodeJS.Platform = process.platform,
   runtimePaths?: readonly string[],
+  scopes: { filesystem?: boolean; network?: boolean } = { filesystem: true, network: true },
 ): void {
-  buildSandboxFilesystem(policy, cwd, [], platform, false, runtimePaths);
-  buildSandboxNetwork(policy, platform);
+  if (scopes.filesystem !== false) validateSandboxFilesystem(policy, cwd, platform, runtimePaths);
+  if (scopes.network !== false) buildSandboxNetwork(policy, platform);
+}
+
+function flattenSelectionParts(value: unknown): string[] | undefined {
+  if (typeof value === "string") {
+    try {
+      const nested: unknown = JSON.parse(value);
+      if (Array.isArray(nested)) {
+        const parts = flattenSelectionParts(nested);
+        if (parts) return parts;
+      }
+    } catch { /* literal target name */ }
+    return [value];
+  }
+  if (Array.isArray(value)) {
+    const parts: string[] = [];
+    for (const item of value) {
+      const expanded = flattenSelectionParts(item);
+      if (!expanded) return undefined;
+      parts.push(...expanded);
+    }
+    return parts;
+  }
+  return undefined;
 }
 
 function formatSandboxSelection(selection: string): string {
-  try {
-    const parsed: unknown = JSON.parse(selection);
-    if (Array.isArray(parsed) && parsed.every((item): item is string => typeof item === "string")) {
-      return parsed.join(", ");
-    }
-  } catch { /* fall back to raw selection */ }
-  return selection;
+  const parts = flattenSelectionParts(selection);
+  return parts?.length ? [...new Set(parts)].join(", ") : selection;
 }
 
 export function validatePolicySandboxBackend(
@@ -350,25 +417,26 @@ export function validatePolicySandboxBackend(
     session?: SessionRules;
     platform?: NodeJS.Platform;
     runtimePaths?: readonly string[];
+    scopes?: { filesystem?: boolean; network?: boolean };
   },
 ): void {
   const platform = options?.platform ?? process.platform;
   const session = options?.session;
   const runtimePaths = options?.runtimePaths;
+  const scopes = options?.scopes;
   const validated = new Set<string>();
-  const check = (sandboxPolicy: SandboxPolicy, label = formatSandboxSelection(sandboxPolicy.selection), key = sandboxPolicy.selection) => {
-    if (validated.has(key)) return;
-    validated.add(key);
+  const check = (sandboxPolicy: SandboxPolicy, label = formatSandboxSelection(sandboxPolicy.selection)) => {
+    if (validated.has(sandboxPolicy.selection)) return;
+    validated.add(sandboxPolicy.selection);
     try {
-      validateSandboxBackendPolicy(sandboxPolicy, cwd, platform, runtimePaths);
+      validateSandboxBackendPolicy(sandboxPolicy, cwd, platform, runtimePaths, scopes);
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       throw new PolicyConfigurationError(`Sandbox policy ${JSON.stringify(label)}: ${detail}`, { cause: error });
     }
   };
   check(policy.defaultSandbox(session));
-  const userShellSandbox = policy.userShellSandbox(session);
-  check(userShellSandbox, formatSandboxSelection(userShellSandbox.selection), `userShell:${userShellSandbox.selection}`);
+  check(policy.userShellSandbox(session));
   for (const target of policy.sandboxTargets()) {
     check(policy.sandboxTarget(target, session), target);
   }
