@@ -1244,7 +1244,7 @@ test("buildSandboxNetwork checks the owned SOCKS listener independently of desti
   const prompts = [];
   const authorize = sandboxNetworkFilter(rules, async (host) => {
     assert.equal(host, "prompt.example.test");
-    state.rules = updateSessionRules(state.rules, ["sandbox", "network", "deny", host]);
+    state.rules = updateSessionRules(state.rules, ["set", "sandbox.network", host, "deny"]);
     state.version = "after";
     return true;
   }, new AbortController().signal);
