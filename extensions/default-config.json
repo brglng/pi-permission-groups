@@ -33,7 +33,7 @@
         "unixSockets": { "${SSH_AUTH_SOCK}": "allow" },
         "filesystem": {
           "./**": "allow",
-          "~/.pi/agent/npm/node_modules/pi-permission-groups": "denyWrite",
+          "~/.pi/agent/npm/node_modules/@brglng/pi-permission-groups": "denyWrite",
           "./.pi/config/permission-groups.json": "denyWrite",
           "./.env": "deny",
           "./.env.local": "deny",
