@@ -6,7 +6,7 @@ import { delimiter, isAbsolute, join, resolve } from "node:path";
 import * as runtime from "@brglng/sandbox-runtime";
 import type { SandboxRuntimeConfig } from "@brglng/sandbox-runtime";
 import { getShellConfig, type BashOperations } from "@earendil-works/pi-coding-agent";
-import { socksListenerEndpoint, type SandboxPolicy } from "./policy.ts";
+import { PolicyConfigurationError, socksListenerEndpoint, type Policy, type SandboxPolicy, type SessionRules } from "./policy.ts";
 import { filesystemPaths, filesystemPattern, isSandboxGlob, isWithin, literalFilesystemPath, sandboxFilesystemPattern } from "./sandbox-policy.ts";
 
 const { createSandboxManager, FilesystemConfigSchema, getDefaultWritePaths, NetworkConfigSchema } = runtime;
@@ -321,6 +321,57 @@ export function buildSandboxNetwork(policy: SandboxPolicy, platform = process.pl
     throw new Error("Configured unauthenticatedSocksProxy requires a sandbox runtime with request-scoped no-auth SOCKS authorization; the installed runtime does not support it.");
   }
   return network;
+}
+
+export function validateSandboxBackendPolicy(
+  policy: SandboxPolicy,
+  cwd: string,
+  platform: NodeJS.Platform = process.platform,
+  runtimePaths?: readonly string[],
+): void {
+  buildSandboxFilesystem(policy, cwd, [], platform, false, runtimePaths);
+  buildSandboxNetwork(policy, platform);
+}
+
+function formatSandboxSelection(selection: string): string {
+  try {
+    const parsed: unknown = JSON.parse(selection);
+    if (Array.isArray(parsed) && parsed.every((item): item is string => typeof item === "string")) {
+      return parsed.join(", ");
+    }
+  } catch { /* fall back to raw selection */ }
+  return selection;
+}
+
+export function validatePolicySandboxBackend(
+  policy: Policy,
+  cwd: string,
+  options?: {
+    session?: SessionRules;
+    platform?: NodeJS.Platform;
+    runtimePaths?: readonly string[];
+  },
+): void {
+  const platform = options?.platform ?? process.platform;
+  const session = options?.session;
+  const runtimePaths = options?.runtimePaths;
+  const validated = new Set<string>();
+  const check = (sandboxPolicy: SandboxPolicy, label = formatSandboxSelection(sandboxPolicy.selection), key = sandboxPolicy.selection) => {
+    if (validated.has(key)) return;
+    validated.add(key);
+    try {
+      validateSandboxBackendPolicy(sandboxPolicy, cwd, platform, runtimePaths);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new PolicyConfigurationError(`Sandbox policy ${JSON.stringify(label)}: ${detail}`, { cause: error });
+    }
+  };
+  check(policy.defaultSandbox(session));
+  const userShellSandbox = policy.userShellSandbox(session);
+  check(userShellSandbox, formatSandboxSelection(userShellSandbox.selection), `userShell:${userShellSandbox.selection}`);
+  for (const target of policy.sandboxTargets()) {
+    check(policy.sandboxTarget(target, session), target);
+  }
 }
 
 function supportsFilesystemOnlyWrap(manager: SandboxWrapper): manager is SandboxWrapper & {

@@ -10,10 +10,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createBashToolDefinition } from "@earendil-works/pi-coding-agent";
 import * as runtime from "@brglng/sandbox-runtime";
 const { createSandboxManager, NetworkConfigSchema } = runtime;
-import { emptySessionRules, loadPolicy, updateSessionRules } from "../extensions/policy.ts";
+import { emptySessionRules, loadPolicy, PolicyConfigurationError, updateSessionRules } from "../extensions/policy.ts";
 import { filesystemPaths } from "../extensions/sandbox-policy.ts";
 import { authorizeSocksListener } from "../extensions/permission.ts";
-import { buildSandboxFilesystem, buildSandboxNetwork, checkSandboxBackend, findSandboxPowerShell, matchesShellGrant, sandboxedBash, sandboxPowerShellCommand, sandboxNetworkFilter, shellGrantTarget, linuxWorkloadEnvironment, wrapSandboxCommand, finishFilesystemDiagnostics, drainFilesystemDiagnostics, runWrapped } from "../extensions/sandbox-runtime.ts";
+import { buildSandboxFilesystem, buildSandboxNetwork, checkSandboxBackend, findSandboxPowerShell, matchesShellGrant, sandboxedBash, sandboxPowerShellCommand, sandboxNetworkFilter, shellGrantTarget, validatePolicySandboxBackend, linuxWorkloadEnvironment, wrapSandboxCommand, finishFilesystemDiagnostics, drainFilesystemDiagnostics, runWrapped } from "../extensions/sandbox-runtime.ts";
 import { hasLiveSandbox, requireLiveSandbox } from "./live-sandbox.mjs";
 import { runSandboxSearch } from "../extensions/sandbox-search.ts";
 
@@ -1315,5 +1315,61 @@ test("buildSandboxNetwork emits allowAllUnixSockets on darwin and linux for stri
     const bashRules = conflict.policy.sandbox("bash", {});
     assert.throws(() => buildSandboxNetwork(bashRules, "darwin"), /overlapping sandbox Unix socket policy/);
     assert.throws(() => buildSandboxNetwork(bashRules, "linux"), /overlapping sandbox Unix socket policy/);
+  }
+});
+
+test("validatePolicySandboxBackend rejects sandbox policies the backend cannot express or support", (t) => {
+  const valid = fixture(t, { custom: { sandbox: { filesystem: { "src/**/*.pem": "deny" } } } });
+  assert.doesNotThrow(() => validatePolicySandboxBackend(valid.policy, valid.cwd, { platform: "darwin" }));
+  assert.doesNotThrow(() => validatePolicySandboxBackend(valid.policy, valid.cwd, { platform: "linux" }));
+
+  const ambiguousGlob = fixture(t, {
+    custom: { sandbox: { filesystem: { "src/**/blocked?.txt": "details.sandbox" } } },
+    details: { sandbox: { filesystem: { "src/nested": "deny" } } },
+  });
+  assert.throws(
+    () => validatePolicySandboxBackend(ambiguousGlob.policy, ambiguousGlob.cwd, { platform: "darwin" }),
+    (error) => error instanceof PolicyConfigurationError && /Sandbox policy "custom\.sandbox":.*cannot compile overlapping named rule patterns/.test(error.message),
+  );
+
+  const overlapUnix = fixture(t, {
+    custom: { tool: { bash: "sockDeny.sandbox" }, sandbox: { unixSockets: "allow" } },
+    sockDeny: { sandbox: { unixSockets: { "": "custom.sandbox", "blocked.sock": "deny" } } },
+  }, false);
+  assert.throws(
+    () => validatePolicySandboxBackend(overlapUnix.policy, overlapUnix.cwd, { platform: "darwin" }),
+    (error) => error instanceof PolicyConfigurationError && /Sandbox policy "sockDeny\.sandbox":.*overlapping sandbox Unix socket policy/.test(error.message),
+  );
+  assert.throws(
+    () => validatePolicySandboxBackend(overlapUnix.policy, overlapUnix.cwd, { platform: "linux" }),
+    (error) => error instanceof PolicyConfigurationError && /Sandbox policy "sockDeny\.sandbox":.*overlapping sandbox Unix socket policy/.test(error.message),
+  );
+
+  const delegatedSocket = fixture(t, {
+    custom: { sandbox: { unixSockets: { "run/**": "grant.sandbox" } } },
+    grant: { sandbox: { unixSockets: "allow" } },
+  }, false);
+  assert.throws(
+    () => validatePolicySandboxBackend(delegatedSocket.policy, delegatedSocket.cwd, { platform: "linux" }),
+    (error) => error instanceof PolicyConfigurationError && /Unix socket path grants are only supported on macOS/.test(error.message),
+  );
+
+  const socks = fixture(t, {
+    custom: { sandbox: { unauthenticatedSocksProxy: { "127.0.0.1:*": "deny", "127.0.0.1:45678": "allow" } } },
+  });
+  assert.throws(
+    () => validatePolicySandboxBackend(socks.policy, socks.cwd, { platform: "android" }),
+    (error) => error instanceof PolicyConfigurationError && /Configured unauthenticatedSocksProxy requires a sandbox runtime/.test(error.message),
+  );
+
+  if (process.platform === "darwin") {
+    const aliasedSocket = fixture(t, {
+      custom: { sandbox: { unixSockets: { "endpoint.sock": "allow" } } },
+    });
+    symlinkSync("target", join(aliasedSocket.cwd, "endpoint.sock"));
+    assert.throws(
+      () => validatePolicySandboxBackend(aliasedSocket.policy, aliasedSocket.cwd, { platform: "darwin" }),
+      (error) => error instanceof PolicyConfigurationError && /unaliased path/.test(error.message),
+    );
   }
 });

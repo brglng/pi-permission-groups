@@ -13173,3 +13173,51 @@ test("pi2.nvim parent discovery stops at local session manifest and decide prese
     assert.equal(res?.reason, "[rejected] Live parent permission state is unavailable.");
   }
 });
+
+test("config loading and session updates report unrepresentable sandbox backend policies directly to the user", async () => {
+  // 1. Overlapping named filesystem glob rules fail at config load time and notify the user immediately.
+  {
+    const { notifications, call } = setup({
+      defaultGroup: "custom",
+      groups: {
+        custom: { sandbox: { filesystem: { "src/**/blocked?.txt": "details.sandbox" } } },
+        details: { sandbox: { filesystem: { "src/nested": "deny" } } },
+      },
+    });
+    assert.ok(notifications.some(([msg, level]) =>
+      level === "error" && /Unable to load permission policy:.*cannot compile overlapping named rule patterns/.test(msg)));
+    const blocked = await call("read", { path: "a" });
+    assert.ok(blocked?.block);
+    assert.match(blocked.reason, /Unable to load permission policy:.*cannot compile overlapping named rule patterns/);
+  }
+
+  // 2. Overlapping Unix socket rules (even on a secondary tool-routed sandbox target) fail at config load time.
+  {
+    const { notifications, call } = setup({
+      defaultGroup: "custom",
+      groups: {
+        custom: { tool: { bash: "sockDeny.sandbox" }, sandbox: { unixSockets: "allow" } },
+        sockDeny: { sandbox: { unixSockets: { "": "custom.sandbox", "blocked.sock": "deny" } } },
+      },
+    });
+    assert.ok(notifications.some(([msg, level]) =>
+      level === "error" && /Unable to load permission policy:.*overlapping sandbox Unix socket policy/.test(msg)));
+    const blocked = await call("bash", { command: "echo hi" });
+    assert.ok(blocked?.block);
+    assert.match(blocked.reason, /Unable to load permission policy:.*overlapping sandbox Unix socket policy/);
+  }
+
+  // 3. /permission-groups set rejects session updates that produce an unrepresentable sandbox policy without mutating state.
+  {
+    const { command, notifications } = setup({
+      defaultGroup: "custom",
+      groups: { custom: { sandbox: { unixSockets: "allow" } } },
+    });
+    assert.equal(notifications.filter(([, level]) => level === "error").length, 0);
+    await command("set sandbox.unixSockets blocked.sock deny");
+    assert.equal(notifications.at(-1)[1], "warning");
+    assert.match(notifications.at(-1)[0], /overlapping sandbox Unix socket policy/);
+    await command("get sandbox.unixSockets blocked.sock");
+    assert.match(notifications.at(-1)[0], /-> allow/);
+  }
+});

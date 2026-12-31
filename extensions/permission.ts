@@ -15,7 +15,7 @@ import { createAiReviewer, createAiReviewerSlashCommand, extractAiReviewerRecord
 import { notifyAiReviewerWidget, requestCanonicalLease, requestScopedApproval, requestSessionState, serveApprovals, type ApprovalRequest, type CanonicalLeaseRequest, type FilesystemPromptCapabilities, type ScopedApprovalReply } from "./approval-relay.ts";
 import { domainHost, filesystemPattern, filesystemPaths, isWithin, nativeAbsolutePath, nativeFilesystemPaths, nativePathVariants } from "./sandbox-policy.ts";
 import { filesystemGrantKey, matchesFilesystemGrant, matchesToolGrant, socksListenerGrantKey, permissionCommandCompletions, sessionCommandWords, updateEnforcement, type ApprovalScope, type FilesystemApprovalScope, type SessionGrant, type SessionState, type SocksListenerApprovalScope, type ToolGrant } from "./session-state.ts";
-import { buildSandboxFilesystem, findSandboxPowerShell, requireExactMacOSFilesystem, sandboxedBash, sandboxPowerShellCommand, sandboxFailureDiagnostic, SandboxBackendError, SandboxExecutorError, SandboxFilesystemGrantError, SandboxFilesystemPolicyError, shellGrantTarget, type ExactMacOSFilesystem, type FilesystemGrant, type SandboxFilesystemDiagnostic, type SandboxProcessStatus } from "./sandbox-runtime.ts";
+import { buildSandboxFilesystem, findSandboxPowerShell, requireExactMacOSFilesystem, sandboxedBash, sandboxPowerShellCommand, sandboxFailureDiagnostic, SandboxBackendError, SandboxExecutorError, SandboxFilesystemGrantError, SandboxFilesystemPolicyError, shellGrantTarget, validatePolicySandboxBackend, type ExactMacOSFilesystem, type FilesystemGrant, type SandboxFilesystemDiagnostic, type SandboxProcessStatus } from "./sandbox-runtime.ts";
 import { runSandboxSearch, validateSearchInput } from "./sandbox-search.ts";
 import { captureSearchTrust, companionRequest, compileCompanionFilesystem, compileFffFilesystem, fffTools, isFffTool, requireCompanionBackend, requireFffWorkspace, startCompanionWorker, supportsCompanionBackend,
   validateCompanionInput,
@@ -1977,14 +1977,18 @@ export default function permission(pi: ExtensionAPI) {
     options?: { allowProjectLoosening?: ProjectLooseningOption; fallbackGlobalOnLooseningError?: boolean },
   ): Policy & { approvalTimeoutMs: number } {
     try {
-      return loadPolicy(
+      const loaded = loadPolicy(
         cwd,
         trusted,
         options?.allowProjectLoosening !== undefined ? { allowProjectLoosening: options.allowProjectLoosening } : undefined,
       );
+      validatePolicySandboxBackend(loaded, cwd);
+      return loaded;
     } catch (error) {
       if (error instanceof ProjectPolicyLooseningError && options?.fallbackGlobalOnLooseningError) {
-        return loadPolicy(cwd, false);
+        const fallback = loadPolicy(cwd, false);
+        validatePolicySandboxBackend(fallback, cwd);
+        return fallback;
       }
       throw error;
     }
@@ -3446,6 +3450,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
           }
           const ruleOptions = policy?.sessionRuleOptions() ?? { customTypes: new Set(customTypes.keys()) };
           const { rules, message } = applySessionRuleUpdate(sessionState.rules, words, ruleOptions);
+          if (policy) validatePolicySandboxBackend(policy, ctx.cwd, { session: rules });
           sessionState = { ...sessionState, rules, grants: sessionState.grants.filter(({ kind }) => kind !== "filesystem" && kind !== "socksListener"), version: randomUUID() };
           closeFffWorkers();
           syncCanonicalVersion();
