@@ -1167,7 +1167,7 @@ type NativeGuard = { subject: string; target: string; cwd: string; input?: strin
   companion?: { owner: string; cwd: string; input: string; fff?: {
     grants: FilesystemGrant[];
     requests: { grant: FilesystemGrant; paths: string[] }[];
-  } }; check: (path?: string, createParents?: boolean) => Promise<string[]> };
+  } }; check: (path?: string, createParents?: boolean, prefetchedState?: SessionState) => Promise<string[]> };
 
 function formatSandboxPath(path: string): string {
   return JSON.stringify(path).replace(/[\u007f-\u009f\p{Cf}\p{Zl}\p{Zp}]/gu, (character) =>
@@ -1378,11 +1378,11 @@ function scopedGrantInfo(request: ApprovalRequest): {
   };
 }
 
-function guardedWrite(cwd: string, guard: NativeGuard) {
+function guardedWrite(cwd: string, guard: NativeGuard, initialState?: SessionState) {
   return createWriteToolDefinition(cwd, { operations: {
     async mkdir(dir) {
       if (dir !== dirname(guard.target)) throw new Error("Unexpected native write directory.");
-      for (const parent of await guard.check(undefined, true)) mkdirSync(parent);
+      for (const parent of await guard.check(undefined, true, initialState)) mkdirSync(parent);
     },
     async writeFile(path, content) {
       await guard.check(path);
@@ -1391,10 +1391,10 @@ function guardedWrite(cwd: string, guard: NativeGuard) {
   } });
 }
 
-function guardedEdit(cwd: string, guard: NativeGuard) {
+function guardedEdit(cwd: string, guard: NativeGuard, initialState?: SessionState) {
   return createEditToolDefinition(cwd, { operations: {
-    async access(path) { await guard.check(path); await access(path, constants.R_OK | constants.W_OK); },
-    async readFile(path) { await guard.check(path); return readFile(path); },
+    async access(path) { await guard.check(path, undefined, initialState); await access(path, constants.R_OK | constants.W_OK); },
+    async readFile(path) { await guard.check(path, undefined, initialState); return readFile(path); },
     async writeFile(path, content) { await guard.check(path); await writeFile(path, content); },
   } });
 }
@@ -1630,26 +1630,10 @@ const pi2SubsessionsManifestFile = ".pi2-subsessions.json";
 
 function discoverPi2SubsessionParents(sessionId: string | undefined, sessionFile: string | undefined): string[] {
   if (!sessionId && !sessionFile) return [];
-  const manifestPaths: string[] = [];
-  const seenPaths = new Set<string>();
-  const addManifestPath = (candidate: string) => {
-    if (seenPaths.has(candidate)) return;
-    seenPaths.add(candidate);
-    manifestPaths.push(candidate);
-  };
   let canonicalSessionFile: string | undefined;
+  const sessionDir = sessionFile ? dirname(sessionFile) : undefined;
   if (sessionFile) {
     try { canonicalSessionFile = realpathSync(sessionFile); } catch { canonicalSessionFile = sessionFile; }
-    const sessionDir = dirname(sessionFile);
-    addManifestPath(join(sessionDir, pi2SubsessionsManifestFile));
-    const sessionsRoot = dirname(sessionDir);
-    if (sessionsRoot && sessionsRoot !== sessionDir) {
-      try {
-        for (const entry of readdirSync(sessionsRoot, { withFileTypes: true })) {
-          if (entry.isDirectory()) addManifestPath(join(sessionsRoot, entry.name, pi2SubsessionsManifestFile));
-        }
-      } catch {}
-    }
   }
   const matchesSessionFile = (rawFile: unknown): boolean => {
     if (!sessionFile || typeof rawFile !== "string" || !rawFile) return false;
@@ -1663,16 +1647,19 @@ function discoverPi2SubsessionParents(sessionId: string | undefined, sessionFile
     seen.add(candidate);
     candidates.push(candidate);
   };
-  for (const manifestPath of manifestPaths) {
+  const seenPaths = new Set<string>();
+  const collectFromManifest = (manifestPath: string): boolean => {
+    if (seenPaths.has(manifestPath)) return false;
+    seenPaths.add(manifestPath);
     let manifest: unknown;
     try {
       const stat = lstatSync(manifestPath, { throwIfNoEntry: false });
-      if (!stat || stat.isSymbolicLink() || !stat.isFile()) continue;
+      if (!stat || stat.isSymbolicLink() || !stat.isFile()) return false;
       manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
     } catch {
-      continue;
+      return false;
     }
-    if (!isRecord(manifest)) continue;
+    if (!isRecord(manifest)) return false;
     let row: Record<string, unknown> | undefined;
     if (sessionId && !sessionId.startsWith("__") && isRecord(manifest[sessionId])) {
       row = manifest[sessionId] as Record<string, unknown>;
@@ -1685,7 +1672,7 @@ function discoverPi2SubsessionParents(sessionId: string | undefined, sessionFile
         }
       }
     }
-    if (!row || typeof row.parent_id !== "string" || !row.parent_id || row.parent_id === sessionId) continue;
+    if (!row || typeof row.parent_id !== "string" || !row.parent_id || row.parent_id === sessionId) return false;
     const parentId = row.parent_id;
     addCandidate(parentId);
     if (isRecord(manifest.__lineage__)) {
@@ -1697,6 +1684,20 @@ function discoverPi2SubsessionParents(sessionId: string | undefined, sessionFile
         if (lineage !== parentId && lineage !== rootLineage) continue;
         addCandidate(key);
       }
+    }
+    return candidates.length > 0;
+  };
+  if (sessionDir) {
+    if (collectFromManifest(join(sessionDir, pi2SubsessionsManifestFile))) return candidates;
+    const sessionsRoot = dirname(sessionDir);
+    if (sessionsRoot && sessionsRoot !== sessionDir) {
+      try {
+        for (const entry of readdirSync(sessionsRoot, { withFileTypes: true })) {
+          if (entry.isDirectory() && collectFromManifest(join(sessionsRoot, entry.name, pi2SubsessionsManifestFile))) {
+            return candidates;
+          }
+        }
+      } catch {}
     }
   }
   return candidates;
@@ -2285,7 +2286,7 @@ export default function permission(pi: ExtensionAPI) {
     return approval?.version;
   }
 
-  async function takeNativeGuard(id: string, tool: "read" | "write" | "edit", calledName: string, input: Record<string, unknown>, cwd: string, signal?: AbortSignal) {
+  async function takeNativeGuard(id: string, tool: "read" | "write" | "edit", calledName: string, input: Record<string, unknown>, cwd: string, signal?: AbortSignal): Promise<{ guard: NativeGuard; state: SessionState } | undefined> {
     const grant = nativeCalls.get(id);
     nativeCalls.delete(id);
     const state = await requireState(signal);
@@ -2296,9 +2297,9 @@ export default function permission(pi: ExtensionAPI) {
       }
       if (grant.cwd !== canonicalCwd(cwd) || (grant.input !== undefined && grant.input !== JSON.stringify(input)) ||
           nativeSubject(tool, input, state.enforcement.filesystem) !== grant.subject) throw new Error(`Sandbox path changed for ${tool}.`);
-      if (grant.approvedResult) return grant;
-      await grant.check();
-      return grant;
+      if (grant.approvedResult) return { guard: grant, state };
+      await grant.check(undefined, undefined, state);
+      return { guard: grant, state };
     }
     if (input.filesystemAccess !== undefined) throw new Error(`No current filesystemAccess approval for ${tool}.`);
     if (calledName !== tool) throw new Error(`No current sandbox approval for ${calledName}.`);
@@ -2322,13 +2323,13 @@ export default function permission(pi: ExtensionAPI) {
 
   const stockRead = createReadToolDefinition(process.cwd());
   async function executeRead(calledName: string, ...[id, params, signal, onUpdate, ctx]: Parameters<typeof stockRead.execute>) {
-    const guard = await takeNativeGuard(id, "read", calledName, params, ctx.cwd, signal);
-    const options = guard && { operations: {
-      async access(path: string) { await guard.check(path); await access(path, constants.R_OK); },
-      async readFile(path: string) { await guard.check(path); return readFile(path); },
-      async detectImageMimeType(path: string) { await guard.check(path); return detectSupportedImageMimeTypeFromFile(path); },
+    const guarded = await takeNativeGuard(id, "read", calledName, params, ctx.cwd, signal);
+    const options = guarded && { operations: {
+      async access(path: string) { await guarded.guard.check(path, undefined, guarded.state); await access(path, constants.R_OK); },
+      async readFile(path: string) { await guarded.guard.check(path, undefined, guarded.state); return readFile(path); },
+      async detectImageMimeType(path: string) { await guarded.guard.check(path, undefined, guarded.state); return detectSupportedImageMimeTypeFromFile(path); },
       async *createReadStream(path: string, { signal }: { signal?: AbortSignal }) {
-        await guard.check(path);
+        await guarded.guard.check(path, undefined, guarded.state);
         yield* createReadStream(path, { signal });
       },
     } };
@@ -2337,16 +2338,16 @@ export default function permission(pi: ExtensionAPI) {
   registerCheckedTool({ ...stockRead, execute: (...args) => executeRead("read", ...args) });
   const stockWrite = createWriteToolDefinition(process.cwd());
   async function executeWrite(calledName: string, ...[id, params, signal, onUpdate, ctx]: Parameters<typeof stockWrite.execute>) {
-    const guard = await takeNativeGuard(id, "write", calledName, params, ctx.cwd, signal);
-    if (guard?.approvedResult) return { content: guard.approvedResult.content, details: undefined };
-    return (guard ? guardedWrite(ctx.cwd, guard) : createWriteToolDefinition(ctx.cwd)).execute(id, withoutFilesystemAccess(params), signal, onUpdate, ctx);
+    const guarded = await takeNativeGuard(id, "write", calledName, params, ctx.cwd, signal);
+    if (guarded?.guard.approvedResult) return { content: guarded.guard.approvedResult.content, details: undefined };
+    return (guarded ? guardedWrite(ctx.cwd, guarded.guard, guarded.state) : createWriteToolDefinition(ctx.cwd)).execute(id, withoutFilesystemAccess(params), signal, onUpdate, ctx);
   }
   registerCheckedTool({ ...stockWrite, execute: (...args) => executeWrite("write", ...args) });
   const stockEdit = createEditToolDefinition(process.cwd());
   async function executeEdit(calledName: string, ...[id, params, signal, onUpdate, ctx]: Parameters<typeof stockEdit.execute>) {
-    const guard = await takeNativeGuard(id, "edit", calledName, params, ctx.cwd, signal);
-    if (guard?.approvedResult) return { content: guard.approvedResult.content, details: guard.approvedResult.details };
-    return (guard ? guardedEdit(ctx.cwd, guard) : createEditToolDefinition(ctx.cwd)).execute(id, withoutFilesystemAccess(params), signal, onUpdate, ctx);
+    const guarded = await takeNativeGuard(id, "edit", calledName, params, ctx.cwd, signal);
+    if (guarded?.guard.approvedResult) return { content: guarded.guard.approvedResult.content, details: guarded.guard.approvedResult.details };
+    return (guarded ? guardedEdit(ctx.cwd, guarded.guard, guarded.state) : createEditToolDefinition(ctx.cwd)).execute(id, withoutFilesystemAccess(params), signal, onUpdate, ctx);
   }
   registerCheckedTool({ ...stockEdit, execute: (...args) => executeEdit("edit", ...args) });
   const stockLs = createLsToolDefinition(process.cwd());
@@ -2928,10 +2929,11 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
       if (guard && (guard.cwd !== canonicalCwd(ctx.cwd) || nativeSubject(calledName, params, false) !== guard.subject)) {
         throw new Error(`Sandbox path changed for ${calledName}.`);
       }
+      let listed = false;
       const result = await createLsToolDefinition(ctx.cwd, guard && { operations: {
-        async exists(path) { await guard.check(path); return access(path).then(() => true, () => false); },
-        async stat(path) { await guard.check(); return stat(path); },
-        async readdir(path) { await guard.check(path); return readdir(path); },
+        async exists(path) { await guard.check(path, undefined, state); return access(path).then(() => true, () => false); },
+        async stat(path) { if (!listed) await guard.check(undefined, undefined, state); return stat(path); },
+        async readdir(path) { await guard.check(path, undefined, state); const entries = await readdir(path); listed = true; return entries; },
       } }).execute(id, params, active, onUpdate, ctx);
       await guard?.check();
       return result;
@@ -2941,15 +2943,16 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
         nativeSubject("ls", params, true) !== guard.subject) {
       throw new Error(`No current confined ${calledName} approval.`);
     }
-    const checkRoot = async (path?: string) => {
+    const checkRoot = async (path?: string, prefetchedState?: SessionState) => {
       active.throwIfAborted();
       if (!confinedRouteAvailable("ls", calledName)) throw new Error(`Tool availability changed for ${calledName}.`);
-      await guard.check(path);
+      await guard.check(path, undefined, prefetchedState);
     };
+    let listed = false;
     const result = await createLsToolDefinition(ctx.cwd, { operations: {
-      async exists(path) { await checkRoot(path); return access(path).then(() => true, () => false); },
-      async stat(path) { await checkRoot(); return stat(path); },
-      async readdir(path) { await checkRoot(path); return readdir(path); },
+      async exists(path) { await checkRoot(path, state); return access(path).then(() => true, () => false); },
+      async stat(path) { if (!listed) await checkRoot(undefined, state); return stat(path); },
+      async readdir(path) { await checkRoot(path, state); const entries = await readdir(path); listed = true; return entries; },
     } }).execute(id, withoutFilesystemAccess(params), active, onUpdate, ctx);
     await checkRoot();
     return result;
@@ -3225,13 +3228,14 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     const stockInput = withoutFilesystemAccess(input);
     validateSearchInput(tool, stockInput);
     if (guard.cwd !== canonicalCwd(ctx.cwd) || (guard.input !== undefined && guard.input !== JSON.stringify(input)) || nativeSubject(tool, input, true) !== guard.subject) throw new Error(`Sandbox path changed for ${tool}.`);
-    const beforeLaunch = async () => {
-      await guard.check();
+    const checkLaunch = async (prefetchedState?: SessionState) => {
+      await guard.check(undefined, undefined, prefetchedState);
       if (!confinedRouteAvailable(tool, calledName) || (calledName !== tool && companionOwner(tool))) {
         throw new Error(`Tool availability changed before ${calledName} launch.`);
       }
     };
-    await beforeLaunch();
+    const beforeLaunch = () => checkLaunch();
+    await checkLaunch(state);
     const root = filesystemPaths(ctx.cwd, guard.target).at(-1)!;
     const rules = guard.sandboxTarget
       ? current.sandboxTarget(guard.sandboxTarget, state.rules)
@@ -3283,9 +3287,9 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     const grants = guard.companion.fff?.grants ?? guard.searchGrants ?? [];
     const exactMacOS = process.platform === "darwin";
     const retainWorker = exactMacOS && fff && grants.length === 0;
-    const snapshot = async () => {
-      await guard.check();
-      const latest = await requireState(signal);
+    const snapshot = async (prefetchedState?: SessionState) => {
+      const latest = prefetchedState ?? await requireState(signal);
+      await guard.check(undefined, undefined, latest);
       if (latest.version !== state.version || !latest.enforcement.filesystem || policy !== current ||
           !aliasAvailable(tool) || companionOwner(tool)?.identity !== owner.identity) {
         throw new Error(`Permission state or tool ownership changed for ${sandboxAlias(tool)}.`);
@@ -3328,7 +3332,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     try {
       requireCompanionBackend();
       if (exactMacOS) requireExactMacOSFilesystem();
-      const { key, cwd, rules, filesystem } = await snapshot();
+      const { key, cwd, rules, filesystem } = await snapshot(state);
       const check = async () => {
         if ((await snapshot()).key !== key) throw new Error(`Sandbox filesystem policy changed for ${sandboxAlias(tool)}.`);
       };
@@ -3897,6 +3901,7 @@ Registered parameter schema for ${alias}: ${schema}`;
     }
     let guard: NativeGuard | undefined;
     let authorizeFilesystemGuard: ((selectedSandboxTarget?: string) => Promise<ReturnType<typeof rejected> | undefined>) | undefined;
+    let stateStale = false;
     const { version } = state;
     const inputSnapshot = JSON.stringify(input);
     const replacementInput = replacementOwner === undefined ? undefined : JSON.stringify(input);
@@ -4004,8 +4009,9 @@ Registered parameter schema for ${alias}: ${schema}`;
         };
         const profile = getProfile(state);
         const profileKey = JSON.stringify(profile);
-        const validate = async () => {
-          const latest = await requireState(active);
+        const validate = async (prefetchedState?: SessionState) => {
+          if (prefetchedState) active.throwIfAborted();
+          const latest = prefetchedState ?? await requireState(active);
           if (latest.version !== version || !latest.enforcement.filesystem || policy !== loaded || canonicalCwd(cwd) !== canonical ||
               JSON.stringify(event.input) !== inputSnapshot || !aliasAvailable(aliasTool) || companionOwner(aliasTool)?.identity !== owner.identity ||
               JSON.stringify(getProfile(latest)) !== profileKey) {
@@ -4014,6 +4020,7 @@ Registered parameter schema for ${alias}: ${schema}`;
           return latest;
         };
         if (profile.grants.length && stockInput.cursor !== undefined) return rejected(`Confined search cursor cannot be used with temporary filesystem grants. Restart without a cursor.`);
+        if (profile.needingApproval.length > 0) stateStale = true;
         const once = new Set<string>();
         for (const { decision, grant, paths, scope, reason, key } of profile.needingApproval) {
           const latest = await validate();
@@ -4061,8 +4068,8 @@ Registered parameter schema for ${alias}: ${schema}`;
             grants: profile.grants,
             requests: profile.needingApproval.map(({ grant, paths }) => ({ grant, paths })),
           } },
-          async check() {
-            const latest = await validate();
+          async check(_path, _createParents, prefetchedState) {
+            const latest = await validate(prefetchedState);
             for (const { key, grant, scope, paths } of profile.needingApproval) {
               if (!once.has(key) && !matchesFilesystemGrant(latest.grants, scope, canonical, "read", paths, grant.directory)) {
                 throw new Error(`Sandbox read access not granted for ${formatSandboxPath(grant.path)}.`);
@@ -4115,8 +4122,9 @@ Registered parameter schema for ${alias}: ${schema}`;
         const hasGrant = (latest: SessionState, scope: FilesystemApprovalScope, kind: "read" | "write", entryPaths: string[], directory?: boolean) =>
           once.has(filesystemGrantKey(scope, canonical, kind, entryPaths, directory)) ||
           matchesFilesystemGrant(latest.grants, scope, canonical, kind, entryPaths, directory);
-        const validate = async (actualPath?: string) => {
-          const latest = await requireState(active);
+        const validate = async (actualPath?: string, prefetchedState?: SessionState) => {
+          if (prefetchedState) active.throwIfAborted();
+          const latest = prefetchedState ?? await requireState(active);
           if (latest.version !== version) throw new Error(`Permission state changed for ${toolName}.`);
           if (policy !== loaded || canonicalCwd(cwd) !== canonical || !originalUnchanged() || (aliasTool && !aliasAvailable(aliasTool)) ||
               ((declared || asking.length) && JSON.stringify(event.input) !== inputSnapshot) || pathForApproval() !== subject ||
@@ -4138,14 +4146,15 @@ Registered parameter schema for ${alias}: ${schema}`;
           (hasGrant(latest, filesystemScope(calledName, parentPaths[0], rules.selection, loaded!), "write", parentPaths) ||
             (pending && asking.some((entry) => entry.kind === "write" && JSON.stringify(entry.paths) === JSON.stringify(parentPaths))));
         if (createsParents) missingWriteParents(target, rules, (parentPaths) => parentApproved(parentPaths, state, true));
+        if (asking.length > 0) stateStale = true;
         guard = {
           subject, target, cwd: canonical,
           input: declared || asking.length ? inputSnapshot : undefined,
           ...(selectedSandboxTarget ? { sandboxTarget: selectedSandboxTarget } : {}),
           searchGrants,
           companion: owner && { owner: owner.identity, cwd, input: inputSnapshot },
-          async check(actualPath, createParents = createsParents) {
-            const { latest, liveRules } = await validate(actualPath);
+          async check(actualPath, createParents = createsParents, prefetchedState) {
+            const { latest, liveRules } = await validate(actualPath, prefetchedState);
             for (const { scope, kind, paths: entryPaths, grant } of asking) {
               if (!hasGrant(latest, scope, kind, entryPaths, grant?.directory)) {
                 throw new Error(`Sandbox ${kind} access not granted for ${formatSandboxPath(entryPaths[0])}.`);
@@ -4203,7 +4212,7 @@ Registered parameter schema for ${alias}: ${schema}`;
       const guardRejection = await authorizeFilesystemGuard();
       if (guardRejection) return guardRejection;
       if (!tool || isSandboxRoute || action === "allow") {
-        await guard?.check();
+        await guard?.check(undefined, undefined, stateStale ? undefined : state);
         if (tool && isSandboxRoute && !supportsSandboxRoute()) return unavailableSandboxRoute(action!);
         if (isFileTool && !tool) previews.allowLiveEdit(event);
         const permitted = await permit();
@@ -4221,6 +4230,7 @@ Registered parameter schema for ${alias}: ${schema}`;
     let toolReviewNote: ReviewNote | undefined;
     let pi2DiffReview = false;
     if (isReviewTarget(action, loaded)) {
+      stateStale = true;
       let rawDirectDenial: string | undefined;
       const directDiffReview = !isChild && ctx.hasUI && path !== undefined
         ? async (): Promise<ReviewOutcome> => {
@@ -4316,8 +4326,8 @@ Registered parameter schema for ${alias}: ${schema}`;
           return { block: true, reason };
         }
         try {
-          await guard?.check();
-          await checkVersion();
+          if (guard) await guard.check();
+          else await checkVersion();
           if (!originalUnchanged() || !replacementInputUnchanged()) {
             emitToolDecision("deny", "error", { reason: `Tool ownership or arguments changed during approval for ${calledName}.` });
             return rejected(`Tool ownership or arguments changed during approval for ${calledName}.`);
@@ -4354,8 +4364,8 @@ Registered parameter schema for ${alias}: ${schema}`;
       const key = replacementOwner === undefined ? grant.key : undefined;
       const sessionDescription = replacementOwner === undefined ? grant.description : "Session approval is unavailable for an overridden tool.";
       if (key && matchesToolGrant(state.grants, key, ctx.cwd, toolName === "read")) {
-        await guard?.check();
-        await checkVersion();
+        if (guard) await guard.check(undefined, undefined, stateStale ? undefined : state);
+        else if (stateStale) await checkVersion();
         const permitted = await permit(true);
         if (permitted === undefined) emitToolDecision("allow", "session-grant");
         return permitted;
@@ -4384,7 +4394,7 @@ Registered parameter schema for ${alias}: ${schema}`;
         if (isAllowed) {
           const latest = await liveState(active);
           if (latest?.version !== state.version || policy !== loaded) return rejected(`Permission state changed for ${toolName}.`);
-          await guard?.check();
+          await guard?.check(undefined, undefined, latest);
           if (isChild && preview && guard) {
             const current = snapshotFile(guard.target);
             if (preview.before === undefined ? current !== undefined : !current?.equals(preview.before)) {
@@ -4395,7 +4405,8 @@ Registered parameter schema for ${alias}: ${schema}`;
           if (!originalUnchanged() || !replacementInputUnchanged()) {
             return rejected(`Tool ownership or arguments changed during approval for ${calledName}.`);
           }
-          if (typeof choice === "object" && choice !== null && "commit" in choice && !await choice.commit()) {
+          const commitGrant = typeof choice === "object" && choice !== null && "commit" in choice ? choice.commit : undefined;
+          if (commitGrant && !await commitGrant()) {
             return rejected(`Permission state changed for ${toolName}.`);
           }
           if (promptChoice?.action.kind === "session" && !isChild && key) {
@@ -4404,7 +4415,7 @@ Registered parameter schema for ${alias}: ${schema}`;
               return rejected(`Permission state changed for ${toolName}.`);
             }
           }
-          await checkVersion();
+          if (commitGrant) await checkVersion();
           const permitted = await permit(true, reviewedInput);
           if (permitted === undefined) emitToolDecision("allow", "ask");
           return permitted;
@@ -4423,7 +4434,11 @@ Registered parameter schema for ${alias}: ${schema}`;
         }
       }
     } catch (error) {
-      const msg = error instanceof Error && error.message.startsWith("Sandbox ") ? error.message : `Permission dialog failed for ${toolName}.`;
+      const msg = error instanceof Error && (
+        error.message.startsWith("Sandbox ") ||
+        error.message === unavailableParent ||
+        error.message.startsWith("Permission state changed")
+      ) ? error.message : `Permission dialog failed for ${toolName}.`;
       emitToolDecision("deny", "error", { reason: msg });
       return rejected(msg);
     }
