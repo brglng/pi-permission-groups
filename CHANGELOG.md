@@ -3,6 +3,23 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## [0.37.0] - 2027-01-02
+
+### Added
+
+- Capture the session's original base system prompt at `session_start` (excluding `before_agent_start` extension injections and extension tool snippets/guidelines) plus `AGENTS.md` and other repository rule files (`RepoRuleFile` on `ReviewContext.systemPrompt` / `ReviewContext.repoRules`), placing them under a leading `baseContext` section ahead of `evidence` and `request` for `ai-reviewer` while treating `repoRules` as repository-controlled guidance that cannot override hard denies or grant direct high-risk authorization.
+- Track session-local human approval history (`HumanApprovalRecord`, covering `ask` prompts with `once`/`session` scope and custom denial reasons as well as `isHuman: true` reviewers such as `pi2.nvim`) and active session grant summaries (`activeSessionGrants`) on `ReviewContext`, and supply them as dedicated `humanApprovals` / `activeSessionGrants` evidence sections for `ai-reviewer`.
+- Add Chinese user-facing classifier reason descriptions (`AI_REVIEWER_CLASSIFIER_REASON_DESCRIPTIONS_ZH`) and localized classifier rationale/escalation/truncation messages when running in a Chinese locale, and instruct chat-model `ai-reviewer` calls to write `rationale` in the current environment language while keeping JSON keys and enum values in English.
+
+### Changed
+
+- Collect full active-branch history (`getBranch()` preferred over compaction-trimmed `buildContextEntries()`) of raw `userMessages` and `toolCalls` for `ai-reviewer`, and prune older `toolCalls` and earlier `userMessages` before `repoRules` (supplemental → global/ancestor → workspace), `baseSystemPrompt`, current-turn `toolCalls`, `humanApprovals`/`activeSessionGrants`, UTF-8 byte-aware head+tail truncation of the latest `userMessage`, and oversized `request` fields across both `maxContextTokens` and `maxContextBytes` limits.
+- Dynamically clamp `ai-reviewer` effective context budgets against both `model.contextWindow` (including prompt-repetition headroom for `llama-cpp-classify`) and `model.inputLimits.maxRequestBytes` (reserving request/question framing overhead), and raise the default `maxContextBytes` from `240000` to `536870912` (512 MiB) so auto-detected model limits govern by default.
+
+### Security
+
+- Unconditionally exclude raw `toolResult` output text from `ai-reviewer` evidence payloads to eliminate indirect prompt-injection (judge-injection) vectors from untrusted tool output.
+
 ## [0.36.0] - 2027-01-02
 
 ### Added

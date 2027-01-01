@@ -724,7 +724,7 @@ Multiple named reviewer chains are configured under each group's `"reviewerChain
 
 ### Built-in `ai-reviewer`
 
-`ai-reviewer` is a built-in fail-closed AI reviewer that calls a chat model or Pi decision model (`classifier`) directly without tools, using untrusted evidence extracted from the current session (latest raw user message, current-turn tool calls, and relevant tool results; agent summaries and assistant prose are excluded from authorization).
+`ai-reviewer` is a built-in fail-closed AI reviewer that calls a chat model or Pi decision model (`classifier`) directly without tools, using structured session context placed ahead of the request: the original base system prompt (excluding extension-injected prompts), `AGENTS.md` and other repository rule files, full active-branch raw user messages and tool calls, and human-only approval history / active session grants (raw `toolResult` output text, agent summaries, and assistant prose are excluded from authorization).
 
 > **Note:** The built-in `"review"` chain (`default.review`) contains only `{ "pi2.nvim": {} }` and does **not** enable `ai-reviewer`. You must enable `ai-reviewer` manually in your config—for example, by defining a `review` chain in your own group so bare `"review"` (including rules delegated to `default.tool`/`default.sandbox` and undeclared defaults) runs `ai-reviewer` first and falls back to `default.review`:
 
@@ -756,8 +756,8 @@ Multiple named reviewer chains are configured under each group's `"reviewerChain
 | `thinkingLevel` | `"off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` | `"low"` | Thinking / reasoning level for chat models. |
 | `timeoutMs` | `number` | `300000` | Overall review deadline in milliseconds (default 5 minutes). |
 | `maxTokens` | `number` | `1024` | Max output tokens for chat models. |
-| `maxContextTokens` | `number` | `500000` | Token budget for reviewer evidence payload (automatically clamped to the resolved model's context window; deterministically prunes `relevantResults` → `toolCalls` → `userMessages` → oversized `request` fields and records `omissions`). |
-| `maxContextBytes` | `number` | `240000` | UTF-8 byte budget for reviewer evidence payload (pruned using the same deterministic stages as `maxContextTokens`). |
+| `maxContextTokens` | `number` | `500000` | Token budget for reviewer evidence payload (automatically clamped to the resolved model's `contextWindow`, including prompt-repetition headroom for `llama-cpp-classify`; deterministically prunes earlier `toolCalls` → earlier `userMessages` → `repoRules` (supplemental → global/ancestor → workspace) → `baseSystemPrompt` → current-turn `toolCalls` → `humanApprovals` / `activeSessionGrants` → truncated `userMessages` → oversized `request` fields and records `omissions`). Raw `toolResult` output text is always excluded. |
+| `maxContextBytes` | `number` | `536870912` | UTF-8 byte budget for reviewer evidence payload (automatically clamped to the resolved model's `inputLimits.maxRequestBytes` when available, and pruned using the same deterministic stages as `maxContextTokens`). |
 | `retries` | `number` | `10` | Retry count for retryable transient / format errors within `timeoutMs`. |
 | `retryDelayMs` | `number` | `1000` | Base delay in milliseconds between retries. |
 | `failureMode` | `"deny" \| "defer"` | `"deny"` | Outcome when the reviewer is unavailable or fails after retries. |
