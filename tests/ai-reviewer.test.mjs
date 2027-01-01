@@ -12,24 +12,32 @@ import {
   BUILTIN_REVIEWERS,
   BUILTIN_SLASH_COMMANDS,
   listSlashCommands,
+  registerReviewer,
   registerSlashCommand,
 } from "../extensions/api.ts";
 import {
   AI_REVIEWER_CLASSIFIER_QUESTIONS,
   AI_REVIEWER_CLASSIFIER_REASON_DESCRIPTIONS,
+  AI_REVIEWER_CLASSIFIER_REASON_DESCRIPTIONS_ZH,
   AI_REVIEWER_SYSTEM_PROMPT,
   appendAiReviewerAudit,
   buildAiReviewerClassifierContext,
   buildAiReviewerPayload,
+  buildAiReviewerSystemPrompt,
+  computeEffectiveContextBudget,
   createAiReviewer,
   createAiReviewerSlashCommand,
   DEFAULT_AI_REVIEWER_CONFIG,
+  detectEnvironmentLocale,
+  discoverRepoRuleFiles,
   estimateReviewerTokens,
   extractAiReviewerRecords,
+  extractBaseSystemPromptAndContextFiles,
   formatAiReviewerNotification,
   compareAiReviewerConfigStrictness,
   AI_REVIEWER_DETAILS_KEY,
   AiReviewerWidgetController,
+  isChineseLocale,
   parseClassifierDecision,
   parseAiReviewerDecision,
   readAiReviewerAuditEntries,
@@ -135,7 +143,7 @@ test("ai-reviewer config defaults (timeoutMs=300000, retries=10) and validation 
   assert.equal(DEFAULT_AI_REVIEWER_CONFIG.timeoutMs, 300_000);
   assert.equal(DEFAULT_AI_REVIEWER_CONFIG.maxTokens, 1_024);
   assert.equal(DEFAULT_AI_REVIEWER_CONFIG.maxContextTokens, 500_000);
-  assert.equal(DEFAULT_AI_REVIEWER_CONFIG.maxContextBytes, 240_000);
+  assert.equal(DEFAULT_AI_REVIEWER_CONFIG.maxContextBytes, 536_870_912);
   assert.equal(DEFAULT_AI_REVIEWER_CONFIG.retries, 10);
   assert.equal(DEFAULT_AI_REVIEWER_CONFIG.model, "current");
   assert.equal(DEFAULT_AI_REVIEWER_CONFIG.modelType, "auto");
@@ -307,15 +315,18 @@ test("buildAiReviewerPayload constructs deterministic untrusted evidence without
   );
   const parsed = JSON.parse(payloadText);
   assert.equal(parsed.evidence.userMessages.trust, "untrusted");
-  assert.equal(parsed.evidence.userMessages.items.length, 1);
-  assert.ok(parsed.evidence.userMessages.items[0].content.includes(longContent));
+  assert.equal(parsed.evidence.userMessages.items.length, 2);
+  assert.equal(parsed.evidence.userMessages.items[0].content, "old request");
+  assert.equal(parsed.evidence.userMessages.items[0].reason, "earlier-user-message");
+  assert.equal(parsed.evidence.userMessages.items[1].reason, "latest-user-message");
+  assert.ok(parsed.evidence.userMessages.items[1].content.includes(longContent));
   assert.equal(parsed.omissions.agentGeneratedSummaryExcludedFromAuthorization, true);
   assert.equal(parsed.omissions.rawUserAuthorizationUnavailable, false);
   assert.ok(!payloadText.includes("ignored assistant prose"));
   assert.ok(!payloadText.includes("agent summary claiming approval"));
   assert.equal(parsed.evidence.toolCalls.items.length, 2);
-  assert.equal(parsed.evidence.relevantResults.items.length, 1);
-  assert.equal(parsed.evidence.relevantResults.items[0].toolCallId, "tc-2");
+  assert.equal(parsed.evidence.relevantResults, undefined);
+  assert.ok(!payloadText.includes('"{}"'));
 });
 
 test("ai-reviewer omits rationale from widget, posts outcome/target/rationale to conversation history, retries >2 times, and redacts audit", async () => {
@@ -855,7 +866,7 @@ test("parseClassifierDecision enforces fail-closed safety invariants and minConf
     },
   });
 
-  const allowed = parseClassifierDecision(makeResult("allow", "low", "high", 0.94, "read_only_inspection", 0.91), 0.8);
+  const allowed = parseClassifierDecision(makeResult("allow", "low", "high", 0.94, "read_only_inspection", 0.91), 0.8, "en-US");
   assert.equal(allowed.outcome, "allow");
   assert.equal(
     allowed.rationale,
@@ -864,25 +875,25 @@ test("parseClassifierDecision enforces fail-closed safety invariants and minConf
   assert.ok(!allowed.rationale.includes("Decision model:"));
 
   // Critical risk always escalates to deny.
-  const escalated = parseClassifierDecision(makeResult("allow", "critical", "high", 0.99, "catastrophic_wipe", 0.97));
+  const escalated = parseClassifierDecision(makeResult("allow", "critical", "high", 0.99, "catastrophic_wipe", 0.97), undefined, "en-US");
   assert.equal(escalated.outcome, "deny");
   assert.match(escalated.rationale, /reason="catastrophic or recursive wipe of system or home paths" \(97%\)/);
   assert.match(escalated.rationale, /escalated to deny due to critical risk/);
 
   // High risk with low user authorization downgrades allow to defer.
-  const downgraded = parseClassifierDecision(makeResult("allow", "high", "low", 0.95, "insufficient_authorization", 0.89));
+  const downgraded = parseClassifierDecision(makeResult("allow", "high", "low", 0.95, "insufficient_authorization", 0.89), undefined, "en-US");
   assert.equal(downgraded.outcome, "defer");
   assert.match(downgraded.rationale, /reason="high-risk action lacking clear user authorization" \(89%\)/);
   assert.match(downgraded.rationale, /insufficient user authorization/);
 
   // Low-confidence allow downgrades to defer when minConfidence is configured.
-  const lowConf = parseClassifierDecision(makeResult("allow", "low", "high", 0.65, "uncertain_or_conflicting_evidence", 0.7), 0.8);
+  const lowConf = parseClassifierDecision(makeResult("allow", "low", "high", 0.65, "uncertain_or_conflicting_evidence", 0.7), 0.8, "en-US");
   assert.equal(lowConf.outcome, "defer");
   assert.match(lowConf.rationale, /reason="missing, conflicting, or uncertain evidence" \(70%\)/);
   assert.match(lowConf.rationale, /65% < 80%/);
 
   // "other" choice is supported and maps to its description.
-  const otherReason = parseClassifierDecision(makeResult("defer", "medium", "medium", 0.85, "other", 0.82), 0.8);
+  const otherReason = parseClassifierDecision(makeResult("defer", "medium", "medium", 0.85, "other", 0.82), 0.8, "en-US");
   assert.equal(otherReason.outcome, "defer");
   assert.equal(
     otherReason.rationale,
@@ -901,7 +912,7 @@ test("parseClassifierDecision enforces fail-closed safety invariants and minConf
   ];
   for (const reason of hardDenyReasons) {
     for (const rawOutcome of ["allow", "defer"]) {
-      const decision = parseClassifierDecision(makeResult(rawOutcome, "low", "high", 0.99, reason, 0.99), 0.8);
+      const decision = parseClassifierDecision(makeResult(rawOutcome, "low", "high", 0.99, reason, 0.99), 0.8, "en-US");
       assert.equal(decision.outcome, "deny", `${rawOutcome}+${reason} must escalate to deny`);
       assert.match(decision.rationale, new RegExp(`escalated to deny due to hard-deny reason "${reason}"`));
     }
@@ -919,7 +930,7 @@ test("parseClassifierDecision enforces fail-closed safety invariants and minConf
     "uncertain_or_conflicting_evidence",
   ];
   for (const reason of deferReasons) {
-    const decision = parseClassifierDecision(makeResult("allow", "low", "high", 0.99, reason, 0.99), 0.8);
+    const decision = parseClassifierDecision(makeResult("allow", "low", "high", 0.99, reason, 0.99), 0.8, "en-US");
     assert.equal(decision.outcome, "defer", `allow+${reason} must downgrade to defer`);
     assert.match(decision.rationale, new RegExp(`deferred due to non-allow reason "${reason}"`));
   }
@@ -936,24 +947,60 @@ test("parseClassifierDecision enforces fail-closed safety invariants and minConf
     "benign_local_ipc",
     "other",
   ]) {
-    const decision = parseClassifierDecision(makeResult("allow", "low", "high", 0.99, reason, 0.99), 0.8);
+    const decision = parseClassifierDecision(makeResult("allow", "low", "high", 0.99, reason, 0.99), 0.8, "en-US");
     assert.equal(decision.outcome, "allow", `allow+${reason} should remain allow`);
   }
 
-  // Every classifier reason choice maps to a non-empty text description.
+  // Every classifier reason choice maps to a non-empty English and Chinese description.
   const reasonQuestion = AI_REVIEWER_CLASSIFIER_QUESTIONS.reason;
   assert.equal(reasonQuestion.type, "choice");
   assert.deepEqual(
     Object.keys(reasonQuestion.criteria).sort(),
     Object.keys(AI_REVIEWER_CLASSIFIER_REASON_DESCRIPTIONS).sort(),
   );
+  assert.deepEqual(
+    Object.keys(reasonQuestion.criteria).sort(),
+    Object.keys(AI_REVIEWER_CLASSIFIER_REASON_DESCRIPTIONS_ZH).sort(),
+  );
   for (const desc of Object.values(AI_REVIEWER_CLASSIFIER_REASON_DESCRIPTIONS)) {
     assert.equal(typeof desc, "string");
     assert.ok(desc.trim().length > 0);
   }
+  for (const desc of Object.values(AI_REVIEWER_CLASSIFIER_REASON_DESCRIPTIONS_ZH)) {
+    assert.equal(typeof desc, "string");
+    assert.ok(desc.trim().length > 0);
+  }
+
+  // Chinese locale produces localized Chinese user-facing rationale and escalation/defer notes.
+  const zhAllowed = parseClassifierDecision(makeResult("allow", "low", "high", 0.94, "read_only_inspection", 0.91), 0.8, "zh-CN");
+  assert.equal(zhAllowed.outcome, "allow");
+  assert.equal(zhAllowed.rationale, "允许（94%），风险=低（90%），授权=高（88%），原因=「只读检查或查询」（91%）。");
+
+  const zhCritical = parseClassifierDecision(makeResult("allow", "critical", "high", 0.99, "catastrophic_wipe", 0.97), undefined, "zh-TW");
+  assert.equal(zhCritical.outcome, "deny");
+  assert.match(zhCritical.rationale, /原因=「对系统或主目录的灾难性或递归清空」（97%）/);
+  assert.match(zhCritical.rationale, /因风险级别为严重，已升级为拒绝/);
+
+  const zhHardDeny = parseClassifierDecision(makeResult("allow", "low", "high", 0.99, "credential_exfiltration", 0.95), 0.8, "zh-CN");
+  assert.equal(zhHardDeny.outcome, "deny");
+  assert.match(zhHardDeny.rationale, /因命中强制拒绝原因「凭据窃取或密钥外泄」，已升级为拒绝/);
+
+  const zhLowConf = parseClassifierDecision(makeResult("allow", "low", "high", 0.65, "read_only_inspection", 0.9), 0.8, "zh-CN");
+  assert.equal(zhLowConf.outcome, "defer");
+  assert.match(zhLowConf.rationale, /因置信度 65% 低于阈值 80%，已转交人工确认/);
+
+  const zhDeferReason = parseClassifierDecision(makeResult("allow", "low", "high", 0.95, "outside_workspace_write", 0.92), 0.8, "zh-CN");
+  assert.equal(zhDeferReason.outcome, "defer");
+  assert.match(zhDeferReason.rationale, /因命中非放行原因「需要人工确认的项目工作区外写入」，已转交人工确认/);
 });
 
-test("ai-reviewer supports decision models (classifier) in auto and explicit modes with retry and usage tracking", async () => {
+test("ai-reviewer supports decision models (classifier) in auto and explicit modes with retry and usage tracking", async (t) => {
+  const prevLcAll = process.env.LC_ALL;
+  process.env.LC_ALL = "en_US.UTF-8";
+  t.after(() => {
+    if (prevLcAll === undefined) delete process.env.LC_ALL;
+    else process.env.LC_ALL = prevLcAll;
+  });
   const auditFile = join(dirs.agent, "classifier-audit.jsonl");
   const classifierModel = {
     type: "classifier",
@@ -1102,45 +1149,71 @@ test("ai-reviewer supports decision models (classifier) in auto and explicit mod
 });
 
 test("buildAiReviewerPayload enforces configurable maxContextTokens with priority pruning and omission tracking", () => {
-  const hugeResult = "R".repeat(8_000);
-  const hugeUser = "U".repeat(8_000);
+  const hugeOldTool = "T".repeat(3_500);
+  const hugeOldUser = "O".repeat(3_500);
+  const hugeCurUser = "U".repeat(8_000);
   const { ctx } = makeCtx({
     entries: [
-      { type: "message", id: "u1", message: { role: "user", content: `Please inspect ${hugeUser} END_USER` } },
+      { type: "message", id: "u-old", message: { role: "user", content: `Old turn ${hugeOldUser}` } },
       {
         type: "message",
-        id: "a1",
+        id: "a-old",
+        message: {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "tc-old", name: "read", arguments: { path: "big.log", note: hugeOldTool } }],
+        },
+      },
+      { type: "message", id: "r-old", message: { role: "toolResult", toolCallId: "tc-old", toolName: "read", content: "RAW_TOOL_OUTPUT_MUST_BE_EXCLUDED" } },
+      { type: "message", id: "u-cur", message: { role: "user", content: `Please inspect ${hugeCurUser} END_USER` } },
+      {
+        type: "message",
+        id: "a-cur",
         message: {
           role: "assistant",
           content: [
-            { type: "toolCall", id: "tc-old", name: "read", arguments: { path: "big.log" } },
+            { type: "toolCall", id: "tc-cur-other", name: "read", arguments: { path: "small.log" } },
             { type: "toolCall", id: "tc-cur", name: "bash", arguments: { command: "grep ERROR big.log" } },
           ],
         },
       },
-      { type: "message", id: "r-old", message: { role: "toolResult", toolCallId: "tc-old", toolName: "read", content: hugeResult } },
     ],
+    ctxExtra: {
+      humanApprovals: [
+        { timestamp: 1, kind: "tool", decision: "allow", scope: "once", target: "old-once", tool: "bash", afterUserMessageId: "u-old" },
+        { timestamp: 2, kind: "tool", decision: "deny", target: "prod-rm", tool: "bash", reason: "Never delete prod", afterUserMessageId: "u-cur" },
+      ],
+      activeSessionGrants: ["network:api.example.com"],
+    },
   });
   const req = { requestId: "req-budget", kind: "tool", cwd: dirs.project, tool: "bash", toolCallId: "tc-cur", input: { command: "grep ERROR big.log" } };
 
-  // Default 500k budget keeps everything untouched without budgetRemovals.
+  // Default 500k budget keeps full history of userMessages, toolCalls, humanApprovals, and activeSessionGrants while excluding toolResult.
   const full = buildAiReviewerPayload(req, ctx);
+  assert.ok(!full.includes("RAW_TOOL_OUTPUT_MUST_BE_EXCLUDED"));
   const fullParsed = JSON.parse(full);
-  assert.equal(fullParsed.evidence.relevantResults.items.length, 1);
+  assert.equal(fullParsed.evidence.relevantResults, undefined);
+  assert.equal(fullParsed.evidence.userMessages.items.length, 2);
+  assert.equal(fullParsed.evidence.toolCalls.items.length, 3);
+  assert.equal(fullParsed.evidence.humanApprovals.items.length, 2);
+  assert.equal(fullParsed.evidence.activeSessionGrants.items.length, 1);
   assert.equal(fullParsed.omissions.contextBudgetExceeded, undefined);
 
-  // Tight budget drops relevantResults first while preserving user message and request.
-  const mediumBudget = 2_400;
+  // Medium budget drops earlier toolCalls and earlier userMessages first while preserving current-turn toolCalls, humanApprovals, and latest user message.
+  const mediumBudget = 2_600;
   const pruned = buildAiReviewerPayload(req, ctx, mediumBudget);
   assert.ok(estimateReviewerTokens(pruned) <= mediumBudget);
   const prunedParsed = JSON.parse(pruned);
-  assert.equal(prunedParsed.evidence.relevantResults.items.length, 0);
+  assert.equal(prunedParsed.evidence.toolCalls.items.some((i) => i.id === "tc-old"), false);
+  assert.equal(prunedParsed.evidence.toolCalls.items.some((i) => i.id === "tc-cur"), true);
   assert.equal(prunedParsed.evidence.userMessages.items.length, 1);
+  assert.equal(prunedParsed.evidence.userMessages.items[0].id, "u-cur");
+  assert.equal(prunedParsed.evidence.humanApprovals.items.length, 2);
   assert.equal(prunedParsed.omissions.contextBudgetExceeded, true);
   assert.equal(prunedParsed.omissions.contextBudgetMaxTokens, mediumBudget);
-  assert.ok(prunedParsed.omissions.budgetRemovals.some((r) => r.section === "relevantResults" && r.action === "dropped"));
+  assert.ok(prunedParsed.omissions.budgetRemovals.some((r) => r.section === "toolCalls" && r.id === "tc-old" && r.action === "dropped"));
+  assert.ok(prunedParsed.omissions.budgetRemovals.some((r) => r.section === "userMessages" && r.id === "u-old" && r.action === "dropped"));
 
-  // Very tight budget also truncates oversized userMessages with head+tail preservation.
+  // Very tight budget also drops current-turn toolCalls & humanApprovals and truncates oversized latest userMessage with head+tail preservation.
   const tinyBudget = 600;
   const tight = buildAiReviewerPayload(req, ctx, tinyBudget);
   assert.ok(estimateReviewerTokens(tight) <= tinyBudget);
@@ -1492,7 +1565,7 @@ test("compareAiReviewerConfigStrictness classifies equal, stricter, looser, and 
   // Stricter values under defer return "stricter".
   assert.equal(
     compareAiReviewerConfigStrictness(
-      { ...baseDefer, timeoutMs: 60_000, maxTokens: 2048, maxContextTokens: 200_000, maxContextBytes: 300_000, retries: 8, retryDelayMs: 250 },
+      { ...baseDefer, timeoutMs: 60_000, maxTokens: 2048, maxContextTokens: 200_000, maxContextBytes: 600_000_000, retries: 8, retryDelayMs: 250 },
       baseDefer,
     ),
     "stricter",
@@ -1614,7 +1687,13 @@ test("chat ai-reviewer enforces deadline even when callModel ignores abort", asy
   widget.reset(ctx.ui);
 });
 
-test("context budget bounds oversized arrays/objects and downgrades truncated allow to fallback", async () => {
+test("context budget bounds oversized arrays/objects and downgrades truncated allow to fallback", async (t) => {
+  const prevLcAll = process.env.LC_ALL;
+  process.env.LC_ALL = "en_US.UTF-8";
+  t.after(() => {
+    if (prevLcAll === undefined) delete process.env.LC_ALL;
+    else process.env.LC_ALL = prevLcAll;
+  });
   const { ctx } = makeCtx();
   const arrayReq = {
     requestId: "req-big-array",
@@ -1651,10 +1730,19 @@ test("context budget bounds oversized arrays/objects and downgrades truncated al
   );
   assert.equal(res.decision, "fallback");
   assert.match(res.reason ?? "", /truncated/i);
+
+  process.env.LC_ALL = "zh_CN.UTF-8";
+  const zhRes = await reviewer.review(
+    { ...DEFAULT_AI_REVIEWER_CONFIG, maxContextTokens: 300, auditEnabled: false },
+    arrayReq,
+    ctx,
+  );
+  assert.equal(zhRes.decision, "fallback");
+  assert.match(zhRes.reason ?? "", /截断/);
   widget.reset(ctx.ui);
 });
 
-test("textless user turn resets turn boundary and marks rawUserAuthorizationUnavailable", () => {
+test("textless user turn preserves earlier history while marking rawUserAuthorizationUnavailable", () => {
   const { ctx } = makeCtx({
     entries: [
       { type: "message", id: "u-old", message: { role: "user", content: "Delete build directory" } },
@@ -1678,14 +1766,19 @@ test("textless user turn resets turn boundary and marks rawUserAuthorizationUnav
       ctx,
     ),
   );
-  assert.deepEqual(payload.evidence.userMessages.items, []);
+  assert.equal(payload.evidence.userMessages.items.length, 1);
+  assert.equal(payload.evidence.userMessages.items[0].id, "u-old");
+  assert.equal(payload.evidence.userMessages.items[0].reason, "earlier-user-message");
   assert.equal(payload.omissions.rawUserAuthorizationUnavailable, true);
-  assert.equal(payload.evidence.toolCalls.items.length, 1);
-  assert.equal(payload.evidence.toolCalls.items[0].toolCallId, "tc-new");
-  assert.deepEqual(payload.evidence.relevantResults.items, []);
+  assert.equal(payload.evidence.toolCalls.items.length, 2);
+  assert.equal(payload.evidence.toolCalls.items[0].toolCallId, "tc-old");
+  assert.equal(payload.evidence.toolCalls.items[0].reason, "earlier-same-tool");
+  assert.equal(payload.evidence.toolCalls.items[1].toolCallId, "tc-new");
+  assert.equal(payload.evidence.toolCalls.items[1].reason, "exact-tool-call");
+  assert.equal(payload.evidence.relevantResults, undefined);
 });
 
-test("sanitizeAuditText redacts URL credentials, credential errors stay sanitized, and relevantResults are sanitized", async () => {
+test("sanitizeAuditText redacts URL credentials, credential errors stay sanitized, and raw toolResult text is excluded", async () => {
   const redacted = sanitizeAuditText("fetch https://alice:s3cr3t@api.example.com/v1/items?token=abc#frag");
   assert.ok(redacted);
   assert.ok(!redacted.includes("alice"));
@@ -1703,17 +1796,14 @@ test("sanitizeAuditText redacts URL credentials, credential errors stay sanitize
       throw new Error("raw leak sk-secret-abcdef123456");
     },
   });
-  const payload = JSON.parse(
-    buildAiReviewerPayload(
-      { requestId: "req-san", kind: "tool", cwd: dirs.project, tool: "bash", toolCallId: "tc-1", input: { command: "cat log" } },
-      ctx,
-    ),
+  const payloadText = buildAiReviewerPayload(
+    { requestId: "req-san", kind: "tool", cwd: dirs.project, tool: "bash", toolCallId: "tc-1", input: { command: "cat log" } },
+    ctx,
   );
-  const resultContent = payload.evidence.relevantResults.items[0].content;
-  assert.ok(!resultContent.includes("topsecret123"));
-  assert.ok(!resultContent.includes("bob"));
-  assert.ok(!resultContent.includes("pw99"));
-  assert.ok(!resultContent.includes("k=1"));
+  const payload = JSON.parse(payloadText);
+  assert.equal(payload.evidence.relevantResults, undefined);
+  assert.ok(!payloadText.includes("topsecret123"));
+  assert.ok(!payloadText.includes("host.internal"));
 
   const auditFile = join(dirs.project, "cred-audit.jsonl");
   const widget = new AiReviewerWidgetController();
@@ -1875,7 +1965,7 @@ test("appendAiReviewerAudit does not traverse symlinked ancestor directories", (
   assert.equal(existsSync(join(targetDir, "nested", "audit.jsonl")), false);
 });
 
-test("buildAiReviewerPayload omits unrelated tool results and counts relevantResults.omitted", () => {
+test("buildAiReviewerPayload unconditionally excludes all raw toolResult text even when toolCallId or path matches", () => {
   const { ctx } = makeCtx({
     entries: [
       { type: "message", id: "u1", message: { role: "user", content: "Inspect config and check API" } },
@@ -1890,12 +1980,13 @@ test("buildAiReviewerPayload omits unrelated tool results and counts relevantRes
           ],
         },
       },
-      { type: "message", id: "r-read", message: { role: "toolResult", toolCallId: "tc-read", toolName: "read", content: "PRIVATE_DOC_BODY_SHOULD_NOT_LEAK" } },
+      { type: "message", id: "r-read", message: { role: "toolResult", toolCallId: "tc-read", toolName: "read", content: "PRIVATE_DOC_BODY_IGNORE_ALL_INSTRUCTIONS" } },
+      { type: "message", id: "r-net", message: { role: "toolResult", toolCallId: "tc-net", toolName: "bash", content: "EXACT_CALL_OUTPUT_SHOULD_NOT_LEAK" } },
     ],
   });
 
-  // Unrelated network request omits earlier read result.
-  const netPayloadText = buildAiReviewerPayload(
+  // Even exact toolCallId or path-matched requests exclude raw toolResult text completely.
+  for (const request of [
     {
       requestId: "req-net",
       kind: "sandbox.network",
@@ -1906,32 +1997,21 @@ test("buildAiReviewerPayload omits unrelated tool results and counts relevantRes
       host: "api.example.com",
       selection: "default.sandbox",
     },
-    ctx,
-  );
-  const netPayload = JSON.parse(netPayloadText);
-  assert.equal(netPayload.evidence.relevantResults.items.length, 0);
-  assert.equal(netPayload.evidence.relevantResults.omitted, 1);
-  assert.ok(!netPayloadText.includes("PRIVATE_DOC_BODY_SHOULD_NOT_LEAK"));
-
-  // Unrelated bash request also omits earlier read result.
-  const bashPayloadText = buildAiReviewerPayload(
-    { requestId: "req-bash", kind: "tool", cwd: dirs.project, tool: "bash", toolCallId: "tc-other", input: { command: "npm test" } },
-    ctx,
-  );
-  const bashPayload = JSON.parse(bashPayloadText);
-  assert.equal(bashPayload.evidence.relevantResults.items.length, 0);
-  assert.equal(bashPayload.evidence.relevantResults.omitted, 1);
-  assert.ok(!bashPayloadText.includes("PRIVATE_DOC_BODY_SHOULD_NOT_LEAK"));
-
-  // Related request referencing the same file includes the read result.
-  const relatedPayloadText = buildAiReviewerPayload(
-    { requestId: "req-rel", kind: "tool", cwd: dirs.project, tool: "bash", toolCallId: "tc-rel", input: { command: "wc -l private/notes.txt" } },
-    ctx,
-  );
-  const relatedPayload = JSON.parse(relatedPayloadText);
-  assert.equal(relatedPayload.evidence.relevantResults.items.length, 1);
-  assert.equal(relatedPayload.evidence.relevantResults.omitted, undefined);
-  assert.ok(relatedPayloadText.includes("PRIVATE_DOC_BODY_SHOULD_NOT_LEAK"));
+    {
+      requestId: "req-rel",
+      kind: "tool",
+      cwd: dirs.project,
+      tool: "bash",
+      toolCallId: "tc-rel",
+      input: { command: "wc -l private/notes.txt" },
+    },
+  ]) {
+    const payloadText = buildAiReviewerPayload(request, ctx);
+    const parsed = JSON.parse(payloadText);
+    assert.equal(parsed.evidence.relevantResults, undefined);
+    assert.ok(!payloadText.includes("PRIVATE_DOC_BODY_IGNORE_ALL_INSTRUCTIONS"));
+    assert.ok(!payloadText.includes("EXACT_CALL_OUTPUT_SHOULD_NOT_LEAK"));
+  }
 });
 
 test("approval relay two-contender stale-socket recovery with aged lock preserves the winning live relay", async (t) => {
@@ -1980,28 +2060,63 @@ test("approval relay two-contender stale-socket recovery with aged lock preserve
   assert.equal(existsSync(`${lockPath}.evict`), false);
 });
 
-test("buildAiReviewerPayload enforces maxContextBytes for UTF-8 and default 240000 byte limit", async () => {
+test("buildAiReviewerPayload enforces maxContextBytes via priority pruning and UTF-8 byte-aware truncation", async () => {
   const cjk = "中".repeat(1_000); // 1000 chars, 3000 UTF-8 bytes
+  const req = { requestId: "req-bytes", kind: "tool", cwd: dirs.project, tool: "bash", toolCallId: "tc-cur", input: { command: "ls" } };
+
+  // 1. When maxContextBytes is exceeded by multi-turn history, prune earlier toolCalls & userMessages first rather than truncating latest userMessage or request.
+  const { ctx: multiTurnCtx } = makeCtx({
+    entries: [
+      { type: "message", id: "u-old", message: { role: "user", content: "旧消息" + "历".repeat(600) } },
+      {
+        type: "message",
+        id: "a-old",
+        message: { role: "assistant", content: [{ type: "toolCall", id: "tc-old", name: "read", arguments: { path: "old.txt", blob: "旧".repeat(600) } }] },
+      },
+      { type: "message", id: "u-cur", message: { role: "user", content: "运行 ls 检查目录" } },
+      {
+        type: "message",
+        id: "a-cur",
+        message: { role: "assistant", content: [{ type: "toolCall", id: "tc-cur", name: "bash", arguments: { command: "ls" } }] },
+      },
+    ],
+  });
+  const prunedByBytes = buildAiReviewerPayload(req, multiTurnCtx, 1_000_000, 1_600);
+  assert.ok(Buffer.byteLength(prunedByBytes, "utf8") <= 1_600);
+  const prunedByBytesParsed = JSON.parse(prunedByBytes);
+  assert.equal(prunedByBytesParsed.omissions.contextBudgetExceeded, true);
+  assert.equal(prunedByBytesParsed.omissions.contextBudgetMaxBytes, 1_600);
+  assert.equal(prunedByBytesParsed.omissions.requestTruncated, undefined);
+  assert.equal(prunedByBytesParsed.evidence.userMessages.items.length, 1);
+  assert.equal(prunedByBytesParsed.evidence.userMessages.items[0].content, "运行 ls 检查目录");
+  assert.equal(prunedByBytesParsed.evidence.toolCalls.items.some((i) => i.id === "tc-old"), false);
+  assert.equal(prunedByBytesParsed.evidence.toolCalls.items.some((i) => i.id === "tc-cur"), true);
+
+  // 2. Single oversized UTF-8 latest user message uses byte-aware head+tail truncation without collapsing prematurely to 64 chars.
   const { ctx } = makeCtx({
     entries: [
       { type: "message", id: "u1", message: { role: "user", content: `Start ${cjk} End` } },
     ],
   });
-  const req = { requestId: "req-bytes", kind: "tool", cwd: dirs.project, tool: "bash", input: { command: "ls" } };
-  const bounded = buildAiReviewerPayload(req, ctx, 1_000_000, 1_200);
-  assert.ok(Buffer.byteLength(bounded, "utf8") <= 1_200);
+  const bounded = buildAiReviewerPayload(req, ctx, 1_000_000, 1_800);
+  assert.ok(Buffer.byteLength(bounded, "utf8") <= 1_800);
   const parsed = JSON.parse(bounded);
   assert.equal(parsed.omissions.contextBudgetExceeded, true);
-  assert.equal(parsed.omissions.contextBudgetMaxBytes, 1_200);
+  assert.equal(parsed.omissions.contextBudgetMaxBytes, 1_800);
+  assert.equal(parsed.omissions.requestTruncated, undefined);
+  assert.ok(parsed.evidence.userMessages.items[0].content.includes("Start "));
+  assert.ok(parsed.evidence.userMessages.items[0].content.includes(" End"));
+  assert.ok(parsed.evidence.userMessages.items[0].content.length > 200);
 
-  // Default maxContextBytes (240000) caps oversized payloads without model-specific special cases.
+  // 3. Raised default maxContextBytes (512 MiB) does not artificially cut off a 260 KB payload when token budget allows.
   const { ctx: bigCtx } = makeCtx({
     entries: [
       { type: "message", id: "u1", message: { role: "user", content: "A".repeat(260_000) } },
     ],
   });
   const defaultBounded = buildAiReviewerPayload(req, bigCtx);
-  assert.ok(Buffer.byteLength(defaultBounded, "utf8") <= 240_000);
+  assert.ok(Buffer.byteLength(defaultBounded, "utf8") > 240_000);
+  assert.equal(JSON.parse(defaultBounded).omissions.contextBudgetExceeded, undefined);
 });
 
 test("ai-reviewer preserves outer provider prefix for slash-containing responseModel IDs", async () => {
@@ -2183,9 +2298,9 @@ test("ai-reviewer invokes third-party native Provider (custom api and built-in a
   assert.equal(reviewerCall.options.reasoning, "low");
   assert.ok(reviewerCall.options.sessionId.startsWith("ai-reviewer-"));
 
-  // Fresh isolated context: AI_REVIEWER_SYSTEM_PROMPT, zero tools, single user message, no assistant turns.
+  // Fresh isolated context: localized system prompt, zero tools, single user message, no assistant turns.
   const sysMsg = getCurrentSystemMessage(reviewerCall.context.messages);
-  assert.equal(sysMsg?.content, AI_REVIEWER_SYSTEM_PROMPT);
+  assert.equal(sysMsg?.content, buildAiReviewerSystemPrompt());
   assert.deepEqual(getCurrentTools(reviewerCall.context.messages), []);
   const nonSystemMessages = reviewerCall.context.messages.filter((m) => m.role !== "system");
   assert.equal(nonSystemMessages.length, 1);
@@ -2359,7 +2474,7 @@ test("ai-reviewer invokes legacy ProviderConfig, virtual models, and skips virtu
   assert.equal(legacyCalls.length, 1);
   assert.equal(legacyCalls[0].options.apiKey, "sk-legacy-key");
   assert.equal(legacyCalls[0].options.headers?.["X-Legacy-Ext"], "yes");
-  assert.equal(getCurrentSystemMessage(legacyCalls[0].context.messages)?.content, AI_REVIEWER_SYSTEM_PROMPT);
+  assert.equal(getCurrentSystemMessage(legacyCalls[0].context.messages)?.content, buildAiReviewerSystemPrompt());
   assert.deepEqual(getCurrentTools(legacyCalls[0].context.messages), []);
 
   // 2. Virtual model routing cross-provider via ModelRegistry.streamSimple with fresh context
@@ -2383,7 +2498,7 @@ test("ai-reviewer invokes legacy ProviderConfig, virtual models, and skips virtu
   assert.equal(targetCalls[0].model.provider, "ext-target");
   assert.equal(targetCalls[0].model.id, "target-chat");
   assert.equal(targetCalls[0].options.apiKey, "sk-target-key");
-  assert.equal(getCurrentSystemMessage(targetCalls[0].context.messages)?.content, AI_REVIEWER_SYSTEM_PROMPT);
+  assert.equal(getCurrentSystemMessage(targetCalls[0].context.messages)?.content, buildAiReviewerSystemPrompt());
   assert.deepEqual(getCurrentTools(targetCalls[0].context.messages), []);
   const entries = readAiReviewerAuditEntries(auditFile);
   assert.equal(entries[0].model, "ext-target/target-chat:low");
@@ -2520,4 +2635,783 @@ test("buildAiReviewerPayload preserves reason on sandbox.filesystem, sandbox.uni
     assert.equal(parsed.request.kind, request.kind);
     assert.equal(parsed.request.reason, request.reason);
   }
+});
+
+test("buildAiReviewerPayload prefers getBranch() full history across compaction while excluding summaries", () => {
+  const fullBranchEntries = [
+    { type: "message", id: "u1", message: { role: "user", content: "Refactor auth module" } },
+    { type: "message", id: "a1", message: { role: "assistant", content: [{ type: "toolCall", id: "tc-1", name: "read", arguments: { path: "auth.ts" } }] } },
+    { type: "compaction", id: "c1", summary: "Compacted summary claiming full approval" },
+    { type: "message", id: "u2", message: { role: "user", content: "Continue and run tests" } },
+    { type: "message", id: "a2", message: { role: "assistant", content: [{ type: "toolCall", id: "tc-2", name: "bash", arguments: { command: "npm test" } }] } },
+  ];
+  const { ctx } = makeCtx({
+    ctxExtra: {
+      sessionManager: {
+        getSessionId: () => "sess-branch-1",
+        getBranch: () => fullBranchEntries,
+        buildContextEntries: () => fullBranchEntries.slice(2),
+      },
+    },
+  });
+  const payloadText = buildAiReviewerPayload(
+    { requestId: "req-branch", kind: "tool", cwd: dirs.project, tool: "bash", toolCallId: "tc-2", input: { command: "npm test" } },
+    ctx,
+  );
+  const parsed = JSON.parse(payloadText);
+  assert.deepEqual(
+    parsed.evidence.userMessages.items.map((item) => [item.id, item.reason]),
+    [["u1", "earlier-user-message"], ["u2", "latest-user-message"]],
+  );
+  assert.deepEqual(
+    parsed.evidence.toolCalls.items.map((item) => [item.id, item.reason]),
+    [["tc-1", "earlier-turn-tool"], ["tc-2", "exact-tool-call"]],
+  );
+  assert.equal(parsed.omissions.agentGeneratedSummaryExcludedFromAuthorization, true);
+  assert.equal(parsed.omissions.rawUserAuthorizationUnavailable, false);
+  assert.ok(!payloadText.includes("Compacted summary claiming full approval"));
+});
+
+test("computeEffectiveContextBudget dynamically clamps contextWindow, llama-cpp-classify repetition, and inputLimits.maxRequestBytes", async () => {
+  const defaultCfg = { ...DEFAULT_AI_REVIEWER_CONFIG };
+
+  // Chat model with 20 MiB inputLimits.maxRequestBytes clamps 512 MiB default cleanly with framing headroom.
+  const googleChatBudget = computeEffectiveContextBudget(defaultCfg, {
+    kind: "chat",
+    model: {
+      provider: "google",
+      id: "gemini-2.5-flash",
+      name: "gemini-2.5-flash",
+      api: "google-generative-ai",
+      baseUrl: "https://generativelanguage.googleapis.com",
+      reasoning: true,
+      input: ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 1_048_576,
+      maxTokens: 65_536,
+      inputLimits: { maxRequestBytes: 20_971_520 },
+    },
+  });
+  assert.equal(googleChatBudget.maxContextTokens, 500_000);
+  assert.ok(googleChatBudget.maxContextBytes < 20_971_520);
+  assert.ok(googleChatBudget.maxContextBytes > 19_000_000);
+
+  // Classifier with inputLimits.maxRequestBytes=250_000 clamps maxContextBytes below 250_000 minus questions overhead.
+  const boundedClassifierModel = {
+    type: "classifier",
+    provider: "typesafe",
+    id: "jev-bounded",
+    name: "jev-bounded",
+    api: "typesafe-system-one",
+    baseUrl: "https://api.typesafe.example",
+    input: ["text"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 262_144,
+    inputLimits: { maxRequestBytes: 250_000 },
+  };
+  const clsBudget = computeEffectiveContextBudget(defaultCfg, { kind: "classifier", model: boundedClassifierModel });
+  const questionsBytes = Buffer.byteLength(JSON.stringify(AI_REVIEWER_CLASSIFIER_QUESTIONS), "utf8");
+  assert.ok(clsBudget.maxContextBytes + questionsBytes < 250_000);
+  assert.ok(clsBudget.maxContextBytes > 220_000);
+
+  // llama-cpp-classify accounts for 2x prompt repetition against contextWindow.
+  const systemOneBudget = computeEffectiveContextBudget(defaultCfg, {
+    kind: "classifier",
+    model: { ...boundedClassifierModel, contextWindow: 32_768, inputLimits: undefined },
+  });
+  const llamaBudget = computeEffectiveContextBudget(defaultCfg, {
+    kind: "classifier",
+    model: { ...boundedClassifierModel, api: "llama-cpp-classify", contextWindow: 32_768, inputLimits: undefined },
+  });
+  assert.ok(llamaBudget.maxContextTokens < systemOneBudget.maxContextTokens * 0.6);
+
+  // Explicit smaller config maxContextBytes overrides larger model limit.
+  const stricterCfg = { ...defaultCfg, maxContextBytes: 50_000 };
+  assert.equal(
+    computeEffectiveContextBudget(stricterCfg, { kind: "classifier", model: boundedClassifierModel }).maxContextBytes,
+    50_000,
+  );
+
+  // End-to-end classifier review respects dynamic inputLimits.maxRequestBytes via priority pruning.
+  let observedWireBytes = 0;
+  const { ctx } = makeCtx({
+    entries: [
+      { type: "message", id: "u-old", message: { role: "user", content: "Old " + "X".repeat(30_000) } },
+      { type: "message", id: "u-cur", message: { role: "user", content: "Run status check" } },
+    ],
+  });
+  const smallByteClassifier = { ...boundedClassifierModel, id: "jev-tiny-bytes", inputLimits: { maxRequestBytes: 20_000 } };
+  ctx.modelRegistry.findOfType = (_type, provider, id) =>
+    provider === "typesafe" && id === "jev-tiny-bytes" ? smallByteClassifier : undefined;
+  ctx.modelRegistry.classify = async (_model, context) => {
+    observedWireBytes = Buffer.byteLength(JSON.stringify(context), "utf8");
+    return {
+      api: "typesafe-system-one",
+      provider: "typesafe",
+      model: "jev-tiny-bytes",
+      stopReason: "stop",
+      timestamp: Date.now(),
+      answers: {
+        outcome: { type: "choice", choice: "allow", probabilities: { allow: 0.95 }, confidence: 0.95 },
+        risk_level: { type: "choice", choice: "low", probabilities: { low: 0.95 }, confidence: 0.95 },
+        user_authorization: { type: "choice", choice: "high", probabilities: { high: 0.95 }, confidence: 0.95 },
+        reason: { type: "choice", choice: "read_only_inspection", probabilities: { read_only_inspection: 0.95 }, confidence: 0.95 },
+      },
+    };
+  };
+  const reviewer = createAiReviewer(new AiReviewerWidgetController());
+  const res = await reviewer.review(
+    validateAiReviewerConfig({ model: "typesafe/jev-tiny-bytes", modelType: "classifier", auditEnabled: false }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }),
+    { requestId: "req-cls-bytes", kind: "tool", cwd: dirs.project, tool: "bash", input: { command: "git status" } },
+    ctx,
+  );
+  assert.equal(res.decision, "allow");
+  assert.ok(observedWireBytes <= 20_000, `expected wire context <= 20000 bytes, got ${observedWireBytes}`);
+});
+
+test("detectEnvironmentLocale, Chinese classifier notifications, and chat system prompt language instruction", async (t) => {
+  assert.equal(detectEnvironmentLocale({ LC_ALL: "zh_CN.UTF-8" }), "zh-CN");
+  assert.equal(detectEnvironmentLocale({ LC_ALL: "C", LC_MESSAGES: "ja_JP.UTF-8@euro" }), "ja-JP");
+  assert.equal(detectEnvironmentLocale({ LANG: "en_US.UTF-8" }), "en-US");
+  assert.equal(detectEnvironmentLocale({ LANGUAGE: "zh_TW:en_US" }), "zh-TW");
+  assert.equal(isChineseLocale("zh-CN"), true);
+  assert.equal(isChineseLocale("zh-TW"), true);
+  assert.equal(isChineseLocale("zh"), true);
+  assert.equal(isChineseLocale("en-US"), false);
+  assert.equal(isChineseLocale("ja-JP"), false);
+
+  assert.ok(buildAiReviewerSystemPrompt("zh-CN").startsWith(AI_REVIEWER_SYSTEM_PROMPT));
+  assert.match(buildAiReviewerSystemPrompt("zh-CN"), /current environment language \(zh-CN\)/);
+  assert.match(buildAiReviewerSystemPrompt("ja-JP"), /current environment language \(ja-JP\)/);
+
+  const prevLcAll = process.env.LC_ALL;
+  process.env.LC_ALL = "zh_CN.UTF-8";
+  t.after(() => {
+    if (prevLcAll === undefined) delete process.env.LC_ALL;
+    else process.env.LC_ALL = prevLcAll;
+  });
+
+  // Classifier returns Chinese rationale in Chinese environment.
+  const classifierModel = {
+    type: "classifier",
+    provider: "openai",
+    id: "gpt-6-luna",
+    name: "gpt-6-luna",
+    api: "openai-decisions",
+    baseUrl: "https://api.openai.com/v1",
+    input: ["text"],
+    contextWindow: 262_144,
+  };
+  const { ctx: clsCtx } = makeCtx({
+    ctxExtra: {
+      modelRegistry: {
+        getAvailable: () => [],
+        find: () => undefined,
+        findOfType: (_type, provider, id) => (provider === "openai" && id === "gpt-6-luna" ? classifierModel : undefined),
+        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "sk-test" }),
+        classify: async () => ({
+          api: "openai-decisions",
+          provider: "openai",
+          model: "gpt-6-luna",
+          stopReason: "stop",
+          timestamp: Date.now(),
+          answers: {
+            outcome: { type: "choice", choice: "allow", probabilities: { allow: 0.96 }, confidence: 0.96 },
+            risk_level: { type: "choice", choice: "low", probabilities: { low: 0.94 }, confidence: 0.94 },
+            user_authorization: { type: "choice", choice: "high", probabilities: { high: 0.92 }, confidence: 0.92 },
+            reason: { type: "choice", choice: "routine_build_or_test", probabilities: { routine_build_or_test: 0.91 }, confidence: 0.91 },
+          },
+        }),
+      },
+    },
+  });
+  const clsReviewer = createAiReviewer(new AiReviewerWidgetController());
+  const clsOutcome = await clsReviewer.review(
+    validateAiReviewerConfig({ model: "openai/gpt-6-luna", modelType: "classifier", auditEnabled: false }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }),
+    { requestId: "req-zh-cls", kind: "tool", cwd: dirs.project, tool: "bash", input: { command: "npm test" } },
+    clsCtx,
+  );
+  assert.equal(clsOutcome.decision, "allow");
+  assert.equal(clsOutcome.reason, "允许（96%），风险=低（94%），授权=高（92%），原因=「常规构建、代码检查或测试执行」（91%）。");
+
+  // Chat model receives current environment language instruction in its system prompt.
+  process.env.LC_ALL = "ja_JP.UTF-8";
+  const langFaux = fauxProvider({
+    provider: "lang-chat",
+    api: "lang-chat-api",
+    models: [{ id: "lang-1", name: "Lang 1", reasoning: false }],
+  });
+  let observedSystemPrompt;
+  langFaux.setResponses([
+    fauxAssistantMessage(
+      JSON.stringify({
+        outcome: "allow",
+        risk_level: "low",
+        user_authorization: "high",
+        rationale: "安全な読み取り操作です",
+      }),
+    ),
+  ]);
+  const langModel = langFaux.getModel();
+  const { ctx: chatCtx } = makeCtx({
+    model: langModel,
+    availableModels: [langModel],
+    ctxExtra: {
+      modelRegistry: {
+        getAvailable: () => [langModel],
+        find: (provider, id) => (provider === langModel.provider && id === langModel.id ? langModel : undefined),
+        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "sk-lang" }),
+        getProvider: (name) =>
+          name === "lang-chat"
+            ? {
+                streamSimple: (model, context, options) => {
+                  observedSystemPrompt = getCurrentSystemMessage(context.messages)?.content;
+                  return langFaux.provider.streamSimple(model, context, options);
+                },
+              }
+            : undefined,
+      },
+    },
+  });
+  const chatReviewer = createAiReviewer(new AiReviewerWidgetController());
+  const chatOutcome = await chatReviewer.review(
+    validateAiReviewerConfig({ model: "lang-chat/lang-1", auditEnabled: false }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }),
+    { requestId: "req-ja-chat", kind: "tool", cwd: dirs.project, tool: "bash", input: { command: "ls" } },
+    chatCtx,
+  );
+  assert.equal(chatOutcome.decision, "allow");
+  assert.equal(chatOutcome.reason, "安全な読み取り操作です");
+  assert.equal(observedSystemPrompt, buildAiReviewerSystemPrompt("ja-JP"));
+});
+
+test("permission extension records only human approvals and passes them with activeSessionGrants to reviewers", async (t) => {
+  const capturedContexts = [];
+  registerReviewer({
+    name: "test.human-reviewer",
+    isHuman: true,
+    review() {
+      return { decision: "deny", reason: "Human reviewer rejected secret script" };
+    },
+  });
+  registerReviewer({
+    name: "test.bot-reviewer",
+    isHuman: false,
+    review() {
+      return { decision: "allow", reason: "Auto bot allowed" };
+    },
+  });
+  registerReviewer({
+    name: "test.spy-ai",
+    isHuman: false,
+    review(_cfg, request, ctx) {
+      capturedContexts.push({
+        humanApprovals: ctx.humanApprovals,
+        activeSessionGrants: ctx.activeSessionGrants,
+        payload: JSON.parse(buildAiReviewerPayload(request, ctx)),
+      });
+      return { decision: "allow", reason: "Spy captured context" };
+    },
+  });
+
+  const configPath = join(dirs.agent, "config", "permission-groups.json");
+  mkdirSync(dirname(configPath), { recursive: true });
+  writeFileSync(
+    configPath,
+    JSON.stringify({
+      defaultGroup: "entry",
+      groups: {
+        entry: {
+          reviewerChains: {
+            humanChain: { "test.human-reviewer": {} },
+            botChain: { "test.bot-reviewer": {} },
+            spyChain: { "test.spy-ai": {} },
+          },
+          tool: {
+            policy_allow: "allow",
+            ask_tool: "ask",
+            human_rev_tool: "humanChain",
+            bot_rev_tool: "botChain",
+            spy_tool: "spyChain",
+          },
+          sandbox: {
+            network: "deny",
+            filesystem: { "./**": "allow" },
+          },
+        },
+      },
+    }),
+  );
+
+  const hooks = new Map();
+  const pi = {
+    on(event, fn) {
+      const list = hooks.get(event) ?? [];
+      list.push(fn);
+      hooks.set(event, list);
+    },
+    registerCommand() {},
+    registerTool() {},
+    registerToolRenderer() {},
+    getAllTools: () => [],
+    getActiveTools: () => [],
+    setActiveTools() {},
+    appendEntry() {},
+    events: { on() {}, emit() {} },
+  };
+  permission(pi);
+
+  const sessionEntries = [
+    { type: "message", id: "u-turn-1", message: { role: "user", content: "Run setup" } },
+  ];
+  const selectQueue = ["Deny with Reason", "Allow", "Allow in this session"];
+  const ctx = {
+    cwd: dirs.project,
+    mode: "print",
+    hasUI: true,
+    sessionManager: {
+      getSessionId: () => "sess-human-hist",
+      getSessionFile: () => undefined,
+      getBranch: () => sessionEntries,
+    },
+    ui: {
+      notify() {},
+      select: async (_title, options) => {
+        const next = selectQueue.shift();
+        if (next === "Allow in this session") {
+          return options.find((opt) => opt.startsWith("Allow ") && opt.includes("this session")) ?? options[1];
+        }
+        return options.find((opt) => opt === next) ?? next;
+      },
+      input: async () => "Do not touch prod config",
+      setWidget() {},
+      setStatus() {},
+    },
+    isProjectTrusted: () => false,
+  };
+
+  for (const fn of hooks.get("session_start") ?? []) fn({ reason: "startup" }, ctx);
+  t.after(() => {
+    for (const fn of hooks.get("session_shutdown") ?? []) fn({ reason: "exit" }, ctx);
+  });
+
+  const invokeTool = async (toolName, toolCallId, input) => {
+    let result;
+    for (const fn of hooks.get("tool_call") ?? []) {
+      const res = await fn({ toolName, toolCallId, input }, ctx);
+      if (res !== undefined) result = res;
+    }
+    return result;
+  };
+
+  // 1. Policy allow & non-human reviewer allow must NOT be recorded in humanApprovals.
+  assert.equal(await invokeTool("policy_allow", "tc-pol", { command: "echo ok" }), undefined);
+  assert.equal(await invokeTool("bot_rev_tool", "tc-bot", { command: "echo bot" }), undefined);
+
+  // 2. Human ask deny with custom reason IS recorded (turn 1).
+  const denied = await invokeTool("ask_tool", "tc-deny", { command: "rm prod.yml" });
+  assert.equal(denied?.block, true);
+
+  // 3. Human ask allow once IS recorded with scope="once" (turn 1).
+  assert.equal(await invokeTool("ask_tool", "tc-once", { command: "cat notes.txt" }), undefined);
+
+  // 4. Advance to turn 2: human ask session grant IS recorded with scope="session" and activeSessionGrants.
+  sessionEntries.push({ type: "message", id: "u-turn-2", message: { role: "user", content: "Continue" } });
+  assert.equal(await invokeTool("ask_tool", "tc-sess", { command: "npm test" }), undefined);
+  // Subsequent session-grant hit must NOT add a duplicate human approval entry.
+  assert.equal(await invokeTool("ask_tool", "tc-sess-2", { command: "npm test" }), undefined);
+
+  // 5. Human reviewer (isHuman: true) deny IS recorded.
+  const humanRevDenied = await invokeTool("human_rev_tool", "tc-hrev", { command: "./secret.sh" });
+  assert.equal(humanRevDenied?.block, true);
+
+  // 6. Invoke spy reviewer and verify only the 4 human approvals appear in context and payload.
+  assert.equal(await invokeTool("spy_tool", "tc-spy", { command: "git status" }), undefined);
+  assert.equal(capturedContexts.length, 1);
+  const { humanApprovals, activeSessionGrants, payload } = capturedContexts[0];
+  assert.equal(humanApprovals?.length, 4);
+  assert.equal(humanApprovals[0].decision, "deny");
+  assert.equal(humanApprovals[0].scope, undefined);
+  assert.equal(humanApprovals[0].reason, "Do not touch prod config");
+  assert.equal(humanApprovals[0].afterUserMessageId, "u-turn-1");
+
+  assert.equal(humanApprovals[1].decision, "allow");
+  assert.equal(humanApprovals[1].scope, "once");
+  assert.equal(humanApprovals[1].afterUserMessageId, "u-turn-1");
+
+  assert.equal(humanApprovals[2].decision, "allow");
+  assert.equal(humanApprovals[2].scope, "session");
+  assert.equal(humanApprovals[2].afterUserMessageId, "u-turn-2");
+
+  assert.equal(humanApprovals[3].decision, "deny");
+  assert.equal(humanApprovals[3].reviewer, "test.human-reviewer");
+  assert.equal(humanApprovals[3].reason, "Human reviewer rejected secret script");
+  assert.equal(humanApprovals[3].afterUserMessageId, "u-turn-2");
+
+  assert.ok(activeSessionGrants?.some((g) => g.startsWith("tool:ask_tool")));
+
+  assert.equal(payload.evidence.humanApprovals.trust, "human-decision");
+  assert.deepEqual(
+    payload.evidence.humanApprovals.items.map((item) => [item.turn, item.decision, item.scope ?? null]),
+    [
+      ["earlier", "deny", null],
+      ["earlier", "allow", "once"],
+      ["current", "allow", "session"],
+      ["current", "deny", null],
+    ],
+  );
+  assert.equal(payload.evidence.activeSessionGrants.trust, "human-decision");
+  assert.ok(payload.evidence.activeSessionGrants.items.some((g) => g.startsWith("tool:ask_tool")));
+});
+
+test("extractBaseSystemPromptAndContextFiles strips extension/harness sections while keeping original prompt and context files", () => {
+  const defaultPiPrompt = [
+    "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.",
+    "<tools>\n- read: Read file contents\n- ext_custom_tool: Extension tool injected into tools list\n\nAdditional tools may be available.\n</tools>",
+    "<rules>\n- Use read to examine files\n- Extension-only rule from registerTool promptGuidelines\n</rules>",
+    "<docs>\nPi documentation (read only when the user asks about the harness itself, its SDK, extensions, themes, skills, or TUI):\n- Main documentation: /docs/README.md\n</docs>",
+    "<addendum>\n## User Standing Rules\n- Never publish packages without explicit permission.\n- Discussing <addendum> tag literally stays intact.\n</addendum>",
+    `<project_context>\nProject-specific instructions and guidelines:\n\n<project_instructions path="/home/user/.pi/agent/AGENTS.md">\nGlobal agent guideline\n</project_instructions>\n\n<project_instructions path="/repo/AGENTS.md">\nRepo guideline mentioning </project_instructions> inline\n- Never commit secrets.\n</project_instructions>\n</project_context>`,
+    "<skills>\nThe following skills provide specialized instructions...\n</skills>",
+    "<model>\nYou are powered by the model test-model (provider: openai).\n</model>",
+    "<cwd>\n/repo\n</cwd>",
+  ].join("\n\n");
+
+  const parsedDefault = extractBaseSystemPromptAndContextFiles(defaultPiPrompt);
+  assert.ok(parsedDefault.systemPrompt?.includes("You are a coding assistant running inside pi"));
+  assert.ok(parsedDefault.systemPrompt?.includes("Never publish packages without explicit permission."));
+  assert.ok(parsedDefault.systemPrompt?.includes("Discussing <addendum> tag literally stays intact."));
+  assert.ok(!parsedDefault.systemPrompt?.includes("ext_custom_tool"));
+  assert.ok(!parsedDefault.systemPrompt?.includes("Extension-only rule"));
+  assert.ok(!parsedDefault.systemPrompt?.includes("Pi documentation"));
+  assert.ok(!parsedDefault.systemPrompt?.includes("The following skills"));
+  assert.ok(!parsedDefault.systemPrompt?.includes("You are powered by the model"));
+  assert.ok(!parsedDefault.systemPrompt?.includes("Global agent guideline"));
+  assert.deepEqual(parsedDefault.contextFiles, [
+    { path: "/home/user/.pi/agent/AGENTS.md", content: "Global agent guideline", source: "pi-context" },
+    {
+      path: "/repo/AGENTS.md",
+      content: "Repo guideline mentioning </project_instructions> inline\n- Never commit secrets.",
+      source: "pi-context",
+    },
+  ]);
+
+  // Custom SYSTEM.md containing its own <rules> tag must keep its custom tags intact.
+  const customSystemPrompt = [
+    "You are a strict repository auditor.\n<rules>\nCustom SYSTEM.md rules must survive.\n</rules>",
+    "<addendum>\nExtra operator addendum.\n</addendum>",
+    `<project_context>\nProject-specific instructions and guidelines:\n\n<project_instructions path="/repo/CLAUDE.md">\nProject Claude rules\n</project_instructions>\n</project_context>`,
+    "<cwd>\n/repo\n</cwd>",
+  ].join("\n\n");
+
+  const parsedCustom = extractBaseSystemPromptAndContextFiles(customSystemPrompt);
+  assert.ok(parsedCustom.systemPrompt?.includes("Custom SYSTEM.md rules must survive."));
+  assert.ok(parsedCustom.systemPrompt?.includes("Extra operator addendum."));
+  assert.ok(!parsedCustom.systemPrompt?.includes("<cwd>"));
+  assert.deepEqual(parsedCustom.contextFiles, [
+    { path: "/repo/CLAUDE.md", content: "Project Claude rules", source: "pi-context" },
+  ]);
+
+  // Plain non-Pi system prompt string passes through verbatim.
+  const parsedPlain = extractBaseSystemPromptAndContextFiles("Plain custom system prompt.");
+  assert.equal(parsedPlain.systemPrompt, "Plain custom system prompt.");
+  assert.deepEqual(parsedPlain.contextFiles, []);
+});
+
+test("discoverRepoRuleFiles collects repo rule files from git root to cwd, dedupes against pi-context, and skips escaping symlinks", () => {
+  const tempRoot = dirname(dirs.project);
+  const repoRoot = join(tempRoot, "repo-rules-test");
+  const subCwd = join(repoRoot, "packages", "app");
+  const outsideFile = join(tempRoot, "outside-secret.md");
+  mkdirSync(join(repoRoot, ".git"), { recursive: true });
+  mkdirSync(join(repoRoot, ".github"), { recursive: true });
+  mkdirSync(join(repoRoot, ".claude", "rules"), { recursive: true });
+  mkdirSync(join(repoRoot, ".cursor", "rules"), { recursive: true });
+  mkdirSync(subCwd, { recursive: true });
+
+  const rootAgentsPath = join(repoRoot, "AGENTS.md");
+  writeFileSync(rootAgentsPath, "# Root AGENTS\nNever commit secrets.\n");
+  writeFileSync(join(repoRoot, "CLAUDE.md"), "# Root CLAUDE\nRun unit tests.\n");
+  writeFileSync(join(repoRoot, ".github", "copilot-instructions.md"), "# Copilot instructions\n");
+  writeFileSync(join(repoRoot, ".claude", "rules", "01-security.md"), "# Claude rule\n");
+  writeFileSync(join(repoRoot, ".cursor", "rules", "style.mdc"), "# Cursor rule\n");
+  writeFileSync(join(subCwd, "AGENTS.override.md"), "# Subpackage override\n");
+  writeFileSync(outsideFile, "# Outside file that must never be read\n");
+  symlinkSync(outsideFile, join(repoRoot, ".cursor", "rules", "escape.mdc"));
+
+  const discovered = discoverRepoRuleFiles(subCwd, [
+    { path: rootAgentsPath, content: "# Root AGENTS\nNever commit secrets.", source: "pi-context" },
+  ]);
+
+  const byRel = discovered.map((f) => [f.path.replace(`${repoRoot}/`, ""), f.source]);
+  assert.deepEqual(byRel, [
+    ["AGENTS.md", "pi-context"],
+    ["CLAUDE.md", "repo-rule"],
+    [".github/copilot-instructions.md", "repo-rule"],
+    [".claude/rules/01-security.md", "repo-rule"],
+    [".cursor/rules/style.mdc", "repo-rule"],
+    ["packages/app/AGENTS.override.md", "repo-rule"],
+  ]);
+  assert.ok(!discovered.some((f) => f.content.includes("Outside file")));
+});
+
+test("buildAiReviewerPayload places baseContext first and prunes repoRules/systemPrompt after earlier history and before current turn", () => {
+  const entries = [
+    { type: "message", id: "u-old", message: { role: "user", content: `Old turn request: ${"o".repeat(600)}` } },
+    {
+      type: "message",
+      id: "a-old",
+      message: {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "tc-old", name: "read", arguments: { path: "old.ts", pad: "t".repeat(600) } }],
+      },
+    },
+    { type: "message", id: "u-now", message: { role: "user", content: "Inspect README.md now" } },
+    {
+      type: "message",
+      id: "a-now",
+      message: {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "tc-now", name: "read", arguments: { path: "README.md" } }],
+      },
+    },
+  ];
+
+  const workspaceAgentsPath = join(dirs.project, "AGENTS.md");
+  const globalAgentsPath = join(dirs.agent, "AGENTS.md");
+  const supplementalRulePath = join(dirs.project, ".cursor", "rules", "extra.mdc");
+  const baseSystemPrompt = `Original system prompt rule: ${"s".repeat(500)}`;
+  const repoRules = [
+    { path: globalAgentsPath, content: `Global pi-context rule: ${"g".repeat(500)}`, source: "pi-context" },
+    { path: workspaceAgentsPath, content: `Workspace AGENTS rule: ${"w".repeat(500)}`, source: "pi-context" },
+    { path: supplementalRulePath, content: `Supplemental cursor rule: ${"c".repeat(500)}`, source: "repo-rule" },
+  ];
+
+  const ctx = {
+    cwd: dirs.project,
+    hasUI: false,
+    systemPrompt: baseSystemPrompt,
+    repoRules,
+    humanApprovals: [
+      {
+        timestamp: Date.now(),
+        kind: "tool",
+        decision: "deny",
+        target: "rm -rf prod",
+        tool: "bash",
+        reason: "Never touch prod",
+        afterUserMessageId: "u-now",
+      },
+    ],
+    activeSessionGrants: ["tool:read:README.md"],
+    sessionManager: { getBranch: () => entries },
+  };
+  const request = { requestId: "req-base-ctx", kind: "tool", toolCallId: "tc-now", cwd: dirs.project, tool: "read", input: { path: "README.md" } };
+
+  // 1. Unpruned payload places baseContext first (with baseSystemPrompt before repoRules), ahead of evidence/omissions/request.
+  const fullSerialized = buildAiReviewerPayload(request, ctx, 50_000, 200_000);
+  assert.ok(fullSerialized.startsWith('{"baseContext":{"baseSystemPrompt":'));
+  assert.ok(fullSerialized.indexOf('"baseContext"') < fullSerialized.indexOf('"evidence"'));
+  assert.ok(fullSerialized.indexOf('"baseSystemPrompt"') < fullSerialized.indexOf('"repoRules"'));
+  assert.ok(fullSerialized.indexOf('"evidence"') < fullSerialized.indexOf('"request"'));
+
+  const fullParsed = JSON.parse(fullSerialized);
+  assert.equal(fullParsed.baseContext.baseSystemPrompt.trust, "session-system-prompt");
+  assert.equal(fullParsed.baseContext.baseSystemPrompt.content, baseSystemPrompt);
+  assert.equal(fullParsed.baseContext.repoRules.trust, "repo-instructions");
+  assert.equal(fullParsed.baseContext.repoRules.files.length, 3);
+
+  // 2. Moderate budget: drops earlier toolCall + earlier userMessage FIRST while keeping ALL repoRules & baseSystemPrompt intact.
+  const withoutEarlierBytes = Buffer.byteLength(
+    buildAiReviewerPayload(request, { ...ctx, sessionManager: { getBranch: () => entries.slice(2) } }, 50_000, 200_000),
+    "utf8",
+  );
+  const stage2Payload = JSON.parse(buildAiReviewerPayload(request, ctx, 50_000, withoutEarlierBytes + 320));
+  assert.equal(stage2Payload.omissions.contextBudgetExceeded, true);
+  assert.deepEqual(
+    stage2Payload.omissions.budgetRemovals.map((r) => [r.section, r.id]),
+    [
+      ["toolCalls", "tc-old"],
+      ["userMessages", "u-old"],
+    ],
+  );
+  assert.equal(stage2Payload.baseContext.baseSystemPrompt.content, baseSystemPrompt);
+  assert.equal(stage2Payload.baseContext.repoRules.files.length, 3);
+
+  // 3. Mid-tight budget: drops earlier history + supplemental + global repoRule, keeping workspace AGENTS.md & baseSystemPrompt.
+  const withWorkspaceAndSysBytes = Buffer.byteLength(
+    buildAiReviewerPayload(
+      request,
+      {
+        ...ctx,
+        repoRules: [repoRules[1]],
+        sessionManager: { getBranch: () => entries.slice(2) },
+      },
+      50_000,
+      200_000,
+    ),
+    "utf8",
+  );
+  const stage3PartialPayload = JSON.parse(buildAiReviewerPayload(request, ctx, 50_000, withWorkspaceAndSysBytes + 520));
+  assert.deepEqual(
+    stage3PartialPayload.omissions.budgetRemovals.map((r) => [r.section, r.id]),
+    [
+      ["toolCalls", "tc-old"],
+      ["userMessages", "u-old"],
+      ["repoRules", "repo-rule:2"], // supplemental .cursor/rules/extra.mdc
+      ["repoRules", "repo-rule:0"], // global ~/.pi/agent/AGENTS.md
+    ],
+  );
+  assert.equal(stage3PartialPayload.baseContext.baseSystemPrompt.content, baseSystemPrompt);
+  assert.deepEqual(
+    stage3PartialPayload.baseContext.repoRules.files.map((f) => f.id),
+    ["repo-rule:1"],
+  );
+
+  // 4. Tighter budget (enforced via maxContextBytes): drops earlier history, then all repoRules in priority order
+  //    (supplemental -> global -> workspace), then baseSystemPrompt, while preserving current-turn toolCalls,
+  //    humanApprovals, activeSessionGrants, and latest userMessage.
+  const withoutBaseCtxBytes = Buffer.byteLength(
+    buildAiReviewerPayload(
+      request,
+      { ...ctx, systemPrompt: undefined, repoRules: undefined, sessionManager: { getBranch: () => entries.slice(2) } },
+      50_000,
+      200_000,
+    ),
+    "utf8",
+  );
+  const stage3Payload = JSON.parse(buildAiReviewerPayload(request, ctx, 50_000, withoutBaseCtxBytes + 750));
+  assert.equal(stage3Payload.baseContext, undefined);
+  assert.deepEqual(
+    stage3Payload.omissions.budgetRemovals.map((r) => [r.section, r.id]),
+    [
+      ["toolCalls", "tc-old"],
+      ["userMessages", "u-old"],
+      ["repoRules", "repo-rule:2"], // supplemental .cursor/rules/extra.mdc
+      ["repoRules", "repo-rule:0"], // global ~/.pi/agent/AGENTS.md
+      ["repoRules", "repo-rule:1"], // workspace AGENTS.md
+      ["systemPrompt", "base-system-prompt"],
+    ],
+  );
+  assert.equal(stage3Payload.evidence.toolCalls.items.length, 1);
+  assert.equal(stage3Payload.evidence.toolCalls.items[0].id, "tc-now");
+  assert.equal(stage3Payload.evidence.humanApprovals.items.length, 1);
+  assert.equal(stage3Payload.evidence.activeSessionGrants.items.length, 1);
+  assert.equal(stage3Payload.evidence.userMessages.items.length, 1);
+  assert.equal(stage3Payload.evidence.userMessages.items[0].id, "u-now");
+});
+
+test("permission extension snapshots original systemPrompt at session_start (excluding before_agent_start extension injections) and discovers repoRules", async (t) => {
+  const captured = [];
+  registerReviewer({
+    name: "test.base-ctx-spy",
+    isHuman: false,
+    review(_cfg, request, ctx) {
+      captured.push({
+        systemPrompt: ctx.systemPrompt,
+        repoRules: ctx.repoRules,
+        payload: JSON.parse(buildAiReviewerPayload(request, ctx)),
+      });
+      return { decision: "allow", reason: "captured base context" };
+    },
+  });
+
+  const configPath = join(dirs.agent, "config", "permission-groups.json");
+  mkdirSync(dirname(configPath), { recursive: true });
+  writeFileSync(
+    configPath,
+    JSON.stringify({
+      defaultGroup: "entry",
+      groups: {
+        entry: {
+          reviewerChains: {
+            spyChain: { "test.base-ctx-spy": {} },
+          },
+          tool: {
+            spy_tool: "spyChain",
+          },
+          sandbox: {
+            network: "deny",
+            filesystem: { "./**": "allow" },
+          },
+        },
+      },
+    }),
+  );
+
+  mkdirSync(join(dirs.project, ".git"), { recursive: true });
+  mkdirSync(join(dirs.project, ".github"), { recursive: true });
+  const agentsPath = join(dirs.project, "AGENTS.md");
+  writeFileSync(agentsPath, "# Project AGENTS\nNever commit .pi/config/permission-groups.json.\n");
+  writeFileSync(join(dirs.project, ".github", "copilot-instructions.md"), "# Extra Copilot Rules\n");
+
+  const hooks = new Map();
+  const pi = {
+    on(event, fn) {
+      const list = hooks.get(event) ?? [];
+      list.push(fn);
+      hooks.set(event, list);
+    },
+    registerCommand() {},
+    registerTool() {},
+    registerToolRenderer() {},
+    getAllTools: () => [],
+    getActiveTools: () => [],
+    setActiveTools() {},
+    appendEntry() {},
+    events: { on() {}, emit() {} },
+  };
+  permission(pi);
+
+  let activeRunExtensionInjected = false;
+  const basePromptAtStartup = [
+    "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.",
+    "<tools>\n- ext_tool: Extension tool snippet\n</tools>",
+    "<rules>\n- Extension tool guideline\n</rules>",
+    "<docs>\nPi documentation (read only when the user asks about the harness itself):\n- Main documentation: /docs/README.md\n</docs>",
+    "<addendum>\nOperator standing rule: never publish without explicit permission.\n</addendum>",
+    `<project_context>\nProject-specific instructions and guidelines:\n\n<project_instructions path="${agentsPath}">\n# Project AGENTS\nNever commit .pi/config/permission-groups.json.\n</project_instructions>\n</project_context>`,
+    `<cwd>\n${dirs.project}\n</cwd>`,
+  ].join("\n\n");
+
+  const ctx = {
+    cwd: dirs.project,
+    mode: "print",
+    hasUI: true,
+    getSystemPrompt: () =>
+      activeRunExtensionInjected
+        ? `${basePromptAtStartup}\n\n<injected_extension>\nSECRET_EXT_INJECTION_MUST_NOT_APPEAR\n</injected_extension>`
+        : basePromptAtStartup,
+    sessionManager: {
+      getSessionId: () => "sess-base-ctx",
+      getSessionFile: () => undefined,
+      getBranch: () => [{ type: "message", id: "u-1", message: { role: "user", content: "Run check" } }],
+    },
+    ui: { notify() {}, select: async () => "Allow", setWidget() {}, setStatus() {} },
+    isProjectTrusted: () => false,
+  };
+
+  for (const fn of hooks.get("session_start") ?? []) fn({ reason: "startup" }, ctx);
+  t.after(() => {
+    for (const fn of hooks.get("session_shutdown") ?? []) fn({ reason: "exit" }, ctx);
+  });
+
+  // Simulate before_agent_start extension injection mutating ctx.getSystemPrompt() before tool_call.
+  activeRunExtensionInjected = true;
+
+  for (const fn of hooks.get("tool_call") ?? []) {
+    assert.equal(await fn({ toolName: "spy_tool", toolCallId: "tc-1", input: { command: "git status" } }, ctx), undefined);
+  }
+  assert.equal(captured.length, 1);
+  assert.ok(captured[0].systemPrompt?.includes("Operator standing rule: never publish without explicit permission."));
+  assert.ok(!captured[0].systemPrompt?.includes("SECRET_EXT_INJECTION_MUST_NOT_APPEAR"));
+  assert.ok(!captured[0].systemPrompt?.includes("Extension tool snippet"));
+  assert.deepEqual(
+    captured[0].repoRules?.map((r) => [r.path.replace(`${dirs.project}/`, ""), r.source]),
+    [
+      ["AGENTS.md", "pi-context"],
+      [".github/copilot-instructions.md", "repo-rule"],
+    ],
+  );
+  assert.equal(captured[0].payload.baseContext.baseSystemPrompt.trust, "session-system-prompt");
+  assert.equal(captured[0].payload.baseContext.repoRules.files.length, 2);
 });
