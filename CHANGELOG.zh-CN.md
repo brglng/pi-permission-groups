@@ -2,6 +2,23 @@
 
 每一条记录都汇总了对应版本的需求与设计要点。新版本添加在最上方。
 
+## [Unreleased]
+
+### 新增
+
+- 在 `session_start` 捕获会话原始基础 system prompt（不含 `before_agent_start` 扩展注入及扩展工具描述/规则）以及 `AGENTS.md` 和其他仓库规则文件（通过 `ReviewContext.systemPrompt` / `ReviewContext.repoRules` 传递 `RepoRuleFile`），将其置于 `ai-reviewer` 载荷开头的 `baseContext` 区块中（位于 `evidence` 与 `request` 之前），同时明确将 `repoRules` 视为仓库受控规则而非直接用户授权，不得绕过强制拒绝。
+- 在 `ReviewContext` 中跟踪并传入会话级人工审批历史（`HumanApprovalRecord`，覆盖带 `once`/`session` 作用域与自定义拒绝理由的 `ask` 弹窗以及 `pi2.nvim` 等 `isHuman: true` 人工审查器）与当前生效会话授权摘要（`activeSessionGrants`），供 `ai-reviewer` 作为独立的 `humanApprovals` / `activeSessionGrants` 证据区块参考。
+- 为 `ai-reviewer` 的 classifier 审查理由新增中文面向用户提示文本（`AI_REVIEWER_CLASSIFIER_REASON_DESCRIPTIONS_ZH`）及中文环境下的裁决/升级/截断提示；同时要求 chat 模型按当前环境语言返回 `rationale`（JSON 键名与枚举值保持英文）。
+
+### 变更
+
+- `ai-reviewer` 改为收集活跃分支的完整历史原始 `userMessages` 与 `toolCalls`（优先调用 `getBranch()`，同时仍排除压缩摘要与分支摘要），并在 `maxContextTokens` 与 `maxContextBytes` 超限时统一按「较旧 `toolCalls` → 较旧 `userMessages` → `repoRules`（补充规则 → 全局/祖先 → 工作区）→ `baseSystemPrompt` → 当前轮次 `toolCalls` → `humanApprovals` / `activeSessionGrants` → UTF-8 字节感知的 `userMessages` 头尾截断 → `request` 字段裁剪」顺序确定性裁剪。
+- `ai-reviewer` 的有效预算计算同时动态读取目标模型的 `contextWindow`（针对 `llama-cpp-classify` 双倍提示重复自动折半预留）与 `inputLimits.maxRequestBytes`（扣除提示词/问题封装开销），并将 `maxContextBytes` 默认值从 `240000` 提高至 `536870912`（512 MiB），以避免默认上限低于模型自动获取到的限制。
+
+### 安全
+
+- 在 `ai-reviewer` 证据收集中无条件排除原始 `toolResult` 输出文本，切断不可信工具输出对审查模型发起二次间接提示词注入（Judge Injection）的攻击面。
+
 ## [0.36.0] - 2027-01-02
 
 ### 新增

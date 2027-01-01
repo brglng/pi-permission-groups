@@ -66,7 +66,7 @@ export default function myExtension(_pi: ExtensionAPI) {
 
 - **初始注册：** 监听 `"pi-permission-groups:ready"`（会在首次 `session_start` 加载策略前触发一次），回调参数提供 `{ registerType, registerTypes, registerGroup, registerGroups, registerReviewer, registerReviewers, listReviewers, registerSlashCommand, registerSlashCommands, listSlashCommands, review, getActivePolicy, getEnforcement, getLiveEnforcement, isTypeEnforced }`。使用 `"pi-permission-groups:ready"` 可避免扩展加载顺序依赖。
 - **就绪后 / 延迟注册：** 在 `"pi-permission-groups:ready"` 触发后发射 `"pi-permission-groups:register"`，传入 `{ types?: PolicyTypeDefinition[], reviewers?: ReviewerDefinition[], slashCommands?: SlashCommandDefinition[], groups?: Record<string, PolicyGroupInput> }`；生效中的策略会自动重新加载（校验失败时自动回滚）。
-- **终结裁决事件广播：** 监听 `pi.events` 上的 `"pi-permission-groups:decision"`，可接收每次终结权限裁决的只读 `PermissionDecisionEvent` 载荷（`{ requestId, kind, cwd, decision: "allow" | "deny", source: "policy" | "session-grant" | "reviewer" | "ask" | "error", tool?, toolCallId?, path?, access?, host?, socketPath?, endpoint?, command?, selection?, reviewer?, reason?, matchedPolicy?, timestamp }`）。
+- **终结裁决事件广播：** 监听 `pi.events` 上的 `"pi-permission-groups:decision"`，可接收每次终结权限裁决的只读 `PermissionDecisionEvent` 载荷（`{ requestId, kind, cwd, decision: "allow" | "deny", source: "policy" | "session-grant" | "reviewer" | "ask" | "error", tool?, toolCallId?, path?, access?, host?, socketPath?, endpoint?, command?, selection?, reviewer?, approvalScope?, reason?, matchedPolicy?, timestamp }`）。
 
 ## 注册与调用审查器
 
@@ -93,7 +93,7 @@ registerReviewer({
 });
 ```
 
-- **`ReviewRequest` 与 `ReviewContext`：** 请求对象包含 `requestId`、`cwd`、可选 `matchedPolicy` 以及各类型字段（`tool`、`sandbox.filesystem`、`sandbox.network`、`sandbox.unixSockets`、`sandbox.unauthenticatedSocksProxy`、`userShell`、`custom`），其中沙箱请求在可用时附带 `toolCallId`、`command` 与 `toolInput`，且通过 `sandboxAccess` 发起的 `sandbox.filesystem`、`sandbox.unixSockets` 与 `sandbox.unauthenticatedSocksProxy` 请求会附带可选 `reason`。`ReviewContext` 提供 `cwd`、`signal`、`hasUI`、`mode`、`sessionId`、`sessionManager`、`model`、`modelRegistry` 以及 `ui`（`select`、`notify`、`setWidget`、`setStatus`）。
+- **`ReviewRequest` 与 `ReviewContext`：** 请求对象包含 `requestId`、`cwd`、可选 `matchedPolicy` 以及各类型字段（`tool`、`sandbox.filesystem`、`sandbox.network`、`sandbox.unixSockets`、`sandbox.unauthenticatedSocksProxy`、`userShell`、`custom`），其中沙箱请求在可用时附带 `toolCallId`、`command` 与 `toolInput`，且通过 `sandboxAccess` 发起的 `sandbox.filesystem`、`sandbox.unixSockets` 与 `sandbox.unauthenticatedSocksProxy` 请求会附带可选 `reason`。`ReviewContext` 提供 `cwd`、`signal`、`hasUI`、`mode`、`sessionId`、`sessionManager`、`model`、`modelRegistry`、可选 `systemPrompt`（在 `session_start` 捕获的原始基础 system prompt，不含扩展注入内容）、可选 `repoRules`（`readonly RepoRuleFile[]`，包含 `AGENTS.md` 及其他仓库规则文件）、可选 `humanApprovals`（`readonly HumanApprovalRecord[]`，仅包含来自 `ask` 弹窗和 `isHuman: true` 人工审查器的审批历史）、可选 `activeSessionGrants`（`readonly string[]`）以及 `ui`（`select`、`notify`、`setWidget`、`setStatus`）。
 - **`isHuman`（必填布尔值）：** 声明该审查器是否为人工审查器（`true`）或非人工审查器（`false`）。内置 `pi2.nvim` 标记为 `isHuman: true`，内置 `ai-reviewer` 标记为 `isHuman: false`。在项目放宽比较中，包含任意非人工审查器的链始终视为比仅包含人工审查器的链更宽松；当两条链都仅包含人工审查器或都包含非人工审查器时，仍按原有规则要求审查器完全相同且顺序一致，并通过 `compareConfigStrictness` 校验。
 - **配置严格度比较（`compareConfigStrictness`）：**
   - 返回 `"stricter" | "equal" | "looser" | "incomparable"`，描述第一份配置相对于第二份基线配置（`baseline`）的严格度。`"looser"` 与 `"incomparable"` 按故障关闭视为放宽，`"stricter"` 与 `"equal"` 视为未放宽。

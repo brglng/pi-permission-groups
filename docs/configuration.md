@@ -342,8 +342,8 @@ The built-in `"review"` chain (`default.review`) contains only `{ "pi2.nvim": {}
 | `thinkingLevel` | `"off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` | `"low"` | Must be one of the listed values | Reasoning / thinking level for chat models. |
 | `timeoutMs` | `integer` | `300000` | `1`–`2147483647` | Overall review deadline in milliseconds (default 5 minutes). |
 | `maxTokens` | `integer` | `1024` | `>= 1` | Maximum output tokens for chat models. |
-| `maxContextTokens` | `integer` | `500000` | `>= 1` | Token budget for untrusted evidence payload (clamped to the model's context window; deterministically prunes `relevantResults` → `toolCalls` → `userMessages` → oversized `request` fields). |
-| `maxContextBytes` | `integer` | `240000` | `>= 1` | UTF-8 byte budget for the evidence payload (uses the same deterministic pruning stages). |
+| `maxContextTokens` | `integer` | `500000` | `>= 1` | Token budget for reviewer evidence payload (automatically clamped to the model's `contextWindow`, including prompt-repetition headroom for `llama-cpp-classify`; deterministically prunes earlier `toolCalls` → earlier `userMessages` → `repoRules` (supplemental → global/ancestor → workspace) → `baseSystemPrompt` → current-turn `toolCalls` → `humanApprovals` / `activeSessionGrants` → truncated `userMessages` → oversized `request` fields). Raw `toolResult` output text is always excluded. |
+| `maxContextBytes` | `integer` | `536870912` | `>= 1` | UTF-8 byte budget for the evidence payload (automatically clamped to the model's `inputLimits.maxRequestBytes` when available, and pruned using the same deterministic stages as `maxContextTokens`). |
 | `retries` | `integer` | `10` | `>= 0` | Retry count for retryable transient / format errors within `timeoutMs`. |
 | `retryDelayMs` | `integer` | `1000` | `0`–`2147483647` | Base delay in milliseconds between retries. |
 | `failureMode` | `"deny" \| "defer"` | `"deny"` | Must be `"deny"` or `"defer"` | Outcome when the reviewer is unavailable or fails after retries. |
