@@ -6,7 +6,7 @@ import { delimiter, isAbsolute, join, resolve } from "node:path";
 import * as runtime from "@brglng/sandbox-runtime";
 import type { SandboxRuntimeConfig } from "@brglng/sandbox-runtime";
 import { getShellConfig, type BashOperations } from "@earendil-works/pi-coding-agent";
-import { PolicyConfigurationError, socksListenerEndpoint, type Policy, type SandboxPolicy, type SessionRules } from "./policy.ts";
+import { isSocksListenerEndpoint, PolicyConfigurationError, socksListenerEndpoint, type Policy, type SandboxPolicy, type SessionRules } from "./policy.ts";
 import { filesystemPaths, filesystemPattern, isSandboxGlob, isWithin, literalFilesystemPath, sandboxFilesystemPattern } from "./sandbox-policy.ts";
 
 const { createSandboxManager, FilesystemConfigSchema, getDefaultWritePaths, NetworkConfigSchema } = runtime;
@@ -275,13 +275,45 @@ export function sandboxNetworkFilter(policy: SandboxPolicy, ask: (host: string, 
 
 type RecheckSocksListener = () => boolean | Promise<boolean>;
 type AuthorizeSocksListener = (endpoint: string, signal: AbortSignal) => Promise<RecheckSocksListener | undefined>;
+export type UnixSocketGrant = { kind: "literal"; path: string } | { kind: "all" };
 
 export function buildSandboxNetwork(policy: SandboxPolicy, platform = process.platform,
-  socksListener?: { port: () => number | undefined; authorize?: AuthorizeSocksListener }): SandboxRuntimeConfig["network"] {
+  socksListener?: { port: () => number | undefined; authorize?: AuthorizeSocksListener },
+  unixSocketGrants?: readonly UnixSocketGrant[]): SandboxRuntimeConfig["network"] {
   // Only the optional shipped endpoint rules depend on this capability.
   // Explicit socket grants are still validated and rejected if unsupported.
   const optionalEnvironment = platform === "darwin" && "allowUnixSocketPaths" in NetworkConfigSchema.shape ? process.env : undefined;
-  const { subtree: allowUnixSockets, literal: allowUnixSocketPaths, allowAll: allowAllUnixSockets } = policy.unixSocketPaths(optionalEnvironment);
+  const { subtree: allowUnixSockets, literal: policyUnixSocketPaths, allowAll: policyAllowAllUnixSockets } = policy.unixSocketPaths(optionalEnvironment);
+  let allowAllUnixSockets = policyAllowAllUnixSockets;
+  const allowUnixSocketPaths = [...policyUnixSocketPaths];
+  for (const grant of unixSocketGrants ?? []) {
+    if (grant.kind === "literal") {
+      if (platform !== "darwin") {
+        throw new Error("Unix socket path grants are only supported on macOS.");
+      }
+      if (!isAbsolute(grant.path) || grant.path === "/" || filesystemPattern(grant.path) !== grant.path || grant.path.endsWith("/**")) {
+        throw new Error(`Invalid sandbox Unix socket grant path: ${JSON.stringify(grant.path)}.`);
+      }
+      if (policy.unixSocket(grant.path, undefined, { includeEnvOptional: true }) === "deny") {
+        throw new Error(`Sandbox policy denied Unix socket grant for ${JSON.stringify(grant.path)}.`);
+      }
+      if (!allowAllUnixSockets && !allowUnixSocketPaths.includes(grant.path)) {
+        allowUnixSocketPaths.push(grant.path);
+      }
+    } else if (grant.kind === "all") {
+      if (platform === "darwin") {
+        throw new Error("Wildcard Unix socket grants are not supported on macOS; specify an exact socket path.");
+      }
+      if (platform !== "linux" && platform !== "android") {
+        throw new Error("Unix socket grants are not supported on this platform.");
+      }
+      const wildcard = policy.unixSocketWildcardDecision();
+      if (wildcard.action === "deny" || wildcard.blockedByDeny) {
+        throw new Error("Sandbox policy denies Unix socket access; cannot grant allowAllUnixSockets.");
+      }
+      allowAllUnixSockets = true;
+    }
+  }
   if (platform !== "darwin" && !allowAllUnixSockets && (allowUnixSockets.length || allowUnixSocketPaths.length)) {
     throw new Error("Unix socket path grants are only supported on macOS.");
   }
@@ -486,10 +518,51 @@ export function isolatedSandboxCommand(command: string, env: NodeJS.ProcessEnv |
   };
 }
 
-export type SandboxFilesystemDiagnostic = Readonly<{ path: string } & (
-  { quality: "kernel-denial"; access: "read" | "write" } |
-  { quality: "possible-blocked-write"; access: "write" })>;
-type InvocationDiagnostics = { availability: "enabled" | "unavailable"; finish(): Promise<unknown>; cancel(): void };
+export type SandboxDiagnosticPrecision = "exact" | "fuzzy" | "none";
+export type SandboxDiagnosticCapabilities = Readonly<{
+  filesystem: SandboxDiagnosticPrecision;
+  unixSockets: SandboxDiagnosticPrecision;
+  unauthenticatedSocksProxy: SandboxDiagnosticPrecision;
+}>;
+export type SandboxFilesystemDiagnostic = Readonly<{ resource: "filesystem"; path: string } & (
+  { access: "read" | "write"; quality: "kernel-denial" } |
+  { access: "write"; quality: "possible-blocked-write" }
+)>;
+export type SandboxUnixSocketDiagnostic = Readonly<
+  { resource: "unixSockets"; path: string; access: "connect" | "bind"; quality: "kernel-denial" } |
+  { resource: "unixSockets"; quality: "possible-blocked-unix-socket" }
+>;
+export type SandboxUnauthenticatedSocksDiagnostic = Readonly<
+  { resource: "unauthenticatedSocksProxy"; endpoint: string; quality: "proxy-denial"; destinationHost?: string; destinationPort?: number } |
+  { resource: "unauthenticatedSocksProxy"; quality: "possible-blocked-unauthenticated-socks" }
+>;
+export type SandboxDiagnostic = SandboxFilesystemDiagnostic | SandboxUnixSocketDiagnostic | SandboxUnauthenticatedSocksDiagnostic;
+export type SandboxDiagnosticReport = Readonly<{
+  diagnostics: readonly SandboxDiagnostic[];
+  capabilities: SandboxDiagnosticCapabilities;
+}>;
+
+export const unavailableSandboxDiagnosticCapabilities: SandboxDiagnosticCapabilities = Object.freeze({
+  filesystem: "none",
+  unixSockets: "none",
+  unauthenticatedSocksProxy: "none",
+});
+
+function isDiagnosticPrecision(value: unknown): value is SandboxDiagnosticPrecision {
+  return value === "exact" || value === "fuzzy" || value === "none";
+}
+
+function normalizeDiagnosticCapabilities(raw: unknown): SandboxDiagnosticCapabilities {
+  if (typeof raw !== "object" || raw === null) return unavailableSandboxDiagnosticCapabilities;
+  const candidate = raw as Partial<Record<keyof SandboxDiagnosticCapabilities, unknown>>;
+  return Object.freeze({
+    filesystem: isDiagnosticPrecision(candidate.filesystem) ? candidate.filesystem : "none",
+    unixSockets: isDiagnosticPrecision(candidate.unixSockets) ? candidate.unixSockets : "none",
+    unauthenticatedSocksProxy: isDiagnosticPrecision(candidate.unauthenticatedSocksProxy) ? candidate.unauthenticatedSocksProxy : "none",
+  });
+}
+
+type InvocationDiagnostics = { availability: "enabled" | "unavailable"; capabilities?: unknown; finish(): Promise<unknown>; cancel(): void };
 type LinuxReport = { fd: 4; helperFd: 5; attach(stream: Readable): void; writeHelper(stream: Writable): void };
 type SandboxInvocation = { command: string; diagnostics?: InvocationDiagnostics; linuxReport?: LinuxReport };
 type SandboxWrapper = Pick<ReturnType<typeof createSandboxManager>, "wrapWithSandbox"> & {
@@ -509,9 +582,15 @@ function isLinuxReport(report: unknown): report is LinuxReport {
     "attach" in report && typeof report.attach === "function" && "writeHelper" in report && typeof report.writeHelper === "function";
 }
 
+function defaultDiagnosticsCapability(): boolean {
+  return runtime.supportsInvocationFilesystemDiagnostics === true ||
+    runtime.supportsInvocationUnixSocketDiagnostics === true ||
+    runtime.supportsInvocationUnauthenticatedSocksDiagnostics === true;
+}
+
 export async function wrapSandboxCommand(manager: SandboxWrapper,
   command: string, shell: string, config: Partial<SandboxRuntimeConfig> | undefined, active: AbortSignal,
-  { collectDiagnostics, platform, linuxFilesystemOnly, capability = runtime.supportsInvocationFilesystemDiagnostics }:
+  { collectDiagnostics, platform, linuxFilesystemOnly, capability = defaultDiagnosticsCapability() }:
     { collectDiagnostics: boolean; platform: NodeJS.Platform; linuxFilesystemOnly?: Filesystem; capability?: unknown }): Promise<SandboxInvocation> {
   const wrap: unknown = collectDiagnostics && (platform === "darwin" || platform === "linux") && capability === true
     ? (linuxFilesystemOnly ? manager.wrapWithFilesystemOnlyDiagnostics : manager.wrapWithSandboxDiagnostics) : undefined;
@@ -522,10 +601,13 @@ export async function wrapSandboxCommand(manager: SandboxWrapper,
     const report = invocation?.linuxReport;
     const linux = platform === "linux";
     const linuxReport = linux && isLinuxReport(report) ? report : undefined;
+    const caps = diagnostics?.capabilities !== undefined ? normalizeDiagnosticCapabilities(diagnostics.capabilities) : undefined;
+    const linuxNeedsPipe = linux && diagnostics?.availability === "enabled" &&
+      (caps === undefined || caps.filesystem !== "none" || caps.unixSockets !== "none");
     if (typeof invocation?.command !== "string" || !invocation.command || invocation.command === command ||
         !isInvocationDiagnostics(diagnostics) ||
-        (linux && diagnostics.availability === "enabled" ? !linuxReport : report !== undefined)) {
-      cancelFilesystemDiagnostics(diagnostics);
+        (linuxNeedsPipe ? !linuxReport : report !== undefined)) {
+      cancelSandboxDiagnostics(diagnostics);
       throw new SandboxBackendError(`OS sandbox unavailable: invalid ${linux ? "Linux" : "macOS"} diagnostics wrapper.`);
     }
     return { command: invocation.command, diagnostics, ...(linuxReport ? { linuxReport } : {}) };
@@ -544,55 +626,116 @@ function isInvocationDiagnostics(diagnostics: Partial<InvocationDiagnostics> | u
     typeof diagnostics.finish === "function" && typeof diagnostics.cancel === "function";
 }
 
-function cancelFilesystemDiagnostics(diagnostics: Partial<InvocationDiagnostics> | undefined) {
+function cancelSandboxDiagnostics(diagnostics: Partial<InvocationDiagnostics> | undefined) {
   try { diagnostics?.cancel?.(); } catch { /* Diagnostics must not change the command result. */ }
 }
 
-export async function finishFilesystemDiagnostics(diagnostics: InvocationDiagnostics | undefined, signal: AbortSignal,
-  quality: SandboxFilesystemDiagnostic["quality"], reportComplete?: () => boolean): Promise<readonly SandboxFilesystemDiagnostic[]> {
+const diagnosticControlCharPattern = /[\u0000-\u001f\u007f-\u009f\ufffd]/u;
+
+function isValidDiagnosticPath(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 4096 && value.startsWith("/") && !diagnosticControlCharPattern.test(value);
+}
+
+export async function finishSandboxDiagnostics(diagnostics: InvocationDiagnostics | undefined, signal: AbortSignal,
+  filesystemQuality: SandboxFilesystemDiagnostic["quality"], reportComplete?: () => boolean): Promise<SandboxDiagnosticReport> {
   let timer: NodeJS.Timeout | undefined;
   let abort: (() => void) | undefined;
   try {
-    if (signal.aborted || diagnostics?.availability !== "enabled" || typeof diagnostics.finish !== "function") return [];
+    if (signal.aborted || diagnostics?.availability !== "enabled" || typeof diagnostics.finish !== "function") {
+      return { diagnostics: [], capabilities: unavailableSandboxDiagnosticCapabilities };
+    }
+    const capabilities = normalizeDiagnosticCapabilities(diagnostics.capabilities);
     const deadline = new Promise<undefined>((resolve) => {
       abort = () => resolve(undefined);
       timer = setTimeout(abort, 500);
       signal.addEventListener("abort", abort, { once: true });
     });
     const records = await Promise.race([diagnostics.finish(), deadline]);
-    if (signal.aborted || !Array.isArray(records) || (reportComplete && !reportComplete())) return [];
-    const accepted: SandboxFilesystemDiagnostic[] = [];
-    let bytes = 0;
+    if (signal.aborted || !Array.isArray(records) || (reportComplete && !reportComplete())) {
+      return { diagnostics: [], capabilities };
+    }
     const candidates = records.slice(0, 64);
-    if (quality === "possible-blocked-write") {
+    const fsAccepted: SandboxFilesystemDiagnostic[] = [];
+    const unixAccepted: SandboxUnixSocketDiagnostic[] = [];
+    const socksAccepted: SandboxUnauthenticatedSocksDiagnostic[] = [];
+    let fsBytes = 0;
+    let unixBytes = 0;
+    let socksBytes = 0;
+
+    const fsCandidates = candidates.filter((record) =>
+      typeof record === "object" && record !== null &&
+      (!("resource" in record) || record.resource === "filesystem"));
+    if (filesystemQuality === "possible-blocked-write") {
       // Linux program startup can touch many process and device paths. Keep those
       // hints, but let ordinary file paths use the limited display budget first.
       const virtualPath = (record: unknown) => typeof record === "object" && record !== null &&
         "path" in record && typeof record.path === "string" && /^\/(?:proc|dev)(?:\/|$)/.test(record.path);
-      candidates.sort((a, b) => Number(virtualPath(a)) - Number(virtualPath(b)));
+      fsCandidates.sort((a, b) => Number(virtualPath(a)) - Number(virtualPath(b)));
     }
-    for (const record of candidates) {
-      if (accepted.length === 8) break;
-      if (record?.quality !== quality || (record.access !== "write" && (quality !== "kernel-denial" || record.access !== "read")) ||
-          typeof record.path !== "string" || record.path.length > 4096 || !record.path.startsWith("/") ||
-          /[\u0000-\u001f\u007f-\u009f\ufffd]/u.test(record.path)) continue;
+    for (const record of fsCandidates) {
+      if (fsAccepted.length === 8) break;
+      if (record?.quality !== filesystemQuality || (record.access !== "write" && (filesystemQuality !== "kernel-denial" || record.access !== "read")) ||
+          !isValidDiagnosticPath(record.path)) continue;
       const size = Buffer.byteLength(record.path);
-      if (bytes + size > 4096 || accepted.some(({ path, access }) => path === record.path && access === record.access)) continue;
-      bytes += size;
-      if (quality === "possible-blocked-write") accepted.push({ path: record.path, access: "write", quality });
-      else accepted.push({ path: record.path, access: record.access, quality });
+      if (fsBytes + size > 4096 || fsAccepted.some(({ path, access }) => path === record.path && access === record.access)) continue;
+      fsBytes += size;
+      if (filesystemQuality === "possible-blocked-write") fsAccepted.push({ resource: "filesystem", path: record.path, access: "write", quality: filesystemQuality });
+      else fsAccepted.push({ resource: "filesystem", path: record.path, access: record.access, quality: filesystemQuality });
     }
-    return accepted;
-  } catch { return []; }
+
+    for (const record of candidates) {
+      if (typeof record !== "object" || record === null) continue;
+      if (record.resource === "unixSockets") {
+        if (unixAccepted.length === 8) continue;
+        if (record.quality === "kernel-denial") {
+          if ((record.access !== "connect" && record.access !== "bind") || !isValidDiagnosticPath(record.path)) continue;
+          const size = Buffer.byteLength(record.path);
+          if (unixBytes + size > 4096 || unixAccepted.some((entry) => entry.quality === "kernel-denial" && entry.path === record.path && entry.access === record.access)) continue;
+          unixBytes += size;
+          unixAccepted.push({ resource: "unixSockets", path: record.path, access: record.access, quality: "kernel-denial" });
+        } else if (record.quality === "possible-blocked-unix-socket") {
+          if (unixAccepted.some((entry) => entry.quality === "possible-blocked-unix-socket")) continue;
+          unixAccepted.push({ resource: "unixSockets", quality: "possible-blocked-unix-socket" });
+        }
+      } else if (record.resource === "unauthenticatedSocksProxy") {
+        if (socksAccepted.length === 8) continue;
+        if (record.quality === "proxy-denial") {
+          if (typeof record.endpoint !== "string" || record.endpoint.length > 256 || !isSocksListenerEndpoint(record.endpoint)) continue;
+          const destinationHost = typeof record.destinationHost === "string" && record.destinationHost.length > 0 &&
+            record.destinationHost.length <= 255 && !/[\u0000-\u001f\u007f-\u009f\ufffd\s]/u.test(record.destinationHost)
+            ? record.destinationHost : undefined;
+          const destinationPort = typeof record.destinationPort === "number" && Number.isInteger(record.destinationPort) &&
+            record.destinationPort >= 1 && record.destinationPort <= 65535
+            ? record.destinationPort : undefined;
+          const size = Buffer.byteLength(record.endpoint) + (destinationHost ? Buffer.byteLength(destinationHost) : 0);
+          if (socksBytes + size > 4096 || socksAccepted.some((entry) =>
+            entry.quality === "proxy-denial" && entry.endpoint === record.endpoint &&
+            entry.destinationHost === destinationHost && entry.destinationPort === destinationPort)) continue;
+          socksBytes += size;
+          socksAccepted.push({
+            resource: "unauthenticatedSocksProxy",
+            endpoint: record.endpoint,
+            quality: "proxy-denial",
+            ...(destinationHost ? { destinationHost } : {}),
+            ...(destinationPort !== undefined ? { destinationPort } : {}),
+          });
+        } else if (record.quality === "possible-blocked-unauthenticated-socks") {
+          if (socksAccepted.some((entry) => entry.quality === "possible-blocked-unauthenticated-socks")) continue;
+          socksAccepted.push({ resource: "unauthenticatedSocksProxy", quality: "possible-blocked-unauthenticated-socks" });
+        }
+      }
+    }
+    return { diagnostics: [...fsAccepted, ...unixAccepted, ...socksAccepted], capabilities };
+  } catch { return { diagnostics: [], capabilities: unavailableSandboxDiagnosticCapabilities }; }
   finally {
     if (timer) clearTimeout(timer);
     if (abort) signal.removeEventListener("abort", abort);
   }
 }
 
-export function drainFilesystemDiagnostics(diagnostics: InvocationDiagnostics | undefined, signal: AbortSignal, cleanup: () => Promise<void>,
-  quality: SandboxFilesystemDiagnostic["quality"], reportComplete?: () => boolean) {
-  return finishFilesystemDiagnostics(diagnostics, signal, quality, reportComplete).finally(cleanup);
+export function drainSandboxDiagnostics(diagnostics: InvocationDiagnostics | undefined, signal: AbortSignal, cleanup: () => Promise<void>,
+  filesystemQuality: SandboxFilesystemDiagnostic["quality"], reportComplete?: () => boolean): Promise<SandboxDiagnosticReport> {
+  return finishSandboxDiagnostics(diagnostics, signal, filesystemQuality, reportComplete).finally(cleanup);
 }
 
 export function requireExactMacOSFilesystem() {
@@ -633,7 +776,7 @@ export class SandboxExecutorError extends Error {
   override name = "SandboxExecutorError";
 
   constructor(error: unknown, backendPrerequisite = false) {
-    const note = backendPrerequisite || error instanceof SandboxBackendError ? "\n\nChanging filesystemAccess cannot fix this sandbox backend failure." : "";
+    const note = backendPrerequisite || error instanceof SandboxBackendError ? "\n\nChanging sandboxAccess cannot fix this sandbox backend failure." : "";
     super(`Sandbox executor failed: ${sandboxFailureDiagnostic(error)}${note}`, { cause: error });
   }
 }
@@ -641,12 +784,12 @@ export class SandboxExecutorError extends Error {
 export function sandboxedBash(policy: SandboxPolicy, grants: FilesystemGrant[],
   askDomain: (host: string, signal: AbortSignal) => Promise<boolean>, sessionSignal: AbortSignal,
   shellPath?: string, platform = process.platform,
-  { filesystem: enforceFilesystem, network: enforceNetwork, beforeLaunch, authorizeSocksListener, onStderr, onStdin,
-    onWrapperSpawn, onCleanup, isolatedCommandEnvironment, compiledFilesystem, onFilesystemDiagnostics, processDiagnostics, reportExecutorErrors }:
-    { filesystem: boolean; network: boolean; beforeLaunch?: (cwd: string) => Promise<void>; authorizeSocksListener?: AuthorizeSocksListener;
+  { filesystem: enforceFilesystem, network: enforceNetwork, unixSocketGrants, beforeLaunch, authorizeSocksListener, onStderr, onStdin,
+    onWrapperSpawn, onCleanup, isolatedCommandEnvironment, compiledFilesystem, onSandboxDiagnostics, processDiagnostics, reportExecutorErrors }:
+    { filesystem: boolean; network: boolean; unixSocketGrants?: readonly UnixSocketGrant[]; beforeLaunch?: (cwd: string) => Promise<void>; authorizeSocksListener?: AuthorizeSocksListener;
       onStderr?: (data: Buffer) => void; onStdin?: (stdin: Writable) => void;
       onWrapperSpawn?: () => void; onCleanup?: () => void; isolatedCommandEnvironment?: boolean;
-      compiledFilesystem?: ExactMacOSFilesystem; onFilesystemDiagnostics?: (report: Promise<readonly SandboxFilesystemDiagnostic[]>) => void;
+      compiledFilesystem?: ExactMacOSFilesystem; onSandboxDiagnostics?: (report: Promise<SandboxDiagnosticReport>) => void;
       processDiagnostics?: SandboxProcessStatus; reportExecutorErrors?: boolean } = { filesystem: true, network: true }): BashOperations {
   return {
     async exec(command, cwd, { onData, signal, timeout, env }) {
@@ -664,7 +807,7 @@ export function sandboxedBash(policy: SandboxPolicy, grants: FilesystemGrant[],
       let cleanupDeferred = false;
       let closeDiagnosticPipes: (() => void) | undefined;
       const cleanup = async () => {
-        cancelFilesystemDiagnostics(diagnostics);
+        cancelSandboxDiagnostics(diagnostics);
         closeDiagnosticPipes?.();
         controller.abort();
         if (timer) clearTimeout(timer);
@@ -708,13 +851,13 @@ export function sandboxedBash(policy: SandboxPolicy, grants: FilesystemGrant[],
           const network = buildSandboxNetwork(policy, platform, {
             port: () => active.aborted ? undefined : socksPort,
             authorize: authorizeSocksListener && ((endpoint, request) => authorizeSocksListener(endpoint, AbortSignal.any([active, request]))),
-          });
+          }, unixSocketGrants);
           await manager.initialize({ network, filesystem }, sandboxNetworkFilter(policy, askDomain, active));
           socksPort = manager.getSocksProxyPort?.();
         }
         const { command: wrapped, diagnostics: collected, linuxReport } = await wrapSandboxCommand(
           manager, confined.command, shell, enforceNetwork ? undefined : { filesystem }, active, {
-            collectDiagnostics: enforceFilesystem && onFilesystemDiagnostics !== undefined, platform,
+            collectDiagnostics: (enforceFilesystem || enforceNetwork) && onSandboxDiagnostics !== undefined, platform,
             linuxFilesystemOnly: linuxFilesystemOnly ? filesystem : undefined,
           });
         diagnostics = collected;
@@ -730,17 +873,21 @@ export function sandboxedBash(policy: SandboxPolicy, grants: FilesystemGrant[],
         try {
           const { exitCode, diagnosticPipes } = await runWrapped(wrapperShell, workloadData ? `exec ${wrapped}` : wrapped, cwd, launcherEnv,
             onData, onStderr ?? onData, active, onStdin, onWrapperSpawn, workloadData,
-            linuxReport && { report: linuxReport, discard: () => cancelFilesystemDiagnostics(diagnostics) }, processDiagnostics);
+            linuxReport && { report: linuxReport, discard: () => cancelSandboxDiagnostics(diagnostics) }, processDiagnostics);
           closeDiagnosticPipes = diagnosticPipes?.close;
-          if (diagnostics && onFilesystemDiagnostics) {
-            // Time spent draining logs after process exit is not command runtime.
-            if (timer) clearTimeout(timer);
-            const report = drainFilesystemDiagnostics(linux && !diagnosticPipes ? undefined : diagnostics, active, cleanup,
-              linux ? "possible-blocked-write" : "kernel-denial", diagnosticPipes?.complete);
-            cleanupDeferred = true;
-            // Stock may fail to produce a result independently of diagnostics.
-            void report.catch(() => {});
-            onFilesystemDiagnostics(report);
+          if (onSandboxDiagnostics) {
+            if (diagnostics) {
+              // Time spent draining logs after process exit is not command runtime.
+              if (timer) clearTimeout(timer);
+              const report = drainSandboxDiagnostics(linux && linuxReport && !diagnosticPipes ? undefined : diagnostics, active, cleanup,
+                linux ? "possible-blocked-write" : "kernel-denial", diagnosticPipes?.complete);
+              cleanupDeferred = true;
+              // Stock may fail to produce a result independently of diagnostics.
+              void report.catch(() => {});
+              onSandboxDiagnostics(report);
+            } else {
+              onSandboxDiagnostics(Promise.resolve({ diagnostics: [], capabilities: unavailableSandboxDiagnosticCapabilities }));
+            }
           }
           return { exitCode };
         } finally { workloadData?.fill(0); }

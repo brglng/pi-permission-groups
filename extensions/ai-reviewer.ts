@@ -789,10 +789,31 @@ function collectObjectRefs(obj: Record<string, unknown>, cwd: string, refs: Set<
       }
     }
   }
-  if (Array.isArray(obj.filesystemAccess)) {
-    for (const entry of obj.filesystemAccess) {
-      if (entry && typeof entry === "object" && typeof (entry as Record<string, unknown>).path === "string") {
-        addNormalizedPathRef((entry as Record<string, unknown>).path as string, cwd, refs);
+  if (obj.sandboxAccess && typeof obj.sandboxAccess === "object" && !Array.isArray(obj.sandboxAccess)) {
+    const access = obj.sandboxAccess as Record<string, unknown>;
+    if (Array.isArray(access.filesystem)) {
+      for (const entry of access.filesystem) {
+        if (entry && typeof entry === "object" && typeof (entry as Record<string, unknown>).path === "string") {
+          addNormalizedPathRef((entry as Record<string, unknown>).path as string, cwd, refs);
+        }
+      }
+    }
+    if (Array.isArray(access.unixSockets)) {
+      for (const entry of access.unixSockets) {
+        if (entry && typeof entry === "object" && typeof (entry as Record<string, unknown>).path === "string") {
+          addNormalizedPathRef((entry as Record<string, unknown>).path as string, cwd, refs);
+        }
+      }
+    }
+    if (Array.isArray(access.unauthenticatedSocksProxy)) {
+      for (const entry of access.unauthenticatedSocksProxy) {
+        if (entry && typeof entry === "object" && typeof (entry as Record<string, unknown>).endpoint === "string") {
+          const trimmed = ((entry as Record<string, unknown>).endpoint as string).trim();
+          if (trimmed.length >= 2) {
+            refs.add(trimmed.toLowerCase());
+            addUrlHostRef(trimmed, refs);
+          }
+        }
       }
     }
   }
@@ -2650,7 +2671,7 @@ export function createAiReviewer(
         errorDetail?: string,
       ): ReviewOutcome => {
         const durationMs = now() - started;
-        const rationale = `Model reviewer unavailable (${errorClass}).`;
+        const rationale = `AI reviewer unavailable (${errorClass}).`;
         const outcomeKind = config.failureMode === "defer" ? "fallback" : "error";
         const finishPayload = {
           outcome: outcomeKind,

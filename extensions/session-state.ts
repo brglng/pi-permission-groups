@@ -6,7 +6,7 @@ import { isRecord, isSessionRules, isSocksListenerEndpoint, supportsArgumentSele
 import { ancestorDistance, domainHost, filesystemPaths, isWithin, nativeFilesystemPaths } from "./sandbox-policy.ts";
 
 export type ToolGrant = { tool: string; subject: string | null; cwd?: string; glob?: "*" | "**" };
-export type SessionGrant = { kind: "tool"; key: ToolGrant } | { kind: "filesystem" | "network" | "socksListener"; key: string };
+export type SessionGrant = { kind: "tool"; key: ToolGrant } | { kind: "filesystem" | "network" | "socksListener" | "unixSocket"; key: string };
 export type Enforcement = { tool: boolean; filesystem: boolean; network: boolean; userShell?: boolean; custom?: Record<string, boolean> };
 export type SessionState = { enforcement: Enforcement; epoch: string; version: string; rules: SessionRules; grants: SessionGrant[];
   canonicalAuthority?: string; canonicalAdmissionClosed?: true; approvalUnavailable?: true };
@@ -295,13 +295,23 @@ export function permissionCommandCompletions(
 }
 export type FilesystemApprovalScope = { kind: "filesystem"; tool: string; path: string; selection: string; policy: string;
   fffAccess?: "explicit" | "index" };
+export type UnixSocketApprovalScope = { kind: "unixSocket"; tool: string; path: string; selection: string; policy: string };
 export type SocksListenerApprovalScope = { kind: "socksListener"; endpoint: string; tool: string; policy: string; selection: string; rules: string };
-export type ApprovalScope = { kind: "tool"; path?: string } | FilesystemApprovalScope | { kind: "network" } | { kind: "userShell" } | SocksListenerApprovalScope;
+export type ApprovalScope = { kind: "tool"; path?: string } | FilesystemApprovalScope | UnixSocketApprovalScope | { kind: "network" } | { kind: "userShell" } | SocksListenerApprovalScope;
 
 export function socksListenerGrantKey(scope: SocksListenerApprovalScope, cwd: string): string {
   // The selected rule chain includes any exact port constraints. Runtime port
   // numbers are not part of the key when the selected rules are port-agnostic.
   return createHash("sha256").update(JSON.stringify([scope.policy, cwd, scope.tool, scope.selection, scope.rules])).digest("hex");
+}
+
+export function unixSocketGrantKey(scope: UnixSocketApprovalScope, cwd: string): string {
+  return createHash("sha256").update(JSON.stringify([scope.policy, cwd, scope.tool, scope.selection, scope.path])).digest("hex");
+}
+
+export function matchesUnixSocketGrant(grants: readonly SessionGrant[], scope: UnixSocketApprovalScope, cwd: string): boolean {
+  const key = unixSocketGrantKey(scope, cwd);
+  return grants.some((entry) => entry.kind === "unixSocket" && entry.key === key);
 }
 
 export function filesystemGrantKey(scope: FilesystemApprovalScope, cwd: string, kind: "read" | "write", paths: string[], directory?: boolean | "*" | "**"): string {
@@ -402,8 +412,9 @@ export function isApprovalScope(value: unknown): value is ApprovalScope {
       (value.fffAccess === undefined || isFffAccess(value.fffAccess));
     case "network": return true;
     case "userShell": return true;
-    case "socksListener": return isSocksListenerEndpoint(value.endpoint) && pathText(value.tool) && policyDigest(value.policy) &&
-      selectionKey(value.selection) && pathText(value.rules);
+    case "socksListener": return (isSocksListenerEndpoint(value.endpoint) || value.endpoint === "${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}" || value.endpoint === "127.0.0.1:*") &&
+      pathText(value.tool) && policyDigest(value.policy) && selectionKey(value.selection) && pathText(value.rules);
+    case "unixSocket": return (value.path === "*" || absolutePath(value.path)) && pathText(value.tool) && selectionKey(value.selection) && policyDigest(value.policy);
     default: return false;
   }
 }
@@ -414,6 +425,7 @@ function isSessionGrant(value: unknown): value is SessionGrant {
   switch (value.kind) {
     case "network": return typeof key === "string" && domainHost(key) === key;
     case "socksListener": return policyDigest(key);
+    case "unixSocket": return policyDigest(key);
     case "filesystem": {
       if (typeof key !== "string") return false;
       try {
