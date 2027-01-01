@@ -210,8 +210,10 @@ type SocksListenerDecision = { action: "allow" | "deny" } | { action: string; ru
 export type SandboxPolicy = {
   selection: string;
   unixSocketPaths(optionalEnvironment?: NodeJS.ProcessEnv): { literal: string[]; subtree: string[]; allowAll: boolean };
-  unixSocket(socketPath: string, defaultAction?: string): string;
+  unixSocket(socketPath: string, defaultAction?: string, options?: { includeEnvOptional?: boolean }): string;
+  unixSocketWildcardDecision(defaultAction?: string): { action: string; blockedByDeny: boolean; hasApprovableRule: boolean };
   unauthenticatedSocksEndpointDecision(includeShipped?: boolean, defaultAction?: string): ((endpoint: string) => SocksListenerDecision) | undefined;
+  unauthenticatedSocksManagedDecision(defaultAction?: string): { action: string; rules?: string; portSpecific: boolean; hasApprovableRule: boolean };
   domain(host: string): string;
   path(paths: string[], native?: boolean, access?: "read" | "write"): string;
   literalPath(paths: string[], native?: boolean, access?: "read" | "write"): string;
@@ -2922,7 +2924,9 @@ type InternalSandboxPolicy = SandboxPolicy & {
   _domainDecision(host: string): { action: string; fromSession: boolean; source?: RuleSource; delegatedVia?: readonly RuleSource[] };
   _pathDecision(subjects: string[], native: boolean, access: "read" | "write", literalOnly?: boolean): { action: string; fromSession: boolean; source?: RuleSource; delegatedVia?: readonly RuleSource[] };
   _unixSocketDecision(socketPath: string, defaultAction?: string): { action: string; fromSession: boolean; source?: RuleSource; delegatedVia?: readonly RuleSource[] };
+  _unixSocketWildcardDecision(defaultAction?: string): { action: string; blockedByDeny: boolean; hasApprovableRule: boolean; allDenied: boolean };
   _socksDecision(endpoint: string, includeShipped?: boolean, defaultAction?: string): { decision: SocksListenerDecision; fromSession: boolean; source?: RuleSource; delegatedVia?: readonly RuleSource[] };
+  _unauthenticatedSocksManagedDecision(defaultAction?: string): { action: string; rules?: string; portSpecific: boolean; hasApprovableRule: boolean; allDenied: boolean };
   _inspectFilesystem(pattern: string): { read: ResolvedRuleInspection; write: ResolvedRuleInspection };
   _inspectNetwork(pattern: string): ResolvedRuleInspection;
   _inspectUnixSockets(pattern: string): ResolvedRuleInspection;
@@ -3426,6 +3430,10 @@ function sandboxPolicy(
           const variable = environmentVariablePattern.exec(pattern)?.[1];
           const envPath = variable ? process.env[variable] : undefined;
           if (!envPath || !isAbsolute(envPath) || envPath === "/" || filesystemPattern(envPath) !== envPath) return [];
+          try {
+            const stat = lstatSync(envPath);
+            if (!stat.isSocket() || stat.nlink !== 1 || !unaliasedPath(envPath)) return [];
+          } catch { return []; }
           return filesystemPaths(cwd, envPath).includes(path)
             ? [{ name, ruleKey: pattern, specificity: exactSpecificity }]
             : [];
@@ -3455,6 +3463,44 @@ function sandboxPolicy(
       ?? decisions.find((d) => d.action === "ask")
       ?? decisions.find((d) => reviewerChains.has(d.action))
       ?? decisions[0]
+      ?? { action: resolvedDefault, fromSession: false };
+  };
+
+  const unixSocketSubtreeDecisionInfo = (basePath: string, defaultAction: string = defaultReview): { action: string; fromSession: boolean; source?: RuleSource; delegatedVia?: readonly RuleSource[] } => {
+    const resolvedDefault = isReviewerChainRef(defaultAction, reviewerChains, bareChainNames)
+      ? (resolveChain(defaultAction, builtinOrigin) ?? defaultAction)
+      : defaultAction;
+    const kind = "unixSockets" as const;
+    const optionalRule = (pattern: string, rules: Rules<string>) =>
+      rules === builtinSandboxEntry.sandbox.unixSockets && environmentVariablePattern.test(pattern);
+    const candidates = (qPath: string): ResourceCandidates => (rules, _, wildcard) => {
+      const match = nativePathMatcher(qPath);
+      const list = [...rules].flatMap<ResourceCandidate>(([rulePat, name]) => {
+        if (rulePat === "") return [{ name, ruleKey: rulePat, specificity: [2], universalFallback: true }];
+        if (optionalRule(rulePat, rules)) return [];
+        if (!rulePat.endsWith("/**")) return [];
+        const base = rules === sessionUnixSockets ? session!.cwd : cwd;
+        return filesystemPaths(base, rulePat.slice(0, -3)).flatMap((root) => {
+          const result = match(root);
+          return result ? [{ name, ruleKey: rulePat, uncertain: result.uncertain, specificity: [1, result.distance, 1] }] : [];
+        });
+      });
+      if (wildcard) list.push({ name: wildcard, wildcardSource: "unixSockets", specificity: [2] });
+      return list;
+    };
+    const results = filesystemPaths(cwd, basePath).map((qPath) => {
+      const dec = decideResource(kind, candidates(qPath), "read", { resource: kind, value: qPath });
+      if (dec && isReadOnlyAction(dec.action)) {
+        throw new PolicyConfigurationError(`Unix socket access cannot be restricted to read-only; ${dec.action} is only valid in sandbox filesystem rules (resolved for ${JSON.stringify(qPath)}).`);
+      }
+      return dec
+        ? { action: dec.action, fromSession: dec.fromSession === true, source: dec.source, delegatedVia: dec.delegatedVia }
+        : { action: resolvedDefault, fromSession: false };
+    });
+    return results.find((d) => d.action === "deny")
+      ?? results.find((d) => d.action === "ask")
+      ?? results.find((d) => reviewerChains.has(d.action))
+      ?? results[0]
       ?? { action: resolvedDefault, fromSession: false };
   };
 
@@ -3649,35 +3695,7 @@ function sandboxPolicy(
     const normalized = resourcePattern("unixSockets", pattern);
     if (normalized === undefined) invalid("Query", resourcePatternError("unixSockets", pattern));
     if (normalized.endsWith("/**")) {
-      const basePath = normalized.slice(0, -3);
-      const queryPaths = filesystemPaths(cwd, basePath);
-      const candidates = (qPath: string): ResourceCandidates => (rules, _, wildcard) => {
-        const match = nativePathMatcher(qPath);
-        const list = [...rules].flatMap<ResourceCandidate>(([rulePat, name]) => {
-          if (rulePat === "") return [{ name, ruleKey: rulePat, specificity: [2], universalFallback: true }];
-          if (rules === builtinSandboxEntry.sandbox.unixSockets && environmentVariablePattern.test(rulePat)) return [];
-          if (!rulePat.endsWith("/**")) return [];
-          const base = rules === sessionUnixSockets ? session!.cwd : cwd;
-          return filesystemPaths(base, rulePat.slice(0, -3)).flatMap((root) => {
-            const result = match(root);
-            return result ? [{ name, ruleKey: rulePat, uncertain: result.uncertain, specificity: [1, result.distance, 1] }] : [];
-          });
-        });
-        if (wildcard) list.push({ name: wildcard, wildcardSource: "unixSockets", specificity: [2] });
-        return list;
-      };
-      const results = queryPaths.map((qPath) => {
-        const dec = decideResource(kind, candidates(qPath), "read", { resource: kind, value: qPath });
-        return dec
-          ? { action: dec.action, fromSession: dec.fromSession === true, source: dec.source, delegatedVia: dec.delegatedVia }
-          : { action: defaultReview, fromSession: false };
-      });
-      const picked = results.find((d) => d.action === "deny")
-        ?? results.find((d) => d.action === "ask")
-        ?? results.find((d) => reviewerChains.has(d.action))
-        ?? results[0]
-        ?? { action: defaultReview, fromSession: false };
-      return toResolvedInspection("sandbox.unixSockets", picked);
+      return toResolvedInspection("sandbox.unixSockets", unixSocketSubtreeDecisionInfo(normalized.slice(0, -3), defaultReview));
     }
     return toResolvedInspection("sandbox.unixSockets", unixSocketDecisionInfo(normalized, defaultReview, true));
   };
@@ -3730,12 +3748,117 @@ function sandboxPolicy(
       : toResolvedInspection("sandbox.unauthenticatedSocksProxy", { action: defaultReview, fromSession: false });
   };
 
+  const computeUnixSocketWildcardDecision = (defaultAction: string = defaultReview) => {
+    const kind = "unixSockets" as const;
+    const resolvedDefault = isReviewerChainRef(defaultAction, reviewerChains, bareChainNames)
+      ? (resolveChain(defaultAction, builtinOrigin) ?? defaultAction)
+      : defaultAction;
+    const wildcardCandidates: ResourceCandidates = (rules, _, wildcard) => [
+      ...(rules.has("") ? [{ name: rules.get("")!, ruleKey: "", specificity: [2], universalFallback: true as const }] : []),
+      ...(wildcard ? [{ name: wildcard, wildcardSource: "unixSockets" as const, specificity: [2] }] : []),
+    ];
+    const wildcardDec = decideResource(kind, wildcardCandidates, "read", { resource: kind, value: "*" });
+    const action = wildcardDec?.action ?? resolvedDefault;
+    if (isReadOnlyAction(action)) {
+      throw new PolicyConfigurationError(`Unix socket access cannot be restricted to read-only; ${action} is only valid in sandbox filesystem rules.`);
+    }
+    const optionalRule = (pattern: string, rules: Rules<string>) =>
+      rules === builtinSandboxEntry.sandbox.unixSockets && environmentVariablePattern.test(pattern);
+    let blockedByDeny = false;
+    let hasApprovableRule = isPromptOrReview(action);
+    let hasNonDenyRule = action !== "deny";
+    for (const [pattern, group] of resourcePatterns(kind, (pattern, rules) => !optionalRule(pattern, rules))) {
+      if (pattern === "") continue;
+      const subtree = pattern.endsWith("/**");
+      const base = group.sandbox[kind] === sessionUnixSockets ? session!.cwd : cwd;
+      const rawPath = subtree ? pattern.slice(0, -3) : pattern;
+      const resolved = resolvePath(base, expandHome(rawPath));
+      if (!filesystemPattern(resolved) || resolved === "/") continue;
+      const effective = subtree
+        ? unixSocketSubtreeDecisionInfo(resolved, defaultAction).action
+        : unixSocketDecisionInfo(resolved, defaultAction, false).action;
+      if (effective === "deny") blockedByDeny = true;
+      if (isPromptOrReview(effective)) hasApprovableRule = true;
+      if (effective !== "deny") hasNonDenyRule = true;
+    }
+    if (!hasApprovableRule || !hasNonDenyRule) {
+      for (const [pattern, group] of resourcePatterns(kind)) {
+        if (!optionalRule(pattern, group.sandbox[kind])) continue;
+        const variable = environmentVariablePattern.exec(pattern)?.[1];
+        const envPath = variable ? process.env[variable] : undefined;
+        if (!envPath || !isAbsolute(envPath) || envPath === "/" || filesystemPattern(envPath) !== envPath) continue;
+        const effective = unixSocketDecisionInfo(envPath, defaultAction, true).action;
+        if (isPromptOrReview(effective)) hasApprovableRule = true;
+        if (effective !== "deny") hasNonDenyRule = true;
+      }
+    }
+    return { action, blockedByDeny, hasApprovableRule, allDenied: !hasNonDenyRule };
+  };
+
+  const computeUnauthenticatedSocksManagedDecision = (defaultAction: string = defaultReview) => {
+    const socksKind = "unauthenticatedSocksProxy" as const;
+    const portSpecificPatterns: string[] = [];
+    for (const [pattern] of resourcePatterns(socksKind)) {
+      if (pattern !== "" && pattern !== socksEndpointVariablePattern && pattern !== "127.0.0.1:*") {
+        portSpecificPatterns.push(pattern);
+      }
+    }
+    const portSpecific = portSpecificPatterns.length > 0;
+    const matchers = portSpecificPatterns.map((pattern) => sandboxGlobMatcher(pattern, { platform: "linux" }));
+    let probeEndpoint = "127.0.0.1:65535";
+    for (let port = 65535; port >= 1; port--) {
+      const candidate = `127.0.0.1:${port}`;
+      if (!matchers.some((matcher) => matcher.test(candidate))) {
+        probeEndpoint = candidate;
+        break;
+      }
+    }
+    const decision = socksDecisionInfo(probeEndpoint, true, defaultAction).decision;
+    let hasApprovableRule = isPromptOrReview(decision.action);
+    let hasNonDenyRule = decision.action !== "deny";
+    if (portSpecific && (!hasApprovableRule || !hasNonDenyRule)) {
+      for (let i = 0; i < portSpecificPatterns.length; i++) {
+        const pattern = portSpecificPatterns[i]!;
+        let sample: string | undefined;
+        if (isSocksListenerEndpoint(pattern)) {
+          sample = pattern;
+        } else {
+          const matcher = matchers[i]!;
+          for (let port = 1; port <= 65535; port++) {
+            const candidate = `127.0.0.1:${port}`;
+            if (!matcher.test(candidate)) continue;
+            if (matchers.some((other, idx) => idx !== i && other.test(candidate))) {
+              sample ??= candidate;
+              continue;
+            }
+            sample = candidate;
+            break;
+          }
+        }
+        if (!sample) continue;
+        const sampleAction = socksDecisionInfo(sample, true, defaultAction).decision.action;
+        if (isPromptOrReview(sampleAction)) hasApprovableRule = true;
+        if (sampleAction !== "deny") hasNonDenyRule = true;
+        if (hasApprovableRule && hasNonDenyRule) break;
+      }
+    }
+    return {
+      action: decision.action,
+      ...("rules" in decision && decision.rules !== undefined ? { rules: decision.rules } : {}),
+      portSpecific,
+      hasApprovableRule,
+      allDenied: !hasNonDenyRule,
+    };
+  };
+
   return {
     selection: JSON.stringify([...new Set(entries)]),
     _domainDecision: domainDecisionInfo,
     _pathDecision: subjectDecisionInfo,
     _unixSocketDecision: (socketPath, defaultAction = defaultReview) => unixSocketDecisionInfo(socketPath, defaultAction, false),
+    _unixSocketWildcardDecision: computeUnixSocketWildcardDecision,
     _socksDecision: socksDecisionInfo,
+    _unauthenticatedSocksManagedDecision: computeUnauthenticatedSocksManagedDecision,
     _inspectFilesystem: inspectFilesystemPattern,
     _inspectNetwork: inspectNetworkPattern,
     _inspectUnixSockets: inspectUnixSocketsPattern,
@@ -3807,7 +3930,6 @@ function sandboxPolicy(
           const stat = lstatSync(path);
           if (!stat.isSocket() || stat.nlink !== 1 || !unaliasedPath(path)) return [];
         } catch { return []; }
-        if (!permits(subjectDecision([path], true, "read"))) return [];
         const matched = candidates(path, false, pattern);
         if (!reachesGroup(kind, builtinSandboxEntry, matched)) return [];
         const action = decide(kind, matched, "read", { resource: kind, value: path });
@@ -3822,8 +3944,12 @@ function sandboxPolicy(
         allowAll,
       };
     },
-    unixSocket(socketPath, defaultAction: string = defaultReview) {
-      return unixSocketDecisionInfo(socketPath, defaultAction, false).action;
+    unixSocket(socketPath, defaultAction: string = defaultReview, options?: { includeEnvOptional?: boolean }) {
+      return unixSocketDecisionInfo(socketPath, defaultAction, options?.includeEnvOptional === true).action;
+    },
+    unixSocketWildcardDecision(defaultAction: string = defaultReview) {
+      const { action, blockedByDeny, hasApprovableRule } = computeUnixSocketWildcardDecision(defaultAction);
+      return { action, blockedByDeny, hasApprovableRule };
     },
     unauthenticatedSocksEndpointDecision(includeShipped = true, defaultAction: string = defaultReview) {
       const resolvedDefault = isReviewerChainRef(defaultAction, reviewerChains, bareChainNames)
@@ -3840,6 +3966,15 @@ function sandboxPolicy(
       });
       if ((!includeShipped || resolvedDefault === "deny") && !hasConfiguredRules) return;
       return (endpoint) => socksDecisionInfo(endpoint, includeShipped, defaultAction).decision;
+    },
+    unauthenticatedSocksManagedDecision(defaultAction: string = defaultReview) {
+      const { action, rules, portSpecific, hasApprovableRule } = computeUnauthenticatedSocksManagedDecision(defaultAction);
+      return {
+        action,
+        ...(rules !== undefined ? { rules } : {}),
+        portSpecific,
+        hasApprovableRule,
+      };
     },
     domain(host) {
       return domainDecisionInfo(host).action;
@@ -4779,8 +4914,8 @@ function detectProjectPolicyLoosening(
   globalInherited: { defaultGroup?: string; groups: ReadonlyMap<string, Group>; reviewerChains: ReadonlyMap<string, CompiledReviewerChain> },
   globalOrigins: ReadonlyMap<Group, Origin>,
   project: Config,
-  globalPolicy: Policy,
-  projectPolicy: Policy,
+  globalPolicy: InternalPolicy,
+  projectPolicy: InternalPolicy,
   registryTypes: ReadonlyMap<string, PolicyTypeDefinition<any, any>>,
   registryReviewers: ReadonlyMap<string, ReviewerDefinition<any>>,
 ): { loosens: boolean; reasons: string[] } {
@@ -6714,13 +6849,13 @@ function detectProjectPolicyLoosening(
     }
   }
 
-  const globalSandboxBaselineCache = new Map<string, { targets: Set<string>; policy: SandboxPolicy }>();
+  const globalSandboxBaselineCache = new Map<string, { targets: Set<string>; policy: InternalSandboxPolicy }>();
   const getGlobalSandboxBaseline = (baselineTarget: string) => {
     let cached = globalSandboxBaselineCache.get(baselineTarget);
     if (!cached) {
       cached = {
         targets: collectReachableGlobalTargets(baselineTarget, "sandbox", globalDefaultGroup),
-        policy: globalPolicy.sandboxTarget(baselineTarget, undefined, { referencingGroup: globalDefaultGroup }),
+        policy: globalPolicy._sandboxTargetInternal(baselineTarget, undefined, { referencingGroup: globalDefaultGroup }),
       };
       globalSandboxBaselineCache.set(baselineTarget, cached);
     }
@@ -6785,7 +6920,7 @@ function detectProjectPolicyLoosening(
     const globalSandboxTargets = baseline?.targets ?? new Set<string>();
     const globalSandbox = baseline?.policy;
     const globalBaselineLabel = globalBaselineSandboxTarget ?? "empty sandbox";
-    const projectSandbox = projectPolicy.sandboxTarget(projectSandboxTarget, undefined, { referencingGroup: projectRefGroup });
+    const projectSandbox = projectPolicy._sandboxTargetInternal(projectSandboxTarget, undefined, { referencingGroup: projectRefGroup });
 
     const visitedSandboxGroups = new Set<string>();
     const visitedProjectNodes = new Set<string>();
@@ -7233,6 +7368,26 @@ function detectProjectPolicyLoosening(
       const globDec = globalSandbox ? globalSandbox.unixSocket(sampleSock) : defaultReviewTarget;
       if (isTargetLooserThan(projDec, globDec, reviewerChains, bareChainNames, registryReviewers, (t) => resolveProjChain(t, projectRefGroup), resolveGlobalChain, sandboxTargetNames)) {
         reasons.push(`sandbox.unixSockets "${sampleSock}" loosens global "${globalBaselineLabel}" ("${formatGlobalTarget(globDec)}" -> "${formatProjTarget(projDec, projectRefGroup)}")`);
+      }
+    }
+    for (const pattern of builtinSandboxEntry.sandbox.unixSockets.keys()) {
+      if (!environmentVariablePattern.test(pattern)) continue;
+      const projDec = projectSandbox._inspectUnixSockets(pattern).target;
+      const globDec = globalSandbox ? globalSandbox._inspectUnixSockets(pattern).target : defaultReviewTarget;
+      if (isTargetLooserThan(projDec, globDec, reviewerChains, bareChainNames, registryReviewers, (t) => resolveProjChain(t, projectRefGroup), resolveGlobalChain, sandboxTargetNames)) {
+        reasons.push(`sandbox.unixSockets "${pattern}" loosens global "${globalBaselineLabel}" ("${formatGlobalTarget(globDec)}" -> "${formatProjTarget(projDec, projectRefGroup)}")`);
+      }
+      const variable = environmentVariablePattern.exec(pattern)?.[1];
+      const envPath = variable ? process.env[variable] : undefined;
+      if (!envPath || !isAbsolute(envPath) || envPath === "/" || filesystemPattern(envPath) !== envPath) continue;
+      try {
+        const stat = lstatSync(envPath);
+        if (!stat.isSocket() || stat.nlink !== 1 || !unaliasedPath(envPath)) continue;
+      } catch { continue; }
+      const projActiveDec = projectSandbox._inspectUnixSockets(envPath).target;
+      const globActiveDec = globalSandbox ? globalSandbox._inspectUnixSockets(envPath).target : defaultReviewTarget;
+      if (isTargetLooserThan(projActiveDec, globActiveDec, reviewerChains, bareChainNames, registryReviewers, (t) => resolveProjChain(t, projectRefGroup), resolveGlobalChain, sandboxTargetNames)) {
+        reasons.push(`sandbox.unixSockets "${envPath}" loosens global "${globalBaselineLabel}" ("${formatGlobalTarget(globActiveDec)}" -> "${formatProjTarget(projActiveDec, projectRefGroup)}")`);
       }
     }
 
@@ -8166,6 +8321,45 @@ function buildPolicy(
     globalRefGroup = globalDefaultGroup,
     session?: SessionRules,
   ): InternalSandboxPolicy => {
+    const isClampedPromptOrReview = (a: string) => a === "ask" || reviewerChains.has(a);
+    const clampedUnixWildcard = (defaultAction?: string) => {
+      const p = projSp._unixSocketWildcardDecision(defaultAction);
+      const g = globSp._unixSocketWildcardDecision(defaultAction);
+      const hasSessionUnix = Boolean(session?.unixSockets.length || session?.unixSocketsWildcard !== undefined);
+      const sessionWildcard = hasSessionUnix && projSp._inspectUnixSockets("*").fromSession === true;
+      const action = sessionWildcard ? p.action : clampDecision(p.action, g.action, refGroup, globalRefGroup);
+      const blockedByDeny = p.blockedByDeny || g.blockedByDeny;
+      const allDenied = action === "deny" && (p.allDenied || (!hasSessionUnix && g.allDenied));
+      const hasApprovableRule = isClampedPromptOrReview(action)
+        ? true
+        : allDenied
+          ? false
+          : (p.hasApprovableRule || g.hasApprovableRule || hasSessionUnix);
+      return { action, blockedByDeny, hasApprovableRule, allDenied };
+    };
+    const clampedSocksManaged = (defaultAction?: string) => {
+      const p = projSp._unauthenticatedSocksManagedDecision(defaultAction);
+      const g = globSp._unauthenticatedSocksManagedDecision(defaultAction);
+      const portSpecific = p.portSpecific || g.portSpecific;
+      const hasSessionSocks = Boolean(session?.unauthenticatedSocksProxy.length);
+      const sessionManaged = hasSessionSocks && projSp._inspectUnauthenticatedSocksProxy(socksEndpointVariablePattern).fromSession === true;
+      const base = sessionManaged
+        ? p
+        : (clampDecision(p.action, g.action, refGroup, globalRefGroup) === p.action ? p : g);
+      const allDenied = base.action === "deny" && (p.allDenied || (!hasSessionSocks && g.allDenied));
+      const hasApprovableRule = isClampedPromptOrReview(base.action)
+        ? true
+        : allDenied
+          ? false
+          : (p.hasApprovableRule || g.hasApprovableRule || hasSessionSocks);
+      return {
+        action: base.action,
+        ...(base.rules !== undefined ? { rules: base.rules } : {}),
+        portSpecific,
+        hasApprovableRule,
+        allDenied,
+      };
+    };
     return {
       selection: JSON.stringify([projSp.selection, globSp.selection]),
       _domainDecision(host) {
@@ -8186,11 +8380,17 @@ function buildPolicy(
         const g = globSp._unixSocketDecision(socketPath, defaultAction);
         return clampDecision(p.action, g.action, refGroup, globalRefGroup) === p.action ? p : g;
       },
+      _unixSocketWildcardDecision(defaultAction) {
+        return clampedUnixWildcard(defaultAction);
+      },
       _socksDecision(endpoint, includeShipped = true, defaultAction) {
         const p = projSp._socksDecision(endpoint, includeShipped, defaultAction);
         if (p.fromSession) return p;
         const g = globSp._socksDecision(endpoint, includeShipped, defaultAction);
         return clampDecision(p.decision.action, g.decision.action, refGroup, globalRefGroup) === p.decision.action ? p : g;
+      },
+      _unauthenticatedSocksManagedDecision(defaultAction) {
+        return clampedSocksManaged(defaultAction);
       },
       _inspectFilesystem(pattern) {
         const p = projSp._inspectFilesystem(pattern);
@@ -8311,10 +8511,15 @@ function buildPolicy(
           };
         });
       },
-      unixSocket(socketPath, defaultAction) {
+      unixSocket(socketPath, defaultAction, options) {
         const p = projSp._unixSocketDecision(socketPath, defaultAction);
         if (p.fromSession) return p.action;
-        return clampDecision(p.action, globSp.unixSocket(socketPath, defaultAction), refGroup, globalRefGroup);
+        const projAction = options?.includeEnvOptional ? projSp.unixSocket(socketPath, defaultAction, options) : p.action;
+        return clampDecision(projAction, globSp.unixSocket(socketPath, defaultAction, options), refGroup, globalRefGroup);
+      },
+      unixSocketWildcardDecision(defaultAction) {
+        const { action, blockedByDeny, hasApprovableRule } = clampedUnixWildcard(defaultAction);
+        return { action, blockedByDeny, hasApprovableRule };
       },
       unixSocketPaths(optionalEnvironment) {
         const p = projSp.unixSocketPaths(optionalEnvironment);
@@ -8366,6 +8571,15 @@ function buildPolicy(
           const gDec = gEval ? gEval(endpoint) : fallbackDec(resolvedGlobDefault);
           const clamped = clampDecision(pDec.action, gDec.action, refGroup, globalRefGroup);
           return clamped === pDec.action ? pDec : gDec;
+        };
+      },
+      unauthenticatedSocksManagedDecision(defaultAction) {
+        const { action, rules, portSpecific, hasApprovableRule } = clampedSocksManaged(defaultAction);
+        return {
+          action,
+          ...(rules !== undefined ? { rules } : {}),
+          portSpecific,
+          hasApprovableRule,
         };
       },
     };

@@ -132,6 +132,7 @@ export type ReviewRequest =
       path: string;
       access: "read" | "write";
       selection: string;
+      reason?: string;
     })
   | (ReviewRequestBase & {
       kind: "sandbox.network";
@@ -150,6 +151,7 @@ export type ReviewRequest =
       toolInput?: Record<string, unknown>;
       socketPath: string;
       selection: string;
+      reason?: string;
     })
   | (ReviewRequestBase & {
       kind: "sandbox.unauthenticatedSocksProxy";
@@ -159,6 +161,7 @@ export type ReviewRequest =
       toolInput?: Record<string, unknown>;
       endpoint: string;
       selection: string;
+      reason?: string;
     })
   | (ReviewRequestBase & {
       kind: "userShell";

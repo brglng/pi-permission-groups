@@ -93,7 +93,7 @@ registerReviewer({
 });
 ```
 
-- **`ReviewRequest` 与 `ReviewContext`：** 请求对象包含 `requestId`、`cwd`、可选 `matchedPolicy` 以及各类型字段（`tool`、`sandbox.filesystem`、`sandbox.network`、`sandbox.unixSockets`、`sandbox.unauthenticatedSocksProxy`、`userShell`、`custom`），其中沙箱请求在可用时附带 `toolCallId`、`command` 与 `toolInput`。`ReviewContext` 提供 `cwd`、`signal`、`hasUI`、`mode`、`sessionId`、`sessionManager`、`model`、`modelRegistry` 以及 `ui`（`select`、`notify`、`setWidget`、`setStatus`）。
+- **`ReviewRequest` 与 `ReviewContext`：** 请求对象包含 `requestId`、`cwd`、可选 `matchedPolicy` 以及各类型字段（`tool`、`sandbox.filesystem`、`sandbox.network`、`sandbox.unixSockets`、`sandbox.unauthenticatedSocksProxy`、`userShell`、`custom`），其中沙箱请求在可用时附带 `toolCallId`、`command` 与 `toolInput`，且通过 `sandboxAccess` 发起的 `sandbox.filesystem`、`sandbox.unixSockets` 与 `sandbox.unauthenticatedSocksProxy` 请求会附带可选 `reason`。`ReviewContext` 提供 `cwd`、`signal`、`hasUI`、`mode`、`sessionId`、`sessionManager`、`model`、`modelRegistry` 以及 `ui`（`select`、`notify`、`setWidget`、`setStatus`）。
 - **`isHuman`（必填布尔值）：** 声明该审查器是否为人工审查器（`true`）或非人工审查器（`false`）。内置 `pi2.nvim` 标记为 `isHuman: true`，内置 `ai-reviewer` 标记为 `isHuman: false`。在项目放宽比较中，包含任意非人工审查器的链始终视为比仅包含人工审查器的链更宽松；当两条链都仅包含人工审查器或都包含非人工审查器时，仍按原有规则要求审查器完全相同且顺序一致，并通过 `compareConfigStrictness` 校验。
 - **配置严格度比较（`compareConfigStrictness`）：**
   - 返回 `"stricter" | "equal" | "looser" | "incomparable"`，描述第一份配置相对于第二份基线配置（`baseline`）的严格度。`"looser"` 与 `"incomparable"` 按故障关闭视为放宽，`"stricter"` 与 `"equal"` 视为未放宽。

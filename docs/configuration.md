@@ -209,8 +209,8 @@ Policy type names cannot contain `.`. Unknown policy types are rejected.
 - **Pattern keys (object form):**
   - Literal absolute/normalized socket path (excluding `"/"`) or `<path>/**` subtree.
   - `""` — Universal fallback.
-  - `${SSH_AUTH_SOCK}` (and other env vars) — Supported only as an optional verified socket rule in the shipped `default.sandbox` group when listed in `allowedEnvironmentVariables`. User-configured rules do not support environment patterns.
-- **Platform constraint:** Path-specific `"allow"` rules are supported only on macOS (`darwin`).
+  - `${SSH_AUTH_SOCK}` (and other env vars) — Supported only as an optional verified socket rule in the shipped `default.sandbox` group when listed in `allowedEnvironmentVariables`. It is evaluated independently of `sandbox.filesystem` (only `sandbox.unixSockets` rules and socket verification apply, so delegating `unixSockets: "default.sandbox"` works even when `sandbox.filesystem` defaults to `"review"` or sets `"/**": "review"`, without needing `"/**": "allowRead"`). User-configured rules do not support environment patterns.
+- **Platform constraint:** Path-specific `"allow"` rules are supported only on macOS (`darwin`). Model-requested `sandboxAccess.unixSockets` follows the same rule: exact literal paths below `"/"` on macOS, or `"*"` with a concrete `reason` on Linux/Android (failing closed if any narrower `deny` rule exists).
 
 #### `sandbox.unauthenticatedSocksProxy`
 
@@ -226,10 +226,13 @@ Policy type names cannot contain `.`. Unknown policy types are rejected.
   - Runtime listener variable: `"${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}"` (must be listed in the declaring group's `allowedEnvironmentVariables`; resolves only from the runtime-managed listener, never from process env).
   - `""` — Universal fallback.
   - Bare `"*"`, `"**"`, and destination domain patterns (e.g., `"*.example.com"`) are rejected.
+- **Model-requested access:** Shell tools can pre-request unauthenticated SOCKS access via `sandboxAccess.unauthenticatedSocksProxy` with `"${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}"`, `"127.0.0.1:*"`, or `"127.0.0.1:<port>"` and a required `reason`. Pre-approved grants layer with live runtime `CONNECT` checks and still fail closed if the bound port matches a port-specific `"deny"` rule.
 
 #### Allowing Git over SSH in Custom Configs
 
 Omitted `sandbox` resources never implicitly inherit from `default.sandbox`. To allow Git over SSH in your own config group, you must either explicitly delegate each required resource kind (`filesystem`, `unixSockets`, `unauthenticatedSocksProxy`, and optionally `network`) to `default.sandbox` (or another group that delegates to `default.sandbox`), or declare the explicit rules yourself.
+
+Because the built-in `${SSH_AUTH_SOCK}` rule is evaluated independently of `sandbox.filesystem` (and `default.sandbox` already provides verified read-only exceptions for `~/.ssh/config`, `~/.ssh/authorized_keys`, `~/.ssh/known_hosts`, `~/.ssh/allowed_signers`, and standard `.pub` keys), delegating `unixSockets: "default.sandbox"` works even when `sandbox.filesystem` defaults to `"review"` or sets `"/**": "review"`—you do **not** need `"/**": "allowRead"`.
 
 Delegating to `default.sandbox`:
 
@@ -241,7 +244,7 @@ Delegating to `default.sandbox`:
       "tool": { "": "default.tool" },
       "sandbox": {
         "network": { "": "default.sandbox", "github.com": "allow" },
-        "filesystem": { "": "default.sandbox", "/**": "allowRead" },
+        "filesystem": "default.sandbox",
         "unixSockets": "default.sandbox",
         "unauthenticatedSocksProxy": "default.sandbox"
       }

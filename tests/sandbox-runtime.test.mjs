@@ -13,7 +13,7 @@ const { createSandboxManager, NetworkConfigSchema } = runtime;
 import { emptySessionRules, loadPolicy, PolicyConfigurationError, updateSessionRules } from "../extensions/policy.ts";
 import { filesystemPaths } from "../extensions/sandbox-policy.ts";
 import { authorizeSocksListener } from "../extensions/permission.ts";
-import { buildSandboxFilesystem, buildSandboxNetwork, checkSandboxBackend, findSandboxPowerShell, matchesShellGrant, sandboxedBash, sandboxPowerShellCommand, sandboxNetworkFilter, shellGrantTarget, validatePolicySandboxBackend, linuxWorkloadEnvironment, wrapSandboxCommand, finishFilesystemDiagnostics, drainFilesystemDiagnostics, runWrapped } from "../extensions/sandbox-runtime.ts";
+import { buildSandboxFilesystem, buildSandboxNetwork, checkSandboxBackend, findSandboxPowerShell, matchesShellGrant, sandboxedBash, sandboxPowerShellCommand, sandboxNetworkFilter, shellGrantTarget, validatePolicySandboxBackend, linuxWorkloadEnvironment, wrapSandboxCommand, finishSandboxDiagnostics, drainSandboxDiagnostics, unavailableSandboxDiagnosticCapabilities, runWrapped } from "../extensions/sandbox-runtime.ts";
 import { hasLiveSandbox, requireLiveSandbox } from "./live-sandbox.mjs";
 import { runSandboxSearch } from "../extensions/sandbox-search.ts";
 
@@ -153,58 +153,119 @@ for (const filesystemOnly of [false, true]) {
   });
 }
 
-test("finishFilesystemDiagnostics accepts bounded macOS kernel records only and is abort-safe", async () => {
+test("finishSandboxDiagnostics accepts bounded macOS kernel records only and is abort-safe", async () => {
   const controller = new AbortController();
-  const complete = (records) => ({ availability: "enabled", async finish() { return records; }, cancel() {} });
-  const record = { access: "read", path: "/tmp/fixture", quality: "kernel-denial" };
-  assert.deepEqual(await finishFilesystemDiagnostics(complete([
+  const caps = { filesystem: "exact", unixSockets: "exact", unauthenticatedSocksProxy: "exact" };
+  const complete = (records) => ({ availability: "enabled", capabilities: caps, async finish() { return records; }, cancel() {} });
+  const record = { resource: "filesystem", access: "read", path: "/tmp/fixture", quality: "kernel-denial" };
+  assert.deepEqual(await finishSandboxDiagnostics(complete([
     record, record, null, { ...record, access: "exec" }, { ...record, path: "relative" }, { ...record, path: "/bad\npath" },
     { ...record, path: `/${"a".repeat(4096)}` }, { ...record, access: "write", quality: "possible-blocked-write" },
     ...Array.from({ length: 64 }, (_, i) => ({ ...record, access: "write", path: `/tmp/file${i}` })),
-  ]), controller.signal, "kernel-denial"), [record,
-    ...Array.from({ length: 7 }, (_, i) => ({ path: `/tmp/file${i}`, access: "write", quality: "kernel-denial" }))]);
-  assert.deepEqual(await finishFilesystemDiagnostics(complete({ not: "an array" }), controller.signal, "kernel-denial"), []);
-  assert.deepEqual(await finishFilesystemDiagnostics({ availability: "enabled", async finish() { throw new Error("fixture"); } }, controller.signal, "kernel-denial"), []);
-  assert.deepEqual(await finishFilesystemDiagnostics({ availability: "unavailable", finish() { assert.fail(); } }, controller.signal, "kernel-denial"), []);
-  const waiting = finishFilesystemDiagnostics({ availability: "enabled", finish: () => new Promise(() => {}) }, controller.signal, "kernel-denial");
+  ]), controller.signal, "kernel-denial"), {
+    diagnostics: [record, ...Array.from({ length: 7 }, (_, i) => ({ resource: "filesystem", path: `/tmp/file${i}`, access: "write", quality: "kernel-denial" }))],
+    capabilities: caps,
+  });
+  assert.deepEqual(await finishSandboxDiagnostics(complete({ not: "an array" }), controller.signal, "kernel-denial"), { diagnostics: [], capabilities: caps });
+  assert.deepEqual(await finishSandboxDiagnostics({ availability: "enabled", async finish() { throw new Error("fixture"); } }, controller.signal, "kernel-denial"), { diagnostics: [], capabilities: unavailableSandboxDiagnosticCapabilities });
+  assert.deepEqual(await finishSandboxDiagnostics({ availability: "unavailable", finish() { assert.fail(); } }, controller.signal, "kernel-denial"), { diagnostics: [], capabilities: unavailableSandboxDiagnosticCapabilities });
+  const waiting = finishSandboxDiagnostics({ availability: "enabled", capabilities: caps, finish: () => new Promise(() => {}) }, controller.signal, "kernel-denial");
   controller.abort();
-  assert.deepEqual(await waiting, []);
+  assert.deepEqual(await waiting, { diagnostics: [], capabilities: caps });
 });
 
-test("finishFilesystemDiagnostics accepts only bounded Linux possible blocked writes", async () => {
+test("finishSandboxDiagnostics accepts only bounded Linux possible blocked writes", async () => {
   const signal = new AbortController().signal;
-  const record = { path: "/tmp/hint", access: "write", quality: "possible-blocked-write" };
-  const diagnostics = { availability: "enabled", async finish() {
+  const caps = { filesystem: "fuzzy", unixSockets: "fuzzy", unauthenticatedSocksProxy: "exact" };
+  const record = { resource: "filesystem", path: "/tmp/hint", access: "write", quality: "possible-blocked-write" };
+  const diagnostics = { availability: "enabled", capabilities: caps, async finish() {
     return [record, record, { ...record, quality: "kernel-denial" }, { ...record, access: "read" },
       { ...record, path: "relative" }, { ...record, path: "/bad\u001bpath" }, { ...record, path: `/${"é".repeat(2048)}` }];
   }, cancel() {} };
-  assert.deepEqual(await finishFilesystemDiagnostics(diagnostics, signal, "possible-blocked-write"), [record]);
+  assert.deepEqual(await finishSandboxDiagnostics(diagnostics, signal, "possible-blocked-write"), { diagnostics: [record], capabilities: caps });
 });
 
-test("finishFilesystemDiagnostics prioritizes Linux file hints without dropping device and process hints that fit", async () => {
+test("finishSandboxDiagnostics validates unixSockets and unauthenticatedSocksProxy diagnostics across exact and fuzzy tiers", async () => {
   const signal = new AbortController().signal;
-  const hint = (path) => ({ path, access: "write", quality: "possible-blocked-write" });
+  const caps = { filesystem: "exact", unixSockets: "exact", unauthenticatedSocksProxy: "exact" };
+  const diagnostics = {
+    availability: "enabled",
+    capabilities: caps,
+    async finish() {
+      return [
+        { resource: "unixSockets", path: "/tmp/agent.sock", access: "connect", quality: "kernel-denial" },
+        { resource: "unixSockets", path: "/tmp/agent.sock", access: "connect", quality: "kernel-denial" },
+        { resource: "unixSockets", path: "/tmp/bind.sock", access: "bind", quality: "kernel-denial" },
+        { resource: "unixSockets", path: "relative.sock", access: "connect", quality: "kernel-denial" },
+        { resource: "unixSockets", path: "/bad\n.sock", access: "connect", quality: "kernel-denial" },
+        { resource: "unixSockets", quality: "possible-blocked-unix-socket" },
+        { resource: "unixSockets", quality: "possible-blocked-unix-socket" },
+        { resource: "unauthenticatedSocksProxy", endpoint: "127.0.0.1:41234", quality: "proxy-denial", destinationHost: "example.com", destinationPort: 443 },
+        { resource: "unauthenticatedSocksProxy", endpoint: "127.0.0.1:41234", quality: "proxy-denial", destinationHost: "example.com", destinationPort: 443 },
+        { resource: "unauthenticatedSocksProxy", endpoint: "0.0.0.0:1080", quality: "proxy-denial" },
+        { resource: "unauthenticatedSocksProxy", endpoint: "127.0.0.1:99999", quality: "proxy-denial" },
+        { resource: "unauthenticatedSocksProxy", quality: "possible-blocked-unauthenticated-socks" },
+      ];
+    },
+    cancel() {},
+  };
+  assert.deepEqual(await finishSandboxDiagnostics(diagnostics, signal, "kernel-denial"), {
+    diagnostics: [
+      { resource: "unixSockets", path: "/tmp/agent.sock", access: "connect", quality: "kernel-denial" },
+      { resource: "unixSockets", path: "/tmp/bind.sock", access: "bind", quality: "kernel-denial" },
+      { resource: "unixSockets", quality: "possible-blocked-unix-socket" },
+      { resource: "unauthenticatedSocksProxy", endpoint: "127.0.0.1:41234", quality: "proxy-denial", destinationHost: "example.com", destinationPort: 443 },
+      { resource: "unauthenticatedSocksProxy", quality: "possible-blocked-unauthenticated-socks" },
+    ],
+    capabilities: caps,
+  });
+  // Missing capabilities gracefully fall back to 'none'.
+  assert.deepEqual((await finishSandboxDiagnostics({ availability: "enabled", async finish() { return []; }, cancel() {} }, signal, "kernel-denial")).capabilities,
+    unavailableSandboxDiagnosticCapabilities);
+});
+
+test("buildSandboxNetwork validates platform-specific unixSocketGrants and fail-closed deny rules", (t) => {
+  const { cwd, rules: askPolicy } = fixture(t, { custom: { sandbox: { unixSockets: { "": "ask" } } } }, false);
+  const customSock = join(cwd, "custom.sock");
+  const blockedSock = join(cwd, "blocked.sock");
+  const darwinNet = buildSandboxNetwork(askPolicy, "darwin", undefined, [{ kind: "literal", path: customSock }]);
+  assert.ok(darwinNet.allowUnixSocketPaths?.includes(customSock));
+  assert.throws(() => buildSandboxNetwork(askPolicy, "darwin", undefined, [{ kind: "all" }]), /Wildcard Unix socket grants are not supported on macOS/);
+  assert.throws(() => buildSandboxNetwork(askPolicy, "linux", undefined, [{ kind: "literal", path: customSock }]), /only supported on macOS/);
+
+  const linuxNet = buildSandboxNetwork(askPolicy, "linux", undefined, [{ kind: "all" }]);
+  assert.equal(linuxNet.allowAllUnixSockets, true);
+
+  const { rules: deniedLiteralPolicy } = fixture(t, { custom: { sandbox: { unixSockets: { [blockedSock]: "deny", "": "ask" } } } }, false);
+  assert.throws(() => buildSandboxNetwork(deniedLiteralPolicy, "darwin", undefined, [{ kind: "literal", path: blockedSock }]), /denied Unix socket grant/);
+  assert.throws(() => buildSandboxNetwork(deniedLiteralPolicy, "linux", undefined, [{ kind: "all" }]), /cannot grant allowAllUnixSockets/);
+});
+
+test("finishSandboxDiagnostics prioritizes Linux file hints without dropping device and process hints that fit", async () => {
+  const signal = new AbortController().signal;
+  const hint = (path) => ({ resource: "filesystem", path, access: "write", quality: "possible-blocked-write" });
   const startup = [hint("/dev/tty"), ...Array.from({ length: 10 }, (_, i) => hint(`/proc/self/task/${i + 1}/comm`))];
   const files = [hint("/tmp/example/powershell-cache/powershell"), hint("/tmp/example/read-only/pwsh-blocked.txt")];
-  const finish = (records) => finishFilesystemDiagnostics({ availability: "enabled", async finish() { return records; }, cancel() {} },
-    signal, "possible-blocked-write");
+  const finish = async (records) => (await finishSandboxDiagnostics({ availability: "enabled", async finish() { return records; }, cancel() {} },
+    signal, "possible-blocked-write")).diagnostics;
   assert.deepEqual(await finish([...startup, ...files]), [...files, ...startup.slice(0, 6)]);
   assert.deepEqual(await finish(startup), startup.slice(0, 8));
   assert.deepEqual(await finish([hint(`/${"a".repeat(4095)}`), ...files]), [hint(`/${"a".repeat(4095)}`)]);
 });
 
-test("drainFilesystemDiagnostics starts at process close without delaying the stock Bash result or racing cleanup", async (t) => {
+test("drainSandboxDiagnostics starts at process close without delaying the stock Bash result or racing cleanup", async (t) => {
   const { cwd } = fixture(t);
   const steps = [];
   const signal = new AbortController().signal;
   let resolveRecords;
   const pending = new Promise((resolve) => { resolveRecords = resolve; });
-  const diagnostics = { availability: "enabled", finish() { steps.push("drain"); return pending; } };
+  const caps = { filesystem: "exact", unixSockets: "exact", unauthenticatedSocksProxy: "exact" };
+  const diagnostics = { availability: "enabled", capabilities: caps, finish() { steps.push("drain"); return pending; } };
   let report;
   const bash = createBashToolDefinition(cwd, { operations: {
     async exec() {
       steps.push("close");
-      report = drainFilesystemDiagnostics(diagnostics, signal, async () => { steps.push("cleanup"); }, "kernel-denial");
+      report = drainSandboxDiagnostics(diagnostics, signal, async () => { steps.push("cleanup"); }, "kernel-denial");
       return { exitCode: 9 };
     },
   } });
@@ -212,9 +273,9 @@ test("drainFilesystemDiagnostics starts at process close without delaying the st
   assert.equal(result.structuredContent.exit_code, 9);
   assert.equal(typeof result.structuredContent.wall_time_seconds, "number");
   assert.deepEqual(steps, ["close", "drain"]);
-  const observation = { path: "/tmp/fixture", access: "read", quality: "kernel-denial" };
+  const observation = { resource: "filesystem", path: "/tmp/fixture", access: "read", quality: "kernel-denial" };
   resolveRecords([observation]);
-  assert.deepEqual(await report, [observation]);
+  assert.deepEqual(await report, { diagnostics: [observation], capabilities: caps });
   assert.deepEqual(steps, ["close", "drain", "cleanup"]);
 });
 
@@ -332,11 +393,11 @@ test("runWrapped completes stdout and stderr before retained diagnostic pipes ar
   const partialReport = { ...diagnostic, finish: async () => [
     { path: "/partial", access: "write", quality: "possible-blocked-write" },
   ] };
-  assert.deepEqual(await finishFilesystemDiagnostics(partialReport, t.signal, "possible-blocked-write", result.diagnosticPipes.complete), []);
-  const records = await drainFilesystemDiagnostics(diagnostic, t.signal, async () => {
+  assert.deepEqual((await finishSandboxDiagnostics(partialReport, t.signal, "possible-blocked-write", result.diagnosticPipes.complete)).diagnostics, []);
+  const records = await drainSandboxDiagnostics(diagnostic, t.signal, async () => {
     result.diagnosticPipes.close();
   }, "possible-blocked-write", result.diagnosticPipes.complete);
-  assert.deepEqual(records, []);
+  assert.deepEqual(records.diagnostics, []);
   assert.equal(reportStream.destroyed, true);
   assert.equal(helperStream.destroyed, true);
 });
@@ -398,7 +459,7 @@ test("wrapSandboxCommand follows the installed runtime's public diagnostics cont
       assert.ok(["enabled", "unavailable"].includes(diagnostics?.availability));
       assert.equal(typeof diagnostics?.finish, "function");
       assert.equal(typeof diagnostics?.cancel, "function");
-      assert.deepEqual(await finishFilesystemDiagnostics(diagnostics, controller.signal, "kernel-denial"), []);
+      assert.deepEqual((await finishSandboxDiagnostics(diagnostics, controller.signal, "kernel-denial")).diagnostics, []);
     } else assert.equal(diagnostics, undefined);
   } finally {
     diagnostics?.cancel();
@@ -683,8 +744,8 @@ test("stock Bash surfaces the full sandbox executor error without inventing a co
   await assert.rejects(stock.execute("fixture", { command: "printf 'should not run' > marker" }, t.signal, undefined, { cwd }), (error) => {
     assert.equal(error.name, "SandboxExecutorError");
     assert.equal(error.message, "Sandbox executor failed: OS sandbox unavailable on win32.\n\n" +
-      "Changing filesystemAccess cannot fix this sandbox backend failure.");
-    assert.doesNotMatch(error.message, /retry|filesystemAccess:/);
+      "Changing sandboxAccess cannot fix this sandbox backend failure.");
+    assert.doesNotMatch(error.message, /retry|sandboxAccess:/);
     assert.equal(error.cause.message, "OS sandbox unavailable on win32.");
     return true;
   });
@@ -869,6 +930,42 @@ test("buildSandboxFilesystem only restores verified public SSH files under the h
     assert.deepEqual(buildSandboxFilesystem(aliased, cwd, [], "darwin", true).macOSExactFilesystem.allowReadFiles, []);
     rmSync(workspaceSsh);
   }
+  // Verify ~/.ssh/config and ~/.ssh/allowed_signers exact read-only exceptions.
+  const sshConfig = join(ssh, "config");
+  const allowedSigners = join(ssh, "allowed_signers");
+  writeFileSync(sshConfig, "Host github.com\n  IdentityAgent default\n");
+  writeFileSync(allowedSigners, "user@example.com ssh-ed25519 AAAA\n");
+  const defaultRules = loadPolicy(cwd, false).sandbox("bash", {});
+  for (const file of [sshConfig, allowedSigners]) {
+    assert.equal(defaultRules.path([file], true, "read"), "allow");
+    assert.equal(defaultRules.path([file], true, "write"), "deny");
+  }
+  const expectedFiles = [sshConfig, allowedSigners, key].sort();
+  const linuxWithConfig = buildSandboxFilesystem(defaultRules, cwd, [], "linux");
+  assert.ok(linuxWithConfig.denyRead.includes(ssh));
+  for (const file of [sshConfig, allowedSigners]) assert.ok(linuxWithConfig.denyWrite.includes(file));
+  assert.deepEqual(linuxWithConfig.allowRead.filter((path) => path.startsWith(`${ssh}/`)).sort(), expectedFiles);
+  const exactWithConfig = buildSandboxFilesystem(defaultRules, cwd, [], "darwin", true);
+  assert.deepEqual([...exactWithConfig.macOSExactFilesystem.allowReadFiles].sort(), expectedFiles);
+  for (const [kind, setup] of [
+    ["symlink", (target) => symlinkSync(privateKey, target)],
+    ["hardlink", (target) => linkSync(privateKey, target)],
+    ["directory", (target) => mkdirSync(target)],
+  ]) {
+    for (const file of [sshConfig, allowedSigners]) {
+      rmSync(file, { recursive: true, force: true });
+      setup(file);
+    }
+    const invalidRules = loadPolicy(cwd, false).sandbox("bash", {});
+    for (const file of [sshConfig, allowedSigners]) {
+      assert.equal(invalidRules.path([file], true, "read"), "deny", `${kind}: ${file}`);
+    }
+    const invalidLinux = buildSandboxFilesystem(invalidRules, cwd, [], "linux");
+    assert.deepEqual(invalidLinux.allowRead.filter((path) => path.startsWith(`${ssh}/`)), [key], kind);
+    const invalidExact = buildSandboxFilesystem(invalidRules, cwd, [], "darwin", true);
+    assert.deepEqual(invalidExact.macOSExactFilesystem.allowReadFiles, [key], kind);
+  }
+  for (const file of [sshConfig, allowedSigners]) rmSync(file, { recursive: true, force: true });
 });
 
 test("buildSandboxFilesystem compiles root miss as root denyRead without root denyWrite until granted", (t) => {
@@ -1084,7 +1181,7 @@ test("shipped optional socket configuration requires its declaring group's envir
 });
 
 test("buildSandboxNetwork treats the shipped agent socket as an optional exact endpoint", async (t) => {
-  const { cwd, rules } = fixture(t);
+  const { root, cwd, rules } = fixture(t);
   const endpoint = join(cwd, "agent.sock");
   const server = createSocketServer();
   await new Promise((resolve, reject) => server.once("error", reject).listen(endpoint, resolve));
@@ -1131,10 +1228,45 @@ test("buildSandboxNetwork treats the shipped agent socket as an optional exact e
   assert.equal(delegates.unauthenticatedSocksEndpointDecision(false), undefined);
   const broadRestriction = fixture(t, { custom: { sandbox: { unixSockets: { [`${cwd}/**`]: "ask" } } } }).rules;
   assert.deepEqual(buildSandboxNetwork(broadRestriction, "darwin").allowUnixSocketPaths, network.allowUnixSocketPaths);
-  for (const sandbox of [{ unixSockets: { [endpoint]: "deny" } }, { filesystem: { [endpoint]: "deny" } }]) {
+  for (const sandbox of [{ unixSockets: { [endpoint]: "deny" } }]) {
     const restricted = fixture(t, { custom: { sandbox } }).rules;
     assert.equal(buildSandboxNetwork(restricted, "darwin").allowUnixSocketPaths, undefined);
   }
+  // Regression: optional shipped ${SSH_AUTH_SOCK} is decoupled from sandbox.filesystem,
+  // so an unaliased socket outside cwd is still granted when unixSockets delegates to default.sandbox.
+  const outsideDir = realpathSync(mkdtempSync(join(process.platform === "darwin" ? "/private/tmp" : tmpdir(), "pg-sock-")));
+  t.after(() => rmSync(outsideDir, { recursive: true, force: true }));
+  const outsideEndpoint = join(outsideDir, "a.sock");
+  const outsideServer = createSocketServer();
+  await new Promise((resolve, reject) => outsideServer.once("error", reject).listen(outsideEndpoint, resolve));
+  t.after(() => new Promise((resolve) => outsideServer.close(resolve)));
+  process.env.SSH_AUTH_SOCK = outsideEndpoint;
+  const expectedOutside = "allowUnixSocketPaths" in NetworkConfigSchema.shape ? [outsideEndpoint] : undefined;
+  const pureBuiltin = fixture(t, undefined, false).rules;
+  assert.equal(pureBuiltin.path([outsideEndpoint], true, "read"), "default.review");
+  assert.deepEqual(pureBuiltin.unixSocketPaths(process.env).literal, [outsideEndpoint]);
+  assert.deepEqual(buildSandboxNetwork(pureBuiltin, "darwin").allowUnixSocketPaths, expectedOutside);
+  for (const filesystem of [
+    { "/**": "review", "": "default.sandbox" },
+    { "/**": "deny", "./**": "allow", "": "default.sandbox" },
+  ]) {
+    const decoupled = fixture(t, { custom: { sandbox: {
+      filesystem, unixSockets: "default.sandbox", unauthenticatedSocksProxy: "default.sandbox",
+    } } }, false).rules;
+    assert.notEqual(decoupled.path([outsideEndpoint], true, "read"), "allow");
+    assert.deepEqual(decoupled.unixSocketPaths(process.env).literal, [outsideEndpoint]);
+    assert.deepEqual(buildSandboxNetwork(decoupled, "darwin").allowUnixSocketPaths, expectedOutside);
+  }
+  const deniedOutsideSocket = fixture(t, { custom: { sandbox: {
+    unixSockets: { "": "default.sandbox", [outsideEndpoint]: "deny" },
+  } } }, false).rules;
+  assert.deepEqual(deniedOutsideSocket.unixSocketPaths(process.env).literal, []);
+  assert.equal(buildSandboxNetwork(deniedOutsideSocket, "darwin").allowUnixSocketPaths, undefined);
+  const noUnixDelegation = fixture(t, { custom: { sandbox: {
+    filesystem: { "/**": "allowRead", "": "default.sandbox" },
+  } } }, false).rules;
+  assert.deepEqual(noUnixDelegation.unixSocketPaths(process.env).literal, []);
+  assert.equal(buildSandboxNetwork(noUnixDelegation, "darwin").allowUnixSocketPaths, undefined);
   assert.throws(() => fixture(t, { custom: { sandbox: { unixSockets: { "${SSH_AUTH_SOCK}": "deny" } } } }), /unsupported unixSockets pattern/);
 });
 

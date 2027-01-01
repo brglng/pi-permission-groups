@@ -7,13 +7,15 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-A [Pi](https://pi.dev) extension that gives you fine-grained control over which tool calls run automatically, which require approval, and which are blocked—built around highly flexible, granular policy rules with group fallback, OS-level sandboxing with proactive model retry, composable review chains with a built-in automatic model reviewer, [pi2.nvim](#pi2nvim-integration) integration, and a third-party extension API.
+Permission control extension for [Pi](https://pi.dev):
 
-- **Granular, flexible policy rules and group fallback:** Compose named groups across built-in defaults, global policies, trusted project policies, and temporary session overrides. Delegate and fall back at any level—per tool, per argument pattern, or per sandbox resource—with cross-branch specificity ranking.
-- **OS-level sandboxing with proactive model retry:** Confine agent shell and search tools—as well as operator `!`/`!!` shells—using macOS Seatbelt or Linux bubblewrap. When sandbox enforcement blocks an operation or requires a confined alias, the extension returns structured diagnostics without terminating the turn so the model can proactively retry with an explicit `filesystemAccess` sandbox permission argument or the matching `sandbox_*` tool.
-- **Review chains and built-in automatic model reviewer:** Declare multiple immutable named [reviewer chains](#reviewers) inside each group (`groups.<groupName>.reviewerChains`, with order-based fallback to `"ask"` and `"^"`/`"$"` chain composition) and reference them as `<chain>` or `<group>.<chain>`, including the built-in `"default.review"` chain and fail-closed [`ai-reviewer`](#built-in-ai-reviewer) (supporting chat and Pi decision/classifier models, redacted audit logs, and live status display).
-- **Interactive approvals and `pi2.nvim` integration:** Review prompts in Pi's TUI, forward subagent approvals to a parent session, or review file diffs and approval floats natively in [pi2.nvim](#pi2nvim-integration).
-- **Extensible through API:** Register custom policy types, immutable groups, custom reviewers, and `/permission-groups` subcommands—and query live policy/enforcement state or subscribe to terminal decision events—through the [Third-Party Extension API](docs/extension-api.md).
+- **Fine-grained tool-call permissions:** Control which tool calls run automatically, enter review, require interactive approval, or are blocked—matched per tool, per argument pattern, or per sandbox resource.
+- **[Flexible policy rules and group fallback](#configuration):** Compose named groups across built-in defaults, global policies, trusted project policies, and temporary session overrides, with delegation, fallback, and cross-branch specificity ranking at any level.
+- **[Sandboxing](#sandbox):** Confine agent shell and search tools—as well as operator `!`/`!!` commands—using macOS Seatbelt or Linux bubblewrap.
+- **Model-requested sandbox permissions:** When sandbox enforcement blocks an operation or requires a confined alias, return structured diagnostics (exact, fuzzy, or capability-aware fallback across filesystem, Unix sockets, and unauthenticated SOCKS proxy) without ending the turn so the model can proactively request `sandboxAccess` permissions or retry with the matching `sandbox_*` tool.
+- **[Reviewer chains](#reviewers) and built-in [AI reviewer](#built-in-ai-reviewer):** Declare immutable group-scoped chains (`groups.<groupName>.reviewerChains`) with order-based fallback to `"ask"` and `"^"`/`"$"` composition, including `"default.review"` and fail-closed `ai-reviewer` (chat and Pi decision/classifier models, redacted audit logs, and live status display).
+- **[pi2.nvim](#pi2nvim-integration) integration:** Review prompts in Pi's TUI, or review file diffs and approval floats natively in `pi2.nvim`.
+- **[Extension API](docs/extension-api.md):** Register custom policy types, immutable groups, custom reviewers, and `/permission-groups` subcommands, and query live policy/enforcement state or subscribe to terminal decision events.
 
 ## Table of Contents
 
@@ -237,7 +239,7 @@ The immutable [built-in configuration](extensions/default-config.json) defines `
 - **Shipped sandbox baseline (`default.sandbox`):** Routing to `default.sandbox` skips tool approval, not applicable sandbox checks. When the sandbox applies, `default.sandbox`:
   - Allows reads and writes within the project subtree (`"./**": "allow"`), and defaults to `review` outside those paths—including `/tmp` (and `/private/tmp` on macOS)—except for explicitly denied credential paths such as `./.env`, `./.netrc`, and `~/.ssh`, unless a user or project group opts into `"/tmp": "allow"`, `"/**": "allowRead"`, or approves a root read grant.
   - Sets `"network": "review"` so unmatched outbound destinations go through the configured `review` chain (falling back to interactive approval) rather than being automatically allowed.
-  - Carves out only exact `denyWrite` exceptions from the home SSH denial, including `authorized_keys`, `known_hosts`, and selected public keys. Each exception requires an existing regular file at the configured path, with no symlinks or hard links. Project `.ssh` stays denied unless it is the actual home `.ssh` directory.
+  - Carves out only exact `denyWrite` exceptions from the home `~/.ssh` denial (`config`, `authorized_keys`, `known_hosts`, `allowed_signers`, and standard `.pub` public keys). Each `~/.ssh` exception requires an existing regular file at the configured path, with no symlinks or hard links. Project `.ssh` stays denied unless it is the actual home `.ssh` directory.
   - Marks this extension's own global and project configuration files (`~/.pi/agent/config/permission-groups.json` and `./.pi/config/permission-groups.json`) and `~/.pi/agent/state/permission-groups/trusted-projects.json` as `denyWrite` so they remain readable while writes are denied.
 - **Built-in `review` chain (`default.review`):** `default.review` contains only `{ "pi2.nvim": {} }` and does **not** enable `ai-reviewer`. To use `ai-reviewer`, enable it manually in your own group's `reviewerChains` (see [Built-in `ai-reviewer`](#built-in-ai-reviewer)).
 - **Credential denial limits:** This is not a recursive credential-name filter—nested credentials and differently named files (such as `./service/.env` or `./.env.staging`) need explicit rules. A broad custom grant does not replace a more specific shipped credential denial. An equally specific project rule can win only when the project's current config hashes are trusted in `trusted-projects.json`, and independent confinement checks still apply.
@@ -345,7 +347,7 @@ Session rules win over configured rules, **including protected global denies and
 | `fffind`, `ffgrep`, `fff-multi-grep` | `sandbox_fffind`, `sandbox_ffgrep`, `sandbox_fff-multi-grep` | No guarded canonical route; use an alias with filesystem enforcement active (each FFF tool is supported only when it exists in the tool registry) |
 
 - **Startup binding:** After startup or reload, the extension overrides a canonical tool only when Pi provides it (`builtin`, not overridden by a third-party extension). Binding runs in the first `before_agent_start`, after all `session_start` and `resources_discover` handlers finish and before Pi selects the tool loadout for that request.
-- **Owned vs. unowned canonical routes:** When owned, the canonical tool accepts `filesystemAccess` and does not redirect to `sandbox_*`. When not owned, canonical calls whose tool policy resolves to a `sandbox` group or `ask` (or with tool enforcement off) under an active sandbox layer are blocked and redirect to the corresponding `sandbox_*` alias with its registered parameter schema, without telling the model to retry the canonical tool. An explicit tool `allow` bypasses the sandbox and lets the canonical tool run unconfined.
+- **Owned vs. unowned canonical routes:** When owned, the canonical tool accepts `sandboxAccess` and does not redirect to `sandbox_*`. When not owned, canonical calls whose tool policy resolves to a `sandbox` group or `ask` (or with tool enforcement off) under an active sandbox layer are blocked and redirect to the corresponding `sandbox_*` alias with its registered parameter schema, without telling the model to retry the canonical tool. An explicit tool `allow` bypasses the sandbox and lets the canonical tool run unconfined.
 - **Always-available aliases:** All 11 supported tools (`bash`, `powershell`, `grep`, `find`, `ls`, `read`, `write`, `edit`, `fffind`, `ffgrep`, `fff-multi-grep`) always expose `sandbox_*` aliases regardless of canonical ownership (each FFF tool is supported only when that tool exists in the tool registry). With the relevant layers off, known owners follow ordinary tool policy. Neither route falls back to unconfined execution when required confinement is unavailable.
 - **OS isolation vs. native path checks:** Guarded shell and search tools use the same checks as their stock aliases, and both routes follow the original tool's policy. `ls` and the file tools (`read`, `write`, `edit`) use native path checks rather than OS process isolation; these checks are not atomic protection against concurrent filesystem changes.
 - **Pi 1.8.0 ownership limitation:** The SDK can label custom tools supplied through `baseToolsOverride` as `builtin`, so this extension cannot distinguish them from stock tools and may replace them. Registry ownership checks are best-effort because the public API does not attest which implementation Pi retained for dispatch. Model runs must wait for startup binding or reload to finish—starting a run from discovery or before awaiting bind/reload is unsupported. Peers are expected to finish registering guarded canonical and `sandbox_*` names by the end of discovery; peer registrations after discovery (including in a later `before_agent_start` handler) are unsupported.
@@ -359,7 +361,7 @@ Session rules win over configured rules, **including protected global denies and
 
 | Alias | Options and behavior |
 | --- | --- |
-| `sandbox_bash`, `sandbox_powershell` | Stock arguments (plus `filesystemAccess`), timeouts, and results. Execution uses the OS sandbox. |
+| `sandbox_bash`, `sandbox_powershell` | Stock arguments (plus `sandboxAccess`), timeouts, and results. Execution uses the OS sandbox. |
 | `sandbox_grep`, `sandbox_find` | Stock options; the standard implementations use `rg` or `fd` from `PATH` inside the sandbox. |
 | `sandbox_ls` | Stock schema and formatting; requires filesystem enforcement. |
 | `sandbox_read`, `sandbox_write`, `sandbox_edit` | Stock schema and formatting; uses native path checks with filesystem enforcement. |
@@ -381,7 +383,7 @@ Session rules win over configured rules, **including protected global denies and
 - **FFF search (`sandbox_fffind`, `sandbox_ffgrep`, `sandbox_fff-multi-grep`):** Discovers and pins the entry from `sourceInfo.path` (validating `package.json` when loaded from `@ff-labs/pi-fff`, and falling back to Pi's global `@ff-labs/pi-fff` installation outside the workspace when `sourceInfo.path` is omitted), exposes the corresponding aliases for whichever FFF tools exist in the registry, and runs the pinned implementation inside the confined worker. Project-local installations and lookalike files inside the workspace are never loaded.
 - **Framed output only:** Companion searches return only their per-call framed result or error. Worker stdout carries the protocol, stderr can contain private or unrelated runtime output, and a retained worker's exit status is not a per-call exit code—none of those process streams or exit statuses are shown.
 - **Platform and privacy:** Companion workers (`pi2.nvim` `sandbox_find`/`sandbox_grep` and `sandbox_ff*`) are supported on **both macOS and Linux**. Workers load only the verified extension after OS confinement is active. Denied file contents are protected, though directory enumeration can still expose denied filenames or counts. On macOS, workers use exact-filesystem snapshots and can retain an FFF worker across calls when no temporary filesystem grants are active. On Linux, workers use standard bind-mount confinement and run per call without retaining workers across calls.
-- **Policy checks:** Aliases share the same `filesystemAccess` schema on all platforms, reject unsupported confinement before requesting access, and never substitute an unconfined call. Path policy is checked before launch or reuse and before results are returned. On macOS, policy paths that resolve through aliases, as well as filesystem grants or restrictions that require globs, are rejected.
+- **Policy checks:** Aliases share the same `sandboxAccess` schema on all platforms (shell tools accept `filesystem`, `unixSockets`, and `unauthenticatedSocksProxy`; non-shell confined tools accept `filesystem`), reject unsupported confinement before requesting access, and never substitute an unconfined call. Path policy is checked before launch or reuse and before results are returned. On macOS, policy paths that resolve through aliases, as well as filesystem grants or restrictions that require globs, are rejected.
 - **Runtime rules:** On macOS, the runtime renders read and write rules from the same validated exact-filesystem path snapshot without re-resolving paths; denies take precedence and protect denied paths and their ancestors from moves, while verified public SSH files remain exact-file read exceptions. On Linux, standard bind-mount confinement applies per call.
 - **FFF workspace:** FFF indexes the whole workspace in a private worker rather than an ambient database. Start Pi outside your home directory and the filesystem root; only workspace-relative path constraints are supported.
 - **Cursors:** On macOS, you can reuse a cursor with the same tool and arguments while an FFF worker is retained (when no temporary grants are active). Cursors expire on worker exit, a change in owner, workspace, or effective permissions, or idle timeout. On Linux (and whenever temporary grants are active), workers are not retained across calls, so returned cursors are not reusable.
@@ -444,7 +446,7 @@ With the network layer active, Unix sockets are blocked unless a rule explicitly
 - **Linux, Android, and Windows:** Unix sockets cannot be granted by path.
 - **Catch-all (`allowAllUnixSockets`):** When a string-valued `sandbox` or `sandbox.unixSockets` resolves Unix sockets to `allow`, the runtime enables `allowAllUnixSockets` on both macOS and Linux (on Linux, this also unblocks `AF_VSOCK`). Any overlapping explicit `deny` or `ask` Unix socket rule is rejected because the backend allowlist cannot carve out a denial inside an all-sockets grant.
 - **Rules:** `allowRead` and `denyWrite` are valid only for filesystem rules—resolving a Unix socket rule to `allowRead` or `denyWrite` is a configuration error (allowing a socket does not make its protocol read-only). User-configured rules do not support environment patterns and are not silently omitted.
-- **Shipped SSH agent exception:** The host Pi process's `SSH_AUTH_SOCK` is explicitly listed in the shipped group's `allowedEnvironmentVariables`. It must name an existing socket at an absolute, unaliased path. An unset or unusable value, a policy restriction, or a backend without exact socket support omits only this shipped exception, and the rule never injects the variable into isolated tool environments.
+- **Shipped SSH agent exception:** The host Pi process's `SSH_AUTH_SOCK` is explicitly listed in the shipped group's `allowedEnvironmentVariables`. It must name an existing socket at an absolute, unaliased path and is evaluated independently of `sandbox.filesystem` (only `sandbox.unixSockets` rules and socket verification apply). An unset or unusable value, a `sandbox.unixSockets` restriction, or a backend without exact socket support omits only this shipped exception, and the rule never injects the variable into isolated tool environments.
   - **Security note:** Agent socket access lets sandboxed commands request signatures with keys loaded in the agent—use an agent containing only keys you intend to delegate. The default does not grant private-key reads or direct outbound networking. Git over SSH still requires a proxy-capable transport and trusted host keys (for example, in the permitted `known_hosts` file).
 
 #### Unauthenticated SOCKS (`sandbox.unauthenticatedSocksProxy`)
@@ -471,7 +473,7 @@ These rules match the runtime-owned host listener `127.0.0.1:<assigned-port>`, n
 
 Because omitted `sandbox` resources never implicitly fall back to `default.sandbox`, if you want to allow Git over SSH in your own config group, you must either **explicitly delegate** the corresponding resource kinds (`filesystem`, `unixSockets`, `unauthenticatedSocksProxy`, and optionally `network`) to `default.sandbox` (or another group that delegates to `default.sandbox`), **or** write the explicit rules yourself.
 
-Option 1 — Delegate the required resources to `default.sandbox` (or a base group that delegates to `default.sandbox`) and allow your Git host in `sandbox.network`:
+Option 1 — Delegate the required resources to `default.sandbox` (or a base group that delegates to `default.sandbox`) and allow your Git host in `sandbox.network` (because built-in `${SSH_AUTH_SOCK}` is evaluated independently of `sandbox.filesystem`, `"/**": "allowRead"` is not needed):
 
 ```json
 {
@@ -481,7 +483,7 @@ Option 1 — Delegate the required resources to `default.sandbox` (or a base gro
       "tool": { "": "default.tool" },
       "sandbox": {
         "network": { "": "default.sandbox", "github.com": "allow" },
-        "filesystem": { "": "default.sandbox", "/**": "allowRead" },
+        "filesystem": "default.sandbox",
         "unixSockets": "default.sandbox",
         "unauthenticatedSocksProxy": "default.sandbox"
       }
@@ -549,33 +551,40 @@ OS confinement uses `@brglng/sandbox-runtime`. When the runtime reports that it 
 
 ### Shell Access
 
-- **Reads:** Under the shipped default policy, root read resolves to `ask` (see [Backend Limits on Grants](#backend-limits-on-grants)), so a confined shell cannot launch until you either approve `{ "path": "/", "kind": "read", ... }` via `filesystemAccess` or configure an explicit root read rule (such as `"/**": "allowRead"`). Once root read is permitted, the shell can read ordinary paths outside the project; current backends cannot enforce a general `ask` rule for all reads outside the workspace, so configure specific path restrictions instead.
+- **Reads:** Under the shipped default policy, root read resolves to `ask` (see [Backend Limits on Grants](#backend-limits-on-grants)), so a confined shell cannot launch until you either approve `{ "path": "/", "kind": "read" }` via `sandboxAccess.filesystem` or configure an explicit root read rule (such as `"/**": "allowRead"`). Once root read is permitted, the shell can read ordinary paths outside the project; current backends cannot enforce a general `ask` rule for all reads outside the workspace, so configure specific path restrictions instead.
 - **Writes:** The shell needs an allowed path, except for runtime scratch space (such as `/tmp/agents`) and required devices. The shipped `default.sandbox` group does not grant writes to `/tmp` (or `/private/tmp` on macOS) beyond runtime scratch paths; add explicit `"/tmp": "allow"` (and `"/private/tmp": "allow"` on macOS) in your own group if you want shells to write freely in `/tmp`. Explicit restrictions must still be enforced or execution is refused. These exceptions apply only to shell calls, not native path tools.
-- **Denials and retry guidance:** OS filesystem denials do **not** synchronously open an approval dialog. On both macOS and Linux, when the sandbox executor fails or denies filesystem access (including non-zero exits with macOS `kernel-denial` or Linux `possible-blocked-write` path hints), the tool surfaces:
-  - The failed path or path hint (if any)
-  - The executor error code and full message
-  - A partial side-effects warning
-  - Retry/alias instructions (retry the same owned tool with `filesystemAccess`, or call `sandbox_*` if not owned)
-  - The destination tool's full registered parameter schema
-  Check for partial side effects and retry only if safe. See [Requesting Filesystem Access](#requesting-filesystem-access) for how `filesystemAccess` requests are evaluated and passed to the executor.
-- **Diagnostic limits:** macOS kernel records may be unavailable or incomplete, and Linux write-attempt records are advisory rather than verified denials. When the OS wrapper and command share an exit status and stderr without a separate trusted diagnostic, the extension cannot tell which failed and returns the ordinary tool result. A persistent search companion's stderr and exit status cannot authenticate a filesystem denial for an individual request. Never infer what access to request from stdout or stderr.
+- **Denials and 3-tier retry guidance:** OS filesystem, Unix socket, and unauthenticated SOCKS proxy denials do **not** synchronously open an approval dialog (except live unauthenticated SOCKS `CONNECT` when not pre-declared). On both macOS and Linux, when the sandbox executor fails or denies access, the tool surfaces capability-aware 3-tier diagnostics:
+  - **Tier 1 (Exact):** Verified kernel/proxy denials (`kernel-denial` for filesystem or macOS Unix sockets; `proxy-denial` for unauthenticated SOCKS endpoints) with ask/review-eligible `sandboxAccess` suggestions (never suggesting hard `deny` or already-granted resources).
+  - **Tier 2 (Fuzzy):** Advisory hints when exact paths/endpoints are unavailable (e.g., Linux `possible-blocked-write` path hints, Linux `possible-blocked-unix-socket`, or `possible-blocked-unauthenticated-socks`) with platform-appropriate `sandboxAccess` retry guidance.
+  - **Tier 3 (No diagnostics):** When a command fails and the backend reports `'none'` capability for a resource whose policy does not already unconditionally allow it, the tool informs the model that diagnostics are unavailable and how to retry with `sandboxAccess` and a concrete `reason` so the user/reviewer can judge (omitted when the backend supports exact/fuzzy diagnostics and no denial occurred).
+  - Every failure also includes the executor error code/message (if any), a partial side-effects warning, retry/alias instructions (retry the same owned tool with `sandboxAccess`, or call `sandbox_*` if not owned), and the destination tool's full registered parameter schema.
+  Check for partial side effects and retry only if safe. See [Requesting Sandbox Access](#requesting-sandbox-access) for how `sandboxAccess` requests are evaluated and passed to the executor.
+- **Diagnostic limits:** macOS kernel records may be unavailable or incomplete, and Linux write-attempt / socket records are advisory rather than verified denials. When the OS wrapper and command share an exit status and stderr without a separate trusted diagnostic, the extension cannot tell which failed and returns the ordinary tool result (plus Tier 3 guidance only when the backend reports `'none'` diagnostic capability for a restricted resource). A persistent search companion's stderr and exit status cannot authenticate a filesystem denial for an individual request.
 
-### Requesting Filesystem Access
+### Requesting Sandbox Access
 
-When you independently know the exact path and access type, and the effective policy permits asking, add `filesystemAccess` to the tool call as an array of one or more objects with `path` and `kind` (`read` or `write`):
+When you need sandbox permissions beyond what the active policy already allows, and the effective policy permits asking/reviewing, add `sandboxAccess` to the tool call:
 
 ```json
 {
-  "command": "cat review.txt",
-  "filesystemAccess": [{"path": "review.txt", "kind": "read"}]
+  "command": "git fetch",
+  "sandboxAccess": {
+    "filesystem": [{"path": "review.txt", "kind": "read", "reason": "Read local config"}],
+    "unixSockets": [{"path": "/tmp/agent.sock", "reason": "Connect to SSH agent"}],
+    "unauthenticatedSocksProxy": [{"endpoint": "${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}", "reason": "Use managed sandbox SOCKS proxy"}]
+  }
 }
 ```
 
-Tool approval and filesystem approval are separate. `filesystemAccess` does not change how tool policy matches commands, search arguments, or operation paths, and is rejected on unconfined routes. When a tool call includes `filesystemAccess`, the extension evaluates policy (`deny` blocks, `ask` prompts in the extension, `allow` proceeds) and passes the approved request straight to the sandbox executor without preflighting whether it will compile or succeed; if the executor fails again for any reason, the same retry/alias guidance is returned.
+- **`filesystem`** (all confined tools): array of `{ path, kind: "read" | "write", reason? }` with exact literal paths (no globs).
+- **`unixSockets`** (shell tools only, requires active network enforcement): array of `{ path, reason }` with a required non-empty `reason`. On macOS, `path` must be an exact literal socket path below `"/"`. On Linux/Android, `path` must be `"*"` (Linux cannot filter Unix sockets by path; explain the expected socket/IPC in `reason`, and requests fail closed if any narrower `deny` rule exists).
+- **`unauthenticatedSocksProxy`** (shell tools only, requires active network enforcement): array of `{ endpoint, reason }` with a required non-empty `reason`. `endpoint` must be `"${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}"`, `"127.0.0.1:*"` (`"localhost:*"`), or `"127.0.0.1:<port>"` (`"localhost:<port>"`). Pre-approved grants layer with live runtime `CONNECT` checks and still fail closed if the actual bound port hits a port-specific `deny` rule.
 
-- **Confined shell calls:** Approval happens before launch. Do not use globs in requests. Each distinct `ask` request needs its own approval, while `allow` paths do not prompt. Shell directory grants cover their subtrees—prefer file requests where possible.
-- **Confined `grep` and `find` (stock and Pi2 companion):** Accept one or more `filesystemAccess` requests for ask-eligible paths (not limited to matching `input.path`, and allowed even when `path` is omitted).
-- **Guarded `ls`, `read`, `write`, `edit` (canonical tools and `sandbox_*` aliases):** Accept `filesystemAccess` requests (including `ls` with omitted `path` and `write` parent directories) using the tool's filesystem approval prompt.
+Tool approval and sandbox resource approvals are separate. `sandboxAccess` does not change how tool policy matches commands, search arguments, or operation paths, and is rejected on unconfined routes. When a tool call includes `sandboxAccess`, the extension evaluates policy (`deny` blocks, `review` runs the reviewer chain with `reason`, `ask` prompts in the extension with `reason`, `allow` proceeds) and passes approved requests straight to the sandbox executor without preflighting whether they will compile or succeed; if the executor fails again for any reason, the same retry/alias guidance is returned.
+
+- **Confined shell calls:** Approval happens before launch for `filesystem`, `unixSockets`, and `unauthenticatedSocksProxy`. Each distinct `ask`/`review` request needs its own approval, while `allow` entries do not prompt. Shell directory grants cover their subtrees—prefer file requests where possible.
+- **Confined `grep` and `find` (stock and Pi2 companion):** Accept one or more `sandboxAccess.filesystem` requests for ask-eligible paths (not limited to matching `input.path`, and allowed even when `path` is omitted).
+- **Guarded `ls`, `read`, `write`, `edit` (canonical tools and `sandbox_*` aliases):** Accept `sandboxAccess.filesystem` requests (including `ls` with omitted `path` and `write` parent directories) using the tool's filesystem approval prompt.
 - **Refusals:** Only `ask` / `review` access prompts—hard denies cannot be approved. A refused request stops the operation from running. Choosing **Deny with Reason** (in the Pi TUI/picker) or entering a custom answer in `pi2.nvim`'s `ask` float returns your reason to the agent.
 
 #### Confined FFF Requests
@@ -596,7 +605,7 @@ On Linux and Android, shell grant targets must already exist, and a configured w
 
 Some policy and grant combinations cannot be safely compiled:
 
-- An effective filesystem-root read `deny`, or an unapproved root read `ask` (including the shipped default where `"/**": "allowRead"` is omitted). When root read resolves to `ask`, explicitly requesting `{ "path": "/", "kind": "read" }` via `filesystemAccess` prompts in the extension and, once approved, satisfies the read-only root baseline without widening explicit denials; without an approved grant or an explicit `"/**": "allowRead"` rule, the compiler fails closed with `Failed path: "/"`. A wildcard delegation does not supply exact-file approval provenance for confined FFF.
+- An effective filesystem-root read `deny`, or an unapproved root read `ask` (including the shipped default where `"/**": "allowRead"` is omitted). When root read resolves to `ask`, explicitly requesting `{ "path": "/", "kind": "read" }` via `sandboxAccess.filesystem` prompts in the extension and, once approved, satisfies the read-only root baseline without widening explicit denials; without an approved grant or an explicit `"/**": "allowRead"` rule, the compiler fails closed with `Failed path: "/"`. A wildcard delegation does not supply exact-file approval provenance for confined FFF.
 - Grants below an explicit denied or `ask` root.
 - Read-only directory grants containing an explicit restriction or write grant.
 - Restrictions covering required runtime write paths.

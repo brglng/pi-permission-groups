@@ -444,7 +444,9 @@ test("ai-reviewer maps defer to fallback, records failure history, and respects 
     ctx,
   );
   assert.equal(denyRes.decision, "deny");
+  assert.equal(denyRes.reason, "AI reviewer unavailable (authentication).");
   assert.equal(authAttempts, 1);
+  assert.equal(recordedResults[1].rationale, "AI reviewer unavailable (authentication).");
 
   const fallbackRes = await failReviewer.review(
     validateAiReviewerConfig({ retries: 5, retryDelayMs: 1, failureMode: "defer", auditFile }, { location: "reviewers.ai-reviewer", name: "ai-reviewer" }),
@@ -452,6 +454,7 @@ test("ai-reviewer maps defer to fallback, records failure history, and respects 
     ctx,
   );
   assert.equal(fallbackRes.decision, "fallback");
+  assert.equal(fallbackRes.reason, "AI reviewer unavailable (authentication).");
   assert.equal(recordedResults.length, 3);
   widget.reset(ctx.ui);
 });
@@ -2503,4 +2506,18 @@ test("ai-reviewer preserves unconfigured-auth local compatibility and classifies
   const entries = readAiReviewerAuditEntries(auditFile);
   assert.equal(entries[0].errorClass, "authentication");
   assert.equal(entries[0].attempts, 1);
+});
+
+test("buildAiReviewerPayload preserves reason on sandbox.filesystem, sandbox.unixSockets, and sandbox.unauthenticatedSocksProxy requests", () => {
+  const { ctx } = makeCtx({ entries: [] });
+  const cases = [
+    { kind: "sandbox.filesystem", cwd: dirs.project, tool: "sandbox_bash", path: "/tmp/file.txt", access: "read", selection: '["default.sandbox"]', reason: "read config fixture" },
+    { kind: "sandbox.unixSockets", cwd: dirs.project, tool: "sandbox_bash", socketPath: "/tmp/agent.sock", selection: '["default.sandbox"]', reason: "connect to ssh agent" },
+    { kind: "sandbox.unauthenticatedSocksProxy", cwd: dirs.project, tool: "sandbox_bash", endpoint: "${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}", selection: '["default.sandbox"]', reason: "local cli proxy" },
+  ];
+  for (const request of cases) {
+    const parsed = JSON.parse(buildAiReviewerPayload(request, ctx));
+    assert.equal(parsed.request.kind, request.kind);
+    assert.equal(parsed.request.reason, request.reason);
+  }
 });

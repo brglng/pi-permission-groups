@@ -8,14 +8,14 @@ import { stripVTControlCharacters } from "node:util";
 import { Container, isKeyRepeat, matchesKey, Text, truncateToWidth, visibleWidth, type Component, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { Type, type TSchema } from "typebox";
 import { createBashToolDefinition, createPowerShellToolDefinition, SettingsManager, createEditToolDefinition, createWriteToolDefinition, createReadToolDefinition, createFindToolDefinition, createGrepToolDefinition, createLsToolDefinition, detectSupportedImageMimeTypeFromFile, formatReadLineRange, ToolExecutionComponent, type EditToolDetails, type ExtensionAPI, type ExtensionContext, type MessageUpdateEvent, type ToolCallEvent, type ToolCallEventResult, type ToolDefinition, type ToolInfo, type ToolRenderers } from "@earendil-works/pi-coding-agent";
-import { applySessionRuleUpdate, emptySessionRules, inspectProjectPolicyLoosening, isRecord, loadPolicy, normalizeProjectPath, pathSubject, PolicyConfigurationError, ProjectPolicyLooseningError, saveVerifiedTrustedProjectHashes, supportsPathRules, type Policy, type ProjectLooseningOption, type ProjectPolicyLooseningInspection, type SandboxPolicy } from "./policy.ts";
+import { applySessionRuleUpdate, emptySessionRules, inspectProjectPolicyLoosening, isRecord, isSocksListenerEndpoint, loadPolicy, normalizeProjectPath, pathSubject, PolicyConfigurationError, ProjectPolicyLooseningError, saveVerifiedTrustedProjectHashes, supportsPathRules, type Policy, type ProjectLooseningOption, type ProjectPolicyLooseningInspection, type SandboxPolicy } from "./policy.ts";
 import { _registerEventPayload, _resetRegistryForReload, _setActiveRuntimeState, _setEnforcementRefresher, _setReviewRunner, getEnforcement, listReviewers, listSlashCommands, listTypes, registrationAPI, type PermissionDecisionEvent, type PermissionDecisionSource, type ReviewChainResult, type ReviewContext, type ReviewerDefinition, type ReviewOptions, type ReviewOutcome, type ReviewRequest, type SlashCommandDefinition } from "./api.ts";
 import { createAiReviewer, createAiReviewerSlashCommand, extractAiReviewerRecords, AI_REVIEWER_DETAILS_KEY, AiReviewerWidgetController, notifyAiReviewerResult, renderAiReviewerToolResultComponent, resolveAiReviewerDisplayModel, type AiReviewerConfig, type AiReviewerResultRecord, type AiReviewerWidgetEvent } from "./ai-reviewer.ts";
 
 import { notifyAiReviewerWidget, requestCanonicalLease, requestScopedApproval, requestSessionState, serveApprovals, type ApprovalRequest, type CanonicalLeaseRequest, type FilesystemPromptCapabilities, type ScopedApprovalReply } from "./approval-relay.ts";
 import { domainHost, filesystemPattern, filesystemPaths, isWithin, nativeAbsolutePath, nativeFilesystemPaths, nativePathVariants } from "./sandbox-policy.ts";
-import { filesystemGrantKey, matchesFilesystemGrant, matchesToolGrant, socksListenerGrantKey, permissionCommandCompletions, sessionCommandWords, updateEnforcement, type ApprovalScope, type FilesystemApprovalScope, type SessionGrant, type SessionState, type SocksListenerApprovalScope, type ToolGrant } from "./session-state.ts";
-import { buildSandboxFilesystem, findSandboxPowerShell, requireExactMacOSFilesystem, sandboxedBash, sandboxPowerShellCommand, sandboxFailureDiagnostic, SandboxBackendError, SandboxExecutorError, SandboxFilesystemGrantError, SandboxFilesystemPolicyError, shellGrantTarget, validatePolicySandboxBackend, type ExactMacOSFilesystem, type FilesystemGrant, type SandboxFilesystemDiagnostic, type SandboxProcessStatus } from "./sandbox-runtime.ts";
+import { filesystemGrantKey, matchesFilesystemGrant, matchesToolGrant, matchesUnixSocketGrant, socksListenerGrantKey, unixSocketGrantKey, permissionCommandCompletions, sessionCommandWords, updateEnforcement, type ApprovalScope, type FilesystemApprovalScope, type SessionGrant, type SessionState, type SocksListenerApprovalScope, type ToolGrant, type UnixSocketApprovalScope } from "./session-state.ts";
+import { buildSandboxFilesystem, findSandboxPowerShell, requireExactMacOSFilesystem, sandboxedBash, sandboxPowerShellCommand, sandboxFailureDiagnostic, SandboxBackendError, SandboxExecutorError, SandboxFilesystemGrantError, SandboxFilesystemPolicyError, shellGrantTarget, validatePolicySandboxBackend, type ExactMacOSFilesystem, type FilesystemGrant, type SandboxDiagnostic, type SandboxDiagnosticReport, type SandboxFilesystemDiagnostic, type SandboxProcessStatus, type SandboxUnauthenticatedSocksDiagnostic, type SandboxUnixSocketDiagnostic, type UnixSocketGrant } from "./sandbox-runtime.ts";
 import { runSandboxSearch, validateSearchInput } from "./sandbox-search.ts";
 import { captureSearchTrust, companionRequest, compileCompanionFilesystem, compileFffFilesystem, fffTools, isFffTool, requireCompanionBackend, requireFffWorkspace, startCompanionWorker, supportsCompanionBackend,
   validateCompanionInput,
@@ -1175,41 +1175,190 @@ function formatSandboxPath(path: string): string {
 }
 
 const pi2BashReminder = "sandbox_bash supports only built-in Pi Bash features and arguments, not Pi2 Bash features.";
-const filesystemAccessSchema = Type.Optional(Type.Array(Type.Object({
+const sandboxSocksEndpointPlaceholder = "${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}";
+
+const sandboxFilesystemAccessItemSchema = Type.Object({
   path: Type.String({ minLength: 1 }),
   kind: Type.Union([Type.Literal("read"), Type.Literal("write")]),
-}), { minItems: 1, description: "Supervised filesystem access needed by this call. Use exact literal paths and only ask-eligible read or write access. Check for partial side effects before retrying a failed call with this field." }));
+  reason: Type.Optional(Type.String({ minLength: 1 })),
+});
 
-type FilesystemAccess = { path: string; kind: "read" | "write" };
+const sandboxUnixSocketAccessItemSchema = Type.Object({
+  path: Type.String({ minLength: 1 }),
+  reason: Type.String({ minLength: 1 }),
+});
 
-function withFilesystemAccess<T extends TSchema>(parameters: T): T {
+const sandboxUnauthenticatedSocksAccessItemSchema = Type.Object({
+  endpoint: Type.String({ minLength: 1 }),
+  reason: Type.String({ minLength: 1 }),
+});
+
+const nonShellSandboxAccessSchema = Type.Optional(Type.Object({
+  filesystem: Type.Optional(Type.Array(sandboxFilesystemAccessItemSchema, {
+    minItems: 1,
+    description: "Supervised filesystem access needed by this call. Use exact literal paths and only ask-eligible read or write access.",
+  })),
+}, {
+  additionalProperties: false,
+  description: "Supervised sandbox access needed by this call. Declare exact literal filesystem paths and access kinds (`read` or `write`), with an optional reason. Check for partial side effects before retrying a failed call with this field.",
+}));
+
+const shellSandboxAccessSchema = Type.Optional(Type.Object({
+  filesystem: Type.Optional(Type.Array(sandboxFilesystemAccessItemSchema, {
+    minItems: 1,
+    description: "Supervised filesystem access needed by this call. Use exact literal paths and only ask-eligible read or write access.",
+  })),
+  unixSockets: Type.Optional(Type.Array(sandboxUnixSocketAccessItemSchema, {
+    minItems: 1,
+    description: "Supervised Unix domain socket access needed by this call. On macOS, use exact literal socket paths; on Linux, pass '*' because Linux cannot filter Unix sockets by path. Always include a concrete reason.",
+  })),
+  unauthenticatedSocksProxy: Type.Optional(Type.Array(sandboxUnauthenticatedSocksAccessItemSchema, {
+    minItems: 1,
+    description: "Supervised unauthenticated SOCKS proxy access needed by this call. Use '${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}', '127.0.0.1:*', or '127.0.0.1:<port>'. Always include a concrete reason.",
+  })),
+}, {
+  additionalProperties: false,
+  description: "Supervised sandbox access needed by this call (filesystem, unixSockets, and/or unauthenticatedSocksProxy). Check for partial side effects before retrying a failed call with this field.",
+}));
+
+type FilesystemAccess = { path: string; kind: "read" | "write"; reason?: string };
+type UnixSocketAccess = { path: string; reason: string };
+type UnauthenticatedSocksAccess = { endpoint: string; reason: string };
+export type SandboxAccessRequests = {
+  filesystem: FilesystemAccess[];
+  unixSockets: UnixSocketAccess[];
+  unauthenticatedSocksProxy: UnauthenticatedSocksAccess[];
+};
+
+function withSandboxAccess<T extends TSchema>(parameters: T, options?: { shell?: boolean }): T {
   const properties = (parameters as TSchema & { properties?: Record<string, TSchema> }).properties;
-  return { ...parameters, properties: { ...properties, filesystemAccess: filesystemAccessSchema } };
+  return { ...parameters, properties: { ...properties, sandboxAccess: options?.shell ? shellSandboxAccessSchema : nonShellSandboxAccessSchema } };
 }
 
-function withoutFilesystemAccess<T extends Record<string, unknown>>(input: T): Omit<T, "filesystemAccess"> {
-  const { filesystemAccess: _, ...stock } = input;
+function withoutSandboxAccess<T extends Record<string, unknown>>(input: T): Omit<T, "sandboxAccess"> {
+  const { sandboxAccess: _, ...stock } = input;
   return stock;
 }
 
-function filesystemAccessRequests(input: Record<string, unknown>): FilesystemAccess[] {
-  const requests = input.filesystemAccess;
-  if (requests === undefined) return [];
-  if (!Array.isArray(requests) || requests.length === 0) throw new Error("Sandbox filesystemAccess must contain one or more requests.");
-  return requests.map((request) => {
-    if (!isRecord(request) || Object.keys(request).some((key) => !["path", "kind"].includes(key)) ||
-        typeof request.path !== "string" || !request.path.trim() || !filesystemPattern(request.path) || request.path.endsWith("/**") ||
-        (request.kind !== "read" && request.kind !== "write")) {
-      throw new Error("Sandbox filesystemAccess requests need an exact literal path and a read or write kind.");
+function normalizeSocksAccessEndpoint(raw: string): string | undefined {
+  if (raw === sandboxSocksEndpointPlaceholder) return sandboxSocksEndpointPlaceholder;
+  if (raw === "127.0.0.1:*" || raw === "localhost:*") return "127.0.0.1:*";
+  const normalized = raw.startsWith("localhost:") ? `127.0.0.1:${raw.slice("localhost:".length)}` : raw;
+  return isSocksListenerEndpoint(normalized) ? normalized : undefined;
+}
+
+export function sandboxAccessRequests(
+  input: Record<string, unknown>,
+  options: { allowNetworkResources: boolean; platform?: NodeJS.Platform },
+): SandboxAccessRequests {
+  const raw = input.sandboxAccess;
+  if (raw === undefined) return { filesystem: [], unixSockets: [], unauthenticatedSocksProxy: [] };
+  if (!isRecord(raw)) throw new Error("Sandbox sandboxAccess must be an object declaring at least one non-empty resource array.");
+  const keys = Object.keys(raw);
+  if (keys.length === 0) throw new Error("Sandbox sandboxAccess must declare at least one non-empty resource array.");
+  for (const key of keys) {
+    if (key === "filesystem") continue;
+    if (key === "unixSockets" || key === "unauthenticatedSocksProxy") {
+      if (!options.allowNetworkResources) {
+        throw new Error("Sandbox sandboxAccess only supports filesystem requests on non-shell tools.");
+      }
+      continue;
     }
-    return { path: request.path, kind: request.kind };
-  });
+    throw new Error(`Sandbox sandboxAccess contains unknown field ${JSON.stringify(key)}.`);
+  }
+
+  const filesystem: FilesystemAccess[] = [];
+  if (raw.filesystem !== undefined) {
+    if (!Array.isArray(raw.filesystem) || raw.filesystem.length === 0) {
+      throw new Error("Sandbox sandboxAccess.filesystem must contain one or more requests.");
+    }
+    for (const request of raw.filesystem) {
+      if (!isRecord(request) || Object.keys(request).some((key) => !["path", "kind", "reason"].includes(key)) ||
+          typeof request.path !== "string" || !request.path.trim() || !filesystemPattern(request.path) || request.path.endsWith("/**") ||
+          (request.kind !== "read" && request.kind !== "write")) {
+        throw new Error("Sandbox sandboxAccess.filesystem requests need an exact literal path and a read or write kind.");
+      }
+      if (request.reason !== undefined && (typeof request.reason !== "string" || !request.reason.trim())) {
+        throw new Error("Sandbox sandboxAccess.filesystem reason must be a non-empty string when provided.");
+      }
+      filesystem.push({
+        path: request.path,
+        kind: request.kind,
+        ...(typeof request.reason === "string" ? { reason: request.reason.trim() } : {}),
+      });
+    }
+  }
+
+  const platform = options.platform ?? process.platform;
+  const unixSockets: UnixSocketAccess[] = [];
+  if (raw.unixSockets !== undefined) {
+    if (!Array.isArray(raw.unixSockets) || raw.unixSockets.length === 0) {
+      throw new Error("Sandbox sandboxAccess.unixSockets must contain one or more requests.");
+    }
+    if (platform !== "darwin" && platform !== "linux" && platform !== "android") {
+      throw new Error("Sandbox sandboxAccess.unixSockets is not supported on this platform.");
+    }
+    const seenUnix = new Set<string>();
+    for (const request of raw.unixSockets) {
+      if (!isRecord(request) || Object.keys(request).some((key) => !["path", "reason"].includes(key)) ||
+          typeof request.path !== "string" || !request.path.trim()) {
+        throw new Error("Sandbox sandboxAccess.unixSockets requests need a path and a non-empty reason.");
+      }
+      if (typeof request.reason !== "string" || !request.reason.trim()) {
+        throw new Error("Sandbox sandboxAccess.unixSockets requests require a non-empty reason.");
+      }
+      if (platform === "darwin") {
+        const normalized = filesystemPattern(request.path);
+        if (!normalized || normalized === "/" || normalized === "*" || request.path.endsWith("/**")) {
+          throw new Error("Sandbox sandboxAccess.unixSockets on macOS requires an exact literal socket path below '/'.");
+        }
+        if (seenUnix.has(normalized)) throw new Error("Duplicate sandbox sandboxAccess.unixSockets request.");
+        seenUnix.add(normalized);
+        unixSockets.push({ path: request.path, reason: request.reason.trim() });
+      } else {
+        if (request.path !== "*") {
+          throw new Error('Sandbox sandboxAccess.unixSockets on Linux cannot filter Unix sockets by path; pass path: "*" with a reason describing the expected socket.');
+        }
+        if (seenUnix.has("*")) throw new Error("Duplicate sandbox sandboxAccess.unixSockets request.");
+        seenUnix.add("*");
+        unixSockets.push({ path: "*", reason: request.reason.trim() });
+      }
+    }
+  }
+
+  const unauthenticatedSocksProxy: UnauthenticatedSocksAccess[] = [];
+  if (raw.unauthenticatedSocksProxy !== undefined) {
+    if (!Array.isArray(raw.unauthenticatedSocksProxy) || raw.unauthenticatedSocksProxy.length === 0) {
+      throw new Error("Sandbox sandboxAccess.unauthenticatedSocksProxy must contain one or more requests.");
+    }
+    const seenSocks = new Set<string>();
+    for (const request of raw.unauthenticatedSocksProxy) {
+      if (!isRecord(request) || Object.keys(request).some((key) => !["endpoint", "reason"].includes(key)) ||
+          typeof request.endpoint !== "string" || !request.endpoint.trim()) {
+        throw new Error("Sandbox sandboxAccess.unauthenticatedSocksProxy requests need an endpoint and a non-empty reason.");
+      }
+      if (typeof request.reason !== "string" || !request.reason.trim()) {
+        throw new Error("Sandbox sandboxAccess.unauthenticatedSocksProxy requests require a non-empty reason.");
+      }
+      const normalized = normalizeSocksAccessEndpoint(request.endpoint);
+      if (!normalized) {
+        throw new Error('Sandbox sandboxAccess.unauthenticatedSocksProxy endpoint must be "${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}", "127.0.0.1:*", or "127.0.0.1:<port>".');
+      }
+      if (seenSocks.has(normalized)) throw new Error("Duplicate sandbox sandboxAccess.unauthenticatedSocksProxy request.");
+      seenSocks.add(normalized);
+      unauthenticatedSocksProxy.push({ endpoint: normalized, reason: request.reason.trim() });
+    }
+  }
+
+  return { filesystem, unixSockets, unauthenticatedSocksProxy };
 }
 
 export function shellFilesystemRetryGuidance(cwd: string, rules: SandboxPolicy, grants: FilesystemGrant[],
-  diagnostics: readonly SandboxFilesystemDiagnostic[]): string[] {
+  diagnostics: readonly SandboxDiagnostic[]): string[] {
   const entries: string[] = [];
-  for (const { path, access: kind, quality } of diagnostics) {
+  for (const diagnostic of diagnostics) {
+    if ("resource" in diagnostic && diagnostic.resource !== "filesystem") continue;
+    const { path, access: kind, quality } = diagnostic as SandboxFilesystemDiagnostic;
     if (quality !== "kernel-denial" || !isAbsolute(path) || filesystemPattern(path) !== path ||
         grants.some((grant) => grant.path === path && grant.kind === kind)) continue;
     try {
@@ -1225,11 +1374,148 @@ export function shellFilesystemRetryGuidance(cwd: string, rules: SandboxPolicy, 
   return entries;
 }
 
-function kernelDenialDiagnostic(diagnostics: readonly SandboxFilesystemDiagnostic[], commandFailed: boolean): string | undefined {
-  return diagnostics.flatMap(({ path, access, quality }) => quality === "kernel-denial"
-    ? [`Sandbox kernel denied ${access} access. Failed path: ${formatSandboxPath(path)}`]
-    : commandFailed && quality === "possible-blocked-write"
-      ? [`Sandbox possible blocked ${access} access. Path hint: ${formatSandboxPath(path)}`] : []).join("\n") || undefined;
+function kernelDenialDiagnostic(diagnostics: readonly SandboxDiagnostic[], commandFailed: boolean): string | undefined {
+  return diagnostics.flatMap((diagnostic) => {
+    if ("resource" in diagnostic && diagnostic.resource !== "filesystem") return [];
+    const { path, access, quality } = diagnostic as SandboxFilesystemDiagnostic;
+    return quality === "kernel-denial"
+      ? [`Sandbox kernel denied ${access} access. Failed path: ${formatSandboxPath(path)}`]
+      : commandFailed && quality === "possible-blocked-write"
+        ? [`Sandbox possible blocked ${access} access. Path hint: ${formatSandboxPath(path)}`] : [];
+  }).join("\n") || undefined;
+}
+
+export function shellSandboxDenialGuidance(options: {
+  cwd: string;
+  rules: SandboxPolicy;
+  filesystemGrants: readonly FilesystemGrant[];
+  unixSocketGrants: readonly UnixSocketGrant[];
+  report: SandboxDiagnosticReport;
+  commandFailed: boolean;
+  enforceFilesystem: boolean;
+  enforceNetwork: boolean;
+  canApprove: boolean;
+  retryGuidance: string;
+  platform?: NodeJS.Platform;
+}): string | undefined {
+  const { cwd, rules, filesystemGrants, unixSocketGrants, report, commandFailed, enforceFilesystem, enforceNetwork, canApprove, retryGuidance } = options;
+  const platform = options.platform ?? process.platform;
+  const sections: string[] = [];
+  const hints: string[] = [];
+
+  if (enforceFilesystem) {
+    const fsDiagnostics = report.diagnostics.filter((d): d is SandboxFilesystemDiagnostic => d.resource === "filesystem");
+    const fsText = kernelDenialDiagnostic(fsDiagnostics, commandFailed);
+    if (fsText) {
+      sections.push(fsText);
+      const fsEntries = canApprove ? shellFilesystemRetryGuidance(cwd, rules, [...filesystemGrants], fsDiagnostics) : [];
+      if (fsEntries.length) {
+        hints.push(`\nKnown paths eligible for a sandboxAccess.filesystem ask request:\n${fsEntries.join("\n")}`);
+      }
+    }
+  }
+
+  if (enforceNetwork) {
+    const unixDiagnostics = report.diagnostics.filter((d): d is SandboxUnixSocketDiagnostic => d.resource === "unixSockets");
+    const exactUnix = unixDiagnostics.filter((d): d is Extract<SandboxUnixSocketDiagnostic, { quality: "kernel-denial" }> => d.quality === "kernel-denial");
+    const fuzzyUnix = unixDiagnostics.some((d) => d.quality === "possible-blocked-unix-socket");
+    if (exactUnix.length > 0) {
+      for (const { path, access } of exactUnix) {
+        sections.push(`Sandbox kernel denied Unix socket ${access} access. Failed path: ${formatSandboxPath(path)}`);
+      }
+      if (canApprove) {
+        const unixEntries: string[] = [];
+        const seen = new Set<string>();
+        for (const { path } of exactUnix) {
+          if (seen.has(path) || !isAbsolute(path) || path === "/" || filesystemPattern(path) !== path) continue;
+          seen.add(path);
+          if (unixSocketGrants.some((g) => g.kind === "all" || (g.kind === "literal" && g.path === path))) continue;
+          const decision = rules.unixSocket(path, undefined, { includeEnvOptional: true });
+          if (decision === "allow" || decision === "deny") continue;
+          unixEntries.push(`- { "path": ${formatSandboxPath(path)}, "reason": "<explain why this Unix socket is needed>" }`);
+        }
+        if (unixEntries.length) {
+          hints.push(`\nKnown Unix sockets eligible for a sandboxAccess.unixSockets request:\n${unixEntries.join("\n")}`);
+        }
+      }
+    } else if (commandFailed && fuzzyUnix) {
+      sections.push("Sandbox blocked a Unix domain socket attempt (exact socket path unavailable from this backend).");
+      const wildcard = rules.unixSocketWildcardDecision();
+      if (platform === "linux" || platform === "android") {
+        if (wildcard.action === "deny" || wildcard.blockedByDeny) {
+          hints.push("\nPolicy denies Unix socket access; this cannot be approved via sandboxAccess.unixSockets.");
+        } else if (canApprove && wildcard.action !== "allow") {
+          hints.push('\nLinux cannot filter Unix sockets by path. If safe and permitted by policy, retry with sandboxAccess.unixSockets: [{ "path": "*", "reason": "<explain expected socket/IPC>" }].');
+        }
+      } else {
+        if (!wildcard.hasApprovableRule && wildcard.action === "deny") {
+          hints.push("\nPolicy denies Unix socket access; this cannot be approved via sandboxAccess.unixSockets.");
+        } else if (canApprove && wildcard.hasApprovableRule) {
+          hints.push('\nIf safe and permitted by policy, infer the likely exact Unix socket path, explain the rationale in "reason", and retry with sandboxAccess.unixSockets.');
+        }
+      }
+    } else if (commandFailed && report.capabilities.unixSockets === "none") {
+      const wildcard = rules.unixSocketWildcardDecision();
+      if (platform === "linux" || platform === "android") {
+        if (canApprove && wildcard.action !== "allow" && wildcard.action !== "deny" && !wildcard.blockedByDeny && !unixSocketGrants.some((g) => g.kind === "all")) {
+          sections.push('This backend does not provide Unix socket diagnostics. If the failure may be caused by a blocked Unix socket, pass sandboxAccess.unixSockets: [{ "path": "*", "reason": "<explain expected socket/IPC>" }] so the user or reviewer can judge.');
+        }
+      } else if (canApprove && wildcard.hasApprovableRule) {
+        sections.push('This backend does not provide Unix socket diagnostics. If the failure may be caused by a blocked Unix socket, infer the likely exact Unix socket path, explain the rationale in "reason", and retry with sandboxAccess.unixSockets so the user or reviewer can judge.');
+      }
+    }
+
+    const socksDiagnostics = report.diagnostics.filter((d): d is SandboxUnauthenticatedSocksDiagnostic => d.resource === "unauthenticatedSocksProxy");
+    const exactSocks = socksDiagnostics.filter((d): d is Extract<SandboxUnauthenticatedSocksDiagnostic, { quality: "proxy-denial" }> => d.quality === "proxy-denial");
+    const fuzzySocks = socksDiagnostics.some((d) => d.quality === "possible-blocked-unauthenticated-socks");
+    if (exactSocks.length > 0) {
+      for (const { endpoint, destinationHost, destinationPort } of exactSocks) {
+        const dest = destinationHost ? ` (destination ${destinationHost}${destinationPort !== undefined ? `:${destinationPort}` : ""})` : "";
+        sections.push(`Sandbox refused an unauthenticated SOCKS proxy connection on ${formatSandboxPath(endpoint)}${dest}. Note: the managed SOCKS listener uses an ephemeral port per call.`);
+      }
+      if (canApprove) {
+        const managed = rules.unauthenticatedSocksManagedDecision();
+        const socksEntries: string[] = [];
+        if (!managed.portSpecific) {
+          if (managed.action !== "allow" && managed.action !== "deny") {
+            socksEntries.push(`- { "endpoint": "${sandboxSocksEndpointPlaceholder}", "reason": "<explain why unauthenticated SOCKS access is needed>" }`);
+          }
+        } else {
+          const seen = new Set<string>();
+          for (const { endpoint } of exactSocks) {
+            if (seen.has(endpoint)) continue;
+            seen.add(endpoint);
+            const match = rules.unauthenticatedSocksEndpointDecision()?.(endpoint);
+            if (match && match.action !== "allow" && match.action !== "deny") {
+              socksEntries.push(`- { "endpoint": ${formatSandboxPath(endpoint)}, "reason": "<explain why unauthenticated SOCKS access is needed>" }`);
+            }
+          }
+          if (socksEntries.length === 0 && managed.action !== "allow" && managed.action !== "deny") {
+            socksEntries.push(`- { "endpoint": "${sandboxSocksEndpointPlaceholder}", "reason": "<explain why unauthenticated SOCKS access is needed>" }`);
+          }
+        }
+        if (socksEntries.length) {
+          hints.push(`\nKnown unauthenticated SOCKS proxy requests eligible for sandboxAccess.unauthenticatedSocksProxy:\n${socksEntries.join("\n")}`);
+        }
+      }
+    } else if (commandFailed && fuzzySocks) {
+      sections.push("Sandbox refused an unauthenticated SOCKS proxy connection (exact endpoint unavailable from this backend).");
+      const managed = rules.unauthenticatedSocksManagedDecision();
+      if (!managed.hasApprovableRule && managed.action === "deny") {
+        hints.push("\nPolicy denies unauthenticated SOCKS proxy access; this cannot be approved via sandboxAccess.unauthenticatedSocksProxy.");
+      } else if (canApprove && managed.hasApprovableRule) {
+        hints.push(`\nIf safe and permitted by policy, explain the rationale in "reason" and retry with sandboxAccess.unauthenticatedSocksProxy (using "${sandboxSocksEndpointPlaceholder}" for the managed listener or an exact "127.0.0.1:<port>").`);
+      }
+    } else if (commandFailed && report.capabilities.unauthenticatedSocksProxy === "none") {
+      const managed = rules.unauthenticatedSocksManagedDecision();
+      if (canApprove && managed.hasApprovableRule) {
+        sections.push(`This backend does not provide unauthenticated SOCKS diagnostics. If the failure may be caused by a refused unauthenticated SOCKS connection, specify "${sandboxSocksEndpointPlaceholder}" (or the likely "127.0.0.1:<port>"), explain the rationale in "reason", and retry with sandboxAccess.unauthenticatedSocksProxy so the user or reviewer can judge.`);
+      }
+    }
+  }
+
+  if (sections.length === 0) return undefined;
+  return `${sections.join("\n")}\n\n${retryGuidance}${hints.join("")}`;
 }
 
 const failedSandboxCommand = ({ exitCode }: SandboxProcessStatus) => exitCode !== undefined && exitCode !== 0;
@@ -1328,6 +1614,49 @@ function scopedGrantInfo(request: ApprovalRequest): {
       };
     }
     return;
+  }
+  if (scope.kind === "unixSocket") {
+    if (tool !== "sandbox unixSocket" || input.target !== scope.path || input.tool !== scope.tool) return;
+    const isWildcard = scope.path === "*";
+    const allowLabel = isWildcard
+      ? "Allow all Unix sockets (Linux cannot filter by path)"
+      : `Allow Unix socket '${singleLine(scope.path)}'`;
+    const sessionLabel = isWildcard
+      ? "Allow all Unix sockets in this session"
+      : `Allow Unix socket '${singleLine(scope.path)}' in this session`;
+    const description = isWildcard
+      ? "Approve all Unix sockets for this tool in this session, when declared again."
+      : "Approve this exact Unix socket for this tool in this session, when declared again.";
+    const canonical = canonicalCwd(cwd);
+    return {
+      description,
+      choices: [
+        { key: "a", label: allowLabel, description: "Allow once for this call", action: { kind: "allow" } },
+        { key: "s", label: sessionLabel, description, action: { kind: "session", mode: "exact" } },
+        { key: "d", label: "Deny", description: "Deny this request", action: { kind: "deny" } },
+        { key: "r", label: denyWithReason, description: "Deny with a custom reason", action: { kind: "denyWithReason" } },
+      ],
+      grantsFor: (action) => action.mode === "exact"
+        ? [{ kind: "unixSocket", key: unixSocketGrantKey(scope, canonical) }] : undefined,
+    };
+  }
+  if (scope.kind === "socksListener") {
+    if (tool !== "sandbox unauthenticatedSocksProxy" || input.target !== scope.endpoint || input.tool !== scope.tool) return;
+    const allowLabel = `Allow unauthenticated SOCKS listener '${singleLine(scope.endpoint)}'`;
+    const sessionLabel = "Allow unauthenticated SOCKS listener in this session";
+    const description = "Approve this unauthenticated SOCKS listener and network rules for this tool in this session.";
+    const canonical = canonicalCwd(cwd);
+    return {
+      description,
+      choices: [
+        { key: "a", label: allowLabel, description: "Allow once for this call", action: { kind: "allow" } },
+        { key: "s", label: sessionLabel, description, action: { kind: "session", mode: "exact" } },
+        { key: "d", label: "Deny", description: "Deny this request", action: { kind: "deny" } },
+        { key: "r", label: denyWithReason, description: "Deny with a custom reason", action: { kind: "denyWithReason" } },
+      ],
+      grantsFor: (action) => action.mode === "exact"
+        ? [{ kind: "socksListener", key: socksListenerGrantKey(scope, canonical) }] : undefined,
+    };
   }
   if (scope.kind !== "filesystem") return;
   const kind = tool === "sandbox write" ? "write" : tool === "sandbox read" ? "read" : undefined;
@@ -1537,7 +1866,8 @@ export async function authorizeSocksListener(endpoint: string, tool: string, cwd
   select: (state: SessionState) => ReturnType<Policy["defaultSandbox"]>, read: () => Promise<SessionState | undefined>,
   approve: (scope: SocksListenerApprovalScope, version: string, reviewNote?: ReviewNote) => Promise<ScopedApprovalReply>,
   reviewAction?: (action: string, selection: string) => Promise<ReviewChainResult>,
-  onDecision?: (decision: "allow" | "deny", source: PermissionDecisionSource, info?: { reviewer?: string; reason?: string; selection?: string; target?: string }) => void) {
+  onDecision?: (decision: "allow" | "deny", source: PermissionDecisionSource, info?: { reviewer?: string; reason?: string; selection?: string; target?: string }) => void,
+  preapproved?: { version: string; grants: readonly { endpoint: string; rules: string; selection: string }[] }) {
   const decision = async (sandboxOverride?: string) => {
     const state = await read();
     if (!state) return;
@@ -1558,7 +1888,18 @@ export async function authorizeSocksListener(endpoint: string, tool: string, cwd
   const initialVersion = currentDecision.version;
   let once: { version: string; key: string; action: string } | undefined;
   let reviewNote: ReviewNote | undefined;
-  if (isReviewTarget(currentDecision.action, policy)) {
+  if (needsApprovalOrReview(currentDecision.action, policy) && !currentDecision.granted &&
+      preapproved && currentDecision.version === preapproved.version && currentDecision.scope) {
+    const matchedPreapproved = preapproved.grants.some((grant) =>
+      grant.selection === currentDecision!.selection &&
+      grant.rules === currentDecision!.scope!.rules &&
+      (grant.endpoint === sandboxSocksEndpointPlaceholder || grant.endpoint === "127.0.0.1:*" || grant.endpoint === endpoint));
+    if (matchedPreapproved) {
+      once = { version: initialVersion, key: currentDecision.key ?? "", action: currentDecision.action };
+      onDecision?.("allow", "ask", { selection: currentDecision.selection, target: currentDecision.action });
+    }
+  }
+  if (!once && isReviewTarget(currentDecision.action, policy)) {
     if (!reviewAction) {
       onDecision?.("deny", "error", { selection: currentDecision.selection, target: currentDecision.action });
       return;
@@ -2219,7 +2560,7 @@ export default function permission(pi: ExtensionAPI) {
   }
 
   function addGrant(version: string, grant: SessionGrant) {
-    const layer = grant.kind === "socksListener" ? "network" : grant.kind;
+    const layer = grant.kind === "socksListener" || grant.kind === "unixSocket" ? "network" : grant.kind;
     if (isChild || sandboxSession.signal.aborted || !sessionState.enforcement[layer] || sessionState.version !== version) return false;
     if (!sessionState.grants.some((entry) => JSON.stringify(entry) === JSON.stringify(grant))) {
       sessionState.grants.push(grant);
@@ -2232,13 +2573,13 @@ export default function permission(pi: ExtensionAPI) {
     return grants.length > 0 && grants.every((grant) => addGrant(version, grant));
   }
 
-  async function sandboxApproval(ctx: ExtensionContext, state: SessionState, kind: "read" | "write" | "network", target: string,
+  async function sandboxApproval(ctx: ExtensionContext, state: SessionState, kind: "read" | "write" | "network" | "unixSocket" | "unauthenticatedSocksProxy", target: string,
     scope: ApprovalScope, signal: AbortSignal, validate: () => Promise<boolean>, context?: { reason?: string; command?: string },
     filesystemCapabilities?: FilesystemPromptCapabilities, reviewNote?: ReviewNote): Promise<{ approved: "once" | "session"; readWrite?: true } | { denialReason: string } | undefined> {
     if (signal.aborted) return;
     const current = policy;
     const event: PermissionCall = { toolName: `sandbox ${kind}`,
-      input: { ...(scope.kind === "filesystem" ? { tool: scope.tool } : {}), target, ...context }, toolCallId: randomUUID() };
+      input: { ...(scope.kind === "filesystem" || scope.kind === "unixSocket" || scope.kind === "socksListener" ? { tool: scope.tool } : {}), target, ...context }, toolCallId: randomUUID() };
     const request: ApprovalRequest = { cwd: ctx.cwd, tool: event.toolName, input: event.input, scope, version: state.version, sessionDescription: "",
       ...(filesystemCapabilities ? { filesystemCapabilities } : {}), ...(reviewNote ? { reviewNote } : {}) };
     const candidate = scopedGrantInfo(request);
@@ -2305,10 +2646,10 @@ export default function permission(pi: ExtensionAPI) {
       await grant.check(undefined, undefined, state);
       return { guard: grant, state };
     }
-    if (input.filesystemAccess !== undefined) throw new Error(`No current filesystemAccess approval for ${tool}.`);
+    if (input.sandboxAccess !== undefined) throw new Error(`No current sandboxAccess approval for ${tool}.`);
     if (calledName !== tool) throw new Error(`No current sandbox approval for ${calledName}.`);
     requireCheckedOwner(tool, version);
-    const action = state.enforcement.tool ? policy?.(tool, withoutFilesystemAccess(input), state.rules) : undefined;
+    const action = state.enforcement.tool ? policy?.(tool, withoutSandboxAccess(input), state.rules) : undefined;
     if (action === "allow" || (!state.enforcement.filesystem && (!state.enforcement.tool || action === "ask"))) return;
     throw new Error(`No current sandbox approval for ${tool}.`);
   }
@@ -2317,7 +2658,7 @@ export default function permission(pi: ExtensionAPI) {
   const installCheckedTools: (() => void)[] = [];
   function registerCheckedTool<T extends TSchema, Details>(definition: ToolDefinition<T, Details>) {
     const { name } = definition;
-    const parameters = withFilesystemAccess(definition.parameters);
+    const parameters = withSandboxAccess(definition.parameters, { shell: isShellTool(name) });
     installCheckedTools.push(() => {
       if (toolInfo(name)?.sourceInfo?.source !== "builtin") return;
       checkedToolParameters.set(name, parameters);
@@ -2337,21 +2678,21 @@ export default function permission(pi: ExtensionAPI) {
         yield* createReadStream(path, { signal });
       },
     } };
-    return createReadToolDefinition(ctx.cwd, options).execute(id, withoutFilesystemAccess(params), signal, onUpdate, ctx);
+    return createReadToolDefinition(ctx.cwd, options).execute(id, withoutSandboxAccess(params), signal, onUpdate, ctx);
   }
   registerCheckedTool({ ...stockRead, execute: (...args) => executeRead("read", ...args) });
   const stockWrite = createWriteToolDefinition(process.cwd());
   async function executeWrite(calledName: string, ...[id, params, signal, onUpdate, ctx]: Parameters<typeof stockWrite.execute>) {
     const guarded = await takeNativeGuard(id, "write", calledName, params, ctx.cwd, signal);
     if (guarded?.guard.approvedResult) return { content: guarded.guard.approvedResult.content, details: undefined };
-    return (guarded ? guardedWrite(ctx.cwd, guarded.guard, guarded.state) : createWriteToolDefinition(ctx.cwd)).execute(id, withoutFilesystemAccess(params), signal, onUpdate, ctx);
+    return (guarded ? guardedWrite(ctx.cwd, guarded.guard, guarded.state) : createWriteToolDefinition(ctx.cwd)).execute(id, withoutSandboxAccess(params), signal, onUpdate, ctx);
   }
   registerCheckedTool({ ...stockWrite, execute: (...args) => executeWrite("write", ...args) });
   const stockEdit = createEditToolDefinition(process.cwd());
   async function executeEdit(calledName: string, ...[id, params, signal, onUpdate, ctx]: Parameters<typeof stockEdit.execute>) {
     const guarded = await takeNativeGuard(id, "edit", calledName, params, ctx.cwd, signal);
     if (guarded?.guard.approvedResult) return { content: guarded.guard.approvedResult.content, details: guarded.guard.approvedResult.details };
-    return (guarded ? guardedEdit(ctx.cwd, guarded.guard, guarded.state) : createEditToolDefinition(ctx.cwd)).execute(id, withoutFilesystemAccess(params), signal, onUpdate, ctx);
+    return (guarded ? guardedEdit(ctx.cwd, guarded.guard, guarded.state) : createEditToolDefinition(ctx.cwd)).execute(id, withoutSandboxAccess(params), signal, onUpdate, ctx);
   }
   registerCheckedTool({ ...stockEdit, execute: (...args) => executeEdit("edit", ...args) });
   const stockLs = createLsToolDefinition(process.cwd());
@@ -2392,7 +2733,7 @@ export default function permission(pi: ExtensionAPI) {
   }
   function requireStockRoute(name: string, version: string | undefined, input: Record<string, unknown>) {
     requireCheckedOwner(name, version);
-    if (input.filesystemAccess !== undefined) throw new Error("Sandbox filesystem enforcement is not active.");
+    if (input.sandboxAccess !== undefined) throw new Error("Sandbox enforcement is not active for sandboxAccess.");
   }
   function confinedRouteAvailable(tool: ConfinedTool, calledName: string): boolean {
     return calledName === tool ? checkedOwner(tool) : aliasAvailable(tool);
@@ -2410,7 +2751,7 @@ export default function permission(pi: ExtensionAPI) {
     return JSON.stringify(info.parameters);
   }
 
-  function filesystemRetryGuidance(tool: ConfinedTool, calledName: string, state: SessionState, ctx: ExtensionContext): string {
+  function sandboxRetryGuidance(tool: ConfinedTool, calledName: string, state: SessionState, ctx: ExtensionContext): string {
     const active = pi.getActiveTools();
     const alias = sandboxAlias(tool);
     const route = active.includes(calledName) && confinedRouteAvailable(tool, calledName) ? calledName
@@ -2418,21 +2759,29 @@ export default function permission(pi: ExtensionAPI) {
     const schema = route && registeredRouteSchema(route);
     const caution = "Check for partial side effects before retrying. This call is never retried automatically.";
     if (!route || !schema) return `${caution} No trusted sandbox retry route is currently available.`;
+    const shell = isShellTool(tool);
     const constraint = isFffTool(tool) ? " Request only reads inside the workspace and restart without a cursor." : "";
-    const availability = !state.enforcement.filesystem ? " Filesystem enforcement must be enabled to use filesystemAccess."
+    const layerActive = shell ? (state.enforcement.filesystem || state.enforcement.network) : state.enforcement.filesystem;
+    const availability = !layerActive
+      ? (shell ? " Sandbox enforcement must be enabled to use sandboxAccess." : " Filesystem enforcement must be enabled to use sandboxAccess.")
       : !canRequestApproval(ctx, state) ? " Ask requests require an approval UI, which is unavailable in this session." : "";
-    return `${caution} If safe and the failure is addressable by filesystem access, ${route === calledName ? `explicitly retry ${route}` : `call ${route} instead`} with filesystemAccess. ` +
-      "Use an independently known exact literal path and access kind. " +
-      "Policy still applies: denied access cannot be approved, and ask access requires extension approval. Do not guess a path." +
-      constraint + availability + (pi2RpcSession && tool === "bash" && route === alias ? ` ${pi2BashReminder}` : "") +
+    const retryTarget = route === calledName ? `explicitly retry ${route}` : `call ${route} instead`;
+    const body = shell
+      ? `${caution} If safe and the failure is addressable by sandbox access, ${retryTarget} with sandboxAccess (filesystem, unixSockets, and/or unauthenticatedSocksProxy). ` +
+        "For filesystem use exact literal paths and read/write kind; for unixSockets and unauthenticatedSocksProxy always provide a concrete reason. " +
+        "Policy still applies: denied access cannot be approved, and ask access requires extension approval."
+      : `${caution} If safe and the failure is addressable by filesystem access, ${retryTarget} with sandboxAccess.filesystem. ` +
+        "Use an independently known exact literal path and access kind. " +
+        "Policy still applies: denied access cannot be approved, and ask access requires extension approval. Do not guess a path.";
+    return body + constraint + availability + (pi2RpcSession && tool === "bash" && route === alias ? ` ${pi2BashReminder}` : "") +
       `\nRegistered parameter schema for ${route}: ${schema}`;
   }
 
-  function appendFilesystemRetryGuidance(error: unknown, tool: ConfinedTool, calledName: string,
+  function appendSandboxRetryGuidance(error: unknown, tool: ConfinedTool, calledName: string,
     state: SessionState, ctx: ExtensionContext): void {
     if (!(error instanceof SandboxExecutorError || error instanceof SandboxFilesystemPolicyError || error instanceof SandboxBackendError)) return;
     if (!(error instanceof SandboxExecutorError)) error.message = sandboxFailureDiagnostic(error);
-    error.message += `\n\n${filesystemRetryGuidance(tool, calledName, state, ctx)}`;
+    error.message += `\n\n${sandboxRetryGuidance(tool, calledName, state, ctx)}`;
   }
 
   function aliasUnavailableReason(tool: ConfinedTool, state: SessionState): string | undefined {
@@ -2481,7 +2830,7 @@ export default function permission(pi: ExtensionAPI) {
   function registerAlias<T extends TSchema, Details>(tool: ConfinedTool, definition: ToolDefinition<T, Details>, owner?: string) {
     const name = sandboxAlias(tool);
     const sourceParameters = definition.parameters;
-    const parameters = withFilesystemAccess(sourceParameters);
+    const parameters = withSandboxAccess(sourceParameters, { shell: isShellTool(tool) });
     registeredAliases.set(name, { parameters, sourceParameters, owner });
     pi.registerTool({ ...definition, parameters, name, label: name, defaultActive: false, promptGuidelines: undefined,
       prepareLoadout(loadout) {
@@ -2569,12 +2918,23 @@ export default function permission(pi: ExtensionAPI) {
       "Sandbox enforcement is active for the following tools overridden by third-party extensions. Call the sandbox alias directly instead of the original tool:",
       ...redirected.map(({ tool, alias }) => `- Use \`${alias}\` instead of \`${tool}\`.`),
     ];
-    if (state.enforcement.filesystem) {
-      lines.push(
-        "If an operation requires filesystem access permission beyond what the active sandbox policy already allows, you MUST pass the `filesystemAccess` parameter with exact literal paths and access kinds (`read` or `write`).",
-      );
-      if (redirected.some(({ isFff }) => isFff)) {
-        lines.push("For FFF aliases (`sandbox_fffind`, `sandbox_ffgrep`, `sandbox_fff-multi-grep`), `filesystemAccess` supports only `read` entries inside the current workspace.");
+    if (state.enforcement.filesystem || state.enforcement.network) {
+      const hasShell = redirected.some(({ tool }) => isShellTool(tool));
+      if (hasShell && state.enforcement.filesystem && state.enforcement.network) {
+        lines.push(
+          "If an operation requires sandbox permissions beyond what the active policy allows, pass the `sandboxAccess` parameter (`filesystem` with exact literal paths and `read`/`write`, and on shell tools `unixSockets` or `unauthenticatedSocksProxy` with a required `reason`).",
+        );
+      } else if (hasShell && state.enforcement.network) {
+        lines.push(
+          "If a shell operation requires Unix socket or unauthenticated SOCKS proxy access beyond what the active policy allows, pass the `sandboxAccess` parameter (`unixSockets` or `unauthenticatedSocksProxy` with a required `reason`).",
+        );
+      } else if (state.enforcement.filesystem) {
+        lines.push(
+          "If an operation requires filesystem access permission beyond what the active sandbox policy already allows, you MUST pass the `sandboxAccess` parameter (`sandboxAccess.filesystem`) with exact literal paths and access kinds (`read` or `write`).",
+        );
+      }
+      if (state.enforcement.filesystem && redirected.some(({ isFff }) => isFff)) {
+        lines.push("For FFF aliases (`sandbox_fffind`, `sandbox_ffgrep`, `sandbox_fff-multi-grep`), `sandboxAccess.filesystem` supports only `read` entries inside the current workspace.");
       }
     }
     return lines.join("\n");
@@ -2651,7 +3011,8 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
 
   function authorizeLiveSocksListener(ctx: ExtensionContext, current: Policy, tool: string, cwd: string, cwdUnchanged: () => boolean,
     select: (state: SessionState) => ReturnType<Policy["defaultSandbox"]>, permits: (state: SessionState) => boolean,
-    callContext?: { toolCallId?: string; command?: string; toolInput?: Record<string, unknown> }) {
+    callContext?: { toolCallId?: string; command?: string; toolInput?: Record<string, unknown> },
+    preapproved?: { version: string; grants: readonly { endpoint: string; rules: string; selection: string }[] }) {
     return (endpoint: string, signal: AbortSignal) => {
       const requestId = randomUUID();
       const active = () => policy === current && !signal.aborted && !transitionClosed && cwdUnchanged();
@@ -2693,7 +3054,8 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
           ...(info?.reviewer ? { reviewer: info.reviewer } : {}),
           ...(info?.reason ? { reason: info.reason } : {}),
           ...(info?.target || info?.selection ? { matchedPolicy: { ...(info.target ? { target: info.target } : {}), ...(info.selection ? { group: info.selection } : {}) } } : {}),
-        })));
+        }),
+        preapproved));
     };
   }
 
@@ -2924,7 +3286,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     const active = AbortSignal.any([sandboxSession.signal, ...(signal ? [signal] : [])]);
     const state = await requireState(active);
     const version = takeCallVersion(id, state, calledName, params);
-    if (calledName === "ls" && state.enforcement.tool && current?.("ls", withoutFilesystemAccess(params), state.rules) === "allow") {
+    if (calledName === "ls" && state.enforcement.tool && current?.("ls", withoutSandboxAccess(params), state.rules) === "allow") {
       requireStockRoute(calledName, version, params);
       return createLsToolDefinition(ctx.cwd).execute(id, params, active, onUpdate, ctx);
     }
@@ -2957,7 +3319,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
       async exists(path) { await checkRoot(path, state); return access(path).then(() => true, () => false); },
       async stat(path) { if (!listed) await checkRoot(undefined, state); return stat(path); },
       async readdir(path) { await checkRoot(path, state); const entries = await readdir(path); listed = true; return entries; },
-    } }).execute(id, withoutFilesystemAccess(params), active, onUpdate, ctx);
+    } }).execute(id, withoutSandboxAccess(params), active, onUpdate, ctx);
     await checkRoot();
     return result;
   }
@@ -2989,7 +3351,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     const version = takeCallVersion(id, state, calledName, params);
     // Reuse Pi's path normalization without re-reading settings or losing SDK overrides.
     const bashSettings = shellTool === "bash" ? SettingsManager.inMemory(pi.getSettings()) : undefined;
-    const bypassed = calledName === shellTool && state.enforcement.tool && current?.(shellTool, withoutFilesystemAccess(params), state.rules) === "allow";
+    const bypassed = calledName === shellTool && state.enforcement.tool && current?.(shellTool, withoutSandboxAccess(params), state.rules) === "allow";
     if (calledName === shellTool && (!sandboxLayerActive(shellTool, state) || bypassed)) {
       requireStockRoute(calledName, version, params);
       if (shellTool === "powershell") return createPowerShellToolDefinition(ctx.cwd).execute(id, params, signal, onUpdate, ctx);
@@ -3002,7 +3364,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     }
     const { tool, filesystem, network } = state.enforcement;
     if (!current) throw new Error(policyError ?? "Permission policy is unavailable.");
-    const stockInput = withoutFilesystemAccess(params);
+    const stockInput = withoutSandboxAccess(params);
     const action = tool ? current(shellTool, stockInput, state.rules) : undefined;
     const approved = ticket.approved;
     const routedSandbox = ticket.sandboxTarget;
@@ -3015,7 +3377,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     const powerShell = shellTool === "powershell" ? findSandboxPowerShell() : undefined;
     if (shellTool === "powershell" && !powerShell) {
       const error = new SandboxBackendError("No supported PowerShell executable found. Install pwsh on PATH on macOS or Linux.");
-      appendFilesystemRetryGuidance(error, shellTool, calledName, state, ctx);
+      appendSandboxRetryGuidance(error, shellTool, calledName, state, ctx);
       throw error;
     }
     const selectShellSandbox = (latest: SessionState) => routedSandbox
@@ -3024,34 +3386,99 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     const rules = selectShellSandbox(state);
     const sessionSignal = sandboxSession.signal;
     const active = AbortSignal.any([sessionSignal, ...(signal ? [signal] : [])]);
-    const requests = filesystemAccessRequests(params);
-    if (requests.length && !filesystem) throw new Error("Sandbox filesystem enforcement is not active.");
+    const declaredAccess = sandboxAccessRequests(params, { allowNetworkResources: true });
+    if (declaredAccess.filesystem.length && !filesystem) throw new Error("Sandbox filesystem enforcement is not active.");
+    if ((declaredAccess.unixSockets.length || declaredAccess.unauthenticatedSocksProxy.length) && !network) {
+      throw new Error("Sandbox network enforcement is not active.");
+    }
     function checkRequests(latest: SessionState) {
       const liveRules = selectShellSandbox(latest);
-      return requests.map(({ path, kind }) => {
+      const fsChecked = declaredAccess.filesystem.map(({ path, kind, reason }) => {
         const paths = filesystemPaths(ctx.cwd, path);
         const decision = liveRules.path(paths, true, kind);
         if (decision === "deny") throw new Error(`Sandbox denied ${kind} access to requested path ${formatSandboxPath(paths[0])}. This access cannot be approved.`);
         const grant = shellGrantTarget(ctx.cwd, path, kind);
         const scope = filesystemScope(calledName, path, liveRules.selection, current!);
-        return { grant, paths, scope, decision, key: filesystemGrantKey(scope, cwd, kind, paths, grant.directory) };
+        return { grant, paths, scope, decision, ...(reason ? { reason } : {}), key: filesystemGrantKey(scope, cwd, kind, paths, grant.directory) };
       });
+      const unixChecked = declaredAccess.unixSockets.map(({ path, reason }) => {
+        if (process.platform === "darwin") {
+          const paths = filesystemPaths(ctx.cwd, path);
+          const canonicalPath = paths.at(-1)!;
+          const decision = liveRules.unixSocket(path, undefined, { includeEnvOptional: true });
+          if (decision === "deny") {
+            throw new Error(`Sandbox denied Unix socket access to ${formatSandboxPath(paths[0])}. This access cannot be approved.`);
+          }
+          const scope: UnixSocketApprovalScope = {
+            kind: "unixSocket", tool: calledName, path: canonicalPath, selection: liveRules.selection, policy: current!.grantPolicy,
+          };
+          const grant: UnixSocketGrant = { kind: "literal", path: canonicalPath };
+          return { grant, paths, requestedPath: path, scope, decision, reason, key: unixSocketGrantKey(scope, cwd) };
+        }
+        const wildcard = liveRules.unixSocketWildcardDecision();
+        if (wildcard.action === "deny" || wildcard.blockedByDeny) {
+          throw new Error("Sandbox denied Unix socket access. This access cannot be approved.");
+        }
+        const scope: UnixSocketApprovalScope = {
+          kind: "unixSocket", tool: calledName, path: "*", selection: liveRules.selection, policy: current!.grantPolicy,
+        };
+        const grant: UnixSocketGrant = { kind: "all" };
+        return { grant, paths: ["*"], requestedPath: "*", scope, decision: wildcard.action, reason, key: unixSocketGrantKey(scope, cwd) };
+      });
+      const socksChecked = declaredAccess.unauthenticatedSocksProxy.map(({ endpoint, reason }) => {
+        let decision: string;
+        let rulesDigest: string;
+        if (endpoint === sandboxSocksEndpointPlaceholder || endpoint === "127.0.0.1:*") {
+          const managed = liveRules.unauthenticatedSocksManagedDecision();
+          if (managed.action === "deny") {
+            throw new Error(`Sandbox denied unauthenticated SOCKS proxy access for ${formatSandboxPath(endpoint)}. This access cannot be approved.`);
+          }
+          decision = managed.action;
+          rulesDigest = managed.rules ?? "[]";
+        } else {
+          const match = liveRules.unauthenticatedSocksEndpointDecision()?.(endpoint);
+          if (!match || match.action === "deny") {
+            throw new Error(`Sandbox denied unauthenticated SOCKS proxy access for ${formatSandboxPath(endpoint)}. This access cannot be approved.`);
+          }
+          decision = match.action;
+          rulesDigest = "rules" in match && match.rules !== undefined ? match.rules : "[]";
+        }
+        const scope: SocksListenerApprovalScope = {
+          kind: "socksListener", endpoint, tool: calledName, policy: current!.grantPolicy, selection: liveRules.selection, rules: rulesDigest,
+        };
+        return { endpoint, scope, decision, reason, key: socksListenerGrantKey(scope, cwd) };
+      });
+      return { fsChecked, unixChecked, socksChecked };
     }
     const rethrowRequestError = (error: unknown): never => {
-      appendFilesystemRetryGuidance(error, shellTool, calledName, state, ctx);
+      appendSandboxRetryGuidance(error, shellTool, calledName, state, ctx);
       throw error;
     };
-    const { checked, filesystemGrants } = (() => {
+    const { checked, filesystemGrants, unixSocketGrants } = (() => {
       try {
         const checked = checkRequests(state);
-        if (new Set(checked.map(({ key }) => key)).size !== checked.length) throw new Error("Duplicate sandbox filesystemAccess request.");
+        if (new Set(checked.fsChecked.map(({ key }) => key)).size !== checked.fsChecked.length) {
+          throw new Error("Duplicate sandbox sandboxAccess.filesystem request.");
+        }
+        if (new Set(checked.unixChecked.map(({ key }) => key)).size !== checked.unixChecked.length) {
+          throw new Error("Duplicate sandbox sandboxAccess.unixSockets request.");
+        }
+        if (new Set(checked.socksChecked.map(({ key }) => key)).size !== checked.socksChecked.length) {
+          throw new Error("Duplicate sandbox sandboxAccess.unauthenticatedSocksProxy request.");
+        }
         const filesystemGrants: FilesystemGrant[] = [];
-        for (const { decision, grant } of checked) {
+        for (const { decision, grant } of checked.fsChecked) {
           if (needsApprovalOrReview(decision, current)) {
             filesystemGrants.push({ ...grant });
           }
         }
-        return { checked, filesystemGrants };
+        const unixSocketGrants: UnixSocketGrant[] = [];
+        for (const { decision, grant } of checked.unixChecked) {
+          if (needsApprovalOrReview(decision, current)) {
+            unixSocketGrants.push({ ...grant });
+          }
+        }
+        return { checked, filesystemGrants, unixSocketGrants };
       } catch (error) { return rethrowRequestError(error); }
     })();
     const beforeLaunch = async (actualCwd?: string) => {
@@ -3059,31 +3486,34 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
       if (latest.version !== state.version || !confinedRouteAvailable(shellTool, calledName) || policy !== current || !cwdUnchanged() ||
           (actualCwd !== undefined && canonicalCwd(actualCwd) !== cwd) ||
           JSON.stringify(params) !== input || JSON.stringify(checkRequests(latest)) !== JSON.stringify(checked)) {
-        throw new Error(`Permission state, tool availability, or filesystem request changed before ${calledName} launch.`);
+        throw new Error(`Permission state, tool availability, or sandboxAccess request changed before ${calledName} launch.`);
       }
       if (powerShell && findSandboxPowerShell() !== powerShell) throw new Error("PowerShell executable changed before sandbox launch.");
       launchCwd = actualCwd;
     };
-    const once = new Set<string>();
-    if (checked.length) await queue(async () => {
+    const onceFs = new Set<string>();
+    const onceUnix = new Set<string>();
+    const preapprovedSocksOnce: { endpoint: string; rules: string; selection: string }[] = [];
+    const shellCommand = typeof params.command === "string" ? params.command : undefined;
+    if (checked.fsChecked.length || checked.unixChecked.length || checked.socksChecked.length) await queue(async () => {
       await beforeLaunch();
-      for (const { decision, grant, paths, scope, key } of checked) {
+      for (const { decision, grant, paths, scope, reason, key } of checked.fsChecked) {
         if (!needsApprovalOrReview(decision, current)) continue;
         const now = await requireState(active);
         await beforeLaunch();
         const fsRequestId = randomUUID();
-        const shellCommand = typeof params.command === "string" ? params.command : undefined;
         let fsReviewNote: ReviewNote | undefined;
         if (isReviewTarget(decision, current)) {
           const resolved = await resolveReviewTarget(current, decision, {
             requestId: fsRequestId, kind: "sandbox.filesystem", cwd: ctx.cwd, tool: calledName, toolCallId: id,
             ...(shellCommand ? { command: shellCommand } : {}), toolInput: stockInput,
             path: grant.path, access: grant.kind, selection: scope.selection,
+            ...(reason ? { reason } : {}),
             matchedPolicy: { target: decision, group: scope.selection },
           }, ctx, active, (sb) => current.sandboxTarget(sb, now.rules).path(paths, true, grant.kind));
           if (resolved.outcome === "allow") {
             emitDecision({ requestId: fsRequestId, kind: "sandbox.filesystem", cwd: ctx.cwd, decision: "allow", source: "reviewer", tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), path: grant.path, access: grant.kind, selection: scope.selection, ...(resolved.reviewer ? { reviewer: resolved.reviewer } : {}), ...(resolved.reason ? { reason: resolved.reason } : {}), matchedPolicy: { target: decision, group: scope.selection } });
-            once.add(key); continue;
+            onceFs.add(key); continue;
           }
           if (resolved.outcome === "deny") {
             emitDecision({ requestId: fsRequestId, kind: "sandbox.filesystem", cwd: ctx.cwd, decision: "deny", source: "reviewer", tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), path: grant.path, access: grant.kind, selection: scope.selection, ...(resolved.reviewer ? { reviewer: resolved.reviewer } : {}), ...(resolved.reason ? { reason: resolved.reason } : {}), matchedPolicy: { target: decision, group: scope.selection } });
@@ -3091,7 +3521,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
           }
           if (resolved.reason) fsReviewNote = { reviewer: resolved.reviewer, reason: resolved.reason };
         }
-        if (once.has(key) || matchesFilesystemGrant(now.grants, scope, cwd, grant.kind, paths, grant.directory)) {
+        if (onceFs.has(key) || matchesFilesystemGrant(now.grants, scope, cwd, grant.kind, paths, grant.directory)) {
           emitDecision({ requestId: fsRequestId, kind: "sandbox.filesystem", cwd: ctx.cwd, decision: "allow", source: "session-grant", tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), path: grant.path, access: grant.kind, selection: scope.selection, matchedPolicy: { target: decision, group: scope.selection } });
           continue;
         }
@@ -3100,7 +3530,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
         const choice = await sandboxApproval(ctx, state, grant.kind, grant.path, scope, active, async () => {
           await beforeLaunch();
           return true;
-        }, { command: params.command }, capabilities, fsReviewNote);
+        }, { ...(reason ? { reason } : {}), ...(shellCommand ? { command: shellCommand } : {}) }, capabilities, fsReviewNote);
         if (choice && "denialReason" in choice) {
           emitDecision({ requestId: fsRequestId, kind: "sandbox.filesystem", cwd: ctx.cwd, decision: "deny", source: "ask", tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), path: grant.path, access: grant.kind, selection: scope.selection, reason: choice.denialReason, matchedPolicy: { target: decision, group: scope.selection } });
           throw new Error(choice.denialReason);
@@ -3110,12 +3540,111 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
           throw new Error(`Sandbox ${grant.kind} access not granted for ${formatSandboxPath(grant.path)}. No command was started.`);
         }
         emitDecision({ requestId: fsRequestId, kind: "sandbox.filesystem", cwd: ctx.cwd, decision: "allow", source: "ask", tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), path: grant.path, access: grant.kind, selection: scope.selection, matchedPolicy: { target: decision, group: scope.selection } });
-        once.add(key);
+        onceFs.add(key);
+      }
+      for (const { decision, requestedPath, scope, reason, key } of checked.unixChecked) {
+        if (!needsApprovalOrReview(decision, current)) continue;
+        const now = await requireState(active);
+        await beforeLaunch();
+        const unixRequestId = randomUUID();
+        let unixReviewNote: ReviewNote | undefined;
+        if (isReviewTarget(decision, current)) {
+          const resolved = await resolveReviewTarget(current, decision, {
+            requestId: unixRequestId, kind: "sandbox.unixSockets", cwd: ctx.cwd, tool: calledName, toolCallId: id,
+            ...(shellCommand ? { command: shellCommand } : {}), toolInput: stockInput,
+            socketPath: scope.path, selection: scope.selection, reason,
+            matchedPolicy: { target: decision, group: scope.selection },
+          }, ctx, active, (sb) => {
+            const targetRules = current.sandboxTarget(sb, now.rules);
+            if (scope.path === "*") {
+              const wc = targetRules.unixSocketWildcardDecision();
+              return wc.blockedByDeny ? "deny" : wc.action;
+            }
+            return targetRules.unixSocket(requestedPath, undefined, { includeEnvOptional: true });
+          });
+          if (resolved.outcome === "allow") {
+            emitDecision({ requestId: unixRequestId, kind: "sandbox.unixSockets", cwd: ctx.cwd, decision: "allow", source: "reviewer", tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), socketPath: scope.path, selection: scope.selection, ...(resolved.reviewer ? { reviewer: resolved.reviewer } : {}), ...(resolved.reason ? { reason: resolved.reason } : {}), matchedPolicy: { target: decision, group: scope.selection } });
+            onceUnix.add(key); continue;
+          }
+          if (resolved.outcome === "deny") {
+            emitDecision({ requestId: unixRequestId, kind: "sandbox.unixSockets", cwd: ctx.cwd, decision: "deny", source: "reviewer", tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), socketPath: scope.path, selection: scope.selection, ...(resolved.reviewer ? { reviewer: resolved.reviewer } : {}), ...(resolved.reason ? { reason: resolved.reason } : {}), matchedPolicy: { target: decision, group: scope.selection } });
+            throw new Error(resolved.reason ?? `Sandbox Unix socket access denied for ${formatSandboxPath(scope.path)}. No command was started.`);
+          }
+          if (resolved.reason) unixReviewNote = { reviewer: resolved.reviewer, reason: resolved.reason };
+        }
+        if (onceUnix.has(key) || matchesUnixSocketGrant(now.grants, scope, cwd)) {
+          emitDecision({ requestId: unixRequestId, kind: "sandbox.unixSockets", cwd: ctx.cwd, decision: "allow", source: "session-grant", tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), socketPath: scope.path, selection: scope.selection, matchedPolicy: { target: decision, group: scope.selection } });
+          continue;
+        }
+        const choice = await sandboxApproval(ctx, state, "unixSocket", scope.path, scope, active, async () => {
+          await beforeLaunch();
+          return true;
+        }, { reason, ...(shellCommand ? { command: shellCommand } : {}) }, undefined, unixReviewNote);
+        if (choice && "denialReason" in choice) {
+          emitDecision({ requestId: unixRequestId, kind: "sandbox.unixSockets", cwd: ctx.cwd, decision: "deny", source: "ask", tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), socketPath: scope.path, selection: scope.selection, reason: choice.denialReason, matchedPolicy: { target: decision, group: scope.selection } });
+          throw new Error(choice.denialReason);
+        }
+        if (!choice) {
+          emitDecision({ requestId: unixRequestId, kind: "sandbox.unixSockets", cwd: ctx.cwd, decision: "deny", source: "ask", tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), socketPath: scope.path, selection: scope.selection, matchedPolicy: { target: decision, group: scope.selection } });
+          throw new Error(`Sandbox Unix socket access not granted for ${formatSandboxPath(scope.path)}. No command was started.`);
+        }
+        emitDecision({ requestId: unixRequestId, kind: "sandbox.unixSockets", cwd: ctx.cwd, decision: "allow", source: "ask", tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), socketPath: scope.path, selection: scope.selection, matchedPolicy: { target: decision, group: scope.selection } });
+        onceUnix.add(key);
+      }
+      for (const { endpoint, scope, decision, reason, key } of checked.socksChecked) {
+        if (!needsApprovalOrReview(decision, current)) continue;
+        const now = await requireState(active);
+        await beforeLaunch();
+        const socksRequestId = randomUUID();
+        let socksReviewNote: ReviewNote | undefined;
+        if (isReviewTarget(decision, current)) {
+          const resolved = await resolveReviewTarget(current, decision, {
+            requestId: socksRequestId, kind: "sandbox.unauthenticatedSocksProxy", cwd: ctx.cwd, tool: calledName, toolCallId: id,
+            ...(shellCommand ? { command: shellCommand } : {}), toolInput: stockInput,
+            endpoint, selection: scope.selection, reason,
+            matchedPolicy: { target: decision, group: scope.selection },
+          }, ctx, active, (sb) => {
+            const targetRules = current.sandboxTarget(sb, now.rules);
+            if (endpoint === sandboxSocksEndpointPlaceholder || endpoint === "127.0.0.1:*") {
+              return targetRules.unauthenticatedSocksManagedDecision().action;
+            }
+            return targetRules.unauthenticatedSocksEndpointDecision()?.(endpoint)?.action ?? "deny";
+          });
+          if (resolved.outcome === "allow") {
+            emitDecision({ requestId: socksRequestId, kind: "sandbox.unauthenticatedSocksProxy", cwd: ctx.cwd, decision: "allow", source: "reviewer", tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), endpoint, selection: scope.selection, ...(resolved.reviewer ? { reviewer: resolved.reviewer } : {}), ...(resolved.reason ? { reason: resolved.reason } : {}), matchedPolicy: { target: decision, group: scope.selection } });
+            preapprovedSocksOnce.push({ endpoint, rules: scope.rules, selection: scope.selection }); continue;
+          }
+          if (resolved.outcome === "deny") {
+            emitDecision({ requestId: socksRequestId, kind: "sandbox.unauthenticatedSocksProxy", cwd: ctx.cwd, decision: "deny", source: "reviewer", tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), endpoint, selection: scope.selection, ...(resolved.reviewer ? { reviewer: resolved.reviewer } : {}), ...(resolved.reason ? { reason: resolved.reason } : {}), matchedPolicy: { target: decision, group: scope.selection } });
+            throw new Error(resolved.reason ?? `Sandbox unauthenticated SOCKS proxy access denied for ${formatSandboxPath(endpoint)}. No command was started.`);
+          }
+          if (resolved.reason) socksReviewNote = { reviewer: resolved.reviewer, reason: resolved.reason };
+        }
+        if (now.grants.some((entry) => entry.kind === "socksListener" && entry.key === key)) {
+          emitDecision({ requestId: socksRequestId, kind: "sandbox.unauthenticatedSocksProxy", cwd: ctx.cwd, decision: "allow", source: "session-grant", tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), endpoint, selection: scope.selection, matchedPolicy: { target: decision, group: scope.selection } });
+          continue;
+        }
+        const choice = await sandboxApproval(ctx, state, "unauthenticatedSocksProxy", endpoint, scope, active, async () => {
+          await beforeLaunch();
+          return true;
+        }, { reason, ...(shellCommand ? { command: shellCommand } : {}) }, undefined, socksReviewNote);
+        if (choice && "denialReason" in choice) {
+          emitDecision({ requestId: socksRequestId, kind: "sandbox.unauthenticatedSocksProxy", cwd: ctx.cwd, decision: "deny", source: "ask", tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), endpoint, selection: scope.selection, reason: choice.denialReason, matchedPolicy: { target: decision, group: scope.selection } });
+          throw new Error(choice.denialReason);
+        }
+        if (!choice) {
+          emitDecision({ requestId: socksRequestId, kind: "sandbox.unauthenticatedSocksProxy", cwd: ctx.cwd, decision: "deny", source: "ask", tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), endpoint, selection: scope.selection, matchedPolicy: { target: decision, group: scope.selection } });
+          throw new Error(`Sandbox unauthenticated SOCKS proxy access not granted for ${formatSandboxPath(endpoint)}. No command was started.`);
+        }
+        emitDecision({ requestId: socksRequestId, kind: "sandbox.unauthenticatedSocksProxy", cwd: ctx.cwd, decision: "allow", source: "ask", tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), endpoint, selection: scope.selection, matchedPolicy: { target: decision, group: scope.selection } });
+        if (choice.approved === "once") {
+          preapprovedSocksOnce.push({ endpoint, rules: scope.rules, selection: scope.selection });
+        }
       }
       await beforeLaunch();
     }).catch(rethrowRequestError);
     const processDiagnostics: SandboxProcessStatus = {};
-    let diagnosticsReport: Promise<readonly SandboxFilesystemDiagnostic[]> | undefined;
+    let diagnosticsReport: Promise<SandboxDiagnosticReport> | undefined;
     // Filesystem mounts are fixed at launch; the network callback can recheck each new host decision.
     const operations = sandboxedBash(Object.create(rules, { domain: { value: () => "ask" } }), filesystemGrants, async (host, active) => {
       try {
@@ -3175,12 +3704,13 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
         });
       } catch { return false; }
     }, sessionSignal, shellPath, process.platform, {
-      filesystem, network, beforeLaunch, processDiagnostics, reportExecutorErrors: true,
-      onFilesystemDiagnostics: filesystem && supportsCompanionBackend() ? (report) => { diagnosticsReport = report; } : undefined,
+      filesystem, network, unixSocketGrants, beforeLaunch, processDiagnostics, reportExecutorErrors: true,
+      onSandboxDiagnostics: (filesystem || network) && supportsCompanionBackend() ? (report) => { diagnosticsReport = report; } : undefined,
       authorizeSocksListener: authorizeLiveSocksListener(ctx, current, calledName, cwd, launchCwdUnchanged, (latest) => selectShellSandbox(latest), (latest) => {
         const next = latest.enforcement.tool ? current(shellTool, stockInput, latest.rules) : undefined;
         return confinedRouteAvailable(shellTool, calledName) && next !== "deny" && (!needsApprovalOrReview(next, current) || needsApprovalOrReview(action, current));
-      }, { toolCallId: id, ...(typeof params.command === "string" ? { command: params.command } : {}), toolInput: stockInput }),
+      }, { toolCallId: id, ...(typeof params.command === "string" ? { command: params.command } : {}), toolInput: stockInput },
+      preapprovedSocksOnce.length ? { version: state.version, grants: preapprovedSocksOnce } : undefined),
     });
     const definition = powerShell ? createPowerShellToolDefinition(ctx.cwd, {
       operations: { exec: (command, cwd, options) => operations.exec(sandboxPowerShellCommand(powerShell, command), cwd, options) },
@@ -3188,16 +3718,22 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     }) : createBashToolDefinition(ctx.cwd, { operations, shellPath, commandPrefix: bashSettings?.getShellCommandPrefix(),
       exposeSessionEnvironment: false });
     const denialGuidance = async () => {
-      const diagnostics = await diagnosticsReport?.catch(() => undefined);
-      if (!diagnostics) return;
+      const report = await diagnosticsReport?.catch(() => undefined);
+      if (!report) return;
       const latest = await liveState(active);
-      if (!latest || latest.version !== state.version || !latest.enforcement.filesystem || policy !== current) return;
-      const diagnostic = kernelDenialDiagnostic(diagnostics, failedSandboxCommand(processDiagnostics));
-      if (!diagnostic) return;
-      const entries = canRequestApproval(ctx, state) && launchCwdUnchanged()
-        ? shellFilesystemRetryGuidance(cwd, rules, filesystemGrants, diagnostics) : [];
-      const hint = entries.length ? `\nKnown paths eligible for an ask request:\n${entries.join("\n")}` : "";
-      return `${diagnostic}\n\n${filesystemRetryGuidance(shellTool, calledName, state, ctx)}${hint}`;
+      if (!latest || latest.version !== state.version || (!latest.enforcement.filesystem && !latest.enforcement.network) || policy !== current) return;
+      return shellSandboxDenialGuidance({
+        cwd,
+        rules,
+        filesystemGrants,
+        unixSocketGrants,
+        report,
+        commandFailed: failedSandboxCommand(processDiagnostics),
+        enforceFilesystem: latest.enforcement.filesystem,
+        enforceNetwork: latest.enforcement.network,
+        canApprove: canRequestApproval(ctx, state) && launchCwdUnchanged(),
+        retryGuidance: sandboxRetryGuidance(shellTool, calledName, state, ctx),
+      });
     };
     let result: Awaited<ReturnType<typeof definition.execute>>;
     try {
@@ -3205,7 +3741,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     } catch (error) {
       const guidance = await denialGuidance();
       if (guidance && error instanceof Error && !(error instanceof SandboxExecutorError)) error.message += `\n\n${guidance}`;
-      else appendFilesystemRetryGuidance(error, shellTool, calledName, state, ctx);
+      else appendSandboxRetryGuidance(error, shellTool, calledName, state, ctx);
       throw error;
     }
     const guidance = await denialGuidance();
@@ -3220,7 +3756,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     const guard = nativeCalls.get(id);
     nativeCalls.delete(id);
     const version = takeCallVersion(id, state, calledName, input);
-    const bypassed = Boolean(executeStock) && state.enforcement.tool && current?.(tool, withoutFilesystemAccess(input), state.rules) === "allow";
+    const bypassed = Boolean(executeStock) && state.enforcement.tool && current?.(tool, withoutSandboxAccess(input), state.rules) === "allow";
     if (executeStock && (!state.enforcement.filesystem || bypassed)) {
       requireStockRoute(calledName, version, input);
       return executeStock();
@@ -3229,7 +3765,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
         !state.enforcement.filesystem || !guard || !current) {
       throw new Error(`No current confined ${calledName} approval.`);
     }
-    const stockInput = withoutFilesystemAccess(input);
+    const stockInput = withoutSandboxAccess(input);
     validateSearchInput(tool, stockInput);
     if (guard.cwd !== canonicalCwd(ctx.cwd) || (guard.input !== undefined && guard.input !== JSON.stringify(input)) || nativeSubject(tool, input, true) !== guard.subject) throw new Error(`Sandbox path changed for ${tool}.`);
     const checkLaunch = async (prefetchedState?: SessionState) => {
@@ -3246,11 +3782,11 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
       : sandboxFor(current, tool, stockInput, state);
     const grants = guard.searchGrants ?? [];
     const processDiagnostics: SandboxProcessStatus = {};
-    let diagnosticsReport: Promise<readonly SandboxFilesystemDiagnostic[]> | undefined;
+    let diagnosticsReport: Promise<SandboxDiagnosticReport> | undefined;
     const operations = sandboxedBash(rules, grants, async () => false, sandboxSession.signal, undefined, process.platform, {
       filesystem: true, network: state.enforcement.network, beforeLaunch,
       isolatedCommandEnvironment: true, onStderr: () => {}, processDiagnostics, reportExecutorErrors: true,
-      onFilesystemDiagnostics: supportsCompanionBackend() ? (report) => { diagnosticsReport = report; } : undefined,
+      onSandboxDiagnostics: supportsCompanionBackend() ? (report) => { diagnosticsReport = report; } : undefined,
     });
     const readable = (path: string) => {
       const paths = filesystemPaths(ctx.cwd, path);
@@ -3259,9 +3795,9 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
         entry === grant.path || (grant.directory && isWithin(entry, grant.path)))));
     };
     const denialGuidance = async () => {
-      const diagnostics = await diagnosticsReport?.catch(() => undefined);
-      const diagnostic = diagnostics && kernelDenialDiagnostic(diagnostics, failedSandboxCommand(processDiagnostics));
-      return diagnostic && `${diagnostic}\n\n${filesystemRetryGuidance(tool, calledName, state, ctx)}`;
+      const report = await diagnosticsReport?.catch(() => undefined);
+      const diagnostic = report && kernelDenialDiagnostic(report.diagnostics, failedSandboxCommand(processDiagnostics));
+      return diagnostic && `${diagnostic}\n\n${sandboxRetryGuidance(tool, calledName, state, ctx)}`;
     };
     try {
       const result = await runSandboxSearch(tool, stockInput, root, ctx.cwd, operations, signal, readable, processDiagnostics);
@@ -3270,7 +3806,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     } catch (error) {
       const guidance = await denialGuidance();
       if (guidance && error instanceof Error) error.message += `\n\n${guidance}`;
-      else appendFilesystemRetryGuidance(error, tool, calledName, state, ctx);
+      else appendSandboxRetryGuidance(error, tool, calledName, state, ctx);
       throw error;
     }
   }
@@ -3285,7 +3821,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
         guard.cwd !== canonicalCwd(ctx.cwd) || guard.companion?.owner !== owner.identity || guard.companion.cwd !== ctx.cwd || guard.companion.input !== JSON.stringify(input)) {
       throw new Error(`No current confined ${sandboxAlias(tool)} approval.`);
     }
-    const stockInput = withoutFilesystemAccess(input);
+    const stockInput = withoutSandboxAccess(input);
     validateCompanionInput(tool, stockInput);
     const frame = companionRequest(fff ? stockInput : { ...stockInput, path: guard.target }, signal);
     const grants = guard.companion.fff?.grants ?? guard.searchGrants ?? [];
@@ -3310,7 +3846,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
             if (grant.path === "/" && grant.kind === "read") continue;
             if (!withinFffWorkspace(paths, guard.companion.cwd, cwd)) {
               throw new SandboxFilesystemGrantError(
-                `Sandbox filesystemAccess for ${sandboxAlias(tool)} must stay within its workspace: ${formatSandboxPath(paths[0])}.`,
+                `Sandbox sandboxAccess.filesystem for ${sandboxAlias(tool)} must stay within its workspace: ${formatSandboxPath(paths[0])}.`,
                 grant,
               );
             }
@@ -3353,7 +3889,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
       const cursorNote = fff && !retainWorker ? "\n\nThe worker was confined to this call; any returned cursor is not reusable." : "";
       return { content: [{ type: "text" as const, text: text + cursorNote }], details: undefined };
     } catch (error) {
-      appendFilesystemRetryGuidance(error, tool, sandboxAlias(tool), state, ctx);
+      appendSandboxRetryGuidance(error, tool, sandboxAlias(tool), state, ctx);
       throw error;
     } finally {
       if (!retainWorker || !accepted) {
@@ -3459,7 +3995,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
               },
             });
           }
-          sessionState = { ...sessionState, rules, grants: sessionState.grants.filter(({ kind }) => kind !== "filesystem" && kind !== "socksListener"), version: randomUUID() };
+          sessionState = { ...sessionState, rules, grants: sessionState.grants.filter(({ kind }) => kind !== "filesystem" && kind !== "socksListener" && kind !== "unixSocket"), version: randomUUID() };
           closeFffWorkers();
           syncCanonicalVersion();
           ctx.ui.notify(message, "info");
@@ -3595,9 +4131,9 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
         return queue(async (): Promise<ScopedApprovalReply> => {
           if (signal.aborted) return;
           const { version, enforcement } = sessionState;
-          if (request.scope?.kind === "socksListener") {
-            if (!enforcement.network || version !== request.version || request.tool !== socksListenerTool || transitionClosed ||
-              request.reviewTarget !== undefined || Object.keys(request.input).length || canonicalCwd(request.cwd) !== request.cwd) return;
+          if (request.scope?.kind === "socksListener" && request.tool === socksListenerTool) {
+            if (!enforcement.network || version !== request.version || transitionClosed ||
+                request.reviewTarget !== undefined || Object.keys(request.input).length || canonicalCwd(request.cwd) !== request.cwd) return;
             const key = socksListenerGrantKey(request.scope, request.cwd);
             const choice = await promptSocksListener(ctx, request.scope, request.cwd, signal);
             if (signal.aborted || transitionClosed || version !== sessionState.version || canonicalCwd(request.cwd) !== request.cwd) return;
@@ -3617,7 +4153,9 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
             if (signal.aborted || transitionClosed || version !== sessionState.version) return;
             return choice === "Allow" ? "Allow" : undefined;
           }
-          const layer = request.scope?.kind ?? "tool";
+          const layer = request.scope?.kind === "unixSocket" || request.scope?.kind === "socksListener"
+            ? "network"
+            : request.scope?.kind ?? "tool";
           if (!enforcement[layer] || (request.scope && version !== request.version)) return;
           const candidate = scopedGrantInfo(request);
           if (request.scope && !candidate) return;
@@ -3846,8 +4384,8 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
       const schema = registeredRouteSchema(alias);
       if (!schema) return " No sandbox alias is available for this call.";
       const bashFeatures = isPi2Rpc && calledName === "bash" ? ` ${pi2BashReminder}` : "";
-      const approval = canRequestApproval(ctx, state) ? "" : " Filesystem ask requests cannot be approved without an approval UI.";
-      return ` Use ${alias} instead, with filesystemAccess if needed and permitted by policy.${bashFeatures}${approval} Check for partial side effects before retrying a previously executed operation.
+      const approval = canRequestApproval(ctx, state) ? "" : " Sandbox ask requests cannot be approved without an approval UI.";
+      return ` Use ${alias} instead, with sandboxAccess if needed and permitted by policy.${bashFeatures}${approval} Check for partial side effects before retrying a previously executed operation.
 Registered parameter schema for ${alias}: ${schema}`;
     };
     const original = leasedOriginal ? toolInfo(calledName) : undefined;
@@ -3893,9 +4431,9 @@ Registered parameter schema for ${alias}: ${schema}`;
       (canRequestApproval(ctx, state) ? "Use ask for explicit approval or allow only if unsandboxed execution is intended."
         : "Use allow only if unsandboxed execution is intended."));
     const isGuarded = aliasTool !== undefined || checked;
-    const declared = isGuarded && isRecord(event.input) && "filesystemAccess" in event.input && event.input.filesystemAccess !== undefined;
-    if (declared && !filesystem) return rejected("Sandbox filesystem enforcement is not active.");
+    const declared = isGuarded && isRecord(event.input) && "sandboxAccess" in event.input && event.input.sandboxAccess !== undefined;
     if (!tool && !filesystem && !network) {
+      if (declared) return rejected("Sandbox enforcement is not active.");
       if (isGuarded && typeof toolCallId === "string") callVersions.set(toolCallId, { version: state.version, calledName, input: JSON.stringify(event.input), policy });
       previews.allowLiveEdit(event);
       return admitOriginal();
@@ -3903,7 +4441,7 @@ Registered parameter schema for ${alias}: ${schema}`;
     const input: unknown = event.input;
     if (!isRecord(input)) return rejected(`Invalid ${toolName} input.`);
 
-    const stockInput = isGuarded ? withoutFilesystemAccess(input) : input;
+    const stockInput = isGuarded ? withoutSandboxAccess(input) : input;
     const needsFileReview = isFileTool && replacementOwner === undefined;
     const path = needsFileReview ? reviewPath(toolName, input) : undefined;
     if (needsFileReview && path === undefined) return rejected(`Invalid ${toolName} input.`);
@@ -3966,9 +4504,14 @@ Registered parameter schema for ${alias}: ${schema}`;
         emitToolDecision("deny", "policy", { reason: `Permission policy denied ${toolName}.` });
         return rejected(`Permission policy denied ${toolName}.`);
       }
-      const requests = declared ? filesystemAccessRequests(input) : [];
+      const parsedAccess = declared ? sandboxAccessRequests(input, { allowNetworkResources: isShellTool(toolName) }) : { filesystem: [], unixSockets: [], unauthenticatedSocksProxy: [] };
+      if (parsedAccess.filesystem.length > 0 && !filesystem) return rejected("Sandbox filesystem enforcement is not active.");
+      if ((parsedAccess.unixSockets.length > 0 || parsedAccess.unauthenticatedSocksProxy.length > 0) && !network) {
+        return rejected("Sandbox network enforcement is not active.");
+      }
+      const requests = parsedAccess.filesystem;
       if (action === "allow" && !aliasTool) {
-        if (declared) return rejected(`Cannot request filesystem access on an unsandboxed ${calledName} call.`);
+        if (declared) return rejected(`Cannot request sandbox access on an unsandboxed ${calledName} call.`);
         previews.allowLiveEdit(event);
         const permitted = await permit(false, undefined, false);
         if (permitted === undefined) emitToolDecision("allow", "policy");
@@ -3996,9 +4539,9 @@ Registered parameter schema for ${alias}: ${schema}`;
         const cwd = ctx.cwd;
         const canonical = canonicalCwd(cwd);
         requireFffWorkspace(canonical);
-        if (requests.some(({ kind }) => kind !== "read")) return rejected(`${calledName} supports only read requests in filesystemAccess.`);
+        if (requests.some(({ kind }) => kind !== "read")) return rejected(`${calledName} supports only read requests in sandboxAccess.filesystem.`);
         const accessRequests: { path: string; reason?: string; fffAccess: NonNullable<FilesystemApprovalScope["fffAccess"]> }[] =
-          requests.map(({ path }) => ({ path, fffAccess: "explicit" }));
+          requests.map(({ path, reason }) => ({ path, ...(reason ? { reason } : {}), fffAccess: "explicit" }));
         if (!accessRequests.some(({ path }) => filesystemPaths(cwd, path).at(-1) === canonical)) {
           accessRequests.unshift({ path: ".", fffAccess: "index", reason: "The index is independent of query filters." });
         }
@@ -4015,7 +4558,7 @@ Registered parameter schema for ${alias}: ${schema}`;
               : reason;
             return { grant, paths, scope, reason: explanation, decision, key: filesystemGrantKey(scope, canonical, "read", paths, grant.directory) };
           });
-          if (new Set(targets.map(({ grant }) => grant.path)).size !== targets.length) throw new Error("Duplicate sandbox filesystemAccess request.");
+          if (new Set(targets.map(({ grant }) => grant.path)).size !== targets.length) throw new Error("Duplicate sandbox sandboxAccess.filesystem request.");
           const needingApproval = targets.filter(({ decision }) => needsApprovalOrReview(decision, loaded));
           const grants = needingApproval.map(({ grant }) => grant);
           return { targets, needingApproval, grants };
@@ -4044,6 +4587,7 @@ Registered parameter schema for ${alias}: ${schema}`;
               requestId: fsRequestId, kind: "sandbox.filesystem", cwd, tool: calledName,
               ...(typeof toolCallId === "string" ? { toolCallId } : {}), toolInput: stockInput,
               path: grant.path, access: "read", selection: scope.selection,
+              ...(reason ? { reason } : {}),
               matchedPolicy: { target: decision, group: scope.selection },
             }, ctx, active, (sb) => loaded!.sandboxTarget(sb, latest.rules).path(paths, true, "read"));
             if (resolved.outcome === "allow") {
@@ -4112,14 +4656,14 @@ Registered parameter schema for ${alias}: ${schema}`;
           if (!entries.some(({ kind, paths }) => kind === access && JSON.stringify(paths) === JSON.stringify(operationPaths))) {
             entries.unshift({ path: subject, kind: access, paths: operationPaths });
           }
-          const checked = entries.map(({ path, kind, paths }) => {
+          const checked = entries.map(({ path, kind, reason, paths }) => {
             const decision = liveRules.path(paths, true, kind);
             if (decision === "deny") throw new Error(`Sandbox policy denied ${toolName} ${kind} access to requested path ${formatSandboxPath(paths[0])}.`);
             const scope = filesystemScope(calledName, path, liveRules.selection, loaded!);
             const grant = search && needsApprovalOrReview(decision, loaded) ? shellGrantTarget(cwd, path, kind) : undefined;
-            return { paths, decision, scope, kind, grant, key: filesystemGrantKey(scope, canonical, kind, paths, grant?.directory) };
+            return { paths, decision, scope, kind, ...(reason ? { reason } : {}), grant, key: filesystemGrantKey(scope, canonical, kind, paths, grant?.directory) };
           });
-          if (new Set(checked.map(({ key }) => key)).size !== checked.length) throw new Error("Duplicate sandbox filesystemAccess request.");
+          if (new Set(checked.map(({ key }) => key)).size !== checked.length) throw new Error("Duplicate sandbox sandboxAccess.filesystem request.");
           return checked;
         };
         const checked = getAccess(rules);
@@ -4176,7 +4720,7 @@ Registered parameter schema for ${alias}: ${schema}`;
             return createParents ? missingWriteParents(target, liveRules, (parentPaths) => parentApproved(parentPaths, latest, false)) : [];
           },
         };
-        for (const { decision, kind, paths: entryPaths, scope, key, grant } of asking) {
+        for (const { decision, kind, reason, paths: entryPaths, scope, key, grant } of asking) {
           const { latest, liveRules } = await validate();
           const requestedPath = grant?.path ?? entryPaths[0];
           const fsRequestId = randomUUID();
@@ -4187,6 +4731,7 @@ Registered parameter schema for ${alias}: ${schema}`;
               ...(typeof toolCallId === "string" ? { toolCallId } : {}),
               ...(typeof stockInput.command === "string" ? { command: stockInput.command } : {}), toolInput: stockInput,
               path: requestedPath, access: kind, selection: scope.selection,
+              ...(reason ? { reason } : {}),
               matchedPolicy: { target: decision, group: scope.selection },
             }, ctx, active, (sb) => loaded!.sandboxTarget(sb, latest.rules).path(entryPaths, true, kind));
             if (resolved.outcome === "allow") {
@@ -4208,7 +4753,7 @@ Registered parameter schema for ${alias}: ${schema}`;
             return rejected(`An interactive UI is required to approve sandbox access for ${toolName}: ${kind} access to requested path ${formatSandboxPath(requestedPath)}.`);
           }
           const capabilities = computeFilesystemCapabilities(cwd, requestedPath, entryPaths, liveRules!, false);
-          const choice = await sandboxApproval(ctx, state, kind, requestedPath, scope, active, async () => Boolean(await validate()), undefined, capabilities, fsReviewNote);
+          const choice = await sandboxApproval(ctx, state, kind, requestedPath, scope, active, async () => Boolean(await validate()), reason ? { reason } : undefined, capabilities, fsReviewNote);
           if (choice && "denialReason" in choice) {
             emitDecision({ requestId: fsRequestId, kind: "sandbox.filesystem", cwd, decision: "deny", source: "ask", tool: calledName, ...(typeof toolCallId === "string" ? { toolCallId } : {}), path: requestedPath, access: kind, selection: scope.selection, reason: choice.denialReason, matchedPolicy: { target: decision, group: scope.selection } });
             return rejected(choice.denialReason);
@@ -4234,8 +4779,8 @@ Registered parameter schema for ${alias}: ${schema}`;
       }
     } catch (error) {
       if (error instanceof PolicyConfigurationError) return rejected(error.message);
-      if (error instanceof Error && (confined || error.message.startsWith("Sandbox filesystemAccess"))) {
-        if (confined) appendFilesystemRetryGuidance(error, confined, calledName, state, ctx);
+      if (error instanceof Error && (confined || error.message.startsWith("Sandbox sandboxAccess"))) {
+        if (confined) appendSandboxRetryGuidance(error, confined, calledName, state, ctx);
         return rejected(error.message);
       }
       return rejected(`Permission policy failed for ${toolName}.`);
@@ -4254,7 +4799,7 @@ Registered parameter schema for ${alias}: ${schema}`;
               preview = await disposablePreview(guard);
               const reviewInput = JSON.stringify(input);
               const request: Record<string, unknown> = JSON.parse(reviewInput);
-              const title = JSON.stringify({ prompt: `${toolName}: ${path}`, toolName, toolInput: { ...withoutFilesystemAccess(request), path: preview.path } });
+              const title = JSON.stringify({ prompt: `${toolName}: ${path}`, toolName, toolInput: { ...withoutSandboxAccess(request), path: preview.path } });
               const choice = await ctx.ui.select(title, ["Accept", "Reject"], { signal: active });
               await checkVersion();
               if (choice === "Reject" && toolName === "edit" && Array.isArray(input.edits)) {
