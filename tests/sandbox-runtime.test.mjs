@@ -1234,7 +1234,9 @@ test("buildSandboxNetwork treats the shipped agent socket as an optional exact e
   }
   // Regression: optional shipped ${SSH_AUTH_SOCK} is decoupled from sandbox.filesystem,
   // so an unaliased socket outside cwd is still granted when unixSockets delegates to default.sandbox.
-  const outsideEndpoint = join(root, "outside-agent.sock");
+  const outsideDir = realpathSync(mkdtempSync(join(process.platform === "darwin" ? "/private/tmp" : tmpdir(), "pg-sock-")));
+  t.after(() => rmSync(outsideDir, { recursive: true, force: true }));
+  const outsideEndpoint = join(outsideDir, "a.sock");
   const outsideServer = createSocketServer();
   await new Promise((resolve, reject) => outsideServer.once("error", reject).listen(outsideEndpoint, resolve));
   t.after(() => new Promise((resolve) => outsideServer.close(resolve)));
