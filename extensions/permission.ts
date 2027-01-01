@@ -9,8 +9,8 @@ import { Container, isKeyRepeat, matchesKey, Text, truncateToWidth, visibleWidth
 import { Type, type TSchema } from "typebox";
 import { createBashToolDefinition, createPowerShellToolDefinition, SettingsManager, createEditToolDefinition, createWriteToolDefinition, createReadToolDefinition, createFindToolDefinition, createGrepToolDefinition, createLsToolDefinition, detectSupportedImageMimeTypeFromFile, formatReadLineRange, ToolExecutionComponent, type EditToolDetails, type ExtensionAPI, type ExtensionContext, type MessageUpdateEvent, type ToolCallEvent, type ToolCallEventResult, type ToolDefinition, type ToolInfo, type ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { applySessionRuleUpdate, emptySessionRules, inspectProjectPolicyLoosening, isRecord, isSocksListenerEndpoint, loadPolicy, normalizeProjectPath, pathSubject, PolicyConfigurationError, ProjectPolicyLooseningError, saveVerifiedTrustedProjectHashes, supportsPathRules, type Policy, type ProjectLooseningOption, type ProjectPolicyLooseningInspection, type SandboxPolicy } from "./policy.ts";
-import { _registerEventPayload, _resetRegistryForReload, _setActiveRuntimeState, _setEnforcementRefresher, _setReviewRunner, getEnforcement, listReviewers, listSlashCommands, listTypes, registrationAPI, type PermissionDecisionEvent, type PermissionDecisionSource, type ReviewChainResult, type ReviewContext, type ReviewerDefinition, type ReviewOptions, type ReviewOutcome, type ReviewRequest, type SlashCommandDefinition } from "./api.ts";
-import { createAiReviewer, createAiReviewerSlashCommand, extractAiReviewerRecords, AI_REVIEWER_DETAILS_KEY, AiReviewerWidgetController, notifyAiReviewerResult, renderAiReviewerToolResultComponent, resolveAiReviewerDisplayModel, type AiReviewerConfig, type AiReviewerResultRecord, type AiReviewerWidgetEvent } from "./ai-reviewer.ts";
+import { _registerEventPayload, _resetRegistryForReload, _setActiveRuntimeState, _setEnforcementRefresher, _setReviewRunner, getEnforcement, listReviewers, listSlashCommands, listTypes, registrationAPI, type HumanApprovalRecord, type PermissionDecisionEvent, type PermissionDecisionSource, type RepoRuleFile, type ReviewChainResult, type ReviewContext, type ReviewerDefinition, type ReviewOptions, type ReviewOutcome, type ReviewRequest, type SlashCommandDefinition } from "./api.ts";
+import { createAiReviewer, createAiReviewerSlashCommand, discoverRepoRuleFiles, extractAiReviewerRecords, extractBaseSystemPromptAndContextFiles, AI_REVIEWER_DETAILS_KEY, AiReviewerWidgetController, notifyAiReviewerResult, renderAiReviewerToolResultComponent, resolveAiReviewerDisplayModel, sanitizeAuditText, type AiReviewerConfig, type AiReviewerResultRecord, type AiReviewerWidgetEvent } from "./ai-reviewer.ts";
 
 import { notifyAiReviewerWidget, requestCanonicalLease, requestScopedApproval, requestSessionState, serveApprovals, type ApprovalRequest, type CanonicalLeaseRequest, type FilesystemPromptCapabilities, type ScopedApprovalReply } from "./approval-relay.ts";
 import { domainHost, filesystemPattern, filesystemPaths, isWithin, nativeAbsolutePath, nativeFilesystemPaths, nativePathVariants } from "./sandbox-policy.ts";
@@ -1866,7 +1866,7 @@ export async function authorizeSocksListener(endpoint: string, tool: string, cwd
   select: (state: SessionState) => ReturnType<Policy["defaultSandbox"]>, read: () => Promise<SessionState | undefined>,
   approve: (scope: SocksListenerApprovalScope, version: string, reviewNote?: ReviewNote) => Promise<ScopedApprovalReply>,
   reviewAction?: (action: string, selection: string) => Promise<ReviewChainResult>,
-  onDecision?: (decision: "allow" | "deny", source: PermissionDecisionSource, info?: { reviewer?: string; reason?: string; selection?: string; target?: string }) => void,
+  onDecision?: (decision: "allow" | "deny", source: PermissionDecisionSource, info?: { reviewer?: string; reason?: string; humanReason?: string; approvalScope?: "once" | "session"; preapproved?: boolean; selection?: string; target?: string }) => void,
   preapproved?: { version: string; grants: readonly { endpoint: string; rules: string; selection: string }[] }) {
   const decision = async (sandboxOverride?: string) => {
     const state = await read();
@@ -1896,7 +1896,7 @@ export async function authorizeSocksListener(endpoint: string, tool: string, cwd
       (grant.endpoint === sandboxSocksEndpointPlaceholder || grant.endpoint === "127.0.0.1:*" || grant.endpoint === endpoint));
     if (matchedPreapproved) {
       once = { version: initialVersion, key: currentDecision.key ?? "", action: currentDecision.action };
-      onDecision?.("allow", "ask", { selection: currentDecision.selection, target: currentDecision.action });
+      onDecision?.("allow", "ask", { approvalScope: "once", preapproved: true, selection: currentDecision.selection, target: currentDecision.action });
     }
   }
   if (!once && isReviewTarget(currentDecision.action, policy)) {
@@ -1930,7 +1930,14 @@ export async function authorizeSocksListener(endpoint: string, tool: string, cwd
       const choice = await approve(scope, version, reviewNote);
       const commit = typeof choice === "object" && "commit" in choice ? choice.commit : undefined;
       if (choice !== "Allow" && !commit) {
-        onDecision?.("deny", "ask", { selection: currentDecision.selection, target: currentDecision.action });
+        const denialReason = typeof choice === "object" && choice !== null && "denialReason" in choice && typeof choice.denialReason === "string"
+          ? choice.denialReason
+          : undefined;
+        onDecision?.("deny", "ask", {
+          ...(denialReason ? { reason: denialReason, humanReason: denialReason } : {}),
+          selection: currentDecision.selection,
+          target: currentDecision.action,
+        });
         return;
       }
       const latest = await decision();
@@ -1950,7 +1957,7 @@ export async function authorizeSocksListener(endpoint: string, tool: string, cwd
           return;
         }
       }
-      onDecision?.("allow", "ask", { selection: currentDecision.selection, target: currentDecision.action });
+      onDecision?.("allow", "ask", { approvalScope: choice === "Allow" ? "once" : "session", selection: currentDecision.selection, target: currentDecision.action });
     } else if (!allowed(currentDecision.action) && !currentDecision.granted) {
       onDecision?.("deny", "policy", { selection: currentDecision.selection, target: currentDecision.action });
       return;
@@ -2134,9 +2141,149 @@ export default function permission(pi: ExtensionAPI) {
   }
 
   let lastReviewContext: ExtensionContext | undefined;
+  const maxHumanApprovals = 100;
+  let humanApprovals: HumanApprovalRecord[] = [];
+  let latestParentGrants: SessionGrant[] = [];
+  let baseSystemPrompt: string | undefined;
+  let basePiContextFiles: RepoRuleFile[] = [];
+  let baseRepoRules: RepoRuleFile[] = [];
+  let baseRepoRulesCwd: string | undefined;
+
+  function refreshBaseRepoRules(cwd: string): RepoRuleFile[] {
+    if (baseRepoRulesCwd === cwd) return baseRepoRules;
+    baseRepoRules = discoverRepoRuleFiles(cwd, basePiContextFiles);
+    baseRepoRulesCwd = cwd;
+    return baseRepoRules;
+  }
+
+  function isHumanReviewerName(name: string): boolean {
+    if (name === "pi2.nvim") return true;
+    if (name === "ai-reviewer") return false;
+    return listReviewers().get(name)?.isHuman === true;
+  }
+
+  function latestUserMessageIdFromContext(ctx: ExtensionContext | undefined): string | undefined {
+    const manager = ctx?.sessionManager as {
+      getBranch?: () => readonly unknown[];
+      buildContextEntries?: () => readonly unknown[];
+      getEntries?: () => readonly unknown[];
+    } | undefined;
+    if (!manager) return undefined;
+    let entries: readonly unknown[] = [];
+    try {
+      if (typeof manager.getBranch === "function") entries = manager.getBranch() ?? [];
+      else if (typeof manager.buildContextEntries === "function") entries = manager.buildContextEntries() ?? [];
+      else if (typeof manager.getEntries === "function") entries = manager.getEntries() ?? [];
+    } catch {
+      return undefined;
+    }
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i];
+      if (!entry || typeof entry !== "object") continue;
+      const rec = entry as Record<string, unknown>;
+      const msg = (rec.type === "message" ? rec.message : rec) as Record<string, unknown> | undefined;
+      if (msg && typeof msg === "object" && msg.role === "user") {
+        return typeof rec.id === "string" ? rec.id : `user:${i}`;
+      }
+    }
+    return undefined;
+  }
+
+  function decisionTargetSummary(event: PermissionDecisionEvent): string {
+    let raw: string | undefined;
+    switch (event.kind) {
+      case "tool":
+        raw = event.command ?? event.path ?? event.tool;
+        break;
+      case "sandbox.filesystem":
+        raw = event.path ? `${event.access ?? "access"}:${event.path}` : event.tool;
+        break;
+      case "sandbox.network":
+        raw = event.host ? (event.command ? `${event.host} (${event.command})` : event.host) : event.tool;
+        break;
+      case "sandbox.unixSockets":
+        raw = event.socketPath ?? event.tool;
+        break;
+      case "sandbox.unauthenticatedSocksProxy":
+        raw = event.endpoint ?? event.tool;
+        break;
+      case "userShell":
+        raw = event.command;
+        break;
+      case "custom":
+        raw = event.tool;
+        break;
+    }
+    return sanitizeAuditText(raw, 200) ?? event.kind;
+  }
+
+  function formatActiveSessionGrants(grants: readonly SessionGrant[]): string[] {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const grant of grants) {
+      let label: string | undefined;
+      if (grant.kind === "tool") {
+        const subject = grant.key.subject
+          ? `${grant.key.subject}${grant.key.glob ? `/${grant.key.glob}` : ""}`
+          : undefined;
+        label = subject ? `tool:${grant.key.tool}:${subject}` : `tool:${grant.key.tool}`;
+      } else if (grant.kind === "network") {
+        label = `network:${grant.key}`;
+      } else if (grant.kind === "filesystem") {
+        try {
+          const items = JSON.parse(grant.key) as unknown;
+          if (Array.isArray(items) && typeof items[0] === "string" && typeof items[3] === "string" && Array.isArray(items[4]) && typeof items[4][0] === "string") {
+            const glob = items[5] === "*" || items[5] === "**" ? `/${items[5]}` : "";
+            label = `filesystem:${items[3]}:${items[4][0]}${glob} (${items[0]})`;
+          }
+        } catch {
+          // Ignore malformed grant keys.
+        }
+      }
+      const sanitized = label ? sanitizeAuditText(label, 200) : undefined;
+      if (sanitized && !seen.has(sanitized)) {
+        seen.add(sanitized);
+        out.push(sanitized);
+        if (out.length >= 50) break;
+      }
+    }
+    return out;
+  }
+
+  function recordHumanApproval(
+    event: PermissionDecisionEvent,
+    opts?: { skipHumanHistory?: boolean; humanReason?: string },
+  ): void {
+    if (opts?.skipHumanHistory) return;
+    const isHuman =
+      event.source === "ask" ||
+      (event.source === "reviewer" && typeof event.reviewer === "string" && isHumanReviewerName(event.reviewer));
+    if (!isHuman) return;
+    const rawReason = opts?.humanReason ?? (event.source === "reviewer" ? event.reason : undefined);
+    const reason = sanitizeAuditText(rawReason, 400);
+    const scope = event.decision === "allow" ? (event.approvalScope ?? "once") : undefined;
+    const afterUserMessageId = latestUserMessageIdFromContext(lastReviewContext);
+    humanApprovals.push(Object.freeze({
+      timestamp: event.timestamp,
+      kind: event.kind,
+      decision: event.decision,
+      ...(scope ? { scope } : {}),
+      target: decisionTargetSummary(event),
+      ...(event.tool ? { tool: event.tool } : {}),
+      ...(event.reviewer ? { reviewer: event.reviewer } : {}),
+      ...(reason ? { reason } : {}),
+      ...(afterUserMessageId ? { afterUserMessageId } : {}),
+    }));
+    if (humanApprovals.length > maxHumanApprovals) {
+      humanApprovals.splice(0, humanApprovals.length - maxHumanApprovals);
+    }
+  }
 
   function makeReviewContext(ctx: ExtensionContext | undefined, cwd: string, signal?: AbortSignal, internal?: Record<string, unknown>): ReviewContext {
+    if (ctx) lastReviewContext = ctx;
     const sessionId = ctx?.sessionManager?.getSessionId?.();
+    const activeGrants = formatActiveSessionGrants(isChild ? latestParentGrants : sessionState.grants);
+    const repoRules = refreshBaseRepoRules(cwd);
     return {
       cwd,
       signal,
@@ -2146,6 +2293,10 @@ export default function permission(pi: ExtensionAPI) {
       ...(ctx?.sessionManager ? { sessionManager: ctx.sessionManager } : {}),
       ...(ctx?.model !== undefined ? { model: ctx.model } : {}),
       ...(ctx?.modelRegistry ? { modelRegistry: ctx.modelRegistry } : {}),
+      ...(baseSystemPrompt ? { systemPrompt: baseSystemPrompt } : {}),
+      ...(repoRules.length > 0 ? { repoRules: [...repoRules] } : {}),
+      ...(humanApprovals.length > 0 ? { humanApprovals: [...humanApprovals] } : {}),
+      ...(activeGrants.length > 0 ? { activeSessionGrants: activeGrants } : {}),
       ...(ctx?.hasUI ? {
         ui: {
           select: (title, options, opts) => ctx.ui.select(title, options, opts),
@@ -2160,13 +2311,20 @@ export default function permission(pi: ExtensionAPI) {
 
   function emitDecision(
     event: Omit<PermissionDecisionEvent, "timestamp" | "requestId"> & { requestId?: string },
+    opts?: { skipHumanHistory?: boolean; humanReason?: string },
   ): void {
+    const fullEvent: PermissionDecisionEvent = Object.freeze({
+      ...event,
+      requestId: event.requestId ?? randomUUID(),
+      timestamp: Date.now(),
+    });
     try {
-      pi.events?.emit("pi-permission-groups:decision", Object.freeze({
-        ...event,
-        requestId: event.requestId ?? randomUUID(),
-        timestamp: Date.now(),
-      }));
+      recordHumanApproval(fullEvent, opts);
+    } catch {
+      // Recording human approval history must never disrupt permission enforcement.
+    }
+    try {
+      pi.events?.emit("pi-permission-groups:decision", fullEvent);
     } catch {
       // Observation listeners must never disrupt permission enforcement.
     }
@@ -2475,6 +2633,7 @@ export default function permission(pi: ExtensionAPI) {
       if (!parent) return;
       const parentState = await requestSessionState(parent, route(previous), activeSignal);
       if (!sessionSignal.aborted) {
+        if (parentState) latestParentGrants = [...parentState.grants];
         _setActiveRuntimeState(policy, parentState ? parentState.enforcement : null);
       }
       return sessionSignal.aborted ? undefined : parentState;
@@ -2484,6 +2643,7 @@ export default function permission(pi: ExtensionAPI) {
         const parentState = await requestSessionState(parent, route(previous), activeSignal);
         if (parentState) {
           isChild = true;
+          latestParentGrants = [...parentState.grants];
           syncWidgetRelay();
           if (!sessionSignal.aborted) _setActiveRuntimeState(policy, parentState.enforcement);
           return sessionSignal.aborted ? undefined : parentState;
@@ -2497,6 +2657,7 @@ export default function permission(pi: ExtensionAPI) {
         if (parentState) {
           parent = candidate;
           isChild = true;
+          latestParentGrants = [...parentState.grants];
           syncWidgetRelay();
           if (!sessionSignal.aborted) _setActiveRuntimeState(policy, parentState.enforcement);
           return sessionSignal.aborted ? undefined : parentState;
@@ -3052,14 +3213,19 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
           ...(callContext?.command ? { command: callContext.command } : {}),
           ...(info?.selection ? { selection: info.selection } : {}),
           ...(info?.reviewer ? { reviewer: info.reviewer } : {}),
+          ...(info?.approvalScope ? { approvalScope: info.approvalScope } : {}),
           ...(info?.reason ? { reason: info.reason } : {}),
           ...(info?.target || info?.selection ? { matchedPolicy: { ...(info.target ? { target: info.target } : {}), ...(info.selection ? { group: info.selection } : {}) } } : {}),
+        }, {
+          ...(info?.preapproved ? { skipHumanHistory: true } : {}),
+          ...(info?.humanReason ? { humanReason: info.humanReason } : {}),
         }),
         preapproved));
     };
   }
 
   pi.on("user_bash", async (event, ctx) => {
+    lastReviewContext = ctx;
     if (pendingProjectLooseningTask) await pendingProjectLooseningTask;
     const state = await requireState();
     const current = policy;
@@ -3201,7 +3367,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
         throw new Error("Operator shell denied by user.");
       }
       emitDecision({
-        requestId: shellRequestId, kind: "userShell", cwd: event.cwd, decision: "allow", source: "ask",
+        requestId: shellRequestId, kind: "userShell", cwd: event.cwd, decision: "allow", source: "ask", approvalScope: "once",
         command: event.command, matchedPolicy: { target: initialShellTarget },
       });
     } else if (!shellDecisionEmitted) {
@@ -3532,14 +3698,14 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
           return true;
         }, { ...(reason ? { reason } : {}), ...(shellCommand ? { command: shellCommand } : {}) }, capabilities, fsReviewNote);
         if (choice && "denialReason" in choice) {
-          emitDecision({ requestId: fsRequestId, kind: "sandbox.filesystem", cwd: ctx.cwd, decision: "deny", source: "ask", tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), path: grant.path, access: grant.kind, selection: scope.selection, reason: choice.denialReason, matchedPolicy: { target: decision, group: scope.selection } });
+          emitDecision({ requestId: fsRequestId, kind: "sandbox.filesystem", cwd: ctx.cwd, decision: "deny", source: "ask", tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), path: grant.path, access: grant.kind, selection: scope.selection, reason: choice.denialReason, matchedPolicy: { target: decision, group: scope.selection } }, { humanReason: choice.denialReason });
           throw new Error(choice.denialReason);
         }
         if (!choice) {
           emitDecision({ requestId: fsRequestId, kind: "sandbox.filesystem", cwd: ctx.cwd, decision: "deny", source: "ask", tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), path: grant.path, access: grant.kind, selection: scope.selection, matchedPolicy: { target: decision, group: scope.selection } });
           throw new Error(`Sandbox ${grant.kind} access not granted for ${formatSandboxPath(grant.path)}. No command was started.`);
         }
-        emitDecision({ requestId: fsRequestId, kind: "sandbox.filesystem", cwd: ctx.cwd, decision: "allow", source: "ask", tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), path: grant.path, access: grant.kind, selection: scope.selection, matchedPolicy: { target: decision, group: scope.selection } });
+        emitDecision({ requestId: fsRequestId, kind: "sandbox.filesystem", cwd: ctx.cwd, decision: "allow", source: "ask", approvalScope: choice.approved, tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), path: grant.path, access: grant.kind, selection: scope.selection, matchedPolicy: { target: decision, group: scope.selection } });
         onceFs.add(key);
       }
       for (const { decision, requestedPath, scope, reason, key } of checked.unixChecked) {
@@ -3581,14 +3747,14 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
           return true;
         }, { reason, ...(shellCommand ? { command: shellCommand } : {}) }, undefined, unixReviewNote);
         if (choice && "denialReason" in choice) {
-          emitDecision({ requestId: unixRequestId, kind: "sandbox.unixSockets", cwd: ctx.cwd, decision: "deny", source: "ask", tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), socketPath: scope.path, selection: scope.selection, reason: choice.denialReason, matchedPolicy: { target: decision, group: scope.selection } });
+          emitDecision({ requestId: unixRequestId, kind: "sandbox.unixSockets", cwd: ctx.cwd, decision: "deny", source: "ask", tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), socketPath: scope.path, selection: scope.selection, reason: choice.denialReason, matchedPolicy: { target: decision, group: scope.selection } }, { humanReason: choice.denialReason });
           throw new Error(choice.denialReason);
         }
         if (!choice) {
           emitDecision({ requestId: unixRequestId, kind: "sandbox.unixSockets", cwd: ctx.cwd, decision: "deny", source: "ask", tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), socketPath: scope.path, selection: scope.selection, matchedPolicy: { target: decision, group: scope.selection } });
           throw new Error(`Sandbox Unix socket access not granted for ${formatSandboxPath(scope.path)}. No command was started.`);
         }
-        emitDecision({ requestId: unixRequestId, kind: "sandbox.unixSockets", cwd: ctx.cwd, decision: "allow", source: "ask", tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), socketPath: scope.path, selection: scope.selection, matchedPolicy: { target: decision, group: scope.selection } });
+        emitDecision({ requestId: unixRequestId, kind: "sandbox.unixSockets", cwd: ctx.cwd, decision: "allow", source: "ask", approvalScope: choice.approved, tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), socketPath: scope.path, selection: scope.selection, matchedPolicy: { target: decision, group: scope.selection } });
         onceUnix.add(key);
       }
       for (const { endpoint, scope, decision, reason, key } of checked.socksChecked) {
@@ -3629,14 +3795,14 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
           return true;
         }, { reason, ...(shellCommand ? { command: shellCommand } : {}) }, undefined, socksReviewNote);
         if (choice && "denialReason" in choice) {
-          emitDecision({ requestId: socksRequestId, kind: "sandbox.unauthenticatedSocksProxy", cwd: ctx.cwd, decision: "deny", source: "ask", tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), endpoint, selection: scope.selection, reason: choice.denialReason, matchedPolicy: { target: decision, group: scope.selection } });
+          emitDecision({ requestId: socksRequestId, kind: "sandbox.unauthenticatedSocksProxy", cwd: ctx.cwd, decision: "deny", source: "ask", tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), endpoint, selection: scope.selection, reason: choice.denialReason, matchedPolicy: { target: decision, group: scope.selection } }, { humanReason: choice.denialReason });
           throw new Error(choice.denialReason);
         }
         if (!choice) {
           emitDecision({ requestId: socksRequestId, kind: "sandbox.unauthenticatedSocksProxy", cwd: ctx.cwd, decision: "deny", source: "ask", tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), endpoint, selection: scope.selection, matchedPolicy: { target: decision, group: scope.selection } });
           throw new Error(`Sandbox unauthenticated SOCKS proxy access not granted for ${formatSandboxPath(endpoint)}. No command was started.`);
         }
-        emitDecision({ requestId: socksRequestId, kind: "sandbox.unauthenticatedSocksProxy", cwd: ctx.cwd, decision: "allow", source: "ask", tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), endpoint, selection: scope.selection, matchedPolicy: { target: decision, group: scope.selection } });
+        emitDecision({ requestId: socksRequestId, kind: "sandbox.unauthenticatedSocksProxy", cwd: ctx.cwd, decision: "allow", source: "ask", approvalScope: choice.approved, tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), endpoint, selection: scope.selection, matchedPolicy: { target: decision, group: scope.selection } });
         if (choice.approved === "once") {
           preapprovedSocksOnce.push({ endpoint, rules: scope.rules, selection: scope.selection });
         }
@@ -3699,7 +3865,13 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
             return now?.version === latest.version && policy === current && launchCwdUnchanged();
           }, shellCommand ? { command: shellCommand } : undefined, undefined, netReviewNote);
           const approved = Boolean(choice && "approved" in choice);
-          emitDecision({ requestId: netRequestId, kind: "sandbox.network", cwd, decision: approved ? "allow" : "deny", source: "ask", tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), host: canonical, selection: liveRules.selection, ...(choice && "denialReason" in choice ? { reason: choice.denialReason } : {}), matchedPolicy: { target: domain, group: liveRules.selection } });
+          const netHumanReason = choice && "denialReason" in choice ? choice.denialReason : undefined;
+          emitDecision({
+            requestId: netRequestId, kind: "sandbox.network", cwd, decision: approved ? "allow" : "deny", source: "ask",
+            ...(choice && "approved" in choice ? { approvalScope: choice.approved } : {}),
+            tool: calledName, toolCallId: id, ...(shellCommand ? { command: shellCommand } : {}), host: canonical, selection: liveRules.selection,
+            ...(netHumanReason ? { reason: netHumanReason } : {}), matchedPolicy: { target: domain, group: liveRules.selection },
+          }, netHumanReason ? { humanReason: netHumanReason } : undefined);
           return approved;
         });
       } catch { return false; }
@@ -4030,6 +4202,19 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     stopRelay?.();
     stopRelay = undefined;
     sessionState = newSession(ctx.cwd);
+    humanApprovals = [];
+    latestParentGrants = [];
+    let rawBaseSystemPrompt: string | undefined;
+    try {
+      rawBaseSystemPrompt = typeof ctx.getSystemPrompt === "function" ? ctx.getSystemPrompt() : undefined;
+    } catch {
+      rawBaseSystemPrompt = undefined;
+    }
+    const extractedBasePrompt = extractBaseSystemPromptAndContextFiles(rawBaseSystemPrompt);
+    baseSystemPrompt = extractedBasePrompt.systemPrompt;
+    basePiContextFiles = extractedBasePrompt.contextFiles;
+    baseRepoRules = discoverRepoRuleFiles(ctx.cwd, basePiContextFiles);
+    baseRepoRulesCwd = ctx.cwd;
     policy = undefined;
     _setActiveRuntimeState(undefined, isChild ? (event.reason === "reload" ? undefined : null) : sessionState.enforcement);
     _setEnforcementRefresher(async (signal) => {
@@ -4345,6 +4530,10 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     activeAiReviewerResultRecorder = undefined;
     activeAiReviewerWidgetRelay = undefined;
     aiReviewerResults.clear();
+    baseSystemPrompt = undefined;
+    basePiContextFiles = [];
+    baseRepoRules = [];
+    baseRepoRulesCwd = undefined;
     transitionClosed = true;
     if (!isChild) canonicalVersion(canonicalAuthority);
     sandboxSession.abort();
@@ -4357,6 +4546,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
   });
 
   async function decide(event: ToolCallEvent, ctx: ExtensionContext) {
+    lastReviewContext = ctx;
     const { toolName: calledName, toolCallId } = event;
     const aliasTool = confinedTools.find((name) => sandboxAlias(name) === calledName);
     const matchedOriginal = confinedTools.find((name) => name === calledName);
@@ -4481,7 +4671,7 @@ Registered parameter schema for ${alias}: ${schema}`;
     const toolRequestId = randomUUID();
     let action: string | undefined;
     let initialAction: string | undefined;
-    const emitToolDecision = (decision: "allow" | "deny", source: PermissionDecisionSource, info?: { reviewer?: string; reason?: string; target?: string }) => {
+    const emitToolDecision = (decision: "allow" | "deny", source: PermissionDecisionSource, info?: { reviewer?: string; approvalScope?: "once" | "session"; reason?: string; humanReason?: string; target?: string }) => {
       emitDecision({
         requestId: toolRequestId,
         kind: "tool",
@@ -4491,10 +4681,12 @@ Registered parameter schema for ${alias}: ${schema}`;
         tool: toolName,
         ...(typeof toolCallId === "string" ? { toolCallId } : {}),
         ...(typeof stockInput.command === "string" ? { command: stockInput.command } : {}),
+        ...(typeof stockInput.path === "string" ? { path: stockInput.path } : {}),
         ...(info?.reviewer ? { reviewer: info.reviewer } : {}),
+        ...(info?.approvalScope ? { approvalScope: info.approvalScope } : {}),
         ...(info?.reason ? { reason: info.reason } : {}),
         ...(info?.target ?? action ?? initialAction ? { matchedPolicy: { target: info?.target ?? action ?? initialAction } } : {}),
-      });
+      }, info?.humanReason ? { humanReason: info.humanReason } : undefined);
     };
     try {
       action = tool ? loaded!(toolName, stockInput, state.rules) : undefined;
@@ -4608,14 +4800,14 @@ Registered parameter schema for ${alias}: ${schema}`;
           const capabilities = computeFilesystemCapabilities(cwd, grant.path, paths, liveRules, true);
           const choice = await sandboxApproval(ctx, state, "read", grant.path, scope, active, async () => Boolean(await validate()), reason ? { reason } : undefined, capabilities, fsReviewNote);
           if (choice && "denialReason" in choice) {
-            emitDecision({ requestId: fsRequestId, kind: "sandbox.filesystem", cwd, decision: "deny", source: "ask", tool: calledName, ...(typeof toolCallId === "string" ? { toolCallId } : {}), path: grant.path, access: "read", selection: scope.selection, reason: choice.denialReason, matchedPolicy: { target: decision, group: scope.selection } });
+            emitDecision({ requestId: fsRequestId, kind: "sandbox.filesystem", cwd, decision: "deny", source: "ask", tool: calledName, ...(typeof toolCallId === "string" ? { toolCallId } : {}), path: grant.path, access: "read", selection: scope.selection, reason: choice.denialReason, matchedPolicy: { target: decision, group: scope.selection } }, { humanReason: choice.denialReason });
             return rejected(choice.denialReason);
           }
           if (!choice) {
             emitDecision({ requestId: fsRequestId, kind: "sandbox.filesystem", cwd, decision: "deny", source: "ask", tool: calledName, ...(typeof toolCallId === "string" ? { toolCallId } : {}), path: grant.path, access: "read", selection: scope.selection, matchedPolicy: { target: decision, group: scope.selection } });
             return rejected(`Sandbox read access not granted for ${formatSandboxPath(grant.path)}. The operation was not started.`);
           }
-          emitDecision({ requestId: fsRequestId, kind: "sandbox.filesystem", cwd, decision: "allow", source: "ask", tool: calledName, ...(typeof toolCallId === "string" ? { toolCallId } : {}), path: grant.path, access: "read", selection: scope.selection, matchedPolicy: { target: decision, group: scope.selection } });
+          emitDecision({ requestId: fsRequestId, kind: "sandbox.filesystem", cwd, decision: "allow", source: "ask", approvalScope: choice.approved, tool: calledName, ...(typeof toolCallId === "string" ? { toolCallId } : {}), path: grant.path, access: "read", selection: scope.selection, matchedPolicy: { target: decision, group: scope.selection } });
           once.add(key);
         }
         guard = {
@@ -4755,14 +4947,14 @@ Registered parameter schema for ${alias}: ${schema}`;
           const capabilities = computeFilesystemCapabilities(cwd, requestedPath, entryPaths, liveRules!, false);
           const choice = await sandboxApproval(ctx, state, kind, requestedPath, scope, active, async () => Boolean(await validate()), reason ? { reason } : undefined, capabilities, fsReviewNote);
           if (choice && "denialReason" in choice) {
-            emitDecision({ requestId: fsRequestId, kind: "sandbox.filesystem", cwd, decision: "deny", source: "ask", tool: calledName, ...(typeof toolCallId === "string" ? { toolCallId } : {}), path: requestedPath, access: kind, selection: scope.selection, reason: choice.denialReason, matchedPolicy: { target: decision, group: scope.selection } });
+            emitDecision({ requestId: fsRequestId, kind: "sandbox.filesystem", cwd, decision: "deny", source: "ask", tool: calledName, ...(typeof toolCallId === "string" ? { toolCallId } : {}), path: requestedPath, access: kind, selection: scope.selection, reason: choice.denialReason, matchedPolicy: { target: decision, group: scope.selection } }, { humanReason: choice.denialReason });
             return rejected(choice.denialReason);
           }
           if (!choice) {
             emitDecision({ requestId: fsRequestId, kind: "sandbox.filesystem", cwd, decision: "deny", source: "ask", tool: calledName, ...(typeof toolCallId === "string" ? { toolCallId } : {}), path: requestedPath, access: kind, selection: scope.selection, matchedPolicy: { target: decision, group: scope.selection } });
             return rejected(`Sandbox access not granted for ${toolName}: ${kind} access to requested path ${formatSandboxPath(requestedPath)}. The operation was not started.`);
           }
-          emitDecision({ requestId: fsRequestId, kind: "sandbox.filesystem", cwd, decision: "allow", source: "ask", tool: calledName, ...(typeof toolCallId === "string" ? { toolCallId } : {}), path: requestedPath, access: kind, selection: scope.selection, matchedPolicy: { target: decision, group: scope.selection } });
+          emitDecision({ requestId: fsRequestId, kind: "sandbox.filesystem", cwd, decision: "allow", source: "ask", approvalScope: choice.approved, tool: calledName, ...(typeof toolCallId === "string" ? { toolCallId } : {}), path: requestedPath, access: kind, selection: scope.selection, matchedPolicy: { target: decision, group: scope.selection } });
           once.add(key);
         }
       }
@@ -4975,19 +5167,19 @@ Registered parameter schema for ${alias}: ${schema}`;
           }
           if (commitGrant) await checkVersion();
           const permitted = await permit(true, reviewedInput);
-          if (permitted === undefined) emitToolDecision("allow", "ask");
+          if (permitted === undefined) emitToolDecision("allow", "ask", { approvalScope: isSession || Boolean(commitGrant) ? "session" : "once" });
           return permitted;
         }
       } finally { preview?.cleanup(); }
       if (typeof choice === "object" && choice !== null && "denialReason" in choice) {
-        emitToolDecision("deny", "ask", { reason: choice.denialReason });
+        emitToolDecision("deny", "ask", { reason: choice.denialReason, humanReason: choice.denialReason });
         return rejected(choice.denialReason);
       }
       if (typeof choice === "object" && choice !== null && "action" in choice && choice.action.kind === "denyWithReason") {
         const answer = await ctx.ui.input(`Reason for denying \`${singleLine(toolName)}\``);
         const reason = typeof answer === "string" ? answer.trim() : "";
         if (reason) {
-          emitToolDecision("deny", "ask", { reason });
+          emitToolDecision("deny", "ask", { reason, humanReason: reason });
           return rejected(reason);
         }
       }

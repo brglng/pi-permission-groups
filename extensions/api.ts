@@ -175,6 +175,24 @@ export type ReviewRequest =
       metadata?: Record<string, unknown>;
     });
 
+export type RepoRuleFile = {
+  path: string;
+  content: string;
+  source?: "pi-context" | "repo-rule";
+};
+
+export type HumanApprovalRecord = {
+  timestamp: number;
+  kind: ReviewRequest["kind"];
+  decision: "allow" | "deny";
+  scope?: "once" | "session";
+  target: string;
+  tool?: string;
+  reviewer?: string;
+  reason?: string;
+  afterUserMessageId?: string;
+};
+
 export type ReviewContext = {
   cwd: string;
   signal?: AbortSignal;
@@ -184,6 +202,10 @@ export type ReviewContext = {
   sessionManager?: ExtensionContext["sessionManager"];
   model?: ExtensionContext["model"];
   modelRegistry?: ExtensionContext["modelRegistry"];
+  systemPrompt?: string;
+  repoRules?: readonly RepoRuleFile[];
+  humanApprovals?: readonly HumanApprovalRecord[];
+  activeSessionGrants?: readonly string[];
   ui?: {
     select(title: string, options: string[], opts?: { signal?: AbortSignal; timeout?: number }): Promise<string | undefined>;
     notify(message: string, level?: "info" | "warning" | "error"): void;
@@ -221,6 +243,7 @@ export type PermissionDecisionEvent = {
   command?: string;
   selection?: string;
   reviewer?: string;
+  approvalScope?: "once" | "session";
   reason?: string;
   matchedPolicy?: ReviewMatchedPolicy;
   timestamp: number;
