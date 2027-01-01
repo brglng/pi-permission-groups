@@ -3,6 +3,28 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## [Unreleased]
+
+### Added
+
+- Support pre-launch model-requested authorization, reviewer chains (with required `reason`), human approval prompts (once and session grants, TUI/`pi2.nvim`/subagent relay), and runtime grant wiring for `sandboxAccess.unixSockets` (exact literal paths on macOS; `'*'` wildcard on Linux/Android with fail-closed narrower-deny checks) and `sandboxAccess.unauthenticatedSocksProxy` (`${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}`, `127.0.0.1:*`, or exact `127.0.0.1:<port>`, layered with live runtime `CONNECT` checks).
+- Add capability-aware 3-tier (`exact` / `fuzzy` / `none`) denial diagnostics and recovery guidance across `filesystem`, `unixSockets`, and `unauthenticatedSocksProxy` backed by `@brglng/sandbox-runtime` `InvocationDiagnostics` (`capabilities`), avoiding Tier-3 noise when a backend supports exact/fuzzy diagnostics and no denial occurred.
+- Add optional `reason?: string` on `ReviewRequest` variants `sandbox.filesystem`, `sandbox.unixSockets`, and `sandbox.unauthenticatedSocksProxy` in `@brglng/pi-permission-groups/api`.
+
+### Changed
+
+- Replace the `filesystemAccess` tool parameter with unified `sandboxAccess` (`{ filesystem? }` on non-shell confined tools; `{ filesystem?, unixSockets?, unauthenticatedSocksProxy? }` on shell tools).
+- Decouple the built-in optional `${SSH_AUTH_SOCK}` Unix socket rule in `default.sandbox.unixSockets` from `sandbox.filesystem` read decisions so delegating `unixSockets: "default.sandbox"` works even when `sandbox.filesystem` defaults to `review` or denies paths outside the workspace (while preserving all `sandbox.unixSockets` policy checks, `allowedEnvironmentVariables` validation, and unaliased socket verification).
+
+### Fixed
+
+- Align `/permission-groups get sandbox.unixSockets <path>` with runtime `unixSocketPaths()` verification so concrete-path lookups match `${SSH_AUTH_SOCK}` only when it resolves to an existing, unaliased, single-link Unix socket.
+
+### Security
+
+- Detect project policy loosening when a project config enables or loosens optional environment-backed `sandbox.unixSockets` rules (such as delegating `unixSockets: "default.sandbox"` for `${SSH_AUTH_SOCK}` when the global policy does not allow it, or dropping a global restriction on the active socket path), preventing silent trust-refresh escalation.
+- Restore `"./.ssh": "deny"` and `"~/.ssh": "deny"` in `extensions/default-config.json` (removing redundant per-key `id_*` denials under `.ssh`) and carve out verified exact regular-file `denyWrite` exceptions for `~/.ssh/config`, `~/.ssh/authorized_keys`, `~/.ssh/known_hosts`, `~/.ssh/allowed_signers`, and standard `.pub` public keys.
+
 ## [0.35.0] - 2026-12-31
 
 ### Added

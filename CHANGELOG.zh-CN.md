@@ -2,6 +2,28 @@
 
 每一条记录都汇总了对应版本的需求与设计要点。新版本添加在最上方。
 
+## [Unreleased]
+
+### 新增
+
+- 支持 `sandboxAccess.unixSockets`（macOS 精确字面路径；Linux / Android `"*"` 通配并在存在更窄 `deny` 规则时失败关闭）与 `sandboxAccess.unauthenticatedSocksProxy`（`${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}`、`127.0.0.1:*` 或精确 `127.0.0.1:<port>`，与运行时 `CONNECT` 实时校验叠加）的启动前模型申请、审查器链（附带必填 `reason`）、人工审批弹窗（单次与会话授权，支持 TUI / `pi2.nvim` / 子代理中继）以及运行时授权注入。
+- 基于 `@brglng/sandbox-runtime` 的 `InvocationDiagnostics`（`capabilities`）实现覆盖 `filesystem`、`unixSockets` 与 `unauthenticatedSocksProxy` 的三级（`exact` / `fuzzy` / `none`）拒绝诊断与恢复引导，在后端支持精确/模糊诊断且未观测到拒绝时不产生三级噪音。
+- 在 `@brglng/pi-permission-groups/api` 的 `ReviewRequest` 类型中为 `sandbox.filesystem`、`sandbox.unixSockets` 与 `sandbox.unauthenticatedSocksProxy` 增加可选 `reason?: string` 字段。
+
+### 变更
+
+- 将 `filesystemAccess` 工具参数统一替换为 `sandboxAccess`（非 Shell 受限工具支持 `{ filesystem? }`；Shell 工具支持 `{ filesystem?, unixSockets?, unauthenticatedSocksProxy? }`）。
+- 将内置 `default.sandbox.unixSockets` 中的可选 `${SSH_AUTH_SOCK}` 规则与 `sandbox.filesystem` 读取裁决解耦：即使 `sandbox.filesystem` 默认为 `review` 或拒绝工作区外的路径，委托 `unixSockets: "default.sandbox"` 仍可放行已验证的 SSH Agent 套接字（同时保留全部 `sandbox.unixSockets` 策略裁决、`allowedEnvironmentVariables` 校验及无别名套接字验证）。
+
+### 修复
+
+- 使 `/permission-groups get sandbox.unixSockets <path>` 与运行时 `unixSocketPaths()` 的套接字校验保持一致，仅在 `${SSH_AUTH_SOCK}` 指向已存在、无别名且单链接的真实 Unix 套接字时才匹配具体路径查询。
+
+### 安全
+
+- 在项目策略放宽检测中纳入内置环境变量 `sandbox.unixSockets` 规则（例如全局未放行 `${SSH_AUTH_SOCK}` 而项目配置新增 `unixSockets: "default.sandbox"` 委托，或移除了全局对当前活跃套接字路径的限制），防止通过静默刷新信任哈希提权访问宿主机 SSH Agent。
+- 在 `extensions/default-config.json` 中恢复 `"./.ssh": "deny"` 与 `"~/.ssh": "deny"`（移除 `.ssh` 下冗余的单密钥 `id_*` 拒绝规则），仅对已验证的真实普通文件 `~/.ssh/config`、`~/.ssh/authorized_keys`、`~/.ssh/known_hosts`、`~/.ssh/allowed_signers` 及常见 `.pub` 公钥开出精确 `denyWrite` 例外。
+
 ## [0.35.0] - 2026-12-31
 
 ### 新增

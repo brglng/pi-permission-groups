@@ -7,13 +7,15 @@
 
 [English](README.md) | **简体中文**
 
-一个用于 [Pi](https://pi.dev) 的权限控制扩展，提供极为精细且自由度极高的策略规则与组回退机制、支持模型主动重试的操作系统级沙箱隔离、可组合的审查器链与内置自动模型审查器、[pi2.nvim](#pi2nvim-集成) 集成以及第三方扩展 API，让你能精确控制哪些工具调用自动放行、哪些需要审批、哪些直接拦截。
+[Pi](https://pi.dev) 权限控制扩展：
 
-- **极为精细且自由度极高的策略规则与组回退：** 将内置默认策略、全局策略、受信任项目策略与临时会话规则自由组合；支持按工具名、按参数模式、按沙箱资源在任意层级委派与回退具名权限组，并跨分支按具体程度裁决。
-- **操作系统级沙箱与模型主动重试：** 基于 macOS Seatbelt 或 Linux bubblewrap，隔离 Agent 的 Shell 与搜索工具以及手动执行的 `!` / `!!` 命令。启用沙箱强制执行时，遇到路径受限或需要改用沙箱别名不会终止当前轮次，而是返回结构化诊断与重试引导，使模型可以携带显式 `filesystemAccess` 沙箱权限参数或改用对应的 `sandbox_*` 工具主动重试。
-- **审查器链与内置自动模型审查器：** 在每个权限组内（`groups.<groupName>.reviewerChains`）声明多条不可变的具名[审查器链](#审查器reviewers)（按配置顺序回退并最终落到 `"ask"`，支持 `"^"`/`"$"` 链式组合），并在策略规则中以 `<chain>` 或 `<group>.<chain>` 引用；内置 `"default.review"` 链与故障关闭的自动模型审查器 [`ai-reviewer`](#内置-ai-reviewer)（支持普通对话模型与 Pi 决策/分类模型、脱敏审计日志及实时状态展示）。
-- **交互式审批与 `pi2.nvim` 集成：** 可在 Pi 的 TUI 中直接审批、将子 Agent 的审批请求转发给父会话，或在 [pi2.nvim](#pi2nvim-集成) 中原生审查文件差异与审批浮窗。
-- **通过 API 扩展：** 第三方扩展可通过[第三方扩展 API](docs/extension-api.zh-CN.md) 注册自定义策略类型、不可变权限组、自定义审查器和 `/permission-groups` 子命令，并查询实时策略/强制执行状态或订阅终结裁决事件。
+- **细粒度工具调用权限：** 精确控制哪些工具调用自动放行、进入审查、需要人工审批或直接拦截，支持按工具名、参数模式与沙箱资源匹配。
+- **[灵活策略规则与组回退](#配置)：** 将内置默认策略、全局策略、受信任项目策略与临时会话规则自由组合为具名权限组，支持在任意层级委派与回退，并跨分支按具体程度裁决。
+- **[沙箱](#沙箱)：** 基于 macOS Seatbelt 或 Linux bubblewrap，隔离 Agent 的 Shell 与搜索工具以及手动执行的 `!` / `!!` 命令。
+- **模型主动申请沙箱权限：** 启用沙箱强制执行时，遇到路径、Unix 套接字或无认证 SOCKS 代理受限或需要改用沙箱别名不会终止当前轮次，而是返回分级结构化诊断与引导，使模型可以携带 `sandboxAccess` 沙箱权限参数主动申请或改用对应的 `sandbox_*` 工具重试。
+- **[审查器链](#审查器reviewers)与内置 [AI 审查器](#内置-ai-reviewer)：** 在各权限组内（`groups.<groupName>.reviewerChains`）声明不可变的具名审查器链，按配置顺序回退至 `"ask"` 并支持 `"^"`/`"$"` 链式组合；内置 `"default.review"` 链与故障关闭的 `ai-reviewer`（支持普通对话模型与 Pi 决策/分类模型、脱敏审计日志及实时状态展示）。
+- **[pi2.nvim](#pi2nvim-集成) 集成：** 可在 Pi 的 TUI 中直接审批，或在 `pi2.nvim` 中原生审查文件差异与审批浮窗。
+- **[扩展 API](docs/extension-api.zh-CN.md)：** 支持注册自定义策略类型、不可变权限组、自定义审查器与 `/permission-groups` 子命令，并查询实时策略/强制执行状态或订阅终结裁决事件。
 
 ## 目录
 
@@ -237,7 +239,7 @@
 - **内置沙箱基线（`default.sandbox`）：** 路由至 `default.sandbox` 只跳过工具审批，不跳过适用的沙箱检查。启用沙箱时，`default.sandbox` 的行为如下：
   - 对项目子树放行读写（`"./**": "allow"`），其余路径默认 `review`——包括 `/tmp`（macOS 上含 `/private/tmp`）——明确拒绝的凭据路径（如 `./.env`、`./.netrc`、`~/.ssh`）除外，除非用户或项目组显式配置了 `"/tmp": "allow"`、`"/**": "allowRead"`，或手动批准了根目录读取授权。
   - 将 `"network"` 设为 `"review"`，使未另行匹配的出网目标经由当前 `review` 链审批（并最终回退至交互确认），而不是自动放行。
-  - 仅在主目录 `~/.ssh` 的拒绝规则中开出少数精确的 `denyWrite` 例外，包括 `authorized_keys`、`known_hosts` 和指定公钥文件。每个例外都要求配置路径上存在真实普通文件，且不能是符号链接或硬链接。项目内的 `.ssh` 仍保持拒绝，除非它本身就是主目录的 `.ssh`。
+  - 仅在主目录 `~/.ssh` 的拒绝规则中开出精确的 `denyWrite` 例外（`config`、`authorized_keys`、`known_hosts`、`allowed_signers` 及常见 `.pub` 公钥文件）。每个 `~/.ssh` 例外都要求配置路径上存在真实普通文件，且不能是符号链接或硬链接。项目内的 `.ssh` 仍保持拒绝，除非它本身就是主目录的 `.ssh`。
   - 将本扩展自身的全局与项目配置文件路径（`~/.pi/agent/config/permission-groups.json`、`./.pi/config/permission-groups.json`）以及 `~/.pi/agent/state/permission-groups/trusted-projects.json` 设为 `denyWrite`，允许读取同时直接禁止写入。
 - **内置 `review` 链（`default.review`）：** `default.review` 仅包含 `{ "pi2.nvim": {} }`，**不会**默认启用 `ai-reviewer`。如需使用 `ai-reviewer`，必须在自定义组的 `reviewerChains` 中手动启用（见[内置 `ai-reviewer`](#内置-ai-reviewer)）。
 - **凭据拒绝的适用范围：** 内置规则不是递归按文件名过滤凭据——嵌套目录里的凭据或变体文件名（例如 `./service/.env`、`./.env.staging`）需要另行配置规则。宽泛的自定义放行规则不会覆盖更具体的内置凭据拒绝；只有当前项目配置哈希已在 `trusted-projects.json` 中获得信任时，同等具体程度的项目规则才能胜出，且独立的沙箱校验依然生效。
@@ -345,7 +347,7 @@
 | `fffind`、`ffgrep`、`fff-multi-grep` | `sandbox_fffind`、`sandbox_ffgrep`、`sandbox_fff-multi-grep` | 无受保护原名路由；启用文件系统隔离时请改用别名（仅当注册表中存在对应 FFF 工具时提供） |
 
 - **启动绑定：** 会话启动或重载后，扩展只接管由 Pi 原生提供的工具（即 `builtin`，未被第三方扩展覆盖）。绑定发生在首个 `before_agent_start` 阶段——此时所有 `session_start` 和 `resources_discover` 处理器均已完成，且早于 Pi 为该次请求筛选工具列表。
-- **已接管 vs 未接管的原名路由：** 已接管的原名工具直接支持 `filesystemAccess`，不会重定向到 `sandbox_*`。未接管的原名工具在相关沙箱层启用且工具策略解析为 `sandbox` 组或 `ask`（或工具层已关闭）时会被拦截，并引导改用对应的 `sandbox_*` 别名及完整参数结构，而不会让模型重试原名工具。显式的工具 `allow` 会绕过沙箱，让原名工具直接无沙箱运行。
+- **已接管 vs 未接管的原名路由：** 已接管的原名工具直接支持 `sandboxAccess`，不会重定向到 `sandbox_*`。未接管的原名工具在相关沙箱层启用且工具策略解析为 `sandbox` 组或 `ask`（或工具层已关闭）时会被拦截，并引导改用对应的 `sandbox_*` 别名及完整参数结构，而不会让模型重试原名工具。显式的工具 `allow` 会绕过沙箱，让原名工具直接无沙箱运行。
 - **始终可用的别名：** 全部 11 个受支持工具（`bash`、`powershell`、`grep`、`find`、`ls`、`read`、`write`、`edit`、`fffind`、`ffgrep`、`fff-multi-grep`）无论原名工具是否被接管，都会提供对应的 `sandbox_*` 别名（FFF 工具仅在注册表中存在时支持）。相关沙箱层关闭后，归属明确的工具回归普通工具策略。只要所需的沙箱不可用，两条路由都绝不会降级为无沙箱执行。
 - **操作系统隔离 vs 原生路径检查：** 受保护的 Shell 和搜索工具与对应的原生别名使用相同的检查逻辑，两者都遵循原始工具的策略。`ls` 和文件工具（`read`、`write`、`edit`）采用原生路径检查而非操作系统进程隔离，因此无法针对并发文件系统变更提供原子级防护。
 - **Pi 1.8.0 归属检测限制：** SDK 会把通过 `baseToolsOverride` 传入的自定义工具也标记为 `builtin`，因此本扩展无法将其与原生工具区分，可能会将其替换。由于公开 API 不保证 Pi 最终分发的是哪一份实现，注册表归属检查属于尽力而为。模型运行必须等待启动绑定或重载完成——不支持在发现阶段或等待绑定/重载完成前启动运行。其他扩展应在发现阶段结束前完成对受保护原名工具和 `sandbox_*` 的注册；发现阶段之后（包括后续 `before_agent_start` 处理器中）的注册不受支持。
@@ -359,7 +361,7 @@
 
 | 别名 | 参数与行为 |
 | --- | --- |
-| `sandbox_bash`、`sandbox_powershell` | 保留原生参数（另增 `filesystemAccess`）、超时和返回格式，在操作系统沙箱内执行。 |
+| `sandbox_bash`、`sandbox_powershell` | 保留原生参数（另增 `sandboxAccess`）、超时和返回格式，在操作系统沙箱内执行。 |
 | `sandbox_grep`、`sandbox_find` | 保留原生选项；标准实现在沙箱内调用 `PATH` 中的 `rg` 或 `fd`。 |
 | `sandbox_ls` | 保留原生参数结构与输出格式；需要启用文件系统强制执行。 |
 | `sandbox_read`、`sandbox_write`、`sandbox_edit` | 保留原生参数结构与输出格式；在启用文件系统强制执行时执行原生路径检查。 |
@@ -381,7 +383,7 @@
 - **FFF 搜索（`sandbox_fffind`、`sandbox_ffgrep`、`sandbox_fff-multi-grep`）：** 通过 `sourceInfo.path` 发现并锁定入口（从 `@ff-labs/pi-fff` 加载时会校验 `package.json`；若省略 `sourceInfo.path`，则回退到工作区外 Pi 全局安装的 `@ff-labs/pi-fff`），为注册表中存在的 FFF 工具暴露对应别名，并在受限 Worker 中运行锁定的实现。项目本地安装或工作区内的仿冒文件绝不会被加载。
 - **仅返回帧化结果：** 伴生搜索只返回单次调用的帧化结果或错误。Worker 的标准输出承载协议数据，标准错误可能包含私有或无关的运行时信息，常驻 Worker 的退出码也不代表单次调用的退出状态——这些进程流和退出码都不会暴露出去。
 - **平台与隐私：** 伴生 Worker（`pi2.nvim` 的 `sandbox_find` / `sandbox_grep` 和 `sandbox_ff*`）同时支持 **macOS 和 Linux**。Worker 只有在操作系统沙箱生效后才会加载已验证的扩展。被拒绝文件的内容受到保护，但目录枚举仍可能暴露被拒绝的文件名或数量。在 macOS 上，Worker 使用精确文件系统快照，且在没有活跃临时文件系统授权时可跨调用常驻 FFF Worker；在 Linux 上，Worker 使用标准 bind-mount 隔离，每次调用独立运行、不常驻。
-- **策略校验：** 别名在所有平台上共享同一套 `filesystemAccess` 参数结构，遇到不支持的隔离配置会在请求权限前直接拒绝，绝不替换为无沙箱调用。路径策略在启动、复用以及返回结果前都会检查。在 macOS 上，凡是经过别名解析的策略路径，或依赖 glob 的文件系统授权/限制，都会被拒绝。
+- **策略校验：** 别名在所有平台上共享同一套 `sandboxAccess` 参数结构（Shell 工具支持 `filesystem`、`unixSockets` 与 `unauthenticatedSocksProxy`；非 Shell 受限工具仅支持 `filesystem`），遇到不支持的隔离配置会在请求权限前直接拒绝，绝不替换为无沙箱调用。路径策略在启动、复用以及返回结果前都会检查。在 macOS 上，凡是经过别名解析的策略路径，或依赖 glob 的文件系统授权/限制，都会被拒绝。
 - **运行时规则：** 在 macOS 上，运行时基于同一份已校验的精确文件系统路径快照生成读写规则，不再二次解析路径；`deny` 优先，并保护被拒路径及其祖先不被移动，而已验证的公开 SSH 文件仍保持精确文件只读例外。在 Linux 上，每次调用应用标准 bind-mount 隔离。
 - **FFF 工作区：** FFF 在私有 Worker 内对整个工作区建立索引，不使用外部共享数据库。请不要把主目录或文件系统根目录当作 Pi 的启动目录；FFF 仅支持相对于工作区的路径约束。
 - **游标（Cursor）：** 在 macOS 上，只要 FFF Worker 仍在常驻（且无活跃临时授权），就可以用相同的工具和参数复用游标。一旦 Worker 退出、归属方/工作区/生效权限变化或空闲超时，游标就会失效。在 Linux 上（以及存在临时授权时），Worker 不会跨调用保留，因此返回的游标不可复用。
@@ -444,7 +446,7 @@ Pi 中手动执行的 `!` / `!!` 命令由独立的 `userShell` 策略类型控�
 - **Linux、Android 与 Windows：** 不支持按路径放行单个 Unix 套接字。
 - **全放行（`allowAllUnixSockets`）：** 当字符串形式的 `sandbox` 或 `sandbox.unixSockets` 将 Unix 套接字解析为 `allow` 时，运行时会在 macOS 和 Linux 上启用 `allowAllUnixSockets`（在 Linux 上还会同时解除 `AF_VSOCK` 限制）。由于后端白名单无法在全放行里抠出拒绝项，任何与之重叠的显式 `deny` 或 `ask` 规则都会被拒绝。
 - **规则校验：** `allowRead` 和 `denyWrite` 仅对文件系统有效——Unix 套接字规则若最终解析为 `allowRead` 或 `denyWrite` 属于配置错误（放行套接字并不能让它的协议变成只读）。用户自定义规则不支持环境变量模式，也不会被静默忽略。
-- **内置 SSH Agent 例外：** 宿主 Pi 进程的 `SSH_AUTH_SOCK` 已显式列入内置组的 `allowedEnvironmentVariables`。它必须指向一个已存在的、绝对路径且无别名的套接字。如果该变量未设置、不可用、被策略限制或后端不支持精确套接字放行，只会忽略这一条内置例外，且该规则绝不会把环境变量注入隔离的工具环境中。
+- **内置 SSH Agent 例外：** 宿主 Pi 进程的 `SSH_AUTH_SOCK` 已显式列入内置组的 `allowedEnvironmentVariables`。它必须指向一个已存在的、绝对路径且无别名的套接字，并且独立于 `sandbox.filesystem` 评估（仅受 `sandbox.unixSockets` 规则与套接字校验约束）。如果该变量未设置、不可用、被 `sandbox.unixSockets` 策略限制或后端不支持精确套接字放行，只会忽略这一条内置例外，且该规则绝不会把环境变量注入隔离的工具环境中。
   - **安全提示：** 开放 Agent 套接字意味着沙箱内的命令可以请求使用 Agent 中已加载的密钥进行签名——请确保 Agent 里只加载了你打算委托的密钥。默认策略既不授予私钥文件读取权限，也不允许直接出网；通过 SSH 使用 Git 仍需要支持代理的传输方式和受信任的主机密钥（例如放在已放行的 `known_hosts` 中）。
 
 #### 无认证 SOCKS 代理（`sandbox.unauthenticatedSocksProxy`）
@@ -471,7 +473,7 @@ Pi 中手动执行的 `!` / `!!` 命令由独立的 `userShell` 策略类型控�
 
 由于省略的 `sandbox` 资源绝不会隐式回退到 `default.sandbox`，如果你想在自己的配置组中允许通过 SSH 使用 Git，必须**显式**将对应资源类型（`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`，以及按需的 `network`）委托给 `default.sandbox`（或委托给某个会进一步委托给 `default.sandbox` 的组），**或者**自行编写显式规则。
 
-方式一——将所需资源委托给 `default.sandbox`（或委托给转委 `default.sandbox` 的基础组），并在 `sandbox.network` 中放行目标 Git 主机：
+方式一——将所需资源委托给 `default.sandbox`（或委托给转委 `default.sandbox` 的基础组），并在 `sandbox.network` 中放行目标 Git 主机（由于内置 `${SSH_AUTH_SOCK}` 独立于 `sandbox.filesystem` 评估，无需设置 `"/**": "allowRead"`）：
 
 ```json
 {
@@ -481,7 +483,7 @@ Pi 中手动执行的 `!` / `!!` 命令由独立的 `userShell` 策略类型控�
       "tool": { "": "default.tool" },
       "sandbox": {
         "network": { "": "default.sandbox", "github.com": "allow" },
-        "filesystem": { "": "default.sandbox", "/**": "allowRead" },
+        "filesystem": "default.sandbox",
         "unixSockets": "default.sandbox",
         "unauthenticatedSocksProxy": "default.sandbox"
       }
@@ -549,33 +551,40 @@ Pi 中手动执行的 `!` / `!!` 命令由独立的 `userShell` 策略类型控�
 
 ### Shell 访问行为
 
-- **读取：** 在内置默认策略下，根目录读取解析为 `ask`（见[后端对授权组合的限制](#后端对授权组合的限制)），因此在通过 `filesystemAccess` 批准 `{ "path": "/", "kind": "read", ... }` 或显式配置根目录只读规则（如 `"/**": "allowRead"`）之前，沙箱 Shell 无法启动。根目录读取获准后，Shell 可读取项目外的普通路径；当前后端无法对工作区外的所有读取统一实施 `ask`，请按需为具体路径配置限制。
+- **读取：** 在内置默认策略下，根目录读取解析为 `ask`（见[后端对授权组合的限制](#后端对授权组合的限制)），因此在通过 `sandboxAccess.filesystem` 批准 `{ "path": "/", "kind": "read" }` 或显式配置根目录只读规则（如 `"/**": "allowRead"`）之前，沙箱 Shell 无法启动。根目录读取获准后，Shell 可读取项目外的普通路径；当前后端无法对工作区外的所有读取统一实施 `ask`，请按需为具体路径配置限制。
 - **写入：** 除了运行时临时工作目录（如 `/tmp/agents`）和必需设备外，Shell 写入必须命中已放行路径。内置 `default.sandbox` 组不再默认授予运行时临时工作目录之外的 `/tmp`（macOS 上含 `/private/tmp`）写入权限；如需让 Shell 自由写入 `/tmp`，请在自定义组中显式添加 `"/tmp": "allow"`（macOS 上同时添加 `"/private/tmp": "allow"`）。显式限制必须能被执行，否则拒绝运行。这些例外仅适用于 Shell 调用，不适用于原生路径工具。
-- **拒绝与重试引导：** 操作系统拦截文件系统访问时**不会**同步弹出审批框。在 macOS 和 Linux 上，当沙箱执行器报错或拒绝文件系统访问（包括非零退出并附带 macOS `kernel-denial` 或 Linux `possible-blocked-write` 路径提示）时，工具会返回：
-  - 失败路径或路径提示（如有）
-  - 执行器错误码与完整报错信息
-  - 部分副作用警告
-  - 重试/别名指引（若已接管原名工具，则携带 `filesystemAccess` 重试该工具；未接管则改调 `sandbox_*`）
-  - 目标工具完整的已注册参数结构
-  请先确认是否产生了部分副作用，确认安全后再重试。`filesystemAccess` 的评估与透传方式见[申请文件系统访问权限](#申请文件系统访问权限)。
-- **诊断局限：** macOS 内核记录可能缺失或不完整，Linux 的写入尝试记录也仅供参考、并非确凿的拒绝证明。如果操作系统包装层与命令共用退出码和标准错误，且没有独立的受信任诊断，扩展无法区分是谁失败了，会原样返回常规工具结果。常驻搜索伴生进程的标准错误和退出码同样无法证明单次请求遭到文件系统拒绝。切勿根据标准输出或标准错误去猜测该申请什么权限。
+- **拒绝与三级重试引导：** 操作系统拦截文件系统、Unix 套接字或无认证 SOCKS 代理访问时**不会**同步弹出审批框（未预先声明的无认证 SOCKS 运行时 `CONNECT` 除外）。在 macOS 和 Linux 上，当沙箱执行器报错或拒绝访问时，工具会按后端诊断能力返回三级诊断与指引：
+  - **一级（精确）：** 已验证的内核/代理拒绝记录（文件系统或 macOS Unix 套接字的 `kernel-denial`；无认证 SOCKS 代理的 `proxy-denial`），附带允许申请的 `sandboxAccess` 建议项（绝不建议硬性 `deny` 或已授权项）。
+  - **二级（模糊）：** 后端无法提供精确路径/端点时的提示（如 Linux 的 `possible-blocked-write`、`possible-blocked-unix-socket` 或 `possible-blocked-unauthenticated-socks`），附带对应平台的 `sandboxAccess` 重试指引。
+  - **三级（无诊断）：** 当命令失败且后端对某项未无条件放行的资源声明 `'none'` 诊断能力时，提示模型该后端无此类诊断，可结合具体 `reason` 携带 `sandboxAccess` 重试以供用户或审查器裁决（当后端支持精确/模糊诊断且未观测到拒绝时，绝不输出三级噪音）。
+  - 每次失败还会附带执行器错误码与完整报错（如有）、部分副作用警告、重试/别名指引（若已接管原名工具，则携带 `sandboxAccess` 重试；未接管则改调 `sandbox_*`）以及目标工具完整的已注册参数结构。
+  请先确认是否产生了部分副作用，确认安全后再重试。`sandboxAccess` 的评估与透传方式见[申请沙箱访问权限](#申请沙箱访问权限)。
+- **诊断局限：** macOS 内核记录可能缺失或不完整，Linux 的写入尝试与套接字记录也仅供参考、并非确凿的拒绝证明。如果操作系统包装层与命令共用退出码和标准错误，且没有独立的受信任诊断，扩展无法区分是谁失败了，会原样返回常规工具结果（仅在后端对受限资源报告 `'none'` 能力时附加三级提示）。常驻搜索伴生进程的标准错误和退出码同样无法证明单次请求遭到文件系统拒绝。
 
-### 申请文件系统访问权限
+### 申请沙箱访问权限
 
-如果你已经通过其他途径明确知道精确路径和访问类型，且生效策略允许申请审批，可以在工具调用里传入 `filesystemAccess` 数组，每个元素包含 `path` 和 `kind`（`read` 或 `write`）：
+当操作需要超出当前生效策略放行范围的沙箱权限，且生效策略允许询问或审查时，可以在工具调用里传入 `sandboxAccess` 对象：
 
 ```json
 {
-  "command": "cat review.txt",
-  "filesystemAccess": [{"path": "review.txt", "kind": "read"}]
+  "command": "git fetch",
+  "sandboxAccess": {
+    "filesystem": [{"path": "review.txt", "kind": "read", "reason": "读取本地配置"}],
+    "unixSockets": [{"path": "/tmp/agent.sock", "reason": "连接 SSH Agent"}],
+    "unauthenticatedSocksProxy": [{"endpoint": "${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}", "reason": "使用托管沙箱 SOCKS 代理"}]
+  }
 }
 ```
 
-工具审批与文件系统审批彼此独立。`filesystemAccess` 不会改变工具策略对命令、搜索参数或操作路径的匹配方式，在无沙箱路由上会被直接拒绝。收到包含 `filesystemAccess` 的调用时，扩展会先按策略评估（`deny` 拦截、`ask` 在扩展内弹窗审批、`allow` 放行），再把获批的请求直接交给沙箱执行器，不做能否编译或成功的预检；如果执行器因任何原因再次失败，会返回同样的重试/别名指引。
+- **`filesystem`**（所有受限工具）：`{ path, kind: "read" | "write", reason? }` 数组，仅接受精确字面路径（不支持 glob）。
+- **`unixSockets`**（仅 Shell 工具，需启用网络隔离）：`{ path, reason }` 数组，必须提供非空 `reason`。macOS 上 `path` 必须是 `"/"` 之下的精确字面套接字路径；Linux / Android 上 `path` 必须为 `"*"`（Linux 无法按路径过滤 Unix 套接字，请在 `reason` 中说明预期套接字/IPC；若策略中存在更窄的 `deny` 规则则直接失败关闭）。
+- **`unauthenticatedSocksProxy`**（仅 Shell 工具，需启用网络隔离）：`{ endpoint, reason }` 数组，必须提供非空 `reason`。`endpoint` 必须是 `"${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}"`、`"127.0.0.1:*"`（`"localhost:*"`）或 `"127.0.0.1:<port>"`（`"localhost:<port>"`）。预审批授权会与运行时 `CONNECT` 实时检查叠加，若实际绑定端口命中按端口的 `deny` 规则仍会失败关闭。
 
-- **沙箱内 Shell 调用：** 审批在启动前完成。请求里不要写 glob。每项不同的 `ask` 请求都需要单独审批，`allow` 路径不会弹窗。Shell 的目录授权覆盖其子树——能申请单文件时尽量申请单文件。
-- **沙箱内 `grep` 与 `find`（原生及 Pi2 伴生）：** 接受一个或多个面向 `ask` 路径的 `filesystemAccess` 请求（不限于匹配 `input.path`，即使省略 `path` 也可以传）。
-- **受保护的 `ls`、`read`、`write`、`edit`（原名工具及 `sandbox_*` 别名）：** 通过工具自身的文件系统审批弹窗接受 `filesystemAccess` 请求（包括省略 `path` 的 `ls` 和 `write` 所需的父目录）。
+工具审批与沙箱资源审批彼此独立。`sandboxAccess` 不会改变工具策略对命令、搜索参数或操作路径的匹配方式，在无沙箱路由上会被直接拒绝。收到包含 `sandboxAccess` 的调用时，扩展会先按策略评估（`deny` 拦截、`review` 携带 `reason` 执行审查器链、`ask` 携带 `reason` 在扩展内弹窗审批、`allow` 放行），再把获批的请求直接交给沙箱执行器，不做能否编译或成功的预检；如果执行器因任何原因再次失败，会返回同样的重试/别名指引。
+
+- **沙箱内 Shell 调用：** `filesystem`、`unixSockets` 与 `unauthenticatedSocksProxy` 均在启动前完成审批。每项不同的 `ask` / `review` 请求都需要单独审批，`allow` 项不会弹窗。Shell 的目录授权覆盖其子树——能申请单文件时尽量申请单文件。
+- **沙箱内 `grep` 与 `find`（原生及 Pi2 伴生）：** 接受一个或多个面向 `ask` 路径的 `sandboxAccess.filesystem` 请求（不限于匹配 `input.path`，即使省略 `path` 也可以传）。
+- **受保护的 `ls`、`read`、`write`、`edit`（原名工具及 `sandbox_*` 别名）：** 通过工具自身的文件系统审批弹窗接受 `sandboxAccess.filesystem` 请求（包括省略 `path` 的 `ls` 和 `write` 所需的父目录）。
 - **拒绝处理：** 只有 `ask` / `review` 级别的访问会弹窗——硬性 `deny` 无法审批通过。被拒请求会终止该次操作。选择 **Deny with Reason**（在 Pi TUI / 选择器中）或在 `pi2.nvim` 的 `ask` 浮窗中输入自定义内容，会把你的理由直接反馈给 Agent。
 
 #### 沙箱内 FFF 的权限申请
@@ -596,7 +605,7 @@ Pi 中手动执行的 `!` / `!!` 命令由独立的 `userShell` 策略类型控�
 
 以下策略与授权组合无法安全编译：
 
-- 文件系统根目录读取最终落为 `deny`，或落为未获批的 `ask`（包括省略 `"/**": "allowRead"` 的内置默认配置）。当根目录读取解析为 `ask` 时，通过 `filesystemAccess` 显式申请 `{ "path": "/", "kind": "read" }` 会在扩展内弹窗，批准后即可满足只读根基线且不放宽显式拒绝；若既无批准授权也无显式 `"/**": "allowRead"` 规则，编译器会以 `Failed path: "/"` 失败关闭。通配符委托不能为沙箱内 FFF 提供精确文件审批来源。
+- 文件系统根目录读取最终落为 `deny`，或落为未获批的 `ask`（包括省略 `"/**": "allowRead"` 的内置默认配置）。当根目录读取解析为 `ask` 时，通过 `sandboxAccess.filesystem` 显式申请 `{ "path": "/", "kind": "read" }` 会在扩展内弹窗，批准后即可满足只读根基线且不放宽显式拒绝；若既无批准授权也无显式 `"/**": "allowRead"` 规则，编译器会以 `Failed path: "/"` 失败关闭。通配符委托不能为沙箱内 FFF 提供精确文件审批来源。
 - 位于显式 `deny` 或 `ask` 根目录之下的授权。
 - 包含显式限制或写入授权的只读目录授权。
 - 覆盖了必需运行时写入路径的限制规则。

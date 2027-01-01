@@ -209,8 +209,8 @@
 - **模式键（对象形式）：**
   - 字面绝对/规范化套接字路径（不能为 `"/"`）或 `<path>/**` 子树。
   - `""` — 通用回退。
-  - `${SSH_AUTH_SOCK}`（及其他环境变量）— 仅在内置 `default.sandbox` 且已列入 `allowedEnvironmentVariables` 时作为可选已验证套接字规则支持；用户自定义规则不支持环境变量模式。
-- **平台限制：** 按路径精确放行（`"allow"`）仅支持 macOS（`darwin`）。
+  - `${SSH_AUTH_SOCK}`（及其他环境变量）— 仅在内置 `default.sandbox` 且已列入 `allowedEnvironmentVariables` 时作为可选已验证套接字规则支持。该规则独立于 `sandbox.filesystem` 评估（仅受 `sandbox.unixSockets` 规则与套接字合法性校验约束），因此即使 `sandbox.filesystem` 默认为 `"review"` 或显式设置了 `"/**": "review"`，只要委托了 `unixSockets: "default.sandbox"` 即可生效，无需放宽为 `"/**": "allowRead"`。用户自定义规则不支持环境变量模式。
+- **平台限制：** 按路径精确放行（`"allow"`）仅支持 macOS（`darwin`）。模型主动申请的 `sandboxAccess.unixSockets` 遵循同一规则：macOS 上传入 `"/"` 之下的精确字面路径，Linux / Android 上传入 `"*"` 并附带具体 `reason`（若存在更窄的 `deny` 规则则失败关闭）。
 
 #### `sandbox.unauthenticatedSocksProxy`
 
@@ -226,10 +226,13 @@
   - 运行时监听变量：`"${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}"`（必须列入声明组的 `allowedEnvironmentVariables`；仅从运行时托管监听器解析，不读写进程环境）。
   - `""` — 通用回退。
   - 拒绝裸 `"*"`、`"**"` 以及目标域名模式（如 `"*.example.com"`）。
+- **模型主动申请：** Shell 工具可通过 `sandboxAccess.unauthenticatedSocksProxy` 传入 `"${PI_PERMISSION_GROUPS_SANDBOX_SOCKS_ENDPOINT}"`、`"127.0.0.1:*"` 或 `"127.0.0.1:<port>"` 及必填 `reason` 进行启动前审批。预审批授权会与运行时 `CONNECT` 实时校验叠加，若实际绑定端口命中按端口的 `"deny"` 规则仍会失败关闭。
 
 #### 在自定义配置中允许通过 SSH 使用 Git
 
 省略的 `sandbox` 资源绝不会隐式继承 `default.sandbox`。如需在自定义配置组中允许通过 SSH 使用 Git，必须显式将对应的资源类型（`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`，以及按需的 `network`）委托给 `default.sandbox`（或委托给转委 `default.sandbox` 的其他组），或者自行声明显式规则。
+
+由于内置 `${SSH_AUTH_SOCK}` 规则独立于 `sandbox.filesystem` 评估（且 `default.sandbox` 已为 `~/.ssh/config`、`~/.ssh/authorized_keys`、`~/.ssh/known_hosts`、`~/.ssh/allowed_signers` 与常见 `.pub` 公钥提供了已验证的只读例外），即使 `sandbox.filesystem` 默认为 `"review"` 或设置了 `"/**": "review"`，委托 `unixSockets: "default.sandbox"` 也能正常工作，**无需**设置 `"/**": "allowRead"`。
 
 委托给 `default.sandbox`：
 
@@ -241,7 +244,7 @@
       "tool": { "": "default.tool" },
       "sandbox": {
         "network": { "": "default.sandbox", "github.com": "allow" },
-        "filesystem": { "": "default.sandbox", "/**": "allowRead" },
+        "filesystem": "default.sandbox",
         "unixSockets": "default.sandbox",
         "unauthenticatedSocksProxy": "default.sandbox"
       }
