@@ -13452,7 +13452,8 @@ test("executeShell pre-launch authorization for sandboxAccess.unixSockets enforc
     return { exitCode: 0 };
   });
   const sockPath = process.platform === "darwin" ? join(dirs.project, "ipc.sock") : "*";
-  const deniedSockPath = process.platform === "darwin" ? join(dirs.project, "blocked.sock") : "*";
+  const blockedRulePath = join(dirs.project, "blocked.sock");
+  const deniedSockPath = process.platform === "darwin" ? blockedRulePath : "*";
 
   // 1. Hard deny fails closed before executor without prompting.
   {
@@ -13461,7 +13462,7 @@ test("executeShell pre-launch authorization for sandboxAccess.unixSockets enforc
       groups: {
         entry: {
           tools: { bash: "pass" },
-          sandbox: { unixSockets: process.platform === "darwin" ? { [deniedSockPath]: "deny", "": "ask" } : { "/var/run/docker.sock": "deny", "": "ask" } },
+          sandbox: { unixSockets: { [blockedRulePath]: "deny", "": "ask" } },
         },
       },
     }, "rpc", true, { initialize });
