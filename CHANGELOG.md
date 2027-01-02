@@ -3,7 +3,7 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
-## [Unreleased]
+## [0.38.0] - 2027-01-02
 
 ### Added
 
