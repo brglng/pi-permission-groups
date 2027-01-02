@@ -13840,3 +13840,99 @@ test("unixSocketWildcardDecision detects denied subtrees masked by exact root as
     assert.equal(received.length, 0);
   }
 });
+
+test("untrusted project cannot bypass global denied directory via built-in allowRead symlink", (t) => {
+  mkdirSync(dirs.project, { recursive: true });
+  const home = join(dirname(dirs.project), "home");
+  const secretsDir = join(home, "secrets");
+  mkdirSync(secretsDir, { recursive: true });
+  const secretToken = join(secretsDir, "token");
+  writeFileSync(secretToken, "SECRET");
+  const gitconfig = join(home, ".gitconfig");
+  symlinkSync(secretToken, gitconfig);
+
+  const priorHome = process.env.HOME;
+  process.env.HOME = home;
+  t.after(() => {
+    if (priorHome === undefined) delete process.env.HOME;
+    else process.env.HOME = priorHome;
+  });
+
+  config("global", {
+    defaultGroup: "globalEntry",
+    groups: {
+      globalEntry: {
+        tool: { bash: "sandbox" },
+        sandbox: {
+          filesystem: {
+            "": "default.sandbox",
+            "~/secrets": "deny",
+          },
+          network: "default.sandbox",
+          unixSockets: "default.sandbox",
+          unauthenticatedSocksProxy: "default.sandbox",
+        },
+      },
+    },
+  });
+  config("project", {
+    defaultGroup: "projectEntry",
+    groups: {
+      projectEntry: {
+        tool: { bash: "sandbox" },
+        sandbox: {
+          filesystem: {
+            "": "default.sandbox",
+          },
+          network: "default.sandbox",
+          unixSockets: "default.sandbox",
+          unauthenticatedSocksProxy: "default.sandbox",
+        },
+      },
+    },
+  });
+
+  const inspection = inspectProjectPolicyLoosening(dirs.project, true);
+  assert.equal(inspection.status, "prompt_required");
+
+  const globalRules = loadPolicy(dirs.project, false).sandbox("bash", {});
+  assert.equal(globalRules.path([secretToken], true, "read"), "deny");
+
+  const clampedRules = loadPolicy(dirs.project, true).sandbox("bash", {});
+  assert.equal(clampedRules.path([secretToken], true, "read"), "deny");
+  assert.notEqual(clampedRules.path([gitconfig, secretToken], true, "read"), "allow");
+
+  // Named-group delegated global denial (~/secrets -> locked.sandbox -> "": "deny") must also hold under untrusted clamping.
+  config("global", {
+    defaultGroup: "globalEntry",
+    groups: {
+      globalEntry: {
+        tool: { bash: "sandbox" },
+        sandbox: {
+          filesystem: {
+            "": "default.sandbox",
+            "~/secrets": "locked.sandbox",
+          },
+          network: "default.sandbox",
+          unixSockets: "default.sandbox",
+          unauthenticatedSocksProxy: "default.sandbox",
+        },
+      },
+      locked: {
+        sandbox: {
+          filesystem: {
+            "": "deny",
+          },
+        },
+      },
+    },
+  });
+
+  const delegatedGlobalRules = loadPolicy(dirs.project, false).sandbox("bash", {});
+  assert.equal(delegatedGlobalRules.path([secretToken], true, "read"), "deny");
+  assert.notEqual(delegatedGlobalRules.path([gitconfig, secretToken], true, "read"), "allow");
+
+  const delegatedClampedRules = loadPolicy(dirs.project, true).sandbox("bash", {});
+  assert.equal(delegatedClampedRules.path([secretToken], true, "read"), "deny");
+  assert.notEqual(delegatedClampedRules.path([gitconfig, secretToken], true, "read"), "allow");
+});

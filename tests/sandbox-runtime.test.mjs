@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { connect, createServer as createSocketServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
@@ -11,7 +11,7 @@ import { createBashToolDefinition } from "@earendil-works/pi-coding-agent";
 import * as runtime from "@brglng/sandbox-runtime";
 const { createSandboxManager, NetworkConfigSchema } = runtime;
 import { emptySessionRules, loadPolicy, PolicyConfigurationError, updateSessionRules } from "../extensions/policy.ts";
-import { filesystemPaths } from "../extensions/sandbox-policy.ts";
+import { filesystemPaths, unaliasedPath } from "../extensions/sandbox-policy.ts";
 import { authorizeSocksListener } from "../extensions/permission.ts";
 import { buildSandboxFilesystem, buildSandboxNetwork, checkSandboxBackend, findSandboxPowerShell, matchesShellGrant, sandboxedBash, sandboxPowerShellCommand, sandboxNetworkFilter, shellGrantTarget, validatePolicySandboxBackend, linuxWorkloadEnvironment, wrapSandboxCommand, finishSandboxDiagnostics, drainSandboxDiagnostics, unavailableSandboxDiagnosticCapabilities, runWrapped } from "../extensions/sandbox-runtime.ts";
 import { hasLiveSandbox, requireLiveSandbox } from "./live-sandbox.mjs";
@@ -1503,5 +1503,368 @@ test("validatePolicySandboxBackend rejects sandbox policies the backend cannot e
       () => validatePolicySandboxBackend(aliasedSocket.policy, aliasedSocket.cwd, { platform: "darwin" }),
       (error) => error instanceof PolicyConfigurationError && /unaliased path/.test(error.message),
     );
+  }
+});
+
+test("default policy allows read for git commit/push config and system ssh config files while keeping credentials denied and guarding symlinks", (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-git-ssh-defaults-")));
+  const home = join(root, "home");
+  const cwd = join(root, "project");
+  const agent = join(root, "agent");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+  const priorHome = process.env.HOME;
+  const priorAgent = process.env.PI_CODING_AGENT_DIR;
+  process.env.HOME = home;
+  process.env.PI_CODING_AGENT_DIR = agent;
+  t.after(() => {
+    if (priorHome === undefined) delete process.env.HOME; else process.env.HOME = priorHome;
+    if (priorAgent === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = priorAgent;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const rules = loadPolicy(cwd, false).sandbox("bash", {});
+  const allowedReadPaths = [
+    join(home, ".gitconfig"),
+    join(home, ".config/git/config"),
+    join(home, ".config/git/ignore"),
+    join(home, ".config/git/attributes"),
+    join(home, ".gitignore"),
+    join(home, ".gitignore_global"),
+    join(home, ".gitattributes"),
+    "/etc/gitconfig",
+    "/etc/ssh/ssh_config",
+    "/etc/ssh/ssh_config.d",
+    "/etc/ssh/ssh_known_hosts",
+  ];
+  for (const path of allowedReadPaths) {
+    assert.equal(rules.path([path], true, "read"), "allow", `read should be allowed for ${path}`);
+    assert.equal(rules.path([path], true, "write"), "default.review", `write should defer to review for ${path}`);
+  }
+  for (const denied of [join(home, ".git-credentials"), join(home, ".config/git/credentials")]) {
+    assert.equal(rules.path([denied], true, "read"), "deny", `read should be denied for ${denied}`);
+    assert.equal(rules.path([denied], true, "write"), "deny", `write should be denied for ${denied}`);
+  }
+
+  // Symlinked ~/.gitconfig -> ~/dotfiles/gitconfig compiles cleanly across Linux, macOS bash, and exact macOS.
+  const dotfilesDir = join(home, "dotfiles");
+  mkdirSync(dotfilesDir, { recursive: true });
+  const dotfilesGitconfig = join(dotfilesDir, "gitconfig");
+  writeFileSync(dotfilesGitconfig, "[user]\n\tname = Test\n");
+  const homeGitconfig = join(home, ".gitconfig");
+  symlinkSync(dotfilesGitconfig, homeGitconfig);
+
+  const dotfilesRules = loadPolicy(cwd, false).sandbox("bash", {});
+  assert.equal(dotfilesRules.path([homeGitconfig], true, "read"), "allow");
+  assert.equal(dotfilesRules.path([homeGitconfig], true, "write"), "default.review");
+
+  for (const platform of ["linux", "darwin"]) {
+    const compiled = buildSandboxFilesystem(dotfilesRules, cwd, [], platform, false, []);
+    assert.ok(compiled.allowRead.includes(homeGitconfig), `${platform}: symlink in allowRead`);
+    assert.ok(compiled.allowRead.includes(dotfilesGitconfig), `${platform}: target in allowRead`);
+    assert.ok(compiled.denyWrite.includes(homeGitconfig), `${platform}: symlink in denyWrite`);
+    assert.ok(compiled.denyWrite.includes(dotfilesGitconfig), `${platform}: target in denyWrite`);
+  }
+  const exactDotfiles = buildSandboxFilesystem(dotfilesRules, cwd, [], "darwin", true, []);
+  assert.ok(!exactDotfiles.allowRead.includes(homeGitconfig), "exact macOS excludes symlink");
+  assert.ok(exactDotfiles.allowRead.includes(dotfilesGitconfig), "exact macOS includes canonical target");
+  assert.ok(exactDotfiles.denyWrite.includes(dotfilesGitconfig), "exact macOS denies write to canonical target");
+
+  // Symlinked ~/.gitconfig -> ~/.ssh/id_rsa must stay denied and never expose ~/.ssh/id_rsa in allowRead.
+  rmSync(homeGitconfig);
+  const sshDir = join(home, ".ssh");
+  mkdirSync(sshDir, { recursive: true });
+  const sshKey = join(sshDir, "id_rsa");
+  writeFileSync(sshKey, "PRIVATE KEY");
+  symlinkSync(sshKey, homeGitconfig);
+
+  const attackRules = loadPolicy(cwd, false).sandbox("bash", {});
+  assert.equal(attackRules.path([homeGitconfig, sshKey], true, "read"), "deny");
+  assert.equal(attackRules.path([sshKey], true, "read"), "deny");
+  for (const platform of ["linux", "darwin"]) {
+    const compiled = buildSandboxFilesystem(attackRules, cwd, [], platform, false, []);
+    assert.ok(!compiled.allowRead.includes(sshKey), `${platform}: credential target must not be in allowRead`);
+    assert.ok(!compiled.allowRead.includes(homeGitconfig), `${platform}: attack symlink must not be in allowRead`);
+    assert.ok(compiled.denyRead.includes(sshDir), `${platform}: ~/.ssh stays in denyRead`);
+  }
+  const exactAttack = buildSandboxFilesystem(attackRules, cwd, [], "darwin", true, []);
+  assert.ok(!exactAttack.allowRead.includes(sshKey), "exact macOS: credential target must not be in allowRead");
+  assert.ok(!exactAttack.allowRead.includes(homeGitconfig), "exact macOS: attack symlink must not be in allowRead");
+
+  // Dangling symlink on ~/.gitconfig compiles cleanly, and cyclic symlink (ELOOP) returns false from unaliasedPath.
+  rmSync(homeGitconfig);
+  symlinkSync(join(dotfilesDir, "missing-gitconfig"), homeGitconfig);
+  const danglingRules = loadPolicy(cwd, false).sandbox("bash", {});
+  assert.doesNotThrow(() => buildSandboxFilesystem(danglingRules, cwd, [], "darwin", true, []));
+  rmSync(homeGitconfig);
+  symlinkSync(homeGitconfig, homeGitconfig);
+  assert.equal(unaliasedPath(homeGitconfig), false);
+});
+
+test("built-in allowRead withholds hardlinks, user-denied symlink targets, and cyclic symlinks", (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-builtin-allowread-security-")));
+  const home = join(root, "home");
+  const cwd = join(root, "project");
+  const agent = join(root, "agent");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+  const priorHome = process.env.HOME;
+  const priorAgent = process.env.PI_CODING_AGENT_DIR;
+  process.env.HOME = home;
+  process.env.PI_CODING_AGENT_DIR = agent;
+  t.after(() => {
+    if (priorHome === undefined) delete process.env.HOME; else process.env.HOME = priorHome;
+    if (priorAgent === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = priorAgent;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const sshDir = join(home, ".ssh");
+  mkdirSync(sshDir, { recursive: true });
+  const privateKey = join(sshDir, "id_rsa");
+  writeFileSync(privateKey, "PRIVATE KEY");
+  const gitconfig = join(home, ".gitconfig");
+
+  // 1. Hardlink bypass: hardlink ~/.gitconfig to ~/.ssh/id_rsa -> must withhold grant.
+  linkSync(privateKey, gitconfig);
+  const hardlinkRules = loadPolicy(cwd, false).sandbox("bash", {});
+  assert.equal(hardlinkRules.path([privateKey], true, "read"), "deny");
+  assert.notEqual(hardlinkRules.path([gitconfig], true, "read"), "allow");
+  for (const [platform, exact] of [["linux", false], ["darwin", false], ["darwin", true]]) {
+    const compiled = buildSandboxFilesystem(hardlinkRules, cwd, [], platform, exact, []);
+    assert.ok(!compiled.allowRead.includes(gitconfig), `${platform}/${exact}: hardlink gitconfig excluded`);
+    assert.ok(!compiled.allowRead.includes(privateKey), `${platform}/${exact}: privateKey excluded`);
+  }
+
+  // 2. User-defined denied / ask directory: global ~/secrets: deny or ask + ~/.gitconfig -> ~/secrets/token.
+  rmSync(gitconfig);
+  const secretsDir = join(home, "secrets");
+  mkdirSync(secretsDir, { recursive: true });
+  const secretToken = join(secretsDir, "token");
+  writeFileSync(secretToken, "SECRET");
+  symlinkSync(secretToken, gitconfig);
+
+  const globalConfigPath = join(agent, "config", "permission-groups.json");
+  mkdirSync(join(agent, "config"), { recursive: true });
+  for (const [action, expected] of [["deny", "deny"], ["ask", "ask"]]) {
+    writeFileSync(globalConfigPath, JSON.stringify({
+      defaultGroup: "entry",
+      groups: {
+        entry: {
+          tool: { bash: "sandbox" },
+          sandbox: {
+            filesystem: {
+              "": "default.sandbox",
+              "~/secrets": action,
+            },
+            network: "default.sandbox",
+            unixSockets: "default.sandbox",
+            unauthenticatedSocksProxy: "default.sandbox",
+          },
+        },
+      },
+    }));
+    const userRestrictedRules = loadPolicy(cwd, false).sandbox("bash", {});
+    assert.equal(userRestrictedRules.path([secretToken], true, "read"), expected, `${action}: secretToken decision`);
+    assert.notEqual(userRestrictedRules.path([gitconfig, secretToken], true, "read"), "allow", `${action}: symlink never allowed`);
+    for (const [platform, exact] of [["linux", false], ["darwin", false], ["darwin", true]]) {
+      const compiled = buildSandboxFilesystem(userRestrictedRules, cwd, [], platform, exact, []);
+      assert.ok(!compiled.allowRead.includes(gitconfig), `${action}/${platform}/${exact}: gitconfig excluded`);
+      assert.ok(!compiled.allowRead.includes(secretToken), `${action}/${platform}/${exact}: secretToken excluded`);
+    }
+  }
+  // 3. Named-group delegated restrictions: ~/secrets -> locked.sandbox ("" / "/**" / chained -> ask).
+  for (const [label, groups, expected] of [
+    [
+      "delegated root fallback deny",
+      {
+        entry: {
+          tool: { bash: "sandbox" },
+          sandbox: {
+            filesystem: {
+              "": "default.sandbox",
+              "~/secrets": "locked.sandbox",
+            },
+            network: "default.sandbox",
+            unixSockets: "default.sandbox",
+            unauthenticatedSocksProxy: "default.sandbox",
+          },
+        },
+        locked: {
+          sandbox: {
+            filesystem: { "": "deny" },
+          },
+        },
+      },
+      "deny",
+    ],
+    [
+      "delegated glob /** deny",
+      {
+        entry: {
+          tool: { bash: "sandbox" },
+          sandbox: {
+            filesystem: {
+              "": "default.sandbox",
+              "~/secrets": "locked.sandbox",
+            },
+            network: "default.sandbox",
+            unixSockets: "default.sandbox",
+            unauthenticatedSocksProxy: "default.sandbox",
+          },
+        },
+        locked: {
+          sandbox: {
+            filesystem: { "/**": "deny" },
+          },
+        },
+      },
+      "deny",
+    ],
+    [
+      "chained delegated group ask",
+      {
+        entry: {
+          tool: { bash: "sandbox" },
+          sandbox: {
+            filesystem: {
+              "": "default.sandbox",
+              "~/secrets": "locked.sandbox",
+            },
+            network: "default.sandbox",
+            unixSockets: "default.sandbox",
+            unauthenticatedSocksProxy: "default.sandbox",
+          },
+        },
+        locked: {
+          sandbox: {
+            filesystem: { "": "inner.sandbox" },
+          },
+        },
+        inner: {
+          sandbox: {
+            filesystem: { "": "ask" },
+          },
+        },
+      },
+      "ask",
+    ],
+  ]) {
+    writeFileSync(globalConfigPath, JSON.stringify({ defaultGroup: "entry", groups }));
+    const delegatedRules = loadPolicy(cwd, false).sandbox("bash", {});
+    assert.equal(delegatedRules.path([secretToken], true, "read"), expected, `${label}: secretToken decision`);
+    assert.notEqual(delegatedRules.path([gitconfig, secretToken], true, "read"), "allow", `${label}: symlink never allowed`);
+    for (const [platform, exact] of [["linux", false], ["darwin", false], ["darwin", true]]) {
+      const compiled = buildSandboxFilesystem(delegatedRules, cwd, [], platform, exact, []);
+      assert.ok(!compiled.allowRead.includes(gitconfig), `${label}/${platform}/${exact}: gitconfig excluded`);
+      assert.ok(!compiled.allowRead.includes(secretToken), `${label}/${platform}/${exact}: secretToken excluded`);
+    }
+  }
+
+  // 4. Case-insensitive native-identity restriction (e.g. macOS APFS): ~/SECRETS denies ~/secrets/token.
+  const upperSecretsDir = join(home, "SECRETS");
+  const isCaseInsensitive = (() => {
+    try {
+      const lowerInfo = statSync(secretsDir);
+      const upperInfo = statSync(upperSecretsDir);
+      return lowerInfo.dev === upperInfo.dev && lowerInfo.ino === upperInfo.ino;
+    } catch {
+      return false;
+    }
+  })();
+  if (isCaseInsensitive) {
+    for (const [label, groups] of [
+      [
+        "case-insensitive direct deny",
+        {
+          entry: {
+            tool: { bash: "sandbox" },
+            sandbox: {
+              filesystem: {
+                "": "default.sandbox",
+                "~/SECRETS": "deny",
+              },
+              network: "default.sandbox",
+              unixSockets: "default.sandbox",
+              unauthenticatedSocksProxy: "default.sandbox",
+            },
+          },
+        },
+      ],
+      [
+        "case-insensitive delegated deny",
+        {
+          entry: {
+            tool: { bash: "sandbox" },
+            sandbox: {
+              filesystem: {
+                "": "default.sandbox",
+                "~/SECRETS": "locked.sandbox",
+              },
+              network: "default.sandbox",
+              unixSockets: "default.sandbox",
+              unauthenticatedSocksProxy: "default.sandbox",
+            },
+          },
+          locked: {
+            sandbox: {
+              filesystem: { "": "deny" },
+            },
+          },
+        },
+      ],
+    ]) {
+      writeFileSync(globalConfigPath, JSON.stringify({ defaultGroup: "entry", groups }));
+      const ciRules = loadPolicy(cwd, false).sandbox("bash", {});
+      assert.equal(ciRules.path([secretToken], true, "read"), "deny", `${label}: secretToken denied`);
+      assert.notEqual(ciRules.path([gitconfig, secretToken], true, "read"), "allow", `${label}: symlink never allowed`);
+      for (const [platform, exact] of [["linux", false], ["darwin", false], ["darwin", true]]) {
+        const compiled = buildSandboxFilesystem(ciRules, cwd, [], platform, exact, []);
+        assert.ok(!compiled.allowRead.includes(gitconfig), `${label}/${platform}/${exact}: gitconfig excluded`);
+        assert.ok(!compiled.allowRead.includes(secretToken), `${label}/${platform}/${exact}: secretToken excluded`);
+      }
+    }
+  }
+
+  // 5. Root-level named delegation alongside default.sandbox must NOT suppress an unrelated regular ~/.gitconfig.
+  rmSync(gitconfig);
+  writeFileSync(gitconfig, "[user]\n\tname = Test\n");
+  writeFileSync(globalConfigPath, JSON.stringify({
+    defaultGroup: "entry",
+    groups: {
+      entry: {
+        tool: { bash: "sandbox" },
+        sandbox: {
+          filesystem: {
+            "": "default.sandbox",
+            "/": "locked.sandbox",
+          },
+          network: "default.sandbox",
+          unixSockets: "default.sandbox",
+          unauthenticatedSocksProxy: "default.sandbox",
+        },
+      },
+      locked: {
+        sandbox: {
+          filesystem: { "": "deny" },
+        },
+      },
+    },
+  }));
+  const rootDelegatedRules = loadPolicy(cwd, false).sandbox("bash", {});
+  assert.equal(rootDelegatedRules.path([gitconfig], true, "read"), "allow", "root-level delegation preserves regular ~/.gitconfig");
+  for (const [platform, exact] of [["linux", false], ["darwin", false], ["darwin", true]]) {
+    const compiled = buildSandboxFilesystem(rootDelegatedRules, cwd, [], platform, exact, []);
+    assert.ok(compiled.allowRead.includes(gitconfig), `root-level delegation ${platform}/${exact}: gitconfig preserved`);
+  }
+  rmSync(globalConfigPath);
+
+  // 6. Cyclic symlink: ~/.gitconfig -> ~/.gitconfig must not break unrelated lookups or compilation.
+  rmSync(gitconfig);
+  symlinkSync(gitconfig, gitconfig);
+  const cyclicRules = loadPolicy(cwd, false).sandbox("bash", {});
+  assert.equal(cyclicRules.path([join(cwd, "ok.txt")], true, "read"), "allow");
+  for (const [platform, exact] of [["linux", false], ["darwin", false], ["darwin", true]]) {
+    const compiled = buildSandboxFilesystem(cyclicRules, cwd, [], platform, exact, []);
+    assert.ok(!compiled.allowRead.includes(gitconfig), `cyclic ${platform}/${exact}: gitconfig excluded`);
   }
 });

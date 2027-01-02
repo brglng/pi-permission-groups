@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { captureSearchTrust, companionRequest, compileCompanionFilesystem, compileFffFilesystem, requireCompanionBackend, validateCompanionInput } from '../extensions/sandbox-companion.ts';
 import { emptySessionRules, isSessionRules, loadPolicy, updateSessionRules } from '../extensions/policy.ts';
 import * as runtime from '@brglng/sandbox-runtime';
+import { generateExactFileRules } from '../node_modules/@brglng/sandbox-runtime/dist/sandbox/macos-sandbox-utils.js';
 import { isolatedSandboxCommand, sandboxedBash } from '../extensions/sandbox-runtime.ts';
 
 function fixture(t) {
@@ -452,6 +453,118 @@ test('FFF rejects auxiliary path scopes', () => {
     assert.throws(() => validateCompanionInput('fffind', { path }), /only search the current workspace/);
   }
   assert.doesNotThrow(() => validateCompanionInput('ffgrep', { path: 'src/*.ts' }));
+});
+
+test('compileCompanionFilesystem handles default /etc git/ssh aliases and symlinked ~/.gitconfig on macOS', { skip: process.platform !== 'darwin' }, (t) => {
+  const { root, cwd } = fixture(t);
+  const home = join(root, 'home');
+  const agent = join(root, 'agent');
+  mkdirSync(home, { recursive: true });
+  environment(t, 'HOME', home);
+  environment(t, 'PI_CODING_AGENT_DIR', agent);
+
+  const dotfilesDir = join(home, 'dotfiles');
+  mkdirSync(dotfilesDir, { recursive: true });
+  const dotfilesGitconfig = join(dotfilesDir, 'gitconfig');
+  writeFileSync(dotfilesGitconfig, '[user]\n\tname = Companion\n');
+  const homeGitconfig = join(home, '.gitconfig');
+  symlinkSync(dotfilesGitconfig, homeGitconfig);
+
+  const policy = loadPolicy(cwd, false).sandbox('grep', {});
+  const compiled = compileCompanionFilesystem(policy, cwd, [], [], 'darwin');
+  assert.ok(compiled.allowRead.includes('/private/etc/gitconfig'));
+  assert.ok(compiled.allowRead.includes('/private/etc/ssh/ssh_config'));
+  assert.ok(compiled.allowRead.includes('/private/etc/ssh/ssh_config.d'));
+  assert.ok(compiled.allowRead.includes('/private/etc/ssh/ssh_known_hosts'));
+  assert.ok(compiled.allowRead.includes(dotfilesGitconfig));
+  assert.ok(compiled.denyWrite.includes(dotfilesGitconfig));
+  assert.ok(!compiled.allowRead.includes(homeGitconfig));
+
+  // Symlinked ~/.gitconfig -> ~/.ssh/id_rsa must stay denied and never appear in allowRead.
+  rmSync(homeGitconfig);
+  const sshDir = join(home, '.ssh');
+  mkdirSync(sshDir, { recursive: true });
+  const sshKey = join(sshDir, 'id_rsa');
+  writeFileSync(sshKey, 'PRIVATE KEY');
+  symlinkSync(sshKey, homeGitconfig);
+
+  const attackPolicy = loadPolicy(cwd, false).sandbox('grep', {});
+  const attackCompiled = compileCompanionFilesystem(attackPolicy, cwd, [], [], 'darwin');
+  assert.ok(!attackCompiled.allowRead.includes(sshKey));
+  assert.ok(!attackCompiled.allowRead.includes(homeGitconfig));
+  assert.ok(attackCompiled.denyRead.includes(sshDir));
+
+  // Explicit /private/etc: deny must withhold built-in /etc/* allowRead rules so exact macOS Seatbelt rendering succeeds.
+  rmSync(homeGitconfig);
+  mkdirSync(dirname(configPath(agent)), { recursive: true });
+  writeFileSync(configPath(agent), JSON.stringify({
+    defaultGroup: 'entry',
+    groups: {
+      entry: {
+        tool: { grep: 'sandbox' },
+        sandbox: {
+          filesystem: {
+            '': 'default.sandbox',
+            '/private/etc': 'deny',
+          },
+          network: 'default.sandbox',
+          unixSockets: 'default.sandbox',
+          unauthenticatedSocksProxy: 'default.sandbox',
+        },
+      },
+    },
+  }));
+  const denyEtcPolicy = loadPolicy(cwd, false).sandbox('grep', {});
+  const denyEtcCompiled = compileCompanionFilesystem(denyEtcPolicy, cwd, [], [], 'darwin');
+  assert.ok(denyEtcCompiled.denyRead.includes('/private/etc'));
+  for (const excluded of [
+    '/private/etc/gitconfig',
+    '/private/etc/ssh/ssh_config',
+    '/private/etc/ssh/ssh_config.d',
+    '/private/etc/ssh/ssh_known_hosts',
+  ]) {
+    assert.ok(!denyEtcCompiled.allowRead.includes(excluded), `excluded under /private/etc deny: ${excluded}`);
+  }
+  const exactRules = generateExactFileRules({
+    denyRead: denyEtcCompiled.denyRead,
+    denyWrite: denyEtcCompiled.denyWrite,
+    allowRead: denyEtcCompiled.allowRead,
+    allowWrite: denyEtcCompiled.allowWrite,
+    allowReadFiles: denyEtcCompiled.macOSExactFilesystem.allowReadFiles,
+    regularFileReadGrants: denyEtcCompiled.macOSExactFilesystem.regularFileReadGrants,
+  }, 'test-exact', true);
+  assert.ok(Array.isArray(exactRules) && exactRules.length > 0);
+  assert.ok(exactRules.some((rule) => rule.includes('deny file-read*') && rule.includes('/private/etc')));
+  rmSync(configPath(agent));
+
+  // Cyclic ~/.gitconfig -> ~/.gitconfig must not throw Unresolved permission path link chain.
+  symlinkSync(homeGitconfig, homeGitconfig);
+  const cyclicPolicy = loadPolicy(cwd, false).sandbox('grep', {});
+  const cyclicCompiled = compileCompanionFilesystem(cyclicPolicy, cwd, [], [], 'darwin');
+  assert.ok(!cyclicCompiled.allowRead.includes(homeGitconfig));
+
+  // User-configured aliased absolute path (e.g. /etc/gitconfig on macOS) is NOT exempt from assertUnaliasedFilesystemRules.
+  rmSync(homeGitconfig);
+  writeFileSync(configPath(agent), JSON.stringify({
+    defaultGroup: 'userEtc',
+    groups: {
+      userEtc: {
+        tool: { grep: 'sandbox' },
+        sandbox: {
+          filesystem: {
+            '': 'default.sandbox',
+            '/etc/gitconfig': 'allowRead',
+          },
+          network: 'default.sandbox',
+          unixSockets: 'default.sandbox',
+          unauthenticatedSocksProxy: 'default.sandbox',
+        },
+      },
+    },
+  }));
+  const userEtcPolicy = loadPolicy(cwd, false).sandbox('grep', {});
+  assert.throws(() => compileCompanionFilesystem(userEtcPolicy, cwd, [], [], 'darwin'), /cannot enforce mutable filesystem rule/);
+  rmSync(configPath(agent));
 });
 
 test('companion protocol hosts only its harmless fixture, bounds output, and rejects a stale cursor', { timeout: 10_000 }, async (t) => {
