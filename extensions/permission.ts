@@ -10,7 +10,7 @@ import { Type, type TSchema } from "typebox";
 import { createBashToolDefinition, createPowerShellToolDefinition, SettingsManager, createEditToolDefinition, createWriteToolDefinition, createReadToolDefinition, createFindToolDefinition, createGrepToolDefinition, createLsToolDefinition, detectSupportedImageMimeTypeFromFile, formatReadLineRange, ToolExecutionComponent, type EditToolDetails, type ExtensionAPI, type ExtensionContext, type MessageUpdateEvent, type ToolCallEvent, type ToolCallEventResult, type ToolDefinition, type ToolInfo, type ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { applySessionRuleUpdate, emptySessionRules, inspectProjectPolicyLoosening, isRecord, isSocksListenerEndpoint, loadPolicy, normalizeProjectPath, pathSubject, PolicyConfigurationError, ProjectPolicyLooseningError, saveVerifiedTrustedProjectHashes, supportsPathRules, type Policy, type ProjectLooseningOption, type ProjectPolicyLooseningInspection, type SandboxPolicy } from "./policy.ts";
 import { _registerEventPayload, _resetRegistryForReload, _setActiveRuntimeState, _setEnforcementRefresher, _setReviewRunner, getEnforcement, listReviewers, listSlashCommands, listTypes, registrationAPI, type HumanApprovalRecord, type PermissionDecisionEvent, type PermissionDecisionSource, type RepoRuleFile, type ReviewChainResult, type ReviewContext, type ReviewerDefinition, type ReviewOptions, type ReviewOutcome, type ReviewRequest, type SlashCommandDefinition } from "./api.ts";
-import { createAiReviewer, createAiReviewerSlashCommand, discoverRepoRuleFiles, extractAiReviewerRecords, extractBaseSystemPromptAndContextFiles, AI_REVIEWER_DETAILS_KEY, AiReviewerWidgetController, notifyAiReviewerResult, renderAiReviewerToolResultComponent, resolveAiReviewerDisplayModel, sanitizeAuditText, type AiReviewerConfig, type AiReviewerResultRecord, type AiReviewerWidgetEvent } from "./ai-reviewer.ts";
+import { createAiReviewer, createAiReviewerSlashCommand, discoverRepoRuleFiles, extractAiReviewerRecords, extractBaseSystemPromptAndContextFiles, extractBaseSystemPromptFromOptions, AI_REVIEWER_DETAILS_KEY, AiReviewerWidgetController, notifyAiReviewerResult, renderAiReviewerToolResultComponent, resolveAiReviewerDisplayModel, sanitizeAuditText, type AiReviewerConfig, type AiReviewerResultRecord, type AiReviewerWidgetEvent, type BaseSystemPromptLiveToolInfo, type BaseSystemPromptOptionsLike } from "./ai-reviewer.ts";
 
 import { notifyAiReviewerWidget, requestCanonicalLease, requestScopedApproval, requestSessionState, serveApprovals, type ApprovalRequest, type CanonicalLeaseRequest, type FilesystemPromptCapabilities, type ScopedApprovalReply } from "./approval-relay.ts";
 import { domainHost, filesystemPattern, filesystemPaths, isWithin, nativeAbsolutePath, nativeFilesystemPaths, nativePathVariants } from "./sandbox-policy.ts";
@@ -2144,10 +2144,103 @@ export default function permission(pi: ExtensionAPI) {
   const maxHumanApprovals = 100;
   let humanApprovals: HumanApprovalRecord[] = [];
   let latestParentGrants: SessionGrant[] = [];
+  let lastBaseSystemPromptOptions: BaseSystemPromptOptionsLike | undefined;
   let baseSystemPrompt: string | undefined;
   let basePiContextFiles: RepoRuleFile[] = [];
   let baseRepoRules: RepoRuleFile[] = [];
   let baseRepoRulesCwd: string | undefined;
+
+  function snapshotBaseSystemPromptOptions(options: BaseSystemPromptOptionsLike): BaseSystemPromptOptionsLike {
+    return {
+      ...(options.customPrompt !== undefined ? { customPrompt: options.customPrompt } : {}),
+      ...(options.selectedTools !== undefined ? { selectedTools: [...options.selectedTools] } : {}),
+      ...(options.hiddenTools !== undefined ? { hiddenTools: [...options.hiddenTools] } : {}),
+      ...(options.toolSnippets !== undefined ? { toolSnippets: { ...options.toolSnippets } } : {}),
+      ...(options.toolGuidelines !== undefined ? {
+        toolGuidelines: Object.fromEntries(
+          Object.entries(options.toolGuidelines).map(([name, list]) => [name, [...list]]),
+        ),
+      } : {}),
+      ...(options.promptGuidelines !== undefined ? { promptGuidelines: [...options.promptGuidelines] } : {}),
+      ...(options.appendSystemPrompt !== undefined ? { appendSystemPrompt: options.appendSystemPrompt } : {}),
+      ...(options.contextFiles !== undefined ? {
+        contextFiles: options.contextFiles.map((file) => ({ path: file.path, content: file.content })),
+      } : {}),
+    };
+  }
+
+  function getLiveToolContext(): { activeToolNames?: string[]; allTools?: readonly BaseSystemPromptLiveToolInfo[] } {
+    let activeToolNames: string[] | undefined;
+    let allTools: readonly BaseSystemPromptLiveToolInfo[] | undefined;
+    try {
+      if (typeof pi.getActiveTools === "function") {
+        const active = pi.getActiveTools();
+        if (Array.isArray(active)) activeToolNames = [...active];
+      }
+    } catch {
+      activeToolNames = undefined;
+    }
+    try {
+      if (typeof pi.getAllTools === "function") {
+        const all = pi.getAllTools();
+        if (Array.isArray(all)) allTools = all as readonly BaseSystemPromptLiveToolInfo[];
+      }
+    } catch {
+      allTools = undefined;
+    }
+    return {
+      ...(activeToolNames !== undefined ? { activeToolNames } : {}),
+      ...(allTools !== undefined ? { allTools } : {}),
+    };
+  }
+
+  function applyBasePromptSnapshot(extracted: { systemPrompt?: string; contextFiles: RepoRuleFile[] }): void {
+    baseSystemPrompt = extracted.systemPrompt;
+    if (
+      extracted.contextFiles.length !== basePiContextFiles.length ||
+      extracted.contextFiles.some((file, index) =>
+        file.path !== basePiContextFiles[index]?.path || file.content !== basePiContextFiles[index]?.content,
+      )
+    ) {
+      basePiContextFiles = extracted.contextFiles;
+      baseRepoRulesCwd = undefined;
+    }
+  }
+
+  function extractBasePromptFromContext(
+    ctx: ExtensionContext | undefined,
+    allowRawFallback: boolean,
+  ): { systemPrompt?: string; contextFiles: RepoRuleFile[] } | undefined {
+    const liveTools = getLiveToolContext();
+    if (lastBaseSystemPromptOptions) {
+      return extractBaseSystemPromptFromOptions(lastBaseSystemPromptOptions, {
+        ignoreForceSystemPrompt: true,
+        ...liveTools,
+      });
+    }
+    const getOptions = (ctx as { getSystemPromptOptions?: () => BaseSystemPromptOptionsLike | undefined } | undefined)?.getSystemPromptOptions;
+    if (typeof getOptions === "function") {
+      try {
+        const options = getOptions.call(ctx);
+        if (options && typeof options === "object") {
+          return extractBaseSystemPromptFromOptions(options, {
+            ignoreForceSystemPrompt: true,
+            ...liveTools,
+          });
+        }
+      } catch {
+        // Fall back to raw system prompt only when allowed (session_start).
+      }
+    }
+    if (!allowRawFallback) return undefined;
+    let rawBaseSystemPrompt: string | undefined;
+    try {
+      rawBaseSystemPrompt = typeof ctx?.getSystemPrompt === "function" ? ctx.getSystemPrompt() : undefined;
+    } catch {
+      rawBaseSystemPrompt = undefined;
+    }
+    return extractBaseSystemPromptAndContextFiles(rawBaseSystemPrompt);
+  }
 
   function refreshBaseRepoRules(cwd: string): RepoRuleFile[] {
     if (baseRepoRulesCwd === cwd) return baseRepoRules;
@@ -2281,6 +2374,8 @@ export default function permission(pi: ExtensionAPI) {
 
   function makeReviewContext(ctx: ExtensionContext | undefined, cwd: string, signal?: AbortSignal, internal?: Record<string, unknown>): ReviewContext {
     if (ctx) lastReviewContext = ctx;
+    const liveBasePrompt = extractBasePromptFromContext(ctx, false);
+    if (liveBasePrompt) applyBasePromptSnapshot(liveBasePrompt);
     const sessionId = ctx?.sessionManager?.getSessionId?.();
     const activeGrants = formatActiveSessionGrants(isChild ? latestParentGrants : sessionState.grants);
     const repoRules = refreshBaseRepoRules(cwd);
@@ -3132,6 +3227,13 @@ export default function permission(pi: ExtensionAPI) {
       syncAliases();
       offeredRunAliases = pi.getActiveTools().filter((name) => confinedTools.some((tool) => sandboxAlias(tool) === name));
       if (!event?.systemPromptOptions) return;
+      lastBaseSystemPromptOptions = snapshotBaseSystemPromptOptions(event.systemPromptOptions);
+      applyBasePromptSnapshot(
+        extractBaseSystemPromptFromOptions(lastBaseSystemPromptOptions, {
+          ignoreForceSystemPrompt: true,
+          ...getLiveToolContext(),
+        }),
+      );
       if (isChild || pi2Subsession) {
         const active = AbortSignal.any([sandboxSession.signal, ...(ctx?.signal ? [ctx.signal] : [])]);
         return liveState(active).then((state) => {
@@ -4204,13 +4306,8 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     sessionState = newSession(ctx.cwd);
     humanApprovals = [];
     latestParentGrants = [];
-    let rawBaseSystemPrompt: string | undefined;
-    try {
-      rawBaseSystemPrompt = typeof ctx.getSystemPrompt === "function" ? ctx.getSystemPrompt() : undefined;
-    } catch {
-      rawBaseSystemPrompt = undefined;
-    }
-    const extractedBasePrompt = extractBaseSystemPromptAndContextFiles(rawBaseSystemPrompt);
+    lastBaseSystemPromptOptions = undefined;
+    const extractedBasePrompt = extractBasePromptFromContext(ctx, true) ?? { contextFiles: [] };
     baseSystemPrompt = extractedBasePrompt.systemPrompt;
     basePiContextFiles = extractedBasePrompt.contextFiles;
     baseRepoRules = discoverRepoRuleFiles(ctx.cwd, basePiContextFiles);
@@ -4530,6 +4627,7 @@ ${sessionChoice}: Approve the same listener and network rules for this tool, on 
     activeAiReviewerResultRecorder = undefined;
     activeAiReviewerWidgetRelay = undefined;
     aiReviewerResults.clear();
+    lastBaseSystemPromptOptions = undefined;
     baseSystemPrompt = undefined;
     basePiContextFiles = [];
     baseRepoRules = [];
