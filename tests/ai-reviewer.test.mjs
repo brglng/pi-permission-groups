@@ -33,6 +33,7 @@ import {
   estimateReviewerTokens,
   extractAiReviewerRecords,
   extractBaseSystemPromptAndContextFiles,
+  extractBaseSystemPromptFromOptions,
   formatAiReviewerNotification,
   compareAiReviewerConfigStrictness,
   AI_REVIEWER_DETAILS_KEY,
@@ -142,8 +143,8 @@ test("ai-reviewer config defaults (timeoutMs=300000, retries=10) and validation 
   assert.equal(BUILTIN_SLASH_COMMANDS.has("ai-reviewer"), true);
   assert.equal(DEFAULT_AI_REVIEWER_CONFIG.timeoutMs, 300_000);
   assert.equal(DEFAULT_AI_REVIEWER_CONFIG.maxTokens, 1_024);
-  assert.equal(DEFAULT_AI_REVIEWER_CONFIG.maxContextTokens, 16_000);
-  assert.equal(DEFAULT_AI_REVIEWER_CONFIG.maxContextBytes, 64_000);
+  assert.equal(DEFAULT_AI_REVIEWER_CONFIG.maxContextTokens, 64_000);
+  assert.equal(DEFAULT_AI_REVIEWER_CONFIG.maxContextBytes, 256_000);
   assert.equal(DEFAULT_AI_REVIEWER_CONFIG.retries, 10);
   assert.equal(DEFAULT_AI_REVIEWER_CONFIG.model, "current");
   assert.equal(DEFAULT_AI_REVIEWER_CONFIG.modelType, "auto");
@@ -2113,7 +2114,7 @@ test("buildAiReviewerPayload enforces maxContextBytes via priority pruning and U
   assert.ok(parsed.evidence.userMessages.items[0].content.includes(" End"));
   assert.ok(parsed.evidence.userMessages.items[0].content.length > 200);
 
-  // 3. Default budget (16k tokens / 64 KB) bounds oversized payloads to keep review latency low, while explicit higher budgets still allow larger payloads.
+  // 3. Default budget (64k tokens / 256 KB) bounds oversized payloads while accommodating full baseSystemPrompt tool descriptions, and explicit higher budgets still allow larger payloads.
   const { ctx: bigCtx } = makeCtx({
     entries: [
       { type: "message", id: "u1", message: { role: "user", content: "A".repeat(260_000) } },
@@ -2698,10 +2699,10 @@ test("computeEffectiveContextBudget dynamically clamps contextWindow, llama-cpp-
     maxTokens: 65_536,
     inputLimits: { maxRequestBytes: 20_971_520 },
   };
-  // Default budget keeps large-window models bounded to 16k tokens / 64 KB for low review latency.
+  // Default budget keeps large-window models bounded to 64k tokens / 256 KB while leaving room for baseSystemPrompt tool descriptions and multi-turn history.
   const defaultGoogleBudget = computeEffectiveContextBudget(defaultCfg, { kind: "chat", model: googleChatModel });
-  assert.equal(defaultGoogleBudget.maxContextTokens, 16_000);
-  assert.equal(defaultGoogleBudget.maxContextBytes, 64_000);
+  assert.equal(defaultGoogleBudget.maxContextTokens, 64_000);
+  assert.equal(defaultGoogleBudget.maxContextBytes, 256_000);
 
   // Explicit high budgets are still clamped against 20 MiB inputLimits.maxRequestBytes with framing headroom.
   const googleChatBudget = computeEffectiveContextBudget(largeCfg, { kind: "chat", model: googleChatModel });
@@ -2709,7 +2710,7 @@ test("computeEffectiveContextBudget dynamically clamps contextWindow, llama-cpp-
   assert.ok(googleChatBudget.maxContextBytes < 20_971_520);
   assert.ok(googleChatBudget.maxContextBytes > 19_000_000);
 
-  // Classifier with inputLimits.maxRequestBytes=250_000 stays at default 64 KB unless raised, and clamps raised budgets below 250_000 minus questions overhead.
+  // Classifier with inputLimits.maxRequestBytes=250_000 automatically clamps the 256 KB default below 250_000 minus questions overhead.
   const boundedClassifierModel = {
     type: "classifier",
     provider: "typesafe",
@@ -2723,14 +2724,15 @@ test("computeEffectiveContextBudget dynamically clamps contextWindow, llama-cpp-
     inputLimits: { maxRequestBytes: 250_000 },
   };
   const defaultClsBudget = computeEffectiveContextBudget(defaultCfg, { kind: "classifier", model: boundedClassifierModel });
-  assert.equal(defaultClsBudget.maxContextTokens, 16_000);
-  assert.equal(defaultClsBudget.maxContextBytes, 64_000);
-  const clsBudget = computeEffectiveContextBudget(largeCfg, { kind: "classifier", model: boundedClassifierModel });
   const questionsBytes = Buffer.byteLength(JSON.stringify(AI_REVIEWER_CLASSIFIER_QUESTIONS), "utf8");
+  assert.equal(defaultClsBudget.maxContextTokens, 64_000);
+  assert.ok(defaultClsBudget.maxContextBytes + questionsBytes < 250_000);
+  assert.ok(defaultClsBudget.maxContextBytes > 220_000);
+  const clsBudget = computeEffectiveContextBudget(largeCfg, { kind: "classifier", model: boundedClassifierModel });
   assert.ok(clsBudget.maxContextBytes + questionsBytes < 250_000);
   assert.ok(clsBudget.maxContextBytes > 220_000);
 
-  // llama-cpp-classify accounts for 2x prompt repetition against contextWindow (even below default 16k).
+  // llama-cpp-classify accounts for 2x prompt repetition against contextWindow (even below default 64k).
   const systemOneBudget = computeEffectiveContextBudget(largeCfg, {
     kind: "classifier",
     model: { ...boundedClassifierModel, contextWindow: 32_768, inputLimits: undefined },
@@ -3080,7 +3082,7 @@ test("permission extension records only human approvals and passes them with act
   assert.ok(payload.evidence.activeSessionGrants.items.some((g) => g.startsWith("tool:ask_tool")));
 });
 
-test("extractBaseSystemPromptAndContextFiles strips extension/harness sections while keeping original prompt and context files", () => {
+test("extractBaseSystemPromptAndContextFiles preserves tool descriptions and guidelines while stripping harness boilerplate and extracting context files", () => {
   const defaultPiPrompt = [
     "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.",
     "<tools>\n- read: Read file contents\n- ext_custom_tool: Extension tool injected into tools list\n\nAdditional tools may be available.\n</tools>",
@@ -3095,14 +3097,17 @@ test("extractBaseSystemPromptAndContextFiles strips extension/harness sections w
 
   const parsedDefault = extractBaseSystemPromptAndContextFiles(defaultPiPrompt);
   assert.ok(parsedDefault.systemPrompt?.includes("You are a coding assistant running inside pi"));
+  assert.ok(parsedDefault.systemPrompt?.includes("<tools>"));
+  assert.ok(parsedDefault.systemPrompt?.includes("ext_custom_tool: Extension tool injected into tools list"));
+  assert.ok(parsedDefault.systemPrompt?.includes("<rules>"));
+  assert.ok(parsedDefault.systemPrompt?.includes("Extension-only rule from registerTool promptGuidelines"));
   assert.ok(parsedDefault.systemPrompt?.includes("Never publish packages without explicit permission."));
   assert.ok(parsedDefault.systemPrompt?.includes("Discussing <addendum> tag literally stays intact."));
-  assert.ok(!parsedDefault.systemPrompt?.includes("ext_custom_tool"));
-  assert.ok(!parsedDefault.systemPrompt?.includes("Extension-only rule"));
   assert.ok(!parsedDefault.systemPrompt?.includes("Pi documentation"));
   assert.ok(!parsedDefault.systemPrompt?.includes("The following skills"));
   assert.ok(!parsedDefault.systemPrompt?.includes("You are powered by the model"));
   assert.ok(!parsedDefault.systemPrompt?.includes("Global agent guideline"));
+  assert.ok(!parsedDefault.systemPrompt?.includes("<cwd>"));
   assert.deepEqual(parsedDefault.contextFiles, [
     { path: "/home/user/.pi/agent/AGENTS.md", content: "Global agent guideline", source: "pi-context" },
     {
@@ -3132,6 +3137,136 @@ test("extractBaseSystemPromptAndContextFiles strips extension/harness sections w
   const parsedPlain = extractBaseSystemPromptAndContextFiles("Plain custom system prompt.");
   assert.equal(parsedPlain.systemPrompt, "Plain custom system prompt.");
   assert.deepEqual(parsedPlain.contextFiles, []);
+});
+
+test("extractBaseSystemPromptFromOptions reconstructs tools/rules including extension tools while excluding custom sections", () => {
+  const result = extractBaseSystemPromptFromOptions({
+    selectedTools: ["read", "bash", "ext_deploy", "hidden_secret_tool"],
+    hiddenTools: ["hidden_secret_tool"],
+    toolSnippets: {
+      read: "Read file contents",
+      bash: "Run shell commands",
+      ext_deploy: "Deploy release artifacts",
+      hidden_secret_tool: "Should not be declared",
+    },
+    toolGuidelines: {
+      read: ["Use read before editing files"],
+      ext_deploy: ["Confirm release target before deploying", "Use read before editing files"],
+      hidden_secret_tool: ["Hidden tool guideline should not appear"],
+    },
+    promptGuidelines: ["Global extension guideline"],
+    appendSystemPrompt: "Operator addendum: stay within workspace.",
+    sections: {
+      injected_extension: "RUNTIME_SECTION_MUST_NOT_APPEAR",
+    },
+    contextFiles: [
+      { path: "/repo/AGENTS.md", content: "Never commit secrets." },
+      { path: "  ", content: "ignored" },
+    ],
+  });
+
+  assert.ok(result.systemPrompt?.includes("You are a coding assistant running inside pi"));
+  assert.ok(result.systemPrompt?.includes("- read: Read file contents"));
+  assert.ok(result.systemPrompt?.includes("- bash: Run shell commands"));
+  assert.ok(result.systemPrompt?.includes("- ext_deploy: Deploy release artifacts"));
+  assert.ok(result.systemPrompt?.includes("Additional tools may be available."));
+  assert.ok(!result.systemPrompt?.includes("hidden_secret_tool"));
+  assert.ok(!result.systemPrompt?.includes("Hidden tool guideline"));
+  assert.ok(result.systemPrompt?.includes("- Use bash for file operations like ls, rg, find"));
+  assert.ok(result.systemPrompt?.includes("- Use read before editing files"));
+  assert.ok(result.systemPrompt?.includes("- Confirm release target before deploying"));
+  assert.ok(result.systemPrompt?.includes("- Global extension guideline"));
+  assert.ok(result.systemPrompt?.includes("- Be concise in your responses"));
+  assert.ok(result.systemPrompt?.includes("- Show file paths clearly when working with files"));
+  assert.ok(result.systemPrompt?.includes("Operator addendum: stay within workspace."));
+  assert.ok(!result.systemPrompt?.includes("RUNTIME_SECTION_MUST_NOT_APPEAR"));
+  // Deduplicated rule should appear only once.
+  assert.equal(result.systemPrompt?.split("Use read before editing files").length - 1, 1);
+  assert.deepEqual(result.contextFiles, [
+    { path: "/repo/AGENTS.md", content: "Never commit secrets.", source: "pi-context" },
+  ]);
+
+  // Custom prompt preserves customPrompt + appendSystemPrompt and ignores sections.
+  const custom = extractBaseSystemPromptFromOptions({
+    customPrompt: "Custom operator prompt.",
+    appendSystemPrompt: "Appended standing note.",
+    sections: { runtime_hook: "SHOULD_NOT_APPEAR" },
+    contextFiles: [{ path: "/repo/CLAUDE.md", content: "Claude rule." }],
+  });
+  assert.equal(custom.systemPrompt, "Custom operator prompt.\n\nAppended standing note.");
+  assert.deepEqual(custom.contextFiles, [
+    { path: "/repo/CLAUDE.md", content: "Claude rule.", source: "pi-context" },
+  ]);
+
+  // forceSystemPrompt delegates to extractBaseSystemPromptAndContextFiles unless ignored.
+  const forced = extractBaseSystemPromptFromOptions({
+    forceSystemPrompt: "Forced system prompt.\n\n<cwd>\n/repo\n</cwd>",
+  });
+  assert.equal(forced.systemPrompt, "Forced system prompt.");
+  assert.deepEqual(forced.contextFiles, []);
+
+  // ignoreForceSystemPrompt ignores runtime forceSystemPrompt override and merges live active tools.
+  const mergedLive = extractBaseSystemPromptFromOptions(
+    {
+      selectedTools: ["read", "ext_old", "ext_keep"],
+      toolSnippets: {
+        read: "Read file contents",
+        ext_old: "Removed tool",
+        ext_keep: "Kept extension tool",
+      },
+      toolGuidelines: {
+        ext_keep: ["Keep guideline"],
+      },
+      forceSystemPrompt: "SECRET_FORCE_PROMPT_MUST_NOT_APPEAR",
+      sections: { injected: "SECRET_SECTION_MUST_NOT_APPEAR" },
+    },
+    {
+      ignoreForceSystemPrompt: true,
+      activeToolNames: ["read", "ext_keep", "ext_live_added"],
+      allTools: [
+        {
+          name: "ext_live_added",
+          description: "Live added tool summary\nExtra detail line",
+          promptGuidelines: ["Live added guideline"],
+        },
+      ],
+    },
+  );
+  assert.ok(mergedLive.systemPrompt?.includes("- read: Read file contents"));
+  assert.ok(mergedLive.systemPrompt?.includes("- ext_keep: Kept extension tool"));
+  assert.ok(mergedLive.systemPrompt?.includes("- ext_live_added: Live added tool summary"));
+  assert.ok(mergedLive.systemPrompt?.includes("- Keep guideline"));
+  assert.ok(mergedLive.systemPrompt?.includes("- Live added guideline"));
+  assert.ok(!mergedLive.systemPrompt?.includes("ext_old"));
+  assert.ok(!mergedLive.systemPrompt?.includes("SECRET_FORCE_PROMPT_MUST_NOT_APPEAR"));
+  assert.ok(!mergedLive.systemPrompt?.includes("SECRET_SECTION_MUST_NOT_APPEAR"));
+
+  // Explicit empty activeToolNames array clears stale snapshot tools and tool-specific guidelines.
+  const emptiedLive = extractBaseSystemPromptFromOptions(
+    {
+      selectedTools: ["read", "ext_keep"],
+      toolSnippets: {
+        read: "Read file contents",
+        ext_keep: "Kept extension tool",
+      },
+      toolGuidelines: {
+        read: ["Read guideline"],
+        ext_keep: ["Keep guideline"],
+      },
+      promptGuidelines: ["Global extension guideline"],
+    },
+    {
+      ignoreForceSystemPrompt: true,
+      activeToolNames: [],
+      allTools: [],
+    },
+  );
+  assert.ok(emptiedLive.systemPrompt?.includes("<tools>\n(none)\n"));
+  assert.ok(!emptiedLive.systemPrompt?.includes("- read: Read file contents"));
+  assert.ok(!emptiedLive.systemPrompt?.includes("- ext_keep: Kept extension tool"));
+  assert.ok(!emptiedLive.systemPrompt?.includes("Read guideline"));
+  assert.ok(!emptiedLive.systemPrompt?.includes("Keep guideline"));
+  assert.ok(emptiedLive.systemPrompt?.includes("- Global extension guideline"));
 });
 
 test("discoverRepoRuleFiles collects repo rule files from git root to cwd, dedupes against pi-context, and skips escaping symlinks", () => {
@@ -3234,6 +3369,11 @@ test("buildAiReviewerPayload places baseContext first and prunes repoRules/syste
   const fullParsed = JSON.parse(fullSerialized);
   assert.equal(fullParsed.baseContext.baseSystemPrompt.trust, "session-system-prompt");
   assert.equal(fullParsed.baseContext.baseSystemPrompt.content, baseSystemPrompt);
+  assert.match(fullParsed.baseContext.baseSystemPrompt.note, /reviewed session context, not the reviewer/i);
+  assert.match(AI_REVIEWER_SYSTEM_PROMPT, /no tools of your own/i);
+  assert.match(AI_REVIEWER_SYSTEM_PROMPT, /NOT tools available to\s+you in this reviewer context/i);
+  assert.match(AI_REVIEWER_CLASSIFIER_QUESTIONS.outcome.instructions, /no tools of your own/i);
+  assert.match(AI_REVIEWER_CLASSIFIER_QUESTIONS.outcome.instructions, /NOT available to you as the reviewer/i);
   assert.equal(fullParsed.baseContext.repoRules.trust, "repo-instructions");
   assert.equal(fullParsed.baseContext.repoRules.files.length, 3);
 
@@ -3362,6 +3502,8 @@ test("permission extension snapshots original systemPrompt at session_start (exc
   writeFileSync(join(dirs.project, ".github", "copilot-instructions.md"), "# Extra Copilot Rules\n");
 
   const hooks = new Map();
+  let liveActiveTools = [];
+  let liveAllTools = [];
   const pi = {
     on(event, fn) {
       const list = hooks.get(event) ?? [];
@@ -3371,8 +3513,8 @@ test("permission extension snapshots original systemPrompt at session_start (exc
     registerCommand() {},
     registerTool() {},
     registerToolRenderer() {},
-    getAllTools: () => [],
-    getActiveTools: () => [],
+    getAllTools: () => [...liveAllTools],
+    getActiveTools: () => [...liveActiveTools],
     setActiveTools() {},
     appendEntry() {},
     events: { on() {}, emit() {} },
@@ -3420,8 +3562,9 @@ test("permission extension snapshots original systemPrompt at session_start (exc
   }
   assert.equal(captured.length, 1);
   assert.ok(captured[0].systemPrompt?.includes("Operator standing rule: never publish without explicit permission."));
+  assert.ok(captured[0].systemPrompt?.includes("ext_tool: Extension tool snippet"));
+  assert.ok(captured[0].systemPrompt?.includes("Extension tool guideline"));
   assert.ok(!captured[0].systemPrompt?.includes("SECRET_EXT_INJECTION_MUST_NOT_APPEAR"));
-  assert.ok(!captured[0].systemPrompt?.includes("Extension tool snippet"));
   assert.deepEqual(
     captured[0].repoRules?.map((r) => [r.path.replace(`${dirs.project}/`, ""), r.source]),
     [
@@ -3431,4 +3574,82 @@ test("permission extension snapshots original systemPrompt at session_start (exc
   );
   assert.equal(captured[0].payload.baseContext.baseSystemPrompt.trust, "session-system-prompt");
   assert.equal(captured[0].payload.baseContext.repoRules.files.length, 2);
+
+  // Real Pi 1.12.0 lifecycle: ctx has ONLY getSystemPrompt() (no getSystemPromptOptions).
+  // before_agent_start receives event.systemPromptOptions (including hostile sections & forceSystemPrompt).
+  liveActiveTools = ["read", "ext_tool", "ext_before_agent_tool"];
+  liveAllTools = [
+    { name: "read", description: "Read file contents" },
+    { name: "ext_tool", description: "Extension tool snippet", promptGuidelines: ["Extension tool guideline"] },
+    { name: "ext_before_agent_tool", description: "Registered before agent start", promptGuidelines: ["Before-agent tool guideline"] },
+  ];
+  const beforeAgentEvent = {
+    systemPromptOptions: {
+      selectedTools: ["read", "ext_tool", "ext_before_agent_tool"],
+      hiddenTools: [],
+      toolSnippets: {
+        read: "Read file contents",
+        ext_tool: "Extension tool snippet",
+        ext_before_agent_tool: "Registered before agent start",
+      },
+      toolGuidelines: {
+        ext_tool: ["Extension tool guideline"],
+        ext_before_agent_tool: ["Before-agent tool guideline"],
+      },
+      promptGuidelines: [],
+      appendSystemPrompt: "Operator standing rule: never publish without explicit permission.",
+      sections: { injected_extension: "SECRET_EXT_INJECTION_MUST_NOT_APPEAR" },
+      forceSystemPrompt: "SECRET_FORCE_PROMPT_MUST_NOT_APPEAR",
+      cwd: dirs.project,
+      contextFiles: [{ path: agentsPath, content: "# Project AGENTS\nNever commit .pi/config/permission-groups.json." }],
+    },
+  };
+  for (const fn of hooks.get("before_agent_start") ?? []) {
+    await fn(beforeAgentEvent, ctx);
+  }
+
+  for (const fn of hooks.get("tool_call") ?? []) {
+    assert.equal(await fn({ toolName: "spy_tool", toolCallId: "tc-2", input: { command: "git status" } }, ctx), undefined);
+  }
+  assert.equal(captured.length, 2);
+  assert.ok(captured[1].systemPrompt?.includes("- read: Read file contents"));
+  assert.ok(captured[1].systemPrompt?.includes("- ext_tool: Extension tool snippet"));
+  assert.ok(captured[1].systemPrompt?.includes("- ext_before_agent_tool: Registered before agent start"));
+  assert.ok(captured[1].systemPrompt?.includes("- Before-agent tool guideline"));
+  assert.ok(!captured[1].systemPrompt?.includes("ext_midturn_tool"));
+  assert.ok(!captured[1].systemPrompt?.includes("SECRET_EXT_INJECTION_MUST_NOT_APPEAR"));
+  assert.ok(!captured[1].systemPrompt?.includes("SECRET_FORCE_PROMPT_MUST_NOT_APPEAR"));
+
+  // Mid-turn tool activation via pi.getActiveTools() / pi.getAllTools() (e.g. tool_search) before tool_call.
+  liveActiveTools = [...liveActiveTools, "ext_midturn_tool"];
+  liveAllTools = [
+    ...liveAllTools,
+    {
+      name: "ext_midturn_tool",
+      description: "Mid-turn dynamically activated tool\nSecond detail line",
+      promptGuidelines: ["Mid-turn tool guideline"],
+    },
+  ];
+
+  for (const fn of hooks.get("tool_call") ?? []) {
+    assert.equal(await fn({ toolName: "spy_tool", toolCallId: "tc-3", input: { command: "git status" } }, ctx), undefined);
+  }
+  assert.equal(captured.length, 3);
+  assert.ok(captured[2].systemPrompt?.includes("- ext_before_agent_tool: Registered before agent start"));
+  assert.ok(captured[2].systemPrompt?.includes("- ext_midturn_tool: Mid-turn dynamically activated tool"));
+  assert.ok(captured[2].systemPrompt?.includes("- Mid-turn tool guideline"));
+  assert.ok(!captured[2].systemPrompt?.includes("SECRET_EXT_INJECTION_MUST_NOT_APPEAR"));
+  assert.ok(!captured[2].systemPrompt?.includes("SECRET_FORCE_PROMPT_MUST_NOT_APPEAR"));
+
+  // Disabling all active tools mid-turn clears stale snapshot tools and guidelines.
+  liveActiveTools = [];
+  for (const fn of hooks.get("tool_call") ?? []) {
+    assert.equal(await fn({ toolName: "spy_tool", toolCallId: "tc-4", input: { command: "git status" } }, ctx), undefined);
+  }
+  assert.equal(captured.length, 4);
+  assert.ok(captured[3].systemPrompt?.includes("<tools>\n(none)\n"));
+  assert.ok(!captured[3].systemPrompt?.includes("- read: Read file contents"));
+  assert.ok(!captured[3].systemPrompt?.includes("- ext_before_agent_tool: Registered before agent start"));
+  assert.ok(!captured[3].systemPrompt?.includes("Before-agent tool guideline"));
+  assert.ok(!captured[3].systemPrompt?.includes("Mid-turn tool guideline"));
 });
