@@ -342,8 +342,8 @@
 | `thinkingLevel` | `"off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` | `"low"` | 须为所列枚举值之一 | chat 模型的思考 / 推理强度。 |
 | `timeoutMs` | `integer` | `300000` | `1`–`2147483647` | 单次审批总超时时间（毫秒，默认 5 分钟）。 |
 | `maxTokens` | `integer` | `1024` | `>= 1` | chat 模型的最大输出 token 数。 |
-| `maxContextTokens` | `integer` | `500000` | `>= 1` | 审查证据上下文的 token 上限（自动按模型 `contextWindow` 钳制，并为 `llama-cpp-classify` 双倍提示重复预留空间；按较旧 `toolCalls` → 较旧 `userMessages` → `repoRules`（补充规则 → 全局/祖先 → 工作区）→ `baseSystemPrompt` → 当前轮次 `toolCalls` → `humanApprovals` / `activeSessionGrants` → 截断 `userMessages` → 超大 `request` 字段顺序确定性裁剪）。原始 `toolResult` 工具输出文本始终排除。 |
-| `maxContextBytes` | `integer` | `536870912` | `>= 1` | 审查证据上下文的 UTF-8 字节上限（在模型声明 `inputLimits.maxRequestBytes` 时自动钳制；沿同一多阶段优先级确定性裁剪）。 |
+| `maxContextTokens` | `integer` | `16000` | `>= 1` | 审查证据上下文的 token 上限（自动按模型 `contextWindow` 钳制，并为 `llama-cpp-classify` 双倍提示重复预留空间；按较旧 `toolCalls` → 较旧 `userMessages` → `repoRules`（补充规则 → 全局/祖先 → 工作区）→ `baseSystemPrompt` → 当前轮次 `toolCalls` → `humanApprovals` / `activeSessionGrants` → 截断 `userMessages` → 超大 `request` 字段顺序确定性裁剪）。助手正文/思考内容、压缩摘要及原始 `toolResult` 工具输出文本始终排除。 |
+| `maxContextBytes` | `integer` | `64000` | `>= 1` | 审查证据上下文的 UTF-8 字节上限（在模型声明 `inputLimits.maxRequestBytes` 时自动钳制；沿同一多阶段优先级确定性裁剪）。 |
 | `retries` | `integer` | `10` | `>= 0` | 在 `timeoutMs` 内对可重试瞬时错误 / 格式错误的重试次数。 |
 | `retryDelayMs` | `integer` | `1000` | `0`–`2147483647` | 重试基础间隔（毫秒）。 |
 | `failureMode` | `"deny" \| "defer"` | `"deny"` | 须为 `"deny"` 或 `"defer"` | 模型不可用或重试耗尽时的处理方式。 |

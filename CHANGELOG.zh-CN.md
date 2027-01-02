@@ -2,6 +2,12 @@
 
 每一条记录都汇总了对应版本的需求与设计要点。新版本添加在最上方。
 
+## [Unreleased]
+
+### 变更
+
+- 将 `ai-reviewer` 默认上下文预算由 `maxContextTokens: 500000` / `maxContextBytes: 536870912` 下调至 `maxContextTokens: 16000` / `maxContextBytes: 64000`，在保留 `baseContext`、当前轮次上下文、人工审批历史与近期历史的同时显著降低长会话下的模型审核延迟（仍支持在配置中按需调高，并自动受限于模型自身的 `contextWindow` 与 `inputLimits.maxRequestBytes`）。
+
 ## [0.37.0] - 2027-01-02
 
 ### 新增

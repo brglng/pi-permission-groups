@@ -3,6 +3,12 @@
 Each entry records the requirements and design of a release. Add new versions
 at the top.
 
+## [Unreleased]
+
+### Changed
+
+- Lower default `ai-reviewer` context budgets from `maxContextTokens: 500000` / `maxContextBytes: 536870912` to `maxContextTokens: 16000` / `maxContextBytes: 64000` to reduce review latency in long sessions while preserving `baseContext`, current-turn context, human approvals, and recent history (users can still raise them up to the model's `contextWindow` and `inputLimits.maxRequestBytes`).
+
 ## [0.37.0] - 2027-01-02
 
 ### Added

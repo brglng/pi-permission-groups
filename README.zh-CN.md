@@ -724,7 +724,7 @@ Pi 可能会在一批工具调用实际开始前就先把它们全部批准。
 
 ### 内置 `ai-reviewer`
 
-`ai-reviewer` 是内置的故障关闭（fail-closed）AI 审查器，支持直接调用普通对话模型（chat）或 Pi 决策模型（`classifier`），完全不暴露工具调用，并在请求前按结构化顺序提供会话上下文：原始基础 system prompt（不含扩展注入内容）、`AGENTS.md` 及其他仓库规则文件、活跃分支的完整历史原始用户消息与工具调用，以及仅限人工的历史审批结果与当前会话授权（始终排除原始 `toolResult` 工具输出文本、Agent 压缩摘要和助手正文）。
+`ai-reviewer` 是内置的故障关闭（fail-closed）AI 审查器，支持直接调用普通对话模型（chat）或 Pi 决策模型（`classifier`），完全不暴露工具调用，并在请求前按结构化顺序提供会话上下文：原始基础 system prompt（不含扩展注入内容）、`AGENTS.md` 及其他仓库规则文件、活跃分支的完整历史原始用户消息与工具调用，以及仅限人工的历史审批结果与当前会话授权（始终排除原始 `toolResult` 工具输出文本、Agent 压缩摘要以及助手正文/思考内容）。
 
 > **注意：** 内置 `"review"` 链（`default.review`）仅包含 `{ "pi2.nvim": {} }`，**不会**启用 `ai-reviewer`。用户必须在配置中手动启用——例如在自己的组中定义 `review` 链，让裸 `"review"`（包括委托给 `default.tool` / `default.sandbox` 的规则以及未声明规则的默认回退）先经过 `ai-reviewer`，再回退至 `default.review`：
 
@@ -756,8 +756,8 @@ Pi 可能会在一批工具调用实际开始前就先把它们全部批准。
 | `thinkingLevel` | `"off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` | `"low"` | chat 模型的思考 / 推理强度。 |
 | `timeoutMs` | `number` | `300000` | 单次审批总超时时间（毫秒，默认 5 分钟）。 |
 | `maxTokens` | `number` | `1024` | chat 模型的最大输出 token 数。 |
-| `maxContextTokens` | `number` | `500000` | 审查证据上下文的 token 上限（会自动按目标模型的 `contextWindow` 钳制，并为 `llama-cpp-classify` 的双倍提示重复预留空间；超限时按较旧 `toolCalls` → 较旧 `userMessages` → `repoRules`（补充规则 → 全局/祖先 → 工作区）→ `baseSystemPrompt` → 当前轮次 `toolCalls` → `humanApprovals` / `activeSessionGrants` → 截断 `userMessages` → 超大 `request` 字段的优先级确定性裁剪，并写入 `omissions`）。原始 `toolResult` 工具输出文本始终排除。 |
-| `maxContextBytes` | `number` | `536870912` | 审查证据上下文的 UTF-8 字节上限（在目标模型声明 `inputLimits.maxRequestBytes` 时自动钳制；超限时与 `maxContextTokens` 沿同一多阶段优先级确定性裁剪）。 |
+| `maxContextTokens` | `number` | `16000` | 审查证据上下文的 token 上限（会自动按目标模型的 `contextWindow` 钳制，并为 `llama-cpp-classify` 的双倍提示重复预留空间；超限时按较旧 `toolCalls` → 较旧 `userMessages` → `repoRules`（补充规则 → 全局/祖先 → 工作区）→ `baseSystemPrompt` → 当前轮次 `toolCalls` → `humanApprovals` / `activeSessionGrants` → 截断 `userMessages` → 超大 `request` 字段的优先级确定性裁剪，并写入 `omissions`）。助手正文/思考内容、压缩摘要及原始 `toolResult` 工具输出文本始终排除。 |
+| `maxContextBytes` | `number` | `64000` | 审查证据上下文的 UTF-8 字节上限（在目标模型声明 `inputLimits.maxRequestBytes` 时自动钳制；超限时与 `maxContextTokens` 沿同一多阶段优先级确定性裁剪）。 |
 | `retries` | `number` | `10` | 在 `timeoutMs` 内对可重试瞬时错误 / 格式错误的重试次数。 |
 | `retryDelayMs` | `number` | `1000` | 重试基础间隔（毫秒）。 |
 | `failureMode` | `"deny" \| "defer"` | `"deny"` | 模型不可用或重试耗尽时的处理方式。 |

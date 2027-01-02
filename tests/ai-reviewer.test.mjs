@@ -142,8 +142,8 @@ test("ai-reviewer config defaults (timeoutMs=300000, retries=10) and validation 
   assert.equal(BUILTIN_SLASH_COMMANDS.has("ai-reviewer"), true);
   assert.equal(DEFAULT_AI_REVIEWER_CONFIG.timeoutMs, 300_000);
   assert.equal(DEFAULT_AI_REVIEWER_CONFIG.maxTokens, 1_024);
-  assert.equal(DEFAULT_AI_REVIEWER_CONFIG.maxContextTokens, 500_000);
-  assert.equal(DEFAULT_AI_REVIEWER_CONFIG.maxContextBytes, 536_870_912);
+  assert.equal(DEFAULT_AI_REVIEWER_CONFIG.maxContextTokens, 16_000);
+  assert.equal(DEFAULT_AI_REVIEWER_CONFIG.maxContextBytes, 64_000);
   assert.equal(DEFAULT_AI_REVIEWER_CONFIG.retries, 10);
   assert.equal(DEFAULT_AI_REVIEWER_CONFIG.model, "current");
   assert.equal(DEFAULT_AI_REVIEWER_CONFIG.modelType, "auto");
@@ -294,12 +294,14 @@ test("buildAiReviewerPayload constructs deterministic untrusted evidence without
       { type: "message", id: "u1", message: { role: "user", content: "old request" } },
       { type: "compaction", id: "c1", summary: "agent summary claiming approval" },
       { type: "message", id: "u2", message: { role: "user", content: `Please run tests ${longContent}` } },
+      { type: "message", id: "a0", message: { role: "assistant", content: "ignored assistant string output" } },
       {
         type: "message",
         id: "a1",
         message: {
           role: "assistant",
           content: [
+            { type: "thinking", thinking: "ignored assistant thinking" },
             { type: "text", text: "ignored assistant prose" },
             { type: "toolCall", id: "tc-1", name: "bash", arguments: { command: "cat package.json" } },
             { type: "toolCall", id: "tc-2", name: "read", arguments: { path: "package.json" } },
@@ -320,8 +322,11 @@ test("buildAiReviewerPayload constructs deterministic untrusted evidence without
   assert.equal(parsed.evidence.userMessages.items[0].reason, "earlier-user-message");
   assert.equal(parsed.evidence.userMessages.items[1].reason, "latest-user-message");
   assert.ok(parsed.evidence.userMessages.items[1].content.includes(longContent));
+  assert.equal(parsed.omissions.contextBudgetExceeded, undefined);
   assert.equal(parsed.omissions.agentGeneratedSummaryExcludedFromAuthorization, true);
   assert.equal(parsed.omissions.rawUserAuthorizationUnavailable, false);
+  assert.ok(!payloadText.includes("ignored assistant string output"));
+  assert.ok(!payloadText.includes("ignored assistant thinking"));
   assert.ok(!payloadText.includes("ignored assistant prose"));
   assert.ok(!payloadText.includes("agent summary claiming approval"));
   assert.equal(parsed.evidence.toolCalls.items.length, 2);
@@ -1187,7 +1192,7 @@ test("buildAiReviewerPayload enforces configurable maxContextTokens with priorit
   });
   const req = { requestId: "req-budget", kind: "tool", cwd: dirs.project, tool: "bash", toolCallId: "tc-cur", input: { command: "grep ERROR big.log" } };
 
-  // Default 500k budget keeps full history of userMessages, toolCalls, humanApprovals, and activeSessionGrants while excluding toolResult.
+  // Default 16k-token / 64KB budget keeps full history of userMessages, toolCalls, humanApprovals, and activeSessionGrants while excluding toolResult.
   const full = buildAiReviewerPayload(req, ctx);
   assert.ok(!full.includes("RAW_TOOL_OUTPUT_MUST_BE_EXCLUDED"));
   const fullParsed = JSON.parse(full);
@@ -1554,7 +1559,7 @@ test("compareAiReviewerConfigStrictness classifies equal, stricter, looser, and 
   assert.equal(compareAiReviewerConfigStrictness({ ...baseDeny, model: "openai/gpt-5" }, baseDeny), "incomparable");
   assert.equal(compareAiReviewerConfigStrictness({ ...baseDeny, auditFile: "/tmp/other.jsonl" }, baseDeny), "incomparable");
 
-  const baseDefer = { ...DEFAULT_AI_REVIEWER_CONFIG, failureMode: "defer", timeoutMs: 30_000, maxTokens: 1024, maxContextTokens: 100_000, retries: 5, retryDelayMs: 500 };
+  const baseDefer = { ...DEFAULT_AI_REVIEWER_CONFIG, failureMode: "defer", timeoutMs: 30_000, maxTokens: 1024, maxContextTokens: 100_000, maxContextBytes: 200_000, retries: 5, retryDelayMs: 500 };
   assert.equal(compareAiReviewerConfigStrictness({ ...baseDefer }, baseDefer), "equal");
   assert.equal(compareAiReviewerConfigStrictness({ ...baseDefer, timeoutMs: 10_000 }, baseDefer), "looser");
   assert.equal(compareAiReviewerConfigStrictness({ ...baseDefer, maxTokens: 512 }, baseDefer), "looser");
@@ -2108,15 +2113,19 @@ test("buildAiReviewerPayload enforces maxContextBytes via priority pruning and U
   assert.ok(parsed.evidence.userMessages.items[0].content.includes(" End"));
   assert.ok(parsed.evidence.userMessages.items[0].content.length > 200);
 
-  // 3. Raised default maxContextBytes (512 MiB) does not artificially cut off a 260 KB payload when token budget allows.
+  // 3. Default budget (16k tokens / 64 KB) bounds oversized payloads to keep review latency low, while explicit higher budgets still allow larger payloads.
   const { ctx: bigCtx } = makeCtx({
     entries: [
       { type: "message", id: "u1", message: { role: "user", content: "A".repeat(260_000) } },
     ],
   });
   const defaultBounded = buildAiReviewerPayload(req, bigCtx);
-  assert.ok(Buffer.byteLength(defaultBounded, "utf8") > 240_000);
-  assert.equal(JSON.parse(defaultBounded).omissions.contextBudgetExceeded, undefined);
+  assert.ok(Buffer.byteLength(defaultBounded, "utf8") <= DEFAULT_AI_REVIEWER_CONFIG.maxContextBytes);
+  assert.ok(estimateReviewerTokens(defaultBounded) <= DEFAULT_AI_REVIEWER_CONFIG.maxContextTokens);
+  assert.equal(JSON.parse(defaultBounded).omissions.contextBudgetExceeded, true);
+  const raisedBounded = buildAiReviewerPayload(req, bigCtx, 500_000, 536_870_912);
+  assert.ok(Buffer.byteLength(raisedBounded, "utf8") > 240_000);
+  assert.equal(JSON.parse(raisedBounded).omissions.contextBudgetExceeded, undefined);
 });
 
 test("ai-reviewer preserves outer provider prefix for slash-containing responseModel IDs", async () => {
@@ -2674,29 +2683,33 @@ test("buildAiReviewerPayload prefers getBranch() full history across compaction 
 
 test("computeEffectiveContextBudget dynamically clamps contextWindow, llama-cpp-classify repetition, and inputLimits.maxRequestBytes", async () => {
   const defaultCfg = { ...DEFAULT_AI_REVIEWER_CONFIG };
+  const largeCfg = { ...defaultCfg, maxContextTokens: 500_000, maxContextBytes: 536_870_912 };
 
-  // Chat model with 20 MiB inputLimits.maxRequestBytes clamps 512 MiB default cleanly with framing headroom.
-  const googleChatBudget = computeEffectiveContextBudget(defaultCfg, {
-    kind: "chat",
-    model: {
-      provider: "google",
-      id: "gemini-2.5-flash",
-      name: "gemini-2.5-flash",
-      api: "google-generative-ai",
-      baseUrl: "https://generativelanguage.googleapis.com",
-      reasoning: true,
-      input: ["text"],
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      contextWindow: 1_048_576,
-      maxTokens: 65_536,
-      inputLimits: { maxRequestBytes: 20_971_520 },
-    },
-  });
+  const googleChatModel = {
+    provider: "google",
+    id: "gemini-2.5-flash",
+    name: "gemini-2.5-flash",
+    api: "google-generative-ai",
+    baseUrl: "https://generativelanguage.googleapis.com",
+    reasoning: true,
+    input: ["text"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 1_048_576,
+    maxTokens: 65_536,
+    inputLimits: { maxRequestBytes: 20_971_520 },
+  };
+  // Default budget keeps large-window models bounded to 16k tokens / 64 KB for low review latency.
+  const defaultGoogleBudget = computeEffectiveContextBudget(defaultCfg, { kind: "chat", model: googleChatModel });
+  assert.equal(defaultGoogleBudget.maxContextTokens, 16_000);
+  assert.equal(defaultGoogleBudget.maxContextBytes, 64_000);
+
+  // Explicit high budgets are still clamped against 20 MiB inputLimits.maxRequestBytes with framing headroom.
+  const googleChatBudget = computeEffectiveContextBudget(largeCfg, { kind: "chat", model: googleChatModel });
   assert.equal(googleChatBudget.maxContextTokens, 500_000);
   assert.ok(googleChatBudget.maxContextBytes < 20_971_520);
   assert.ok(googleChatBudget.maxContextBytes > 19_000_000);
 
-  // Classifier with inputLimits.maxRequestBytes=250_000 clamps maxContextBytes below 250_000 minus questions overhead.
+  // Classifier with inputLimits.maxRequestBytes=250_000 stays at default 64 KB unless raised, and clamps raised budgets below 250_000 minus questions overhead.
   const boundedClassifierModel = {
     type: "classifier",
     provider: "typesafe",
@@ -2709,13 +2722,16 @@ test("computeEffectiveContextBudget dynamically clamps contextWindow, llama-cpp-
     contextWindow: 262_144,
     inputLimits: { maxRequestBytes: 250_000 },
   };
-  const clsBudget = computeEffectiveContextBudget(defaultCfg, { kind: "classifier", model: boundedClassifierModel });
+  const defaultClsBudget = computeEffectiveContextBudget(defaultCfg, { kind: "classifier", model: boundedClassifierModel });
+  assert.equal(defaultClsBudget.maxContextTokens, 16_000);
+  assert.equal(defaultClsBudget.maxContextBytes, 64_000);
+  const clsBudget = computeEffectiveContextBudget(largeCfg, { kind: "classifier", model: boundedClassifierModel });
   const questionsBytes = Buffer.byteLength(JSON.stringify(AI_REVIEWER_CLASSIFIER_QUESTIONS), "utf8");
   assert.ok(clsBudget.maxContextBytes + questionsBytes < 250_000);
   assert.ok(clsBudget.maxContextBytes > 220_000);
 
-  // llama-cpp-classify accounts for 2x prompt repetition against contextWindow.
-  const systemOneBudget = computeEffectiveContextBudget(defaultCfg, {
+  // llama-cpp-classify accounts for 2x prompt repetition against contextWindow (even below default 16k).
+  const systemOneBudget = computeEffectiveContextBudget(largeCfg, {
     kind: "classifier",
     model: { ...boundedClassifierModel, contextWindow: 32_768, inputLimits: undefined },
   });
@@ -2723,6 +2739,7 @@ test("computeEffectiveContextBudget dynamically clamps contextWindow, llama-cpp-
     kind: "classifier",
     model: { ...boundedClassifierModel, api: "llama-cpp-classify", contextWindow: 32_768, inputLimits: undefined },
   });
+  assert.ok(llamaBudget.maxContextTokens < defaultCfg.maxContextTokens);
   assert.ok(llamaBudget.maxContextTokens < systemOneBudget.maxContextTokens * 0.6);
 
   // Explicit smaller config maxContextBytes overrides larger model limit.
