@@ -232,7 +232,7 @@
 
 省略的 `sandbox` 资源绝不会隐式继承 `default.sandbox`。如需在自定义配置组中允许通过 SSH 使用 Git，必须显式将对应的资源类型（`filesystem`、`unixSockets`、`unauthenticatedSocksProxy`，以及按需的 `network`）委托给 `default.sandbox`（或委托给转委 `default.sandbox` 的其他组），或者自行声明显式规则。
 
-由于内置 `${SSH_AUTH_SOCK}` 规则独立于 `sandbox.filesystem` 评估（且 `default.sandbox` 已为 `~/.ssh/config`、`~/.ssh/authorized_keys`、`~/.ssh/known_hosts`、`~/.ssh/allowed_signers` 与常见 `.pub` 公钥提供了已验证的只读例外），即使 `sandbox.filesystem` 默认为 `"review"` 或设置了 `"/**": "review"`，委托 `unixSockets: "default.sandbox"` 也能正常工作，**无需**设置 `"/**": "allowRead"`。
+由于内置 `${SSH_AUTH_SOCK}` 规则独立于 `sandbox.filesystem` 评估（且 `default.sandbox` 已为 `~/.ssh/config`、`~/.ssh/authorized_keys`、`~/.ssh/known_hosts`、`~/.ssh/allowed_signers` 与常见 `.pub` 公钥提供了已验证的只读例外，并为 `~/.gitconfig`、`~/.config/git/{config,ignore,attributes}`、`~/.gitignore`、`~/.gitignore_global`、`~/.gitattributes`、`/etc/gitconfig`、`/etc/ssh/ssh_config`、`/etc/ssh/ssh_config.d` 及 `/etc/ssh/ssh_known_hosts` 提供了 `allowRead` 规则），即使 `sandbox.filesystem` 默认为 `"review"` 或设置了 `"/**": "review"`，委托 `unixSockets: "default.sandbox"` 与 `filesystem: "default.sandbox"` 也能正常工作，**无需**设置 `"/**": "allowRead"`。
 
 委托给 `default.sandbox`：
 

@@ -5,9 +5,14 @@ at the top.
 
 ## [Unreleased]
 
+### Added
+
+- Add built-in `allowRead` rules in `default.sandbox.filesystem` (`extensions/default-config.json`) for non-credential Git and system SSH client configuration files read by `git commit` and `git push` (`~/.gitconfig`, `~/.config/git/config`, `~/.config/git/ignore`, `~/.config/git/attributes`, `~/.gitignore`, `~/.gitignore_global`, `~/.gitattributes`, `/etc/gitconfig`, `/etc/ssh/ssh_config`, `/etc/ssh/ssh_config.d`, and `/etc/ssh/ssh_known_hosts`), with generic canonicalized symlink handling for shipped non-project deny/read-only rules and a generic security guard that withholds built-in `allowRead` grants when targets involve hardlinks, special files, cyclic symlinks, or any non-root restricted path or delegated restriction across policy layers.
+
 ### Changed
 
-- Lower default `ai-reviewer` context budgets from `maxContextTokens: 500000` / `maxContextBytes: 536870912` to `maxContextTokens: 16000` / `maxContextBytes: 64000` to reduce review latency in long sessions while preserving `baseContext`, current-turn context, human approvals, and recent history (users can still raise them up to the model's `contextWindow` and `inputLimits.maxRequestBytes`).
+- Lower default `ai-reviewer` context budgets from `maxContextTokens: 500000` / `maxContextBytes: 536870912` to `maxContextTokens: 64000` / `maxContextBytes: 256000` to keep review latency bounded in long sessions while leaving ample room for preserved base system prompt tool descriptions, `repoRules`, current-turn context, human approvals, and multi-turn history (still automatically clamped to the model's `contextWindow` and `inputLimits.maxRequestBytes`, and configurable upwards when needed).
+- Preserve system prompt `<tools>` descriptions and `<rules>` usage guidelines (including extension-provided tools) in `ReviewContext.systemPrompt` and `ai-reviewer`'s `baseContext.baseSystemPrompt`—capturing clean `before_agent_start` `event.systemPromptOptions` (omitting `sections` and `forceSystemPrompt`) merged with live `pi.getActiveTools()`/`pi.getAllTools()`, falling back to `ctx.getSystemPromptOptions()` or the `session_start` snapshot—while continuing to exclude runtime `before_agent_start` extension injections and explicitly clarifying to the reviewer that those tools belong only to the reviewed session's context as reference, not to the reviewer itself.
 
 ## [0.37.0] - 2027-01-02
 

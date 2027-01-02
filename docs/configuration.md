@@ -232,7 +232,7 @@ Policy type names cannot contain `.`. Unknown policy types are rejected.
 
 Omitted `sandbox` resources never implicitly inherit from `default.sandbox`. To allow Git over SSH in your own config group, you must either explicitly delegate each required resource kind (`filesystem`, `unixSockets`, `unauthenticatedSocksProxy`, and optionally `network`) to `default.sandbox` (or another group that delegates to `default.sandbox`), or declare the explicit rules yourself.
 
-Because the built-in `${SSH_AUTH_SOCK}` rule is evaluated independently of `sandbox.filesystem` (and `default.sandbox` already provides verified read-only exceptions for `~/.ssh/config`, `~/.ssh/authorized_keys`, `~/.ssh/known_hosts`, `~/.ssh/allowed_signers`, and standard `.pub` keys), delegating `unixSockets: "default.sandbox"` works even when `sandbox.filesystem` defaults to `"review"` or sets `"/**": "review"`—you do **not** need `"/**": "allowRead"`.
+Because the built-in `${SSH_AUTH_SOCK}` rule is evaluated independently of `sandbox.filesystem` (and `default.sandbox` already provides verified read-only exceptions for `~/.ssh/config`, `~/.ssh/authorized_keys`, `~/.ssh/known_hosts`, `~/.ssh/allowed_signers`, and standard `.pub` keys, plus `allowRead` rules for `~/.gitconfig`, `~/.config/git/{config,ignore,attributes}`, `~/.gitignore`, `~/.gitignore_global`, `~/.gitattributes`, `/etc/gitconfig`, `/etc/ssh/ssh_config`, `/etc/ssh/ssh_config.d`, and `/etc/ssh/ssh_known_hosts`), delegating `unixSockets: "default.sandbox"` and `filesystem: "default.sandbox"` works even when `sandbox.filesystem` defaults to `"review"` or sets `"/**": "review"`—you do **not** need `"/**": "allowRead"`.
 
 Delegating to `default.sandbox`:
 

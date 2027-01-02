@@ -4,9 +4,14 @@
 
 ## [Unreleased]
 
+### 新增
+
+- 在 `extensions/default-config.json` 的 `default.sandbox.filesystem` 中为 `git commit` 与 `git push` 读取的非凭据 Git 配置及系统级 SSH 客户端配置文件新增内置 `allowRead` 规则（`~/.gitconfig`、`~/.config/git/config`、`~/.config/git/ignore`、`~/.config/git/attributes`、`~/.gitignore`、`~/.gitignore_global`、`~/.gitattributes`、`/etc/gitconfig`、`/etc/ssh/ssh_config`、`/etc/ssh/ssh_config.d`、`/etc/ssh/ssh_known_hosts`），对内置非项目目录的拒绝/只读规则统一采用通用规范化符号链接处理，并加入通用安全护栏：当目标涉及硬链接、特殊文件、循环符号链接，或落入跨策略层/委托组的任意非根受限路径时自动撤回该内置只读放行。
+
 ### 变更
 
-- 将 `ai-reviewer` 默认上下文预算由 `maxContextTokens: 500000` / `maxContextBytes: 536870912` 下调至 `maxContextTokens: 16000` / `maxContextBytes: 64000`，在保留 `baseContext`、当前轮次上下文、人工审批历史与近期历史的同时显著降低长会话下的模型审核延迟（仍支持在配置中按需调高，并自动受限于模型自身的 `contextWindow` 与 `inputLimits.maxRequestBytes`）。
+- 将 `ai-reviewer` 默认上下文预算由 `maxContextTokens: 500000` / `maxContextBytes: 536870912` 下调至 `maxContextTokens: 64000` / `maxContextBytes: 256000`，在为保留后的工具描述、`repoRules`、当前轮次上下文、人工审批历史与多轮会话留足空间的同时控制长会话审核延迟（仍按目标模型的 `contextWindow` 与 `inputLimits.maxRequestBytes` 自动向下钳制，并支持按需调高）。
+- 在 `ReviewContext.systemPrompt` 与 `ai-reviewer` 的 `baseContext.baseSystemPrompt` 中保留系统提示词的 `<tools>` 工具描述与 `<rules>` 使用规范（包含扩展注册的工具）——优先从 `before_agent_start` 的 `event.systemPromptOptions` 捕获（去除 `sections` 与 `forceSystemPrompt`）并结合实时的 `pi.getActiveTools()`/`pi.getAllTools()` 合并，不可用时回退至 `ctx.getSystemPromptOptions()` 或 `session_start` 快照——同时继续排除运行时 `before_agent_start` 扩展注入内容，并向审查模型明确说明这些工具仅属于被审查会话上下文、只作审查参考而非审查器自身可用的工具。
 
 ## [0.37.0] - 2027-01-02
 

@@ -240,6 +240,7 @@
   - 对项目子树放行读写（`"./**": "allow"`），其余路径默认 `review`——包括 `/tmp`（macOS 上含 `/private/tmp`）——明确拒绝的凭据路径（如 `./.env`、`./.netrc`、`~/.ssh`）除外，除非用户或项目组显式配置了 `"/tmp": "allow"`、`"/**": "allowRead"`，或手动批准了根目录读取授权。
   - 将 `"network"` 设为 `"review"`，使未另行匹配的出网目标经由当前 `review` 链审批（并最终回退至交互确认），而不是自动放行。
   - 仅在主目录 `~/.ssh` 的拒绝规则中开出精确的 `denyWrite` 例外（`config`、`authorized_keys`、`known_hosts`、`allowed_signers` 及常见 `.pub` 公钥文件）。每个 `~/.ssh` 例外都要求配置路径上存在真实普通文件，且不能是符号链接或硬链接。项目内的 `.ssh` 仍保持拒绝，除非它本身就是主目录的 `.ssh`。
+  - 为 `git commit` 与 `git push` 读取的非凭据 Git 配置与系统级 SSH 客户端配置文件提供只读（`allowRead`）放行（`~/.gitconfig`、`~/.config/git/config`、`~/.config/git/ignore`、`~/.config/git/attributes`、`~/.gitignore`、`~/.gitignore_global`、`~/.gitattributes`、`/etc/gitconfig`、`/etc/ssh/ssh_config`、`/etc/ssh/ssh_config.d`、`/etc/ssh/ssh_known_hosts`），同时保持 `~/.git-credentials`、`~/.config/git/credentials` 与 SSH 私钥拒绝（并对内置 `allowRead` 施加通用安全护栏：若涉及硬链接、特殊文件、循环符号链接，或解析目标落入任意非根受限路径/委托受限组，则自动撤回该内置只读放行）。
   - 将本扩展自身的全局与项目配置文件路径（`~/.pi/agent/config/permission-groups.json`、`./.pi/config/permission-groups.json`）以及 `~/.pi/agent/state/permission-groups/trusted-projects.json` 设为 `denyWrite`，允许读取同时直接禁止写入。
 - **内置 `review` 链（`default.review`）：** `default.review` 仅包含 `{ "pi2.nvim": {} }`，**不会**默认启用 `ai-reviewer`。如需使用 `ai-reviewer`，必须在自定义组的 `reviewerChains` 中手动启用（见[内置 `ai-reviewer`](#内置-ai-reviewer)）。
 - **凭据拒绝的适用范围：** 内置规则不是递归按文件名过滤凭据——嵌套目录里的凭据或变体文件名（例如 `./service/.env`、`./.env.staging`）需要另行配置规则。宽泛的自定义放行规则不会覆盖更具体的内置凭据拒绝；只有当前项目配置哈希已在 `trusted-projects.json` 中获得信任时，同等具体程度的项目规则才能胜出，且独立的沙箱校验依然生效。
@@ -724,7 +725,7 @@ Pi 可能会在一批工具调用实际开始前就先把它们全部批准。
 
 ### 内置 `ai-reviewer`
 
-`ai-reviewer` 是内置的故障关闭（fail-closed）AI 审查器，支持直接调用普通对话模型（chat）或 Pi 决策模型（`classifier`），完全不暴露工具调用，并在请求前按结构化顺序提供会话上下文：原始基础 system prompt（不含扩展注入内容）、`AGENTS.md` 及其他仓库规则文件、活跃分支的完整历史原始用户消息与工具调用，以及仅限人工的历史审批结果与当前会话授权（始终排除原始 `toolResult` 工具输出文本、Agent 压缩摘要以及助手正文/思考内容）。
+`ai-reviewer` 是内置的故障关闭（fail-closed）AI 审查器，支持直接调用普通对话模型（chat）或 Pi 决策模型（`classifier`），完全不暴露工具调用，并在请求前按结构化顺序提供会话上下文：被审查会话的基础 system prompt（保留内置与扩展工具描述及使用规范——并向审查模型明确说明这些仅是被审查会话上下文中的可用工具、仅作审查参考而非审查器自身工具——同时排除运行时 `before_agent_start` 扩展注入内容）、`AGENTS.md` 及其他仓库规则文件、活跃分支的完整历史原始用户消息与工具调用，以及仅限人工的历史审批结果与当前会话授权（始终排除原始 `toolResult` 工具输出文本、Agent 压缩摘要以及助手正文/思考内容）。
 
 > **注意：** 内置 `"review"` 链（`default.review`）仅包含 `{ "pi2.nvim": {} }`，**不会**启用 `ai-reviewer`。用户必须在配置中手动启用——例如在自己的组中定义 `review` 链，让裸 `"review"`（包括委托给 `default.tool` / `default.sandbox` 的规则以及未声明规则的默认回退）先经过 `ai-reviewer`，再回退至 `default.review`：
 
@@ -756,8 +757,8 @@ Pi 可能会在一批工具调用实际开始前就先把它们全部批准。
 | `thinkingLevel` | `"off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` | `"low"` | chat 模型的思考 / 推理强度。 |
 | `timeoutMs` | `number` | `300000` | 单次审批总超时时间（毫秒，默认 5 分钟）。 |
 | `maxTokens` | `number` | `1024` | chat 模型的最大输出 token 数。 |
-| `maxContextTokens` | `number` | `16000` | 审查证据上下文的 token 上限（会自动按目标模型的 `contextWindow` 钳制，并为 `llama-cpp-classify` 的双倍提示重复预留空间；超限时按较旧 `toolCalls` → 较旧 `userMessages` → `repoRules`（补充规则 → 全局/祖先 → 工作区）→ `baseSystemPrompt` → 当前轮次 `toolCalls` → `humanApprovals` / `activeSessionGrants` → 截断 `userMessages` → 超大 `request` 字段的优先级确定性裁剪，并写入 `omissions`）。助手正文/思考内容、压缩摘要及原始 `toolResult` 工具输出文本始终排除。 |
-| `maxContextBytes` | `number` | `64000` | 审查证据上下文的 UTF-8 字节上限（在目标模型声明 `inputLimits.maxRequestBytes` 时自动钳制；超限时与 `maxContextTokens` 沿同一多阶段优先级确定性裁剪）。 |
+| `maxContextTokens` | `number` | `64000` | 审查证据上下文的 token 上限（会自动按目标模型的 `contextWindow` 钳制，并为 `llama-cpp-classify` 的双倍提示重复预留空间；超限时按较旧 `toolCalls` → 较旧 `userMessages` → `repoRules`（补充规则 → 全局/祖先 → 工作区）→ `baseSystemPrompt` → 当前轮次 `toolCalls` → `humanApprovals` / `activeSessionGrants` → 截断 `userMessages` → 超大 `request` 字段的优先级确定性裁剪，并写入 `omissions`）。助手正文/思考内容、压缩摘要及原始 `toolResult` 工具输出文本始终排除。 |
+| `maxContextBytes` | `number` | `256000` | 审查证据上下文的 UTF-8 字节上限（在目标模型声明 `inputLimits.maxRequestBytes` 时自动钳制；超限时与 `maxContextTokens` 沿同一多阶段优先级确定性裁剪）。 |
 | `retries` | `number` | `10` | 在 `timeoutMs` 内对可重试瞬时错误 / 格式错误的重试次数。 |
 | `retryDelayMs` | `number` | `1000` | 重试基础间隔（毫秒）。 |
 | `failureMode` | `"deny" \| "defer"` | `"deny"` | 模型不可用或重试耗尽时的处理方式。 |
