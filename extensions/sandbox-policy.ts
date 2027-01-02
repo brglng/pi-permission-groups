@@ -563,7 +563,8 @@ export function unaliasedPath(path: string): boolean {
     try {
       if (lstatSync(current, { throwIfNoEntry: false })) return realpathSync.native(current) === current;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT" || (error as NodeJS.ErrnoException).code === "ENOTDIR") return false;
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP") return false;
       throw error;
     }
     if (dirname(current) === current) return false;
@@ -575,7 +576,8 @@ export function unaliasedRegularFile(path: string): boolean {
     const file = lstatSync(path, { throwIfNoEntry: false });
     return file?.isFile() === true && file.nlink === 1 && realpathSync.native(path) === path;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOTDIR" && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOTDIR" && code !== "ENOENT" && code !== "ELOOP") throw error;
     return false;
   }
 }

@@ -3264,15 +3264,30 @@ function sandboxPolicy(
   const isRuleGlob = (pattern: string, rules: Rules<string>) =>
     !optionalBuiltinFilesystem(pattern, rules) && isSandboxGlob(pattern);
 
+  // Only shipped, literal read-only children of a shipped home denial can
+  // be re-exposed as exact files by the sandbox compiler.
+  const credentialReadExceptions = new Map([...(builtinRoots ?? [])]
+    .filter(([pattern, action]) => isReadOnlyAction(action) && pattern.startsWith("~/") && !isSandboxGlob(pattern) &&
+      builtinRoots?.get(posix.dirname(pattern)) === "deny")
+    .map(([pattern]) => [expandHome(pattern), pattern]));
+  const readException = (pattern: string) => credentialReadExceptions.get(expandHome(pattern)) === pattern;
+  const isGuardedBuiltinAllowRead = (pattern: string, rules: Rules<string>) =>
+    rules === builtinRoots && rules.get(pattern) === "allowRead" && !readException(pattern);
+
   let paths: Map<string, string[]> | undefined;
   function rulePaths(pattern: string, rules: Rules<string>): string[] {
     const base = rules === sessionFilesystem ? session!.cwd : cwd;
+    const guarded = isGuardedBuiltinAllowRead(pattern, rules);
     paths ??= new Map();
-    const key = JSON.stringify([base, pattern]);
+    const key = guarded ? JSON.stringify([base, pattern, "builtinAllowRead"]) : JSON.stringify([base, pattern]);
     if (!paths.has(key)) {
       if (optionalBuiltinFilesystem(pattern, rules)) {
         const resolvedPattern = resolveOptionalBuiltinFilesystemPattern(pattern);
-        paths.set(key, resolvedPattern === undefined ? [] : filesystemPaths(base, resolvedPattern));
+        if (resolvedPattern === undefined) paths.set(key, []);
+        else if (guarded) {
+          try { paths.set(key, filesystemPaths(base, resolvedPattern)); }
+          catch { paths.set(key, []); }
+        } else paths.set(key, filesystemPaths(base, resolvedPattern));
       } else {
         const absolute = resolvePath(base, expandHome(pattern));
         if (isSandboxGlob(pattern)) {
@@ -3281,25 +3296,182 @@ function sandboxPolicy(
             invalid("Sandbox filesystem", `glob requires an unaliased static directory: ${JSON.stringify(pattern)}`);
           }
           paths.set(key, [absolute]);
+        } else if (guarded) {
+          try { paths.set(key, filesystemPaths(base, pattern)); }
+          catch { paths.set(key, []); }
         } else paths.set(key, filesystemPaths(base, pattern));
       }
     }
     return paths.get(key)!;
   }
 
-  // Only shipped, literal read-only children of a shipped home denial can
-  // be re-exposed as exact files by the sandbox compiler.
-  const credentialReadExceptions = new Map([...(builtinRoots ?? [])]
-    .filter(([pattern, action]) => isReadOnlyAction(action) && pattern.startsWith("~/") && !isSandboxGlob(pattern) &&
-      builtinRoots?.get(posix.dirname(pattern)) === "deny")
-    .map(([pattern]) => [expandHome(pattern), pattern]));
-  const readException = (pattern: string) => credentialReadExceptions.get(expandHome(pattern)) === pattern;
-  const builtinHomeDeny = (pattern: string, rules: Rules<string>) =>
-    rules === builtinRoots && (pattern.startsWith("~/") || filesystemEnvPrefixPattern.test(pattern)) &&
-    (rules.get(pattern) === "deny" || rules.get(pattern) === "denyWrite");
-  const builtinDarwinTmp = (pattern: string, rules: Rules<string>) =>
-    rules === builtinRoots && pattern === "/tmp" && process.platform === "darwin" &&
-    filesystemPaths(cwd, "/tmp").includes("/private/tmp") && unaliasedPath("/private/tmp");
+  // Shipped non-project deny/read-only rules in default-config.json (home,
+  // env-prefixed, or absolute paths) may cross host OS or dotfile symlinks.
+  // For exact macOS compilation, retain only their unaliased canonical paths
+  // rather than rejecting the shipped config; user-configured and
+  // project-relative rules remain strictly unaliased.
+  const builtinCanonicalizedRule = (pattern: string, rules: Rules<string>) =>
+    rules === builtinRoots &&
+    pattern !== "" &&
+    !pattern.startsWith("./") &&
+    !isSandboxGlob(pattern) &&
+    (rules.get(pattern) === "deny" || isReadOnlyAction(rules.get(pattern)));
+  const blocksReadException = (pattern: string, root: string, path: string) =>
+    isWithin(path, root) && (root !== dirname(path) || resolvePath(cwd, expandHome(pattern)) !== root);
+  const credentialRoots = () => resourcePatterns("filesystem").some(([, group]) => group === builtinSandboxEntry) ? [...builtinRoots]
+    .flatMap(([pattern, action]) => action === "deny" ? rulePaths(pattern, builtinRoots) : []) : [];
+  const hasNonRootReadRestriction = (candidate: string): boolean => {
+    const matchNative = nativePathMatcher(candidate);
+    const cache = [new Map<SandboxGroup, boolean>(), new Map<SandboxGroup, boolean>()];
+    const visiting = [new Set<SandboxGroup>(), new Set<SandboxGroup>()];
+    const resolveReadAction = (raw: string): "allow" | "restrict" | undefined => {
+      if (raw === "allow" || raw === "allowRead" || raw === "denyWrite") return "allow";
+      if (isTerminalAction(raw) || isReviewerChainRef(raw, reviewerChains, bareChainNames)) return "restrict";
+      return undefined;
+    };
+    const visit = (group: SandboxGroup, scoped: boolean): boolean => {
+      const idx = Number(scoped);
+      const seen = cache[idx];
+      if (seen.has(group)) return seen.get(group)!;
+      const inProgress = visiting[idx];
+      if (inProgress.has(group)) return false;
+      inProgress.add(group);
+      let restricted = false;
+      try {
+        const rules = group.sandbox.filesystem;
+        for (const [pat, rawTarget] of rules) {
+          if (isGuardedBuiltinAllowRead(pat, rules)) continue;
+          if (rules === builtinRoots && readException(pat) &&
+              (candidate !== expandHome(pat) || !unaliasedRegularFile(candidate))) continue;
+
+          let matched = false;
+          let isRootPattern = true;
+          if (pat === "") {
+            matched = true;
+            isRootPattern = true;
+          } else if (isRuleGlob(pat, rules)) {
+            for (const root of rulePaths(pat, rules)) {
+              if (sandboxGlobMatcher(root).test(candidate) ||
+                  (process.platform === "darwin" && sandboxGlobMatcher(root, { denySubtree: true }).test(candidate))) {
+                matched = true;
+                if (pat !== "/**") isRootPattern = false;
+                break;
+              }
+            }
+          } else {
+            for (const root of rulePaths(pat, rules)) {
+              if (matchNative(root) !== undefined) {
+                matched = true;
+                if (pat !== "/" && pat !== "/**" && root !== "/") {
+                  isRootPattern = false;
+                  break;
+                }
+              }
+            }
+          }
+          if (!matched) continue;
+
+          const nextScoped = scoped || !isRootPattern;
+          const direct = resolveReadAction(rawTarget);
+          if (direct !== undefined) {
+            if (direct !== "allow" && nextScoped) {
+              restricted = true;
+              break;
+            }
+            continue;
+          }
+
+          const resolvedName = isPolicyType(rawTarget, registryTypes) ? resolveBareType(rawTarget) : rawTarget;
+          if (!resolvedName) continue;
+          const named = groups.get(resolvedName);
+          if (!named) continue;
+
+          if (named.type === "sandbox") {
+            if (visit(named as SandboxGroup, nextScoped)) {
+              restricted = true;
+              break;
+            }
+          } else {
+            let currentTarget = resolvedName;
+            const seenCustom = new Set<string>();
+            while (true) {
+              if (seenCustom.has(currentTarget)) break;
+              seenCustom.add(currentTarget);
+              const evaluated = evaluatePolicyTarget(
+                groups,
+                origins,
+                registryTypes,
+                reviewerChains,
+                registryReviewers,
+                currentTarget,
+                { resource: "filesystem", value: candidate, access: "read", native: true },
+                cwd,
+                preferProject,
+                session,
+                resolveGroupType,
+                resolveGroupChain,
+                refGroup,
+              );
+              if (!evaluated) break;
+              if (evaluated.isTerminal) {
+                const customAction = resolveReadAction(evaluated.target) ?? "restrict";
+                if (customAction !== "allow" && nextScoped) restricted = true;
+                break;
+              }
+              if (evaluated.targetType === "sandbox") {
+                const chained = groups.get(evaluated.target);
+                if (chained && chained.type === "sandbox" && visit(chained as SandboxGroup, nextScoped)) {
+                  restricted = true;
+                }
+                break;
+              }
+              const nextCustom = groups.get(evaluated.target);
+              if (nextCustom && nextCustom.type !== "sandbox" && !BUILTIN_POLICY_TYPES.has(nextCustom.type)) {
+                currentTarget = evaluated.target;
+                continue;
+              }
+              if (nextScoped) restricted = true;
+              break;
+            }
+            if (restricted) break;
+          }
+        }
+      } finally {
+        inProgress.delete(group);
+      }
+      seen.set(group, restricted);
+      return restricted;
+    };
+    for (const group of [sessionGroup, ...roots]) {
+      if (visit(group, false)) return true;
+    }
+    return false;
+  };
+  const isSafeBuiltinAllowReadCandidate = (candidate: string): boolean => {
+    let info;
+    try {
+      info = lstatSync(candidate, { throwIfNoEntry: false });
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") return true;
+      return false;
+    }
+    if (!info) return true;
+    if (info.isFile()) return info.nlink === 1;
+    return info.isDirectory() || info.isSymbolicLink();
+  };
+  const safeBuiltinAllowReadCache = new Map<string, string[]>();
+  const safeBuiltinAllowReadPaths = (pattern: string, rules: Rules<string>): string[] => {
+    if (!isGuardedBuiltinAllowRead(pattern, rules)) return rulePaths(pattern, rules);
+    const cached = safeBuiltinAllowReadCache.get(pattern);
+    if (cached !== undefined) return cached;
+    const resolved = rulePaths(pattern, rules);
+    const safe = resolved.every((candidate) =>
+      isSafeBuiltinAllowReadCandidate(candidate) && !hasNonRootReadRestriction(candidate))
+      ? resolved : [];
+    safeBuiltinAllowReadCache.set(pattern, safe);
+    return safe;
+  };
   const literalRoots = (exactMacOS = false) => [...new Set(resourcePatterns("filesystem").flatMap(([pattern, group]) => {
     const rules = group.sandbox.filesystem;
     const destination = rules.get(pattern)!;
@@ -3307,13 +3479,9 @@ function sandboxPolicy(
     if (isRuleGlob(pattern, rules) ||
         (pattern === "/" && (isReadOnlyAction(destination) || (!isTerminalAction(destination) && !isReviewerChainRef(destination, reviewerChains, bareChainNames)))) ||
         (rules === builtinRoots && readException(pattern) && !unaliasedRegularFile(expandHome(pattern)))) return [];
-    const resolved = rulePaths(pattern, rules);
-    return exactMacOS && (builtinHomeDeny(pattern, rules) || builtinDarwinTmp(pattern, rules)) ? resolved.filter((path) => unaliasedPath(path)) : resolved;
+    const resolved = safeBuiltinAllowReadPaths(pattern, rules);
+    return exactMacOS && builtinCanonicalizedRule(pattern, rules) ? resolved.filter((path) => unaliasedPath(path)) : resolved;
   }))];
-  const blocksReadException = (pattern: string, root: string, path: string) =>
-    isWithin(path, root) && (root !== dirname(path) || resolvePath(cwd, expandHome(pattern)) !== root);
-  const credentialRoots = () => resourcePatterns("filesystem").some(([, group]) => group === builtinSandboxEntry) ? [...builtinRoots]
-    .flatMap(([pattern, action]) => action === "deny" ? rulePaths(pattern, builtinRoots) : []) : [];
 
   function filesystemCandidates(path: string, native: boolean, symbolic: boolean, literalOnly: boolean, subsumingGlob = false): ResourceCandidates {
     const subject = symbolic ? sandboxGlobBase(path) : path;
@@ -3326,7 +3494,7 @@ function sandboxPolicy(
       if (rules === builtinRoots && pattern === "/") return [{ name, ruleKey: pattern, specificity: [3] }];
       if (rules === builtinRoots && readException(pattern) &&
           (symbolic || path !== expandHome(pattern) || !unaliasedRegularFile(path))) return [];
-      return rulePaths(pattern, rules).flatMap((root) => {
+      return safeBuiltinAllowReadPaths(pattern, rules).flatMap((root) => {
         if (isRuleGlob(pattern, rules)) {
           if (literalOnly) return [];
           const exactMatch = symbolic
@@ -4018,7 +4186,8 @@ function sandboxPolicy(
         if (pattern === "") continue;
         const rules = group.sandbox.filesystem;
         if (rules === builtinRoots && readException(pattern) && !unaliasedRegularFile(expandHome(pattern))) continue;
-        if (builtinHomeDeny(pattern, rules) || builtinDarwinTmp(pattern, rules)) continue;
+        if (isGuardedBuiltinAllowRead(pattern, rules) && safeBuiltinAllowReadPaths(pattern, rules).length === 0) continue;
+        if (builtinCanonicalizedRule(pattern, rules)) continue;
         if (optionalBuiltinFilesystem(pattern, rules)) {
           const resolvedPattern = resolveOptionalBuiltinFilesystemPattern(pattern);
           if (resolvedPattern === undefined) continue;
